@@ -6,6 +6,7 @@ import type { DbDriver } from '../../db/driver.js';
 import type { Session } from '../../types.js';
 import { getBrowserAgentGroupId } from '../gws-ea-profile/db.js';
 import { errandSource, hasBrowserAccess } from './access.js';
+import { hasCancelRequested } from './errands.js';
 import { ACTIVE_PAYMENT_INTENT_STATES_SQL } from './payment-intent-store.js';
 
 export interface BrowserJob {
@@ -47,20 +48,6 @@ interface ErrandSummaryRow {
   updated_at: string;
 }
 
-function readCancelRequested(latestFactsJson: string | null): number {
-  if (!latestFactsJson) return 0;
-  try {
-    const parsed: unknown = JSON.parse(latestFactsJson);
-    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-      return (parsed as Record<string, unknown>).cancel_requested === true ? 1 : 0;
-    }
-    return 0;
-  } catch (error) {
-    if (error instanceof SyntaxError) return 0;
-    throw error;
-  }
-}
-
 function toBrowserJob(row: ErrandSummaryRow): BrowserJob {
   return {
     id: row.id,
@@ -68,7 +55,7 @@ function toBrowserJob(row: ErrandSummaryRow): BrowserJob {
     browser_session_id: row.browser_session_id ?? '',
     source_agent_group_id: row.source_agent_group_id,
     cancelled: row.controller === 'cancelled' ? 1 : 0,
-    cancel_requested: readCancelRequested(row.latest_facts_json),
+    cancel_requested: hasCancelRequested(row.latest_facts_json) ? 1 : 0,
     created_at: row.created_at,
     updated_at: row.updated_at,
   };

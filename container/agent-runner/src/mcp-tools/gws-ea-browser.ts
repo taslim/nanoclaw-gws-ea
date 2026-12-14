@@ -1,5 +1,6 @@
 /** The sealed browser agent's 6 host tools. */
 import { requestTool } from '../action-request.js';
+import { stageFiles } from './gws-ea-email.js';
 import { registerTools } from './server.js';
 
 export const BROWSER_REQUEST_TIMEOUT_MS = 120_000;
@@ -385,6 +386,7 @@ export const errandReport = requestTool({
   },
   required: ['status', 'summary'],
   additionalProperties: false,
+  prepare: stageFiles,
   repeatable: true,
   timeoutMs: BROWSER_REQUEST_TIMEOUT_MS,
 });

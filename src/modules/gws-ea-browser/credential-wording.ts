@@ -89,8 +89,8 @@ export function orphanCredentialNotice(attempt: CredentialAttempt): string {
   return (
     `The browser errand for ${attempt.site}, account ${JSON.stringify(attempt.username)}, is unavailable. ` +
     `Its ${attempt.kind === 'signup' ? 'signup' : 'password change'} may have reached the site and still holds it. ` +
-    `Ask the principal whether to keep waiting or release it. To settle this hold, use settle_browser_hold ` +
-    `with errand ${attempt.job_id} and hold ${attempt.id}. ` +
+    `Ask the principal whether to keep waiting or release it. To release this hold, use settle_browser_hold ` +
+    `with errand_id ${attempt.job_id}, disposition "release_credential_hold", and hold_id ${attempt.id}. ` +
     `Releasing discards the generated password; it does not undo a change the site may have accepted.`
   );
 }

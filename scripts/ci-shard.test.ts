@@ -139,7 +139,9 @@ describe('ci-shard', () => {
       (file) =>
         file !== 'scripts/ci-shard.test.ts' &&
         !CHROME_HEAVY_FILES.has(file) &&
-        /\bprocess\.env\.GWS_EA_BROWSER_TEST_CHROME\b/u.test(readFileSync(path.join(ROOT, file), 'utf8')),
+        /\b(?:process\.env\.GWS_EA_BROWSER_TEST_CHROME|chromium\.launch)\b/u.test(
+          readFileSync(path.join(ROOT, file), 'utf8'),
+        ),
     );
     expect(missing).toEqual([]);
   });

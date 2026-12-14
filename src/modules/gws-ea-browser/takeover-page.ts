@@ -59,11 +59,11 @@ import {
   type ReceiptSummaryViewData,
   type TakeoverPageState,
 } from './takeover-page-view.js';
-import { errandCockpit, stripUnsafeChars } from './errand-cockpit-session.js';
+import { ERRAND_ID_SOURCE, errandCockpit, stripUnsafeChars } from './errand-cockpit-session.js';
+import { applyPrincipalWatchAction } from './watches.js';
 import { loadPrincipalClock, type PrincipalClock } from './watch-policy.js';
 import type { WatchStatus } from './watch-state.js';
 
-const ERRAND_ID_SOURCE = '[A-Za-z0-9][A-Za-z0-9_-]{0,63}';
 const DETAIL_ROUTE = new RegExp(`^\\/browser\\/(${ERRAND_ID_SOURCE})$`, 'u');
 const STATUS_ROUTE = new RegExp(`^\\/browser\\/(${ERRAND_ID_SOURCE})\\/status$`, 'u');
 const ERRAND_ACTION_ROUTE = new RegExp(
@@ -629,15 +629,12 @@ async function handleErrandAction(
       if (!watchId || (op !== 'pause' && op !== 'cancel' && op !== 'rearm')) throw new InvalidSubmission();
       const db = getDb();
       if (!(await db.hasTable('gws_ea_browser_watches'))) return refuse(response);
-      const nextStatus = op === 'pause' ? 'blocked' : op === 'rearm' ? 'armed' : 'cancelled';
-      await db.run(
-        'UPDATE gws_ea_browser_watches SET status = ?, updated_at = ? WHERE id = ? AND job_id = ?',
-        nextStatus,
-        new Date().toISOString(),
-        watchId,
-        errandId,
-      );
-      sendJson(response, 200, { ok: true, watchId, status: nextStatus });
+      const updated = await applyPrincipalWatchAction({ errandId, watchId, op, db });
+      if (!updated.ok) {
+        sendJson(response, updated.reason === 'not_found' ? 404 : 409, { ok: false, error: updated.reason });
+        return;
+      }
+      sendJson(response, 200, { ok: true, watchId: updated.watchId, status: updated.status });
     }
   }
 }

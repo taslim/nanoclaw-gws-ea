@@ -17,6 +17,7 @@ import type { WebPolicyFile } from '../gws-ea-web/policy.js';
 import { ERRAND_COCKPIT_SCRIPT } from './errand-cockpit-client.js';
 import { ErrandControlCoordinator } from './errands.js';
 import { ErrandCockpitManager, errandCockpit } from './errand-cockpit-session.js';
+import type { ErrandTabManager } from './windows.js';
 import {
   abortErrandTakeoverClaim,
   answerErrandDecision,
@@ -32,6 +33,7 @@ import {
   resetErrandControlHooks,
   resolveErrandWebUrl,
   resumeErrandControl,
+  sweepBrowserErrandHolds,
 } from './takeover-approval.js';
 import { browserTakeoverWebMount } from './takeover-mount.js';
 import { createTakeoverPageHandler } from './takeover-page.js';
@@ -963,6 +965,361 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
     // Client cockpit script must never introduce HTML injection sinks or template interpolation.
     expect(ERRAND_COCKPIT_SCRIPT).not.toMatch(/\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/u);
     expect(ERRAND_COCKPIT_SCRIPT).not.toContain('${');
+  });
+
+  it('exercises /status, /claim, /claim-abort, /claim-confirm, /claim-device, /resume, /handback routes, static data-browser-action forms, and judge_in_flight rollback', async () => {
+    const db = getDb();
+    const created = await coordinator.createErrand({
+      id: 'errand-http-1',
+      threadId: 'thread-http-1',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Flight Booking',
+      goal: 'Prepare checkout',
+      identityContext: 'assistant',
+      mandate: {
+        spend: { mode: 'up_to', currency: 'USD', maxMinor: 50_000 },
+        effects: ['navigate', 'pay_via_pay_tool'],
+      },
+    });
+    if (!created.ok) throw new Error(created.message);
+
+    const postJson = (routePath: string, payload: Record<string, unknown>): Promise<HttpReply> =>
+      httpCall(port, {
+        method: 'POST',
+        path: routePath,
+        headers: {
+          'cf-access-jwt-assertion': PRINCIPAL,
+          origin: `https://${HOST}`,
+          'sec-fetch-site': 'same-origin',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+      });
+
+    // GET /status returns live errand state JSON.
+    const statusRes = await httpCall(port, {
+      path: '/browser/errand-http-1/status',
+      headers: { 'cf-access-jwt-assertion': PRINCIPAL, 'sec-fetch-site': 'same-origin' },
+    });
+    expect(statusRes.status).toBe(200);
+    expect(JSON.parse(statusRes.body)).toMatchObject({
+      kind: 'errand',
+      errandId: 'errand-http-1',
+      controller: 'agent',
+      controlEpoch: 1,
+    });
+
+    // Seed pre-press payment intent so /claim returns confirm_cancel_payment, then test /claim-abort and /claim-confirm.
+    const now = '2026-12-13T10:00:00.000Z';
+    await db.run(
+      `INSERT INTO sessions (id, agent_group_id, messaging_group_id, thread_id, agent_provider, status, container_status, last_active, created_at)
+       VALUES ('sess-http-1', 'browser', NULL, 'thread-http-1', 'claude', 'active', 'idle', ?, ?)`,
+      now,
+      now,
+    );
+    await db.run(
+      `INSERT INTO gws_ea_browser_payment_intents (
+        id, job_id, request_id, attempt_seq, site, provider_id, approval_mode, instrument_kind,
+        state, cancel_requested, idempotency_key, facts_json, bounds_json, surface_json, expires_at, created_at, updated_at
+      ) VALUES (
+        'intent-http-1', 'errand-http-1', 'req-http-1', 1, 'air.example', 'link', 'external', 'card',
+        'awaiting_approval', 0, 'idem-http-1', '{"currency":"USD","totalText":"250.00"}', '{}', '{}', '2026-12-13T12:00:00.000Z', ?, ?
+      )`,
+      now,
+      now,
+    );
+    configureErrandControlHooks({
+      onCancelRemotePayment: vi.fn().mockResolvedValue({ cancelled: true }),
+      onCleanPaymentDom: vi.fn().mockResolvedValue(undefined),
+    });
+
+    const claim1 = await postJson('/browser/errand-http-1/claim', { epoch: 1 });
+    expect(claim1.status).toBe(200);
+    const claim1Body = JSON.parse(claim1.body) as { status: string; controlEpoch: number };
+    expect(claim1Body.status).toBe('confirm_cancel_payment');
+
+    const abort1 = await postJson('/browser/errand-http-1/claim-abort', { epoch: claim1Body.controlEpoch });
+    expect(abort1.status).toBe(200);
+    const abort1Body = JSON.parse(abort1.body) as { ok: boolean; controlEpoch: number; controller: string };
+    expect(abort1Body).toMatchObject({ ok: true, controller: 'agent' });
+
+    const claim2 = await postJson('/browser/errand-http-1/claim', { epoch: abort1Body.controlEpoch });
+    expect(claim2.status).toBe(200);
+    const claim2Body = JSON.parse(claim2.body) as { status: string; controlEpoch: number };
+    expect(claim2Body.status).toBe('confirm_cancel_payment');
+
+    const confirm2 = await postJson('/browser/errand-http-1/claim-confirm', { epoch: claim2Body.controlEpoch });
+    expect(confirm2.status).toBe(200);
+    const confirm2Body = JSON.parse(confirm2.body) as { status: string; controlEpoch: number };
+    expect(confirm2Body.status).toBe('claimed');
+
+    // /claim-device rotates epoch.
+    const deviceRes = await postJson('/browser/errand-http-1/claim-device', { epoch: confirm2Body.controlEpoch });
+    expect(deviceRes.status).toBe(200);
+    const deviceBody = JSON.parse(deviceRes.body) as { ok: boolean; controlEpoch: number };
+    expect(deviceBody.controlEpoch).toBe(confirm2Body.controlEpoch + 1);
+
+    // /handback keep_paused renders static page using data-browser-action (never data-send), then /resume returns to principal.
+    const pauseRes = await postJson('/browser/errand-http-1/handback', {
+      epoch: deviceBody.controlEpoch,
+      mode: 'keep_paused',
+    });
+    expect(pauseRes.status).toBe(200);
+    const pauseBody = JSON.parse(pauseRes.body) as { ok: boolean; controlEpoch: number; controller: string };
+    expect(pauseBody.controller).toBe('principal_paused');
+
+    const staticView = await httpCall(port, {
+      path: '/browser/errand-http-1',
+      headers: { 'cf-access-jwt-assertion': PRINCIPAL },
+    });
+    expect(staticView.status).toBe(200);
+    expect(staticView.body).toContain('data-browser-action');
+    expect(staticView.body).not.toMatch(/<form[^>]*data-send/iu);
+
+    const resumeRes = await postJson('/browser/errand-http-1/resume', { epoch: pauseBody.controlEpoch });
+    expect(resumeRes.status).toBe(200);
+    const resumeBody = JSON.parse(resumeRes.body) as { ok: boolean; controlEpoch: number };
+    expect(resumeBody.ok).toBe(true);
+
+    const finishRes = await postJson('/browser/errand-http-1/handback', {
+      epoch: resumeBody.controlEpoch,
+      mode: 'finished',
+    });
+    expect(finishRes.status).toBe(200);
+    expect(JSON.parse(finishRes.body)).toMatchObject({ ok: true, controller: 'completed' });
+
+    // If confirmPrincipalControl fails (judge_in_flight stays 1), beginErrandTakeoverClaim rolls back cleanly instead of wedging in principal_claiming.
+    const stuckJudge = await coordinator.createErrand({
+      id: 'errand-judge-stuck',
+      threadId: 'thread-judge-stuck',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Judge Busy',
+      goal: 'Check flight',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+    });
+    if (!stuckJudge.ok) throw new Error(stuckJudge.message);
+    await db.run("UPDATE gws_ea_browser_errands SET judge_in_flight = 1 WHERE id = 'errand-judge-stuck'");
+
+    const rejectedClaim = await beginErrandTakeoverClaim({ errandId: 'errand-judge-stuck', expectedEpoch: 1 });
+    expect(rejectedClaim).toMatchObject({ status: 'rejected', reason: 'judge_in_flight' });
+    const afterReject = await coordinator.getErrand('errand-judge-stuck');
+    expect(afterReject?.controller).toBe('agent');
+  });
+
+  it('handles modal_dialog_reply, modal_filechooser_cancel, switch_tab, default onPrincipalInteracted, concurrent control upgrades, and sweepBrowserErrandHolds', async () => {
+    const created = await coordinator.createErrand({
+      id: 'errand-ws-extra',
+      threadId: 'thread-ws-extra',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Interactive Errand',
+      goal: 'Resolve dialogs and switch tabs',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+
+    const fake1 = makeFakePage('https://tickets.example/step1');
+    const fake2 = makeFakePage('https://tickets.example/step2');
+    const selectViewerTab = vi.fn();
+    let tabListener:
+      | ((
+          errandId: string,
+          tabs: ReadonlyArray<{
+            tabId: string;
+            url: string;
+            openerTabId: string | null;
+            activeForAgent: boolean;
+            activeForViewer: boolean;
+          }>,
+        ) => void)
+      | undefined;
+    let activeViewerPage = fake1.page;
+    const fakeTabManager = {
+      tabsForErrand: () => [
+        {
+          tabId: 'tab-1',
+          url: fake1.page.url(),
+          openerTabId: null,
+          activeForAgent: true,
+          activeForViewer: activeViewerPage === fake1.page,
+        },
+        {
+          tabId: 'tab-2',
+          url: fake2.page.url(),
+          openerTabId: 'tab-1',
+          activeForAgent: false,
+          activeForViewer: activeViewerPage === fake2.page,
+        },
+      ],
+      activeTabForViewer: () => activeViewerPage,
+      selectViewerTab: (eid: string, tid: string) => {
+        selectViewerTab(eid, tid);
+        activeViewerPage = tid === 'tab-2' ? fake2.page : fake1.page;
+        tabListener?.(eid, fakeTabManager.tabsForErrand());
+      },
+      onTabChange: (fn: NonNullable<typeof tabListener>) => {
+        tabListener = fn;
+        return () => {
+          tabListener = undefined;
+        };
+      },
+    };
+
+    const modalController = attachModalController(fake1.page, { autoDismissDialogs: false });
+    errandCockpit.attachErrand('errand-ws-extra', fake1.page, {
+      tabManager: fakeTabManager as unknown as ErrandTabManager,
+      tabId: 'tab-1',
+    });
+
+    const claimed = await beginErrandTakeoverClaim({ errandId: 'errand-ws-extra', expectedEpoch: 1 });
+    if (claimed.status !== 'claimed') throw new Error('expected claimed');
+
+    // Concurrent ?mode=control upgrades grant active control role to at most one socket.
+    const connectControl = (): Promise<{ ws: WebSocket; msgs: unknown[] }> =>
+      new Promise((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${port}/browser/errand-ws-extra/ws?mode=control`, {
+          headers: { host: HOST },
+        });
+        const msgs: unknown[] = [];
+        ws.on('message', (data, isBinary) => {
+          if (!isBinary) msgs.push(JSON.parse(data.toString('utf8')));
+        });
+        ws.once('open', () => resolve({ ws, msgs }));
+        ws.once('error', reject);
+      });
+
+    const [sockA, sockB] = await Promise.all([connectControl(), connectControl()]);
+    const stateA = (await waitForMessage(sockA.msgs, (m) => (m as { type?: string }).type === 'errand_state')) as {
+      role: string;
+    };
+    const stateB = (await waitForMessage(sockB.msgs, (m) => (m as { type?: string }).type === 'errand_state')) as {
+      role: string;
+    };
+    expect([stateA.role, stateB.role].sort()).toEqual(['control', 'watch']);
+    const controller = stateA.role === 'control' ? sockA : sockB;
+    const watcher = stateA.role === 'control' ? sockB : sockA;
+
+    // Default onPrincipalInteracted records principal_touched = 1 & effect_state = 'unknown' on pointerdown.
+    controller.ws.send(JSON.stringify({ type: 'pointerdown', x: 80, y: 120, button: 'left', clickCount: 1 }));
+    await vi.waitFor(async () => {
+      await errandCockpit.drainInput('errand-ws-extra');
+      const touched = await coordinator.getErrand('errand-ws-extra');
+      expect(touched?.principal_touched).toBe(1);
+      expect(touched?.effect_state).toBe('unknown');
+    });
+
+    // modal_dialog_reply resolves native JS dialog and clears modal banner.
+    const acceptSpy = vi.fn().mockResolvedValue(undefined);
+    const dismissSpy = vi.fn().mockResolvedValue(undefined);
+    fake1.emitter.emit('dialog', {
+      type: () => 'prompt',
+      message: () => 'Enter promo code',
+      defaultValue: () => '',
+      accept: acceptSpy,
+      dismiss: dismissSpy,
+    });
+    const dialogModal = (await waitForMessage(
+      controller.msgs,
+      (m) =>
+        (m as { type?: string; modal?: { kind?: string } }).type === 'modal' &&
+        (m as { modal?: { kind?: string } }).modal?.kind === 'dialog',
+    )) as { modal: { id: string } };
+    controller.ws.send(
+      JSON.stringify({ type: 'modal_dialog_reply', id: dialogModal.modal.id, accept: true, promptText: 'VIP2026' }),
+    );
+    await waitForMessage(
+      controller.msgs,
+      (m) => (m as { type?: string; modal?: unknown }).type === 'modal' && (m as { modal?: unknown }).modal === null,
+    );
+    expect(acceptSpy).toHaveBeenCalledWith('VIP2026');
+    expect(dismissSpy).not.toHaveBeenCalled();
+
+    // modal_filechooser_cancel resolves pending filechooser with [] and clears modal.
+    const setFilesSpy = vi.fn().mockResolvedValue(undefined);
+    fake1.emitter.emit('filechooser', {
+      isMultiple: () => false,
+      setFiles: setFilesSpy,
+    } as unknown as FileChooser);
+    const chooserId = modalController.publicStates().find((m) => m.kind === 'filechooser')!.id;
+    controller.ws.send(JSON.stringify({ type: 'modal_filechooser_cancel', id: chooserId }));
+    await new Promise((r) => setTimeout(r, 40));
+    expect(setFilesSpy).toHaveBeenCalledWith([]);
+
+    // switch_tab invokes tabManager.selectViewerTab and updates cockpit active tab.
+    controller.ws.send(JSON.stringify({ type: 'switch_tab', tabId: 'tab-2' }));
+    await waitForMessage(
+      controller.msgs,
+      (m) =>
+        (m as { type?: string; activeTabId?: string }).type === 'state' &&
+        (m as { activeTabId?: string }).activeTabId === 'tab-2',
+    );
+    expect(selectViewerTab).toHaveBeenCalledWith('errand-ws-extra', 'tab-2');
+
+    watcher.ws.close();
+    controller.ws.close();
+
+    // sweepBrowserErrandHolds expires past-TTL principal holds, closes tabs, and wakes waiting errands.
+    const holder = await coordinator.createErrand({
+      id: 'errand-hold-exp',
+      threadId: 'thread-hold-exp',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Expired Hold',
+      goal: 'Sign in on example',
+      identityContext: 'principal',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+    });
+    if (!holder.ok) throw new Error(holder.message);
+    const startAt = new Date('2026-12-13T10:00:00.000Z');
+    const cHold = await beginErrandTakeoverClaim({ errandId: 'errand-hold-exp', expectedEpoch: 1, now: startAt });
+    if (cHold.status !== 'claimed') throw new Error('expected hold claim');
+    const frozenHold = await freezeErrandOnDisconnect({
+      errandId: 'errand-hold-exp',
+      expectedEpoch: cHold.errand.control_epoch,
+      now: startAt,
+    });
+    expect(frozenHold.ok).toBe(true);
+
+    const waiter = await coordinator.createErrand({
+      id: 'errand-hold-waiter',
+      threadId: 'thread-hold-waiter',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Waiting Principal Errand',
+      goal: 'Next principal errand',
+      identityContext: 'principal',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+      now: startAt,
+    });
+    if (!waiter.ok) throw new Error(waiter.message);
+    const waiterAdmit = await coordinator.admit({
+      errandId: 'errand-hold-waiter',
+      expectedEpoch: 1,
+      actor: 'agent',
+      effect: 'navigate',
+    });
+    expect(waiterAdmit).toMatchObject({ admitted: false, reason: 'waiting_for_profile' });
+
+    const closedTabs: string[] = [];
+    const wokenWaiters: string[][] = [];
+    configureErrandControlHooks({
+      onCloseErrandTabs: async (eid) => {
+        closedTabs.push(eid);
+      },
+      onWakeWaitingErrands: async (ids) => {
+        wokenWaiters.push([...ids]);
+      },
+    });
+
+    const swept = await sweepBrowserErrandHolds(new Date('2026-12-13T13:00:00.000Z'));
+    expect(swept).toContain('errand-hold-exp');
+    expect(closedTabs).toContain('errand-hold-exp');
+    expect(wokenWaiters.flat()).toContain('errand-hold-waiter');
+    expect((await coordinator.getErrand('errand-hold-exp'))?.controller).toBe('cancelled');
   });
 });
 

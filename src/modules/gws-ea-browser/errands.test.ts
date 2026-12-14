@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { closeDb, createAgentGroup, createSession, initTestDb, runMigrations } from '../../db/index.js';
 import type { DbDriver } from '../../db/driver.js';
+import '../gws-ea-profile/index.js';
 import { BrowserStore } from './db.js';
 import {
   ErrandControlCoordinator,
@@ -122,6 +123,17 @@ describe('browserErrandsMigration', () => {
 
     const now = '2026-12-13T10:00:00.000Z';
     await createAgentGroup({ id: 'main', name: 'main', folder: 'main', agent_provider: null, created_at: now });
+    await createAgentGroup({
+      id: 'research',
+      name: 'research',
+      folder: 'research',
+      agent_provider: null,
+      created_at: now,
+    });
+    await db.run(
+      `UPDATE gws_ea_profile SET assistant_first_name = 'Juno', principal_first_name = 'Morgan', main_agent_group_id = 'main', updated_at = ? WHERE singleton = 1`,
+      now,
+    );
     await createSession({
       id: 'sess-active',
       agent_group_id: 'main',
@@ -144,10 +156,21 @@ describe('browserErrandsMigration', () => {
       last_active: now,
       created_at: now,
     });
+    await createSession({
+      id: 'sess-research',
+      agent_group_id: 'research',
+      messaging_group_id: null,
+      thread_id: 'system:a2a:research:legacy-3',
+      agent_provider: 'claude',
+      status: 'active',
+      container_status: 'idle',
+      last_active: now,
+      created_at: now,
+    });
 
     await db.run(
-      `INSERT INTO gws_ea_browser_jobs (id, thread_id, browser_session_id, source_agent_group_id, cancelled, created_at, updated_at)
-       VALUES (?, ?, ?, 'main', 0, ?, ?)`,
+      `INSERT INTO gws_ea_browser_jobs (id, thread_id, browser_session_id, source_agent_group_id, cancelled, cancel_requested, created_at, updated_at)
+       VALUES (?, ?, ?, 'main', 0, 1, ?, ?)`,
       'job-active',
       'system:a2a:main:legacy-1',
       'sess-active',
@@ -163,6 +186,15 @@ describe('browserErrandsMigration', () => {
       now,
       now,
     );
+    await db.run(
+      `INSERT INTO gws_ea_browser_jobs (id, thread_id, browser_session_id, source_agent_group_id, cancelled, created_at, updated_at)
+       VALUES (?, ?, ?, 'research', 0, ?, ?)`,
+      'job-non-main',
+      'system:a2a:research:legacy-3',
+      'sess-research',
+      now,
+      now,
+    );
 
     await browserErrandsMigration.up(db);
 
@@ -172,6 +204,7 @@ describe('browserErrandsMigration', () => {
     const migrated = new ErrandControlCoordinator(db);
     const active = await migrated.getErrand('job-active');
     const cancelled = await migrated.getErrand('job-cancelled');
+    const nonMain = await migrated.getErrand('job-non-main');
     expect(active).toMatchObject({
       id: 'job-active',
       thread_id: 'system:a2a:main:legacy-1',
@@ -179,10 +212,15 @@ describe('browserErrandsMigration', () => {
       control_epoch: 1,
       effect_state: 'none',
       identity_context: 'principal',
+      latest_facts_json: '{"cancel_requested":true}',
     });
     expect(cancelled).toMatchObject({
       id: 'job-cancelled',
       controller: 'cancelled',
+    });
+    expect(nonMain).toMatchObject({
+      id: 'job-non-main',
+      identity_context: 'assistant',
     });
   });
 });

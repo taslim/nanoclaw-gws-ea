@@ -4,6 +4,21 @@ import { getDb } from '../../db/connection.js';
 import type { DbDriver } from '../../db/driver.js';
 import { isUniqueViolation } from '../../db/errors.js';
 import {
+  hasCancelRequested,
+  PRE_PRESS_PAYMENT_INTENT_STATES,
+  PRE_PRESS_PAYMENT_INTENT_STATES_SQL,
+  REVOCABLE_PRE_PRESS_PAYMENT_INTENT_STATES,
+  REVOCABLE_PRE_PRESS_PAYMENT_INTENT_STATES_SQL,
+  REVOCABLE_PRE_PRESS_PAYMENT_INTENT_STATE_SET,
+} from './errands.js';
+export {
+  PRE_PRESS_PAYMENT_INTENT_STATES,
+  PRE_PRESS_PAYMENT_INTENT_STATES_SQL,
+  REVOCABLE_PRE_PRESS_PAYMENT_INTENT_STATES,
+  REVOCABLE_PRE_PRESS_PAYMENT_INTENT_STATES_SQL,
+  REVOCABLE_PRE_PRESS_PAYMENT_INTENT_STATE_SET,
+};
+import {
   needsNewAuthorization,
   normalizePaymentIsoTimestamp,
   type PaymentApprovalMode,
@@ -168,29 +183,7 @@ export async function isJobLive(db: DbDriver, jobId: string): Promise<boolean> {
     jobId,
   );
   if (!errand || errand.controller === 'completed' || errand.controller === 'cancelled') return false;
-  if (errand.latest_facts_json) {
-    try {
-      const parsed: unknown = JSON.parse(errand.latest_facts_json);
-      if (
-        typeof parsed === 'object' &&
-        parsed !== null &&
-        !Array.isArray(parsed) &&
-        (parsed as Record<string, unknown>).cancel_requested === true
-      ) {
-        return false;
-      }
-    } catch (error) {
-      if (!(error instanceof SyntaxError)) throw error;
-    }
-  }
-  return true;
-}
-
-async function revokeLinkedAuthorityInTx(
-  _db: DbDriver,
-  _intent: Pick<PaymentIntentRow, 'id' | 'authority_id'>,
-): Promise<void> {
-  // Legacy authority table has been retired; payment intents are the sole source of truth.
+  return !hasCancelRequested(errand.latest_facts_json);
 }
 
 export class PaymentIntentStore {
@@ -597,7 +590,6 @@ export class PaymentIntentStore {
       if (!current || (current.state !== 'awaiting_approval' && current.state !== 'requires_action')) {
         return undefined;
       }
-      await revokeLinkedAuthorityInTx(this.db, current);
       const result = await this.db.run(
         `UPDATE ${TABLE}
          SET state = 'aborted', abort_reason = ?, updated_at = ?
@@ -773,7 +765,6 @@ export class PaymentIntentStore {
       }
       const externalId = options.externalRequestId ?? current.external_request_id;
       const nextState: PaymentIntentState = options.forceRevoking || externalId !== null ? 'revoking' : 'aborted';
-      await revokeLinkedAuthorityInTx(this.db, current);
       const placeholders = expectedStates.map(() => '?').join(',');
       const expiryClause =
         options.requireExpiredBefore !== undefined ? ' AND expires_at IS NOT NULL AND expires_at <= ?' : '';
@@ -829,7 +820,6 @@ export class PaymentIntentStore {
       current.state === 'requires_action' ||
       current.state === 'approved_ready'
     ) {
-      await revokeLinkedAuthorityInTx(this.db, current);
       const nextState: PaymentIntentState = current.external_request_id !== null ? 'revoking' : 'aborted';
       await this.db.run(
         `UPDATE ${TABLE}

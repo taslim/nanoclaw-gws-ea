@@ -11,7 +11,11 @@ import {
   type TransitionResult,
 } from './errands.js';
 import { scrubTakeoverSecretInputs } from './page-privacy.js';
-import type { PaymentIntentRow } from './payment-intent-store.js';
+import {
+  REVOCABLE_PRE_PRESS_PAYMENT_INTENT_STATES_SQL,
+  REVOCABLE_PRE_PRESS_PAYMENT_INTENT_STATE_SET,
+  type PaymentIntentRow,
+} from './payment-intent-store.js';
 import type { BrowserQueue } from './queue.js';
 
 export type TakeoverWebHostResolver = () => Promise<string | undefined>;
@@ -44,16 +48,8 @@ async function resolveTakeoverWebHost(): Promise<string | undefined> {
   /* eslint-enable no-catch-all/no-catch-all */
 }
 
-const ERRAND_PRE_PRESS_PAYMENT_STATES: ReadonlySet<string> = new Set([
-  'creating',
-  'awaiting_approval',
-  'requires_action',
-  'approved_ready',
-  'issuing',
-  'revoking',
-]);
-const ERRAND_PRE_PRESS_PAYMENT_STATES_SQL =
-  "'creating','awaiting_approval','requires_action','approved_ready','issuing','revoking'";
+const ERRAND_PRE_PRESS_PAYMENT_STATES = REVOCABLE_PRE_PRESS_PAYMENT_INTENT_STATE_SET;
+const ERRAND_PRE_PRESS_PAYMENT_STATES_SQL = REVOCABLE_PRE_PRESS_PAYMENT_INTENT_STATES_SQL;
 const ERRAND_ALL_ACTIVE_PAYMENT_STATES_SQL = `${ERRAND_PRE_PRESS_PAYMENT_STATES_SQL},'committing','unconfirmed'`;
 
 export interface ErrandPrePressPaymentSummary {
@@ -176,15 +172,26 @@ async function scrubLiveErrandTabs(
     return errandControlHooks.onScrubErrandTabs(errandId);
   }
   const activeRuntime = runtime ?? activeTakeoverQueue?.runtime;
-  const page = activeRuntime?.existingPageForJob?.(errandId);
-  if (!page || page.isClosed()) {
-    return { scrubbedCount: 0, unreadableFrame: false, permanentlyTainted: false };
+  const pages = activeRuntime?.existingPagesForErrand
+    ? activeRuntime.existingPagesForErrand(errandId)
+    : (() => {
+        const single = activeRuntime?.existingPageForJob?.(errandId);
+        return single ? [single] : [];
+      })();
+  let scrubbedCount = 0;
+  let unreadableFrame = false;
+  let permanentlyTainted = false;
+  for (const page of pages) {
+    if (page.isClosed()) continue;
+    const result = await scrubTakeoverSecretInputs(page);
+    scrubbedCount += result.scrubbedCount;
+    unreadableFrame = unreadableFrame || result.unreadableFrame;
+    permanentlyTainted = permanentlyTainted || result.permanentlyTainted;
   }
-  const result = await scrubTakeoverSecretInputs(page);
-  if (result.unreadableFrame) {
+  if (unreadableFrame) {
     await activeRuntime?.closeJob?.(errandId).catch(() => undefined);
   }
-  return result;
+  return { scrubbedCount, unreadableFrame, permanentlyTainted };
 }
 
 /**
@@ -227,11 +234,25 @@ export async function beginErrandTakeoverClaim(input: {
   const scoped3ds = activeIntents.length > 0;
   await scrubLiveErrandTabs(input.errandId);
 
+  // Wait briefly for any in-flight alignment judge check to finish draining after epoch rotation.
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const latest = await coordinator.getErrand(input.errandId);
+    if (!latest || latest.judge_in_flight === 0 || latest.control_epoch !== claimed.errand.control_epoch) break;
+    await new Promise<void>((resolve) => setTimeout(resolve, 50).unref());
+  }
+
   const confirmed = await coordinator.confirmPrincipalControl(input.errandId, claimed.errand.control_epoch, {
     scopedPostPress3ds: scoped3ds,
     now: input.now,
   });
   if (!confirmed.ok) {
+    const aborted = await coordinator.abortPrincipalClaim(
+      input.errandId,
+      claimed.errand.control_epoch,
+      confirmed.reason,
+      input.now,
+    );
+    if (aborted.ok) errandControlHooks.onStateChange?.(aborted.errand);
     return { status: 'rejected', reason: confirmed.reason, leaseHolderErrandId: confirmed.leaseHolderErrandId };
   }
   errandControlHooks.onStateChange?.(confirmed.errand);
@@ -288,12 +309,12 @@ export async function confirmErrandClaimWithPaymentCancel(input: {
       }
     }
 
-    await db.run(
-      "UPDATE gws_ea_browser_payment_intents SET state = 'aborted', updated_at = ? WHERE id = ?",
+    const updated = await db.run(
+      "UPDATE gws_ea_browser_payment_intents SET state = 'aborted', updated_at = ? WHERE id = ? AND state = 'revoking'",
       nowIso,
       intent.id,
     );
-    if (intent.status_card_approval_id) {
+    if (updated.changes > 0 && intent.status_card_approval_id) {
       const detached = await detachApproval(intent.status_card_approval_id).catch(() => undefined);
       if (detached) {
         await finishApprovalWithdrawal(

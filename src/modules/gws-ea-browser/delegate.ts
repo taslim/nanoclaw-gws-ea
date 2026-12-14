@@ -4,21 +4,25 @@ import { getDb } from '../../db/connection.js';
 import type { DbDriver } from '../../db/driver.js';
 import { getSession, getSessionsByAgentGroup } from '../../db/sessions.js';
 import { registerDeliveryAction } from '../../delivery.js';
-import { ALLOW, DENY, defineGuardedAction } from '../../guard/index.js';
+import { ALLOW, DENY, HOLD, defineGuardedAction, guard } from '../../guard/index.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import { log } from '../../log.js';
 import { requestWake } from '../../request-wake.js';
 import { resolveSystemSession, writeSessionMessage } from '../../session-manager.js';
 import type { Session } from '../../types.js';
-import { finishApprovalWithdrawal } from '../approvals/lifecycle.js';
+import { registerApprovalHandler, requestApproval } from '../approvals/index.js';
+import { forwardAttachedFiles, type ForwardedAttachment } from '../agent-to-agent/agent-route.js';
 import { untrusted } from '../gws-ea-inbox/untrusted.js';
 import { privateValueReference } from '../gws-ea-privacy/index.js';
-import { getBrowserAgentGroupId } from '../gws-ea-profile/db.js';
+import { noVerifiedPrincipalMessage } from '../gws-ea-profile/approval-wording.js';
+import { getBrowserAgentGroupId, isVerifiedPrincipalUser, principalApproverUserId } from '../gws-ea-profile/db.js';
 import { readWebPolicy } from '../gws-ea-web/policy.js';
 import { hasBrowserAccess, isMainAgentGroup } from './access.js';
 import { browserAvailability, browserUnavailableMessage } from './availability.js';
-import { credentialAttempts } from './credential-attempts.js';
-import { SiteLeaseStore } from './leases.js';
+import { cancelBrowserJob } from './cancel.js';
+import { credentialAuthorityRequest } from './credential-operations.js';
+import { BrowserStore } from './db.js';
+import { errandCockpit } from './errand-cockpit-session.js';
 import {
   BROWSER_ACTION_EFFECTS,
   ErrandControlCoordinator,
@@ -27,6 +31,7 @@ import {
   validateDelegatorPrivilege,
   type BrowserActionEffect,
   type BrowserDecisionKind,
+  type BrowserDecisionRow,
   type BrowserErrandMandate,
   type BrowserErrandRow,
   type BrowserIdentityContext,
@@ -38,11 +43,11 @@ import { registrableSite } from './navigation-guard.js';
 import { PaymentIntentStore } from './payment-intent-store.js';
 import { reconcilePaymentIntentOutcome, reconcileRemotePaymentCancellation } from './payment-orchestrator.js';
 import { answerErrandDecision, openErrandDecision } from './takeover-approval.js';
-import { detachBrowserWatchCards } from './watch-state.js';
 
 export const START_BROWSER_ERRAND_ACTION = 'start_browser_errand';
 export const MANAGE_BROWSER_ERRAND_ACTION = 'manage_browser_errand';
 export const SETTLE_BROWSER_HOLD_ACTION = 'settle_browser_hold';
+export const SETTLE_HOLD_APPROVAL_ACTION = 'browser_settle_hold';
 export const REQUEST_PRINCIPAL_ACTION = 'request_principal';
 export const ERRAND_REPORT_ACTION = 'errand_report';
 export const BROWSER_ERRAND_THREAD_PREFIX = 'system:browser:';
@@ -164,6 +169,7 @@ export interface BrowserDelegateHooks {
   readonly wakeSession?: (session: Session) => Promise<boolean>;
   readonly closeErrandTabs?: (errandId: string) => Promise<void>;
   readonly cleanPaymentDom?: (errandId: string) => Promise<void>;
+  readonly wakeWaitingErrands?: (errandIds: readonly string[]) => Promise<void>;
   readonly resolveTakeoverUrl?: (
     errandId: string,
   ) => Promise<{ readonly takeoverAvailable: boolean; readonly browserUrl?: string }>;
@@ -185,6 +191,7 @@ async function sendAndWake(
     sourceSessionId?: string;
     text: string;
     sender: string;
+    attachments?: readonly ForwardedAttachment[];
   },
 ): Promise<void> {
   await writeSessionMessage(target.agent_group_id, target.id, {
@@ -195,13 +202,91 @@ async function sendAndWake(
     channelType: 'agent',
     threadId: input.threadId,
     ...(input.sourceSessionId ? { sourceSessionId: input.sourceSessionId } : {}),
-    content: JSON.stringify({ text: input.text, sender: input.sender }),
+    content: JSON.stringify({
+      text: input.text,
+      sender: input.sender,
+      ...(input.attachments && input.attachments.length > 0 ? { attachments: input.attachments } : {}),
+    }),
     trigger: true,
   });
   const wake = delegateHooks.wakeSession ?? ((s: Session) => requestWake(s, 'inbound-message'));
   await wake(target).catch((error: unknown) => {
     log.warn('Could not wake browser errand session', { sessionId: target.id, error: String(error) });
   });
+}
+
+/** Wakes a live browser errand's agent session after a principal decision, handback, or hold settlement. */
+export async function wakeErrandAgentSession(
+  errand: BrowserErrandRow,
+  reason: string,
+  payload: Record<string, unknown> = {},
+): Promise<void> {
+  if (!errand.browser_session_id) return;
+  const browserSession = await getSession(errand.browser_session_id);
+  if (!browserSession || browserSession.status !== 'active') return;
+  const at = new Date().toISOString();
+  const detail = Object.keys(payload).length > 0 ? `\nDetails: ${JSON.stringify(payload)}` : '';
+  await sendAndWake(browserSession, {
+    id: `errand-wake-${errand.id}-${randomUUID().slice(0, 8)}`,
+    timestamp: at,
+    platformId: 'host',
+    threadId: errand.thread_id,
+    text: `Host update for browser errand ${errand.id} (${reason}; controller=${errand.controller}, effect_state=${errand.effect_state}).${detail}`,
+    sender: 'host',
+  });
+}
+
+/** Spawns a separate Principal-context errand backed by a real browser session and initial wake brief. */
+export async function spawnPrincipalErrandWithSession(
+  source: BrowserErrandRow,
+  startUrl: string,
+): Promise<BrowserErrandRow> {
+  const browserGroupId = (await getBrowserAgentGroupId()) ?? (await ensureBrowserGroup());
+  const errandId = `errand-${randomUUID().slice(0, 12)}`;
+  const threadId = errandThreadId(errandId);
+  const { session: browserSession } = await resolveSystemSession(browserGroupId, threadId);
+  const db = getDb();
+  const now = new Date();
+  const at = now.toISOString();
+  const mandate: BrowserErrandMandate = {
+    spend: { mode: 'confirm_all' },
+    effects: ['navigate', 'fill', 'choose', 'accept_terms'],
+  };
+  const coordinator = new ErrandControlCoordinator(db);
+  const created = await coordinator.createErrand({
+    id: errandId,
+    threadId,
+    browserSessionId: browserSession.id,
+    sourceAgentGroupId: source.source_agent_group_id,
+    isMainDelegator: true,
+    matterId: source.matter_id,
+    title: `${source.title} (Principal)`,
+    goal: `Continue in Principal browser at ${startUrl}`,
+    identityContext: 'principal',
+    mandate,
+    now,
+  });
+  if (!created.ok) throw new Error(`Could not spawn Principal errand: ${created.message}`);
+  await coordinator.updateErrandLocation(created.errand.id, { currentUrl: startUrl, now });
+  const fresh = (await coordinator.getErrand(created.errand.id)) ?? created.errand;
+  const brief = [
+    `Browser errand ${fresh.id} started in Principal browser from ${source.id}.`,
+    `Title: ${fresh.title}`,
+    `Goal: ${fresh.goal}`,
+    'Identity context: principal',
+    `Mandate: ${JSON.stringify(mandate)}`,
+    `Starting URL: ${startUrl}`,
+  ].join('\n');
+  await sendAndWake(browserSession, {
+    id: `errand-brief-${fresh.id}`,
+    timestamp: at,
+    platformId: source.source_agent_group_id,
+    threadId,
+    text: brief,
+    sender: source.source_agent_group_id,
+  });
+  void prewarmBrowserJudge().catch(() => undefined);
+  return fresh;
 }
 
 async function reconcileRevokedErrandIntents(
@@ -249,6 +334,7 @@ async function reconcileRevokedErrandIntents(
 export async function handleStartBrowserErrand(
   content: Record<string, unknown>,
   session: Session,
+  requestId?: string,
 ): Promise<Record<string, unknown>> {
   assertAllowedKeys(
     content,
@@ -333,6 +419,14 @@ export async function handleStartBrowserErrand(
     }
   });
 
+  const briefMessageId = `errand-brief-${errandId}`;
+  const forwardedAttachments =
+    files.length > 0 && requestId
+      ? forwardAttachedFiles(
+          { agentGroupId: session.agent_group_id, sessionId: session.id, messageId: requestId, filenames: files },
+          { agentGroupId: browserSession.agent_group_id, sessionId: browserSession.id, messageId: briefMessageId },
+        )
+      : [];
   const brief = [
     `Browser errand ${errandId} started by ${session.agent_group_id}.`,
     `Title: ${title}`,
@@ -343,16 +437,21 @@ export async function handleStartBrowserErrand(
     ...(disclosures.length > 0
       ? [`Disclosed private values: ${disclosures.map((d) => `${d.valueId} -> ${d.site}`).join(', ')}`]
       : []),
-    ...(files.length > 0 ? [`Staged files: ${files.join(', ')}`] : []),
+    ...(forwardedAttachments.length > 0
+      ? [`Attached files: ${forwardedAttachments.map((a) => a.localPath).join(', ')}`]
+      : files.length > 0
+        ? [`Staged files: ${files.join(', ')}`]
+        : []),
   ].join('\n');
   await sendAndWake(browserSession, {
-    id: `errand-brief-${errandId}`,
+    id: briefMessageId,
     timestamp: at,
     platformId: session.agent_group_id,
     threadId,
     sourceSessionId: session.id,
     text: brief,
     sender: session.agent_group_id,
+    ...(forwardedAttachments.length > 0 ? { attachments: forwardedAttachments } : {}),
   });
   if (identityContext === 'principal' || identityContext === 'assistant')
     void prewarmBrowserJudge().catch(() => undefined);
@@ -377,14 +476,31 @@ export async function handleManageBrowserErrand(
 ): Promise<Record<string, unknown>> {
   assertAllowedKeys(
     content,
-    ['errand_id', 'operation', 'message', 'mandate', 'goal', 'title', 'identity_context'],
+    [
+      'errand_id',
+      'operation',
+      'message',
+      'mandate',
+      'goal',
+      'title',
+      'identity_context',
+      'credential_operation',
+      'site',
+      'username',
+    ],
     'manage_browser_errand',
   );
   const errandId = typeof content.errand_id === 'string' ? content.errand_id.trim() : '';
   const operation = typeof content.operation === 'string' ? content.operation : '';
   if (!errandId) throw invalidArgs('errand_id is required.');
-  if (operation !== 'read' && operation !== 'message' && operation !== 'amend' && operation !== 'cancel') {
-    throw invalidArgs('operation must be read, message, amend, or cancel.');
+  if (
+    operation !== 'read' &&
+    operation !== 'message' &&
+    operation !== 'amend' &&
+    operation !== 'cancel' &&
+    operation !== 'authorize_credential'
+  ) {
+    throw invalidArgs('operation must be read, message, amend, cancel, or authorize_credential.');
   }
   const db = getDb();
   const coordinator = new ErrandControlCoordinator(db);
@@ -520,46 +636,117 @@ export async function handleManageBrowserErrand(
     return { status: 'sent', errand_id: errand.id };
   }
 
-  const cancelled = await coordinator.cancelErrand({
-    errandId: errand.id,
-    callerAgentGroupId: session.agent_group_id,
-    isPrincipal: isMain,
-  });
-  if (!cancelled.ok) throw forbidden(`Cannot cancel errand (${cancelled.message}).`);
-  await credentialAttempts.abandonForJob(errand.id).catch(() => undefined);
-  await new SiteLeaseStore(db).release(errand.id).catch(() => undefined);
-  if (await db.hasTable('gws_ea_browser_watches')) {
-    const withdrawn = await db.transaction(() => detachBrowserWatchCards(errand.id, 'cancelled', undefined, db));
-    for (const card of withdrawn) {
-      await finishApprovalWithdrawal(card, 'Withdrawn: this browser errand was cancelled.', 'withdrawn').catch(
-        () => undefined,
-      );
-      await db.run(
-        'UPDATE gws_ea_browser_watches SET approval_finished_at = ? WHERE approval_id = ?',
-        new Date().toISOString(),
-        card.approval_id,
-      );
+  if (operation === 'authorize_credential') {
+    if (errand.identity_context !== 'assistant') {
+      throw forbidden('Credential authorities are permitted only for assistant-context browser errands.');
+    }
+    return credentialAuthorityRequest(
+      {
+        thread: errand.thread_id,
+        operation: content.credential_operation,
+        site: content.site,
+        username: content.username,
+      },
+      session,
+    );
+  }
+
+  const cancelled = await cancelBrowserJob(errand.thread_id, new BrowserStore(db), errand.source_agent_group_id);
+  if (cancelled.status === 'cancelled') {
+    const updatedErrand = await coordinator.getErrand(errand.id);
+    if (updatedErrand) errandCockpit.broadcastErrandState(updatedErrand);
+    await delegateHooks.closeErrandTabs?.(errand.id).catch((error: unknown) => {
+      log.warn('Failed to close errand tabs on cancel', {
+        errandId: errand.id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+    if (cancelled.waitingJobs.length > 0) {
+      await delegateHooks.wakeWaitingErrands?.(cancelled.waitingJobs).catch(() => undefined);
     }
   }
-  const alreadySubmitted = await reconcileRevokedErrandIntents(
-    db,
-    coordinator,
-    errand.id,
-    cancelled.revokedIntentIds,
-    'errand_cancelled_after_provider_settlement',
-  );
-  await delegateHooks.closeErrandTabs?.(errand.id).catch((error: unknown) => {
-    log.warn('Failed to close errand tabs on cancel', {
-      errandId: errand.id,
-      error: error instanceof Error ? error.message : String(error),
-    });
-  });
   return {
-    status: 'cancelled',
-    errand_id: cancelled.errand.id,
-    released_waiting_errand_ids: cancelled.releasedWaitingErrandIds,
-    ...(alreadySubmitted.length > 0 ? { already_submitted_intent_ids: alreadySubmitted } : {}),
+    status: cancelled.status === 'in_progress' ? 'in_progress' : 'cancelled',
+    errand_id: errand.id,
+    released_waiting_errand_ids: cancelled.waitingJobs,
   };
+}
+
+interface SettleHoldApprovalPayload {
+  readonly errandId: string;
+  readonly disposition: 'confirm_placed' | 'confirm_not_placed';
+  readonly expectedEpoch: number;
+  readonly note?: string;
+}
+
+export const settleHoldPrincipalGuard = defineGuardedAction({
+  action: 'gws_ea_browser.settle_hold_principal',
+  grantActionName: SETTLE_HOLD_APPROVAL_ACTION,
+  grantCoversRequest: (grant, input) => grant.payload === JSON.stringify(input.payload),
+  async decide({ actor, payload }) {
+    if (actor.kind !== 'agent') return DENY('Only an agent may request principal confirmation to settle a hold.');
+    const allowed = (await hasBrowserAccess(actor.agentGroupId)) || (await isMainAgentGroup(actor.agentGroupId));
+    if (!allowed) return DENY('This agent does not have browser access.');
+    const errandId = typeof payload.errandId === 'string' ? payload.errandId : '';
+    const errand = errandId ? await new ErrandControlCoordinator(getDb()).getErrand(errandId) : undefined;
+    if (!errand) return DENY('Browser errand no longer exists.');
+    if (errand.source_agent_group_id !== actor.agentGroupId && !(await isMainAgentGroup(actor.agentGroupId))) {
+      return DENY('Only the errand owner or main may settle this browser hold.');
+    }
+    const approver = await principalApproverUserId();
+    return approver
+      ? HOLD('Clearing or settling an unknown browser outcome requires the principal’s direct confirmation.', approver)
+      : DENY(noVerifiedPrincipalMessage());
+  },
+});
+
+export async function applyPrincipalHoldSettlement(input: {
+  readonly errandId: string;
+  readonly disposition: 'confirm_placed' | 'confirm_not_placed';
+  readonly expectedEpoch: number;
+  readonly proof?: Record<string, unknown>;
+  readonly db?: DbDriver;
+}): Promise<
+  | {
+      readonly ok: true;
+      readonly errand: BrowserErrandRow;
+      readonly releasedWaitingErrandIds: readonly string[];
+    }
+  | { readonly ok: false; readonly reason: string }
+> {
+  const db = input.db ?? getDb();
+  const coordinator = new ErrandControlCoordinator(db);
+  const resolved = await coordinator.disposeUnknownEffect(
+    input.errandId,
+    input.expectedEpoch,
+    input.disposition === 'confirm_placed' ? 'already_submitted' : 'did_not_submit',
+    new Date(),
+    input.proof,
+  );
+  if (!resolved.ok) return resolved;
+  if (await db.hasTable('gws_ea_browser_payment_intents')) {
+    const outcome = input.disposition === 'confirm_placed' ? 'placed' : 'not_placed';
+    for (const intent of await new PaymentIntentStore(db).listUnconfirmedForJob(input.errandId)) {
+      await reconcilePaymentIntentOutcome(intent.id, outcome, db).catch((error: unknown) => {
+        log.warn('Failed to reconcile unconfirmed payment intent during settle_browser_hold', {
+          errandId: input.errandId,
+          intentId: intent.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    }
+  }
+  errandCockpit.broadcastErrandDecision(input.errandId, null);
+  errandCockpit.broadcastErrandState(resolved.errand);
+  if (resolved.releasedWaitingErrandIds.length > 0) {
+    await delegateHooks.wakeWaitingErrands?.(resolved.releasedWaitingErrandIds).catch(() => undefined);
+  }
+  if (input.disposition === 'confirm_not_placed') {
+    await wakeErrandAgentSession(resolved.errand, 'unknown_hold_cleared', {
+      disposition: input.disposition,
+    });
+  }
+  return resolved;
 }
 
 /** to: main, delegator */
@@ -569,7 +756,7 @@ export async function handleSettleBrowserHold(
 ): Promise<Record<string, unknown>> {
   assertAllowedKeys(
     content,
-    ['errand_id', 'disposition', 'decision_id', 'choice', 'note', 'source', 'proof'],
+    ['errand_id', 'disposition', 'decision_id', 'choice', 'note', 'source', 'proof', 'receipt_id', 'hold_id'],
     'settle_browser_hold',
   );
   const errandId = typeof content.errand_id === 'string' ? content.errand_id.trim() : '';
@@ -583,40 +770,114 @@ export async function handleSettleBrowserHold(
     throw forbidden('Only the errand owner or main may settle this browser hold.');
   }
 
+  if (disposition === 'release_credential_hold') {
+    const holdId = typeof content.hold_id === 'string' ? content.hold_id.trim() : '';
+    if (!holdId) throw invalidArgs('release_credential_hold requires hold_id.');
+    return credentialAuthorityRequest({ thread: errand.thread_id, operation: 'release', authority: holdId }, session);
+  }
+
   if (disposition === 'confirm_placed' || disposition === 'confirm_not_placed') {
     const source = content.source === undefined ? 'principal' : content.source;
     if (source !== 'email' && source !== 'principal') {
       throw invalidArgs('settle_browser_hold source must be email or principal.');
     }
-    const proof = isRecord(content.proof)
-      ? content.proof
-      : { source, ...(typeof content.note === 'string' ? { note: content.note } : {}) };
-    const resolved =
-      disposition === 'confirm_placed' && source === 'email'
-        ? await coordinator.recordIndependentEffectProof(errand.id, proof)
-        : await coordinator.disposeUnknownEffect(
-            errand.id,
-            errand.control_epoch,
-            disposition === 'confirm_placed' ? 'already_submitted' : 'did_not_submit',
-          );
-    if (!resolved.ok) throw forbidden(`Cannot settle hold (${resolved.reason}).`);
-    if (await db.hasTable('gws_ea_browser_payment_intents')) {
-      const outcome = disposition === 'confirm_placed' ? 'placed' : 'not_placed';
-      for (const intent of await new PaymentIntentStore(db).listUnconfirmedForJob(errand.id)) {
-        await reconcilePaymentIntentOutcome(intent.id, outcome, db).catch((error: unknown) => {
-          log.warn('Failed to reconcile unconfirmed payment intent during settle_browser_hold', {
-            errandId: errand.id,
-            intentId: intent.id,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        });
+    if (disposition === 'confirm_placed' && source === 'email') {
+      const receiptId =
+        typeof content.receipt_id === 'string' && content.receipt_id.trim()
+          ? content.receipt_id.trim()
+          : isRecord(content.proof) && typeof content.proof.receipt_id === 'string' && content.proof.receipt_id.trim()
+            ? content.proof.receipt_id.trim()
+            : '';
+      if (!receiptId) {
+        throw forbidden('Email-backed settlement requires a verified host receipt_id belonging to this errand.');
       }
+      const receipt = (await db.hasTable('gws_ea_browser_receipts'))
+        ? await db.get<{ id: string; merchant_domain: string; subject: string; received_at: string }>(
+            'SELECT id, merchant_domain, subject, received_at FROM gws_ea_browser_receipts WHERE id = ? AND errand_id = ?',
+            receiptId,
+            errand.id,
+          )
+        : undefined;
+      if (!receipt) {
+        throw forbidden(`No verified host receipt ${receiptId} matches browser errand ${errand.id}.`);
+      }
+      const verifiedProof: Record<string, unknown> = {
+        source: 'email',
+        receipt_id: receipt.id,
+        merchant_domain: receipt.merchant_domain,
+        subject: receipt.subject,
+        received_at: receipt.received_at,
+        ...(typeof content.note === 'string' ? { note: content.note } : {}),
+      };
+      const resolved =
+        errand.effect_state === 'unknown'
+          ? await applyPrincipalHoldSettlement({
+              errandId: errand.id,
+              disposition: 'confirm_placed',
+              expectedEpoch: errand.control_epoch,
+              proof: verifiedProof,
+              db,
+            })
+          : await coordinator.recordIndependentEffectProof(errand.id, verifiedProof);
+      if (!resolved.ok) throw forbidden(`Cannot settle hold (${resolved.reason}).`);
+      return {
+        status: 'settled',
+        errand_id: resolved.errand.id,
+        effect_state: resolved.errand.effect_state,
+        controller: resolved.errand.controller,
+        receipt_id: receipt.id,
+      };
     }
+
+    if (errand.effect_state !== 'unknown') {
+      throw forbidden('Cannot settle hold (errand effect_state is not unknown).');
+    }
+    const approvalPayload: SettleHoldApprovalPayload = {
+      errandId: errand.id,
+      disposition,
+      expectedEpoch: errand.control_epoch,
+      ...(typeof content.note === 'string' && content.note.trim() ? { note: content.note.trim() } : {}),
+    };
+    const decision = await guard(settleHoldPrincipalGuard, {
+      actor: { kind: 'agent', agentGroupId: session.agent_group_id, sessionId: session.id },
+      payload: approvalPayload as unknown as Record<string, unknown>,
+    });
+    if (decision.effect !== 'hold') throw forbidden(decision.reason);
+    const existingApproval = await db.get<{ approval_id: string }>(
+      'SELECT approval_id FROM pending_approvals WHERE action = ? AND payload = ? LIMIT 1',
+      SETTLE_HOLD_APPROVAL_ACTION,
+      JSON.stringify(approvalPayload),
+    );
+    if (existingApproval) {
+      return {
+        status: 'awaiting_principal',
+        approval_id: existingApproval.approval_id,
+        errand_id: errand.id,
+        disposition,
+      };
+    }
+    const title =
+      disposition === 'confirm_placed' ? 'Confirm order was already placed?' : 'Confirm nothing was submitted?';
+    const question =
+      disposition === 'confirm_placed'
+        ? `Confirm that "${errand.title}" already went through so your assistant marks it complete without retrying.${approvalPayload.note ? `\nNote: ${approvalPayload.note}` : ''}`
+        : `Confirm that "${errand.title}" did NOT go through so your assistant may retry submitting.${approvalPayload.note ? `\nNote: ${approvalPayload.note}` : ''}`;
+    const approvalId = await requestApproval({
+      session,
+      agentName: session.agent_group_id,
+      action: SETTLE_HOLD_APPROVAL_ACTION,
+      payload: { ...approvalPayload },
+      title,
+      question,
+      approverUserId: decision.approverUserId,
+      details: { facts: { errand: errand.id, disposition } },
+    });
+    if (approvalId === null) throw forbidden('Could not deliver a confirmation card to the principal.');
     return {
-      status: 'settled',
-      errand_id: resolved.errand.id,
-      effect_state: resolved.errand.effect_state,
-      controller: resolved.errand.controller,
+      status: 'awaiting_principal',
+      approval_id: approvalId,
+      errand_id: errand.id,
+      disposition,
     };
   }
 
@@ -626,6 +887,17 @@ export async function handleSettleBrowserHold(
         ? content.decision_id.trim()
         : (await coordinator.getOpenDecision(errand.id))?.id;
     if (!decisionId) throw invalidArgs('No open decision exists for this errand.');
+    const targetDecision = await db.get<BrowserDecisionRow>(
+      "SELECT * FROM gws_ea_browser_decisions WHERE id = ? AND errand_id = ? AND status = 'open'",
+      decisionId,
+      errand.id,
+    );
+    if (!targetDecision) throw invalidArgs('No open decision exists for this errand.');
+    if (targetDecision.kind === 'judge_confirm' || targetDecision.kind === 'unknown_disposition') {
+      throw forbidden(
+        'Principal confirmation and unknown-outcome decisions can only be answered by the principal on the browser page or approval card.',
+      );
+    }
     const choice = typeof content.choice === 'string' ? content.choice.trim() : '';
     if (!choice) throw invalidArgs('answer_decision requires a non-empty choice.');
     const answered = await answerErrandDecision({
@@ -643,7 +915,9 @@ export async function handleSettleBrowserHold(
       controller: answered.errand.controller,
     };
   }
-  throw invalidArgs('disposition must be confirm_placed, confirm_not_placed, or answer_decision.');
+  throw invalidArgs(
+    'disposition must be confirm_placed, confirm_not_placed, answer_decision, or release_credential_hold.',
+  );
 }
 
 async function resolveBrowserErrandForSession(session: Session): Promise<BrowserErrandRow | undefined> {
@@ -708,6 +982,7 @@ export async function handleRequestPrincipal(
 export async function handleErrandReport(
   content: Record<string, unknown>,
   session: Session,
+  requestId?: string,
 ): Promise<Record<string, unknown>> {
   assertAllowedKeys(content, ['status', 'summary', 'facts', 'receipt_ids', 'files'], 'errand_report');
   const errand = await resolveBrowserErrandForSession(session);
@@ -721,6 +996,9 @@ export async function handleErrandReport(
   const facts = isRecord(content.facts) ? content.facts : undefined;
   const receiptIds = Array.isArray(content.receipt_ids)
     ? content.receipt_ids.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+    : [];
+  const files = Array.isArray(content.files)
+    ? content.files.filter((file): file is string => typeof file === 'string' && file.trim().length > 0)
     : [];
   const at = new Date().toISOString();
   const reportJson = JSON.stringify({
@@ -750,19 +1028,28 @@ export async function handleErrandReport(
   }
   const targetSession = await resolveDelegatorReturnSession(errand.source_agent_group_id);
   if (targetSession) {
+    const reportMessageId = `errand-report-${errand.id}-${randomUUID().slice(0, 8)}`;
+    const forwardedAttachments =
+      files.length > 0 && requestId
+        ? forwardAttachedFiles(
+            { agentGroupId: session.agent_group_id, sessionId: session.id, messageId: requestId, filenames: files },
+            { agentGroupId: targetSession.agent_group_id, sessionId: targetSession.id, messageId: reportMessageId },
+          )
+        : [];
     const framed = untrusted(
-      `Browser errand "${errand.title}" (${errand.id}) reported [${reportStatus}]:\n${summary}${facts ? `\nFacts: ${JSON.stringify(facts)}` : ''}${receiptIds.length > 0 ? `\nReceipt IDs: ${receiptIds.join(', ')}` : ''}`,
+      `Browser errand "${errand.title}" (${errand.id}) reported [${reportStatus}]:\n${summary}${facts ? `\nFacts: ${JSON.stringify(facts)}` : ''}${receiptIds.length > 0 ? `\nReceipt IDs: ${receiptIds.join(', ')}` : ''}${forwardedAttachments.length > 0 ? `\nAttached files: ${forwardedAttachments.map((a) => a.localPath).join(', ')}` : ''}`,
       24_000,
       'browser',
     );
     await sendAndWake(targetSession, {
-      id: `errand-report-${errand.id}-${randomUUID().slice(0, 8)}`,
+      id: reportMessageId,
       timestamp: at,
       platformId: session.agent_group_id,
       threadId: errand.thread_id,
       sourceSessionId: session.id,
       text: framed,
       sender: 'browser',
+      ...(forwardedAttachments.length > 0 ? { attachments: forwardedAttachments } : {}),
     });
   }
   return { status: 'recorded', errand_id: errand.id, report_status: reportStatus };
@@ -807,7 +1094,35 @@ export function registerBrowserDelegateDelivery(): void {
     [REQUEST_PRINCIPAL_ACTION, handleRequestPrincipal, browserErrandCoordGuard],
     [ERRAND_REPORT_ACTION, handleErrandReport, browserErrandCoordGuard],
   ] as const;
-  for (const [name, handler, guard] of entries) {
-    registerDeliveryAction(name, answeringAction(name, handler), answeredGuard(guard));
+  for (const [name, handler, guardAction] of entries) {
+    registerDeliveryAction(name, answeringAction(name, handler), answeredGuard(guardAction));
   }
+  registerApprovalHandler(
+    SETTLE_HOLD_APPROVAL_ACTION,
+    async ({ session, payload, approval, userId }) => {
+      if (!(await isVerifiedPrincipalUser(userId)) || approval.approver_user_id !== userId) return;
+      const decision = await guard(settleHoldPrincipalGuard, {
+        actor: { kind: 'agent', agentGroupId: session.agent_group_id, sessionId: session.id },
+        payload,
+        grant: approval,
+      });
+      if (decision.effect !== 'allow') return;
+      const errandId = typeof payload.errandId === 'string' ? payload.errandId : '';
+      const disposition = payload.disposition;
+      const expectedEpoch = typeof payload.expectedEpoch === 'number' ? payload.expectedEpoch : 0;
+      if (!errandId || (disposition !== 'confirm_placed' && disposition !== 'confirm_not_placed')) return;
+      const note = typeof payload.note === 'string' ? payload.note : undefined;
+      await applyPrincipalHoldSettlement({
+        errandId,
+        disposition,
+        expectedEpoch,
+        proof: {
+          source: 'principal_approval',
+          approval_id: approval.approval_id,
+          ...(note ? { note } : {}),
+        },
+      });
+    },
+    { restartSafe: true },
+  );
 }

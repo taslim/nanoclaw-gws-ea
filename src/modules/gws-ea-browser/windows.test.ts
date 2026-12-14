@@ -5,7 +5,7 @@ import type { Page } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { ChromeConnection } from './connection.js';
-import { ErrandTabManager, JobWindows, MAX_TABS_PER_ERRAND } from './windows.js';
+import { ErrandTabManager, MAX_TABS_PER_ERRAND } from './windows.js';
 import { retainBrowserUpload } from './files.js';
 import { BrowserOperation } from './operation.js';
 import { attachModalController } from './vendor/modal-state.js';
@@ -79,7 +79,7 @@ function fixture(injectPopup = false, failSetup = false) {
       },
     },
   } as unknown as ChromeConnection;
-  return { windows: new JobWindows(connection), sends, pages };
+  return { windows: new ErrandTabManager(connection), sends, pages };
 }
 
 describe('quiet job windows', () => {

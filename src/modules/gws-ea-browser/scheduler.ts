@@ -198,28 +198,45 @@ export class BrowserWatchScheduler {
       groups.set(key, [...(groups.get(key) ?? []), row]);
     }
     const pending = sites.values();
+    const notifyRows = await db.all<{ site: string }>(
+      'SELECT DISTINCT site FROM gws_ea_browser_watch_notify WHERE consumed_at IS NULL',
+    );
+    const notifiedSites = new Set(notifyRows.map((row) => row.site));
+    let clockPromise: ReturnType<typeof loadPrincipalClock> | undefined;
+    const getPrincipalClock = (): ReturnType<typeof loadPrincipalClock> => {
+      clockPromise ??= loadPrincipalClock();
+      return clockPromise;
+    };
     const outcomes = await Promise.allSettled(
       Array.from({ length: Math.min(MAX_CONCURRENT_SITES, sites.size) }, async () => {
-        for (const groups of pending) await this.runSite(groups);
+        for (const groups of pending) await this.runSite(groups, notifiedSites, getPrincipalClock);
       }),
     );
     for (const outcome of outcomes) if (outcome.status === 'rejected') throw outcome.reason;
   }
 
-  private async runSite(groups: Map<string, WatchRow[]>): Promise<void> {
+  private async runSite(
+    groups: Map<string, WatchRow[]>,
+    notifiedSites: ReadonlySet<string>,
+    getPrincipalClock: () => ReturnType<typeof loadPrincipalClock>,
+  ): Promise<void> {
     const db = this.queue.store.db;
     for (const watches of groups.values()) {
       if (this.controller.signal.aborted) return;
       const first = watches[0];
       const now = Date.now();
-      const notify = await db.get(
-        'SELECT message_id FROM gws_ea_browser_watch_notify WHERE site = ? AND consumed_at IS NULL LIMIT 1',
-        first.site,
-      );
+      const hasNotify = notifiedSites.has(first.site);
+      if (Date.parse(first.next_check_at) > now && !hasNotify) continue;
+      const notify = hasNotify
+        ? await db.get(
+            'SELECT message_id FROM gws_ea_browser_watch_notify WHERE site = ? AND consumed_at IS NULL LIMIT 1',
+            first.site,
+          )
+        : undefined;
       if (Date.parse(first.next_check_at) > now && !notify) continue;
       const policy = this.deps.policy(first.site);
       const releases = watches.flatMap(watchReleases);
-      if (watchStartAt(policy, now, releases, await loadPrincipalClock()) > now) continue;
+      if (watchStartAt(policy, now, releases, await getPrincipalClock()) > now) continue;
       const state = await this.reserveCheck(db, watches, policy, Boolean(notify));
       if (!state) continue;
 
@@ -261,94 +278,117 @@ export class BrowserWatchScheduler {
       const activeWatches = watches.filter((w) => claimedSet.has(w.id));
       const region = watchRegionLocator(first);
 
-      let result: BrowserWatchCheckResult;
+      let recordedCheck = false;
       try {
-        result = await this.deps.check(
-          this.queue,
-          {
-            id,
-            jobId: first.job_id,
-            site: first.site,
-            address: first.address,
-            ...(region ? { region } : {}),
-            ignoreText: watchIgnoreText(first),
-            subtractiveSelectors: watchSubtractiveSelectors(first),
-            consentCookies: watchConsentCookies(first),
-          },
-          this.controller.signal,
-        );
-        // eslint-disable-next-line no-catch-all/no-catch-all -- every native browser check failure is recorded as failed
-      } catch {
-        result = { status: 'failed' };
-      }
-
-      if (result.status === 'checked') {
-        for (const watch of activeWatches) {
-          await recordGenericWatchCheck(db, watch, id, result, {
-            calendar: this.deps.calendar,
-            ...(this.deps.notifyPrincipal ? { notifyPrincipal: this.deps.notifyPrincipal } : {}),
-          });
-        }
-      }
-
-      const blocks = result.status === 'blocked' ? state.consecutive_blocks + 1 : 0;
-      const backoff =
-        result.status === 'blocked'
-          ? Date.now() + Math.min(24 * 60 * 60_000, policy.floorMs * 2 ** Math.min(blocks, 20))
-          : 0;
-      const arrival =
-        bounds.windows.length > 0
-          ? Math.min(...bounds.windows.map((window) => Date.parse(window.start)))
-          : Date.parse(bounds.until);
-      const plan = nextWatchCheck(policy, {
-        now: Date.now(),
-        arrival,
-        releases,
-        previous: state.last_interval_ms,
-        random: this.deps.random,
-        slowdown: await watchTriggerSlowdown(db, activeWatches),
-      });
-      const next = new Date(Math.max(plan.at, backoff)).toISOString();
-
-      await db.transaction(async () => {
-        await db.run(
-          'UPDATE gws_ea_browser_watch_checks SET finished_at = ?, outcome = ?, next_check_at = ?, backoff_until = ? WHERE id = ?',
-          new Date().toISOString(),
-          result.status,
-          next,
-          backoff ? new Date(backoff).toISOString() : null,
-          id,
-        );
-        await db.run(
-          'UPDATE gws_ea_browser_watch_site_state SET consecutive_blocks = ?, budget_scale = ?, backoff_until = ?, last_interval_ms = ?, next_allowed_at = ? WHERE site = ?',
-          blocks,
-          result.status === 'blocked' ? Math.max(1 / policy.dailyCap, state.budget_scale / 2) : state.budget_scale,
-          backoff ? new Date(backoff).toISOString() : null,
-          plan.interval,
-          new Date(Math.max(Date.now() + policy.floorMs, backoff)).toISOString(),
-          first.site,
-        );
-        for (const watch of activeWatches) {
-          // Watches that atomically transitioned to `triggered` inside `recordGenericWatchCheck` are untouched.
-          await db.run(
-            "UPDATE gws_ea_browser_watches SET status = ?, pending_request_id = NULL, next_check_at = ?, updated_at = ? WHERE id = ? AND status = 'checking'",
-            blocks >= 3 ? 'blocked' : 'armed',
-            next,
-            new Date().toISOString(),
-            watch.id,
+        let result: BrowserWatchCheckResult;
+        try {
+          result = await this.deps.check(
+            this.queue,
+            {
+              id,
+              jobId: first.job_id,
+              site: first.site,
+              address: first.address,
+              ...(region ? { region } : {}),
+              ignoreText: watchIgnoreText(first),
+              subtractiveSelectors: watchSubtractiveSelectors(first),
+              consentCookies: watchConsentCookies(first),
+            },
+            this.controller.signal,
           );
+          // eslint-disable-next-line no-catch-all/no-catch-all -- every native browser check failure is recorded as failed
+        } catch {
+          result = { status: 'failed' };
         }
-      });
 
-      if (blocks >= 3) {
-        for (const watch of activeWatches) {
-          await emitWatchNotice(watch, 'blocked', 'blocked', {
-            ...(result.status === 'blocked' && result.reason ? { reason: result.reason } : {}),
-          });
+        if (result.status === 'checked') {
+          for (const watch of activeWatches) {
+            await recordGenericWatchCheck(db, watch, id, result, {
+              calendar: this.deps.calendar,
+              ...(this.deps.notifyPrincipal ? { notifyPrincipal: this.deps.notifyPrincipal } : {}),
+            });
+          }
         }
-      }
-      if (result.status === 'checked') {
-        await deliverWatchNotices(db);
+
+        const blocks = result.status === 'blocked' ? state.consecutive_blocks + 1 : 0;
+        const backoff =
+          result.status === 'blocked'
+            ? Date.now() + Math.min(24 * 60 * 60_000, policy.floorMs * 2 ** Math.min(blocks, 20))
+            : 0;
+        const arrival =
+          bounds.windows.length > 0
+            ? Math.min(...bounds.windows.map((window) => Date.parse(window.start)))
+            : Date.parse(bounds.until);
+        const plan = nextWatchCheck(policy, {
+          now: Date.now(),
+          arrival,
+          releases,
+          previous: state.last_interval_ms,
+          random: this.deps.random,
+          slowdown: await watchTriggerSlowdown(db, activeWatches),
+        });
+        const next = new Date(Math.max(plan.at, backoff)).toISOString();
+
+        await db.transaction(async () => {
+          await db.run(
+            'UPDATE gws_ea_browser_watch_checks SET finished_at = ?, outcome = ?, next_check_at = ?, backoff_until = ? WHERE id = ?',
+            new Date().toISOString(),
+            result.status,
+            next,
+            backoff ? new Date(backoff).toISOString() : null,
+            id,
+          );
+          await db.run(
+            'UPDATE gws_ea_browser_watch_site_state SET consecutive_blocks = ?, budget_scale = ?, backoff_until = ?, last_interval_ms = ?, next_allowed_at = ? WHERE site = ?',
+            blocks,
+            result.status === 'blocked' ? Math.max(1 / policy.dailyCap, state.budget_scale / 2) : state.budget_scale,
+            backoff ? new Date(backoff).toISOString() : null,
+            plan.interval,
+            new Date(Math.max(Date.now() + policy.floorMs, backoff)).toISOString(),
+            first.site,
+          );
+          for (const watch of activeWatches) {
+            await db.run(
+              "UPDATE gws_ea_browser_watches SET status = ?, pending_request_id = NULL, next_check_at = ?, updated_at = ? WHERE id = ? AND status = 'checking'",
+              blocks >= 3 ? 'blocked' : 'armed',
+              next,
+              new Date().toISOString(),
+              watch.id,
+            );
+          }
+        });
+        recordedCheck = true;
+
+        if (blocks >= 3) {
+          for (const watch of activeWatches) {
+            await emitWatchNotice(watch, 'blocked', 'blocked', {
+              ...(result.status === 'blocked' && result.reason ? { reason: result.reason } : {}),
+            });
+          }
+        }
+        if (result.status === 'checked') {
+          await deliverWatchNotices(db);
+        }
+      } finally {
+        if (!recordedCheck) {
+          const fallbackAt = new Date().toISOString();
+          const retryAt = new Date(Date.now() + policy.floorMs).toISOString();
+          await db
+            .transaction(async () => {
+              await db.run(
+                "UPDATE gws_ea_browser_watch_checks SET finished_at = COALESCE(finished_at, ?), outcome = COALESCE(outcome, 'failed') WHERE id = ?",
+                fallbackAt,
+                id,
+              );
+              await db.run(
+                "UPDATE gws_ea_browser_watches SET status = 'armed', pending_request_id = NULL, next_check_at = ?, updated_at = ? WHERE status = 'checking' AND pending_request_id = ?",
+                retryAt,
+                fallbackAt,
+                id,
+              );
+            })
+            .catch(() => undefined);
+        }
       }
     }
   }

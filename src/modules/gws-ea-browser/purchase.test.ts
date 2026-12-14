@@ -754,7 +754,9 @@ describe.skipIf(!chromePath)('lean pay tool end-to-end in real Chromium on arbit
     expect((await new ErrandControlCoordinator(getDb()).getErrand(errandId))?.effect_state).toBe('confirmed');
   }, 30_000);
 
-  it('commits a $0 watch-bound booking once and refuses duplicate booking via gws_ea_browser_watch_claims', async () => {
+  it('commits a $0 watch-bound booking once and refuses duplicate, bogus, or unapproved watch_id', async () => {
+    const now = new Date().toISOString();
+    const until = new Date(Date.now() + 86_400_000).toISOString();
     await page.goto('https://books.example/free-booking');
     const seen = await observePage(page);
     const submitRef = findSubmitRef(seen.snapshot, 'Complete reservation');
@@ -764,6 +766,66 @@ describe.skipIf(!chromePath)('lean pay tool end-to-end in real Chromium on arbit
         visible_total: '0.00',
         visible_currency: 'USD',
       }),
+    );
+
+    // Nonexistent watch_id fails closed.
+    const bogus = await executeBrowserPurchase(
+      makeLiveContext('req-watch-bogus'),
+      validatePurchaseRequest({
+        target: { ref: submitRef, generation: seen.generation },
+        summary: {
+          merchant: 'Neighborhood Bistro',
+          total: '0.00',
+          currency: 'USD',
+          items: ['Table for 2 at 7:00 PM'],
+        },
+        watch_id: 'watch-nonexistent',
+      }),
+    );
+    expect(bogus).toMatchObject({ status: 'stopped', reason: 'blocked_policy', cause: 'watch_site_mismatch' });
+
+    // Unapproved awaiting_principal watch_id (even with pending approval_id) fails closed.
+    await getDb().run(
+      `INSERT INTO gws_ea_browser_watches (
+         id, job_id, site, address, bounds_json, on_match, approval_id, approval_finished_at,
+         status, created_at, updated_at, next_check_at
+       ) VALUES (?, ?, 'books.example', 'https://books.example/free-booking', ?, 'wake_to_book', 'appr-pending', NULL, 'awaiting_principal', ?, ?, ?)`,
+      'watch-unapproved',
+      errandId,
+      JSON.stringify({ until, windows: [] }),
+      now,
+      now,
+      now,
+    );
+    const unapproved = await executeBrowserPurchase(
+      makeLiveContext('req-watch-unapproved'),
+      validatePurchaseRequest({
+        target: { ref: submitRef, generation: seen.generation },
+        summary: {
+          merchant: 'Neighborhood Bistro',
+          total: '0.00',
+          currency: 'USD',
+          items: ['Table for 2 at 7:00 PM'],
+        },
+        watch_id: 'watch-unapproved',
+      }),
+    );
+    expect(unapproved).toMatchObject({ status: 'stopped', reason: 'blocked_policy', cause: 'watch_site_mismatch' });
+
+    // Seed an approved, armed wake_to_book watch on books.example for an assistant errand.
+    await getDb().run("UPDATE gws_ea_browser_errands SET identity_context = 'assistant' WHERE id = ?", errandId);
+    await getDb().run(
+      `INSERT INTO gws_ea_browser_watches (
+         id, job_id, site, address, bounds_json, on_match, approval_id, approval_finished_at,
+         status, created_at, updated_at, next_check_at
+       ) VALUES (?, ?, 'books.example', 'https://books.example/free-booking', ?, 'wake_to_book', 'appr-watch-1', ?, 'armed', ?, ?, ?)`,
+      'watch-bistro-1',
+      errandId,
+      JSON.stringify({ until, windows: [] }),
+      now,
+      now,
+      now,
+      now,
     );
 
     const payload = validatePurchaseRequest({

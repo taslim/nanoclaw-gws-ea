@@ -388,27 +388,71 @@ export class WarmJudgePool {
     this.entries.push(entry);
   }
 
-  async acquire(): Promise<{ readonly query: WarmQuery; readonly warm: boolean }> {
+  async acquire(options: { readonly timeoutMs?: number; readonly signal?: AbortSignal } = {}): Promise<{
+    readonly query: WarmQuery;
+    readonly warm: boolean;
+  }> {
     if (this.closed) throw new Error('WarmJudgePool closed');
+    if (options.signal?.aborted) throw new Error('expired');
+    const raceWithBudget = async <T>(work: Promise<T>, onLate?: (value: T) => void): Promise<T> => {
+      const hasTimeout = typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs);
+      if (!hasTimeout && !options.signal) return work;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let settled = false;
+      const lateWork = work.then(
+        (value) => {
+          if (settled) onLate?.(value);
+          return value;
+        },
+        (error: unknown) => {
+          if (settled) return undefined as unknown as T;
+          throw error;
+        },
+      );
+      try {
+        return await new Promise<T>((resolve, reject) => {
+          const finish = (cb: () => void): void => {
+            if (settled) return;
+            settled = true;
+            if (timer !== undefined) clearTimeout(timer);
+            options.signal?.removeEventListener('abort', onAbort);
+            cb();
+          };
+          const onAbort = (): void => finish(() => reject(new Error('expired')));
+          options.signal?.addEventListener('abort', onAbort, { once: true });
+          if (hasTimeout) {
+            timer = setTimeout(() => finish(() => reject(new Error('expired'))), Math.max(1, options.timeoutMs!));
+          }
+          void lateWork.then(
+            (value) => finish(() => resolve(value)),
+            (error: unknown) => finish(() => reject(error)),
+          );
+        });
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    };
+
     const readyIndex = this.entries.findIndex((entry) => entry.ready);
     const chosen = readyIndex !== -1 ? this.entries.splice(readyIndex, 1)[0] : this.entries.shift();
     if (!this.closed) this.fill();
     if (chosen) {
       const wasReady = chosen.ready;
       try {
-        const query = await chosen.promise;
+        const query = await raceWithBudget(chosen.promise, (lateQuery) => lateQuery.close());
         if (this.closed) {
           query.close();
           throw new Error('WarmJudgePool closed');
         }
         return { query, warm: wasReady };
-      } catch {
-        if (this.closed) throw new Error('WarmJudgePool closed');
+      } catch (error) {
+        if (this.closed || (error instanceof Error && error.message === 'expired')) throw error;
         // Fall through to a fresh startup attempt if a pre-warmed slot died.
       }
     }
     if (this.closed) throw new Error('WarmJudgePool closed');
-    const query = await this.createWarm();
+    if (options.signal?.aborted) throw new Error('expired');
+    const query = await raceWithBudget(this.createWarm(), (lateQuery) => lateQuery.close());
     if (this.closed) {
       query.close();
       throw new Error('WarmJudgePool closed');
@@ -531,20 +575,28 @@ export async function evaluateBrowserJudgeRequest(
     };
   }
 
+  const acquireBudgetMs = Number.isFinite(deadlineMs)
+    ? Math.max(1, deadlineMs - now())
+    : DEFAULT_JUDGE_INITIALIZE_TIMEOUT_MS;
   let acquired: { readonly query: WarmQuery; readonly warm: boolean };
   try {
-    acquired = await pool.acquire();
+    acquired = await pool.acquire({ timeoutMs: acquireBudgetMs });
   } catch (error) {
+    const isExpired = error instanceof Error && error.message === 'expired';
     return {
       action: JUDGE_VERDICT_DELIVERY_ACTION,
       requestId: req.request_id,
       errand_id: req.errand_id,
       control_epoch: req.control_epoch,
       ok: false,
-      verdict: failClosedVerdict('Alignment verifier unavailable; escalating for principal confirmation.'),
+      verdict: failClosedVerdict(
+        isExpired
+          ? 'Verification request expired while starting verifier.'
+          : 'Alignment verifier unavailable; escalating for principal confirmation.',
+      ),
       warm: false,
       duration_ms: Math.max(0, now() - startedAt),
-      error: error instanceof Error ? error.message : String(error),
+      error: isExpired ? 'expired' : error instanceof Error ? error.message : String(error),
     };
   }
 

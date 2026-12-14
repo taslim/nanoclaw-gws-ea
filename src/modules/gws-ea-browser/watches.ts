@@ -1,12 +1,13 @@
 import { cardQuestionTooLong } from '../../channels/ask-question.js';
 import { invalidArgs } from '../../cli/delivery-action.js';
 import { getDb } from '../../db/connection.js';
+import type { DbDriver } from '../../db/driver.js';
 import { getPendingApproval } from '../../db/sessions.js';
 import { DENY, HOLD, defineGuardedAction, guard } from '../../guard/index.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import { log } from '../../log.js';
 import { ianaTimezone } from '../../timezone.js';
-import { finishApprovalWithdrawal, registerApprovalHandler, requestApproval } from '../approvals/index.js';
+import { registerApprovalHandler, requestApproval } from '../approvals/index.js';
 import { registerApprovalResolvedHandler, type ApprovalResolvedEvent } from '../approvals/primitive.js';
 import { noVerifiedPrincipalMessage } from '../gws-ea-profile/approval-wording.js';
 import { getMainAgentGroupId, isVerifiedPrincipalUser, principalApproverUserId } from '../gws-ea-profile/db.js';
@@ -32,13 +33,14 @@ import { prepareGenericWatchSetup, refreshWatchBaseline } from './watch-runtime.
 import {
   APPROVAL_ACTION,
   boundsOf,
+  countRegionWakesThisHour,
   deliverWatchNotices,
   detachBrowserWatchCards,
   excerpt,
+  finishDetachedWatchCardWithdrawals,
   getBrowserWatch,
   insertWatchNotice,
   parseWatchBaseline,
-  regionWakesThisHour,
   serializeWatchBaseline,
   watchConsentCookies,
   watchDigest,
@@ -80,7 +82,6 @@ export interface WatchCreateInput extends Record<string, unknown> {
   readonly region?: BrowserRef;
   readonly ignore_text: readonly string[];
   readonly subtractive_selectors: readonly string[];
-  readonly watch_id?: string;
 }
 
 export interface WatchRearmInput extends Record<string, unknown> {
@@ -157,7 +158,6 @@ const CREATE_FIELDS: ReadonlySet<string> = new Set([
   'region',
   'ignore_text',
   'subtractive_selectors',
-  'watch_id',
   'budget_ms',
 ]);
 
@@ -240,7 +240,6 @@ export function validateWatchRequest(raw: Record<string, unknown>): WatchCreateI
   const region = raw.region === undefined ? undefined : readBrowserRef(raw.region, watchMessage('region'));
   const ignoreText = validateStringFilterList(raw.ignore_text);
   const subtractiveSelectors = validateStringFilterList(raw.subtractive_selectors);
-  const watchId = typeof raw.watch_id === 'string' && raw.watch_id.trim() ? raw.watch_id.trim() : undefined;
 
   return {
     site: raw.site.trim(),
@@ -254,7 +253,6 @@ export function validateWatchRequest(raw: Record<string, unknown>): WatchCreateI
     ...(region ? { region } : {}),
     ignore_text: ignoreText,
     subtractive_selectors: subtractiveSelectors,
-    ...(watchId ? { watch_id: watchId } : {}),
   };
 }
 
@@ -370,14 +368,6 @@ export async function createBrowserWatch(
 ): Promise<Record<string, unknown>> {
   const input = validateWatchRequest(payload);
   const db = context.store.db;
-  if (input.watch_id) {
-    return rearmBrowserWatch(context, {
-      watch_id: input.watch_id,
-      ...(input.region ? { region: input.region } : {}),
-      ...(input.ignore_text.length > 0 ? { ignore_text: input.ignore_text } : {}),
-      ...(input.subtractive_selectors.length > 0 ? { subtractive_selectors: input.subtractive_selectors } : {}),
-    });
-  }
 
   const id = `watch-${watchDigest(context.request.id)}`;
   const existing = await getBrowserWatch(id, db);
@@ -385,7 +375,6 @@ export async function createBrowserWatch(
     return { status: existing.status, watch_id: existing.id, on_match: existing.on_match };
   }
 
-  // URL policy, login-page block, assistant alias & personal-data disclosure gate.
   if (await blocksManagedLogins(input.site)) {
     return { status: 'refused', reason: 'blocked_address', message: watchMessage('siteBlocked') };
   }
@@ -402,7 +391,6 @@ export async function createBrowserWatch(
   if (!site) throw invalidArgs(watchMessage('site'));
   const bounds = buildWatchBounds(input, site);
 
-  // Enforce errand spend mandate & non-main delegator restrictions on wake_to_book watches.
   if (input.on_match === 'wake_to_book' && (await db.hasTable('gws_ea_browser_errands'))) {
     const errand = await new ErrandControlCoordinator(db).getErrand(context.job.id);
     if (errand) {
@@ -467,17 +455,9 @@ export async function createBrowserWatch(
 
   await db.transaction(async () => {
     const owner = await isErrandLiveForSession(context.job.id);
-    const claim = await db.get<{ state: string }>(
-      'SELECT state FROM gws_ea_browser_watch_job_claims WHERE job_id = ?',
-      context.job.id,
-    );
-    if (!owner.live || (claim && claim.state !== 'available')) {
+    if (!owner.live) {
       throw invalidArgs(watchMessage('cannotArm'));
     }
-    await db.run(
-      "INSERT INTO gws_ea_browser_watch_job_claims(job_id,state) VALUES(?,'available') ON CONFLICT(job_id) DO NOTHING",
-      context.job.id,
-    );
     await db.run(
       `INSERT INTO gws_ea_browser_watches (
          id, job_id, site, address, booking_parameters_json, bounds_json,
@@ -517,7 +497,6 @@ export async function createBrowserWatch(
     };
   }
 
-  // Every `wake_to_book` watch — including `$0` bookings — requires upfront principal approval.
   const watch = (await getBrowserWatch(id, db))!;
   const approvalPayload = { watchId: id, jobId: watch.job_id, bounds: boundsOf(watch) };
   const decision = await guard(watchSetupGuard, {
@@ -576,11 +555,6 @@ export async function createBrowserWatch(
   };
 }
 
-/**
- * Re-arms a triggered, armed, or blocked watch after a false positive or region shift:
- * refreshes the baseline (with optional new `region`, `ignore_text`, `subtractive_selectors`),
- * increments `rearm_count`, and applies exponential anti-flap backoff to `next_check_at`.
- */
 export async function rearmBrowserWatch(
   context: BrowserExecutionContext,
   rawPayload: Record<string, unknown>,
@@ -720,14 +694,16 @@ registerApprovalHandler(
       const nextAt = new Date(
         watchStartAt(watchSitePolicy(watch.site), now, watchReleases(watch), clock),
       ).toISOString();
+      const nowIso = new Date(now).toISOString();
       await getDb().run(
         `UPDATE gws_ea_browser_watches
-         SET status = 'armed', approval_id = ?, approval_json = ?, next_check_at = ?, updated_at = ?
+         SET status = 'armed', approval_id = ?, approval_json = ?, approval_finished_at = COALESCE(approval_finished_at, ?), next_check_at = ?, updated_at = ?
          WHERE id = ? AND status IN ('awaiting_principal','armed')`,
         approval.approval_id,
         JSON.stringify(approval),
+        nowIso,
         nextAt,
-        new Date(now).toISOString(),
+        nowIso,
         watch.id,
       );
     });
@@ -793,6 +769,11 @@ async function listErrandWatches(context: BrowserExecutionContext): Promise<Reco
   );
   const clock = await loadPrincipalClock();
   const now = Date.now();
+  const wakeCounts = await countRegionWakesThisHour(
+    context.store.db,
+    watches.filter((watch) => watch.region_json !== null).map((watch) => watch.id),
+    now,
+  );
   const listed: Array<Record<string, unknown>> = [];
   for (const watch of watches) {
     const baseline = parseWatchBaseline(watch);
@@ -824,13 +805,66 @@ async function listErrandWatches(context: BrowserExecutionContext): Promise<Reco
         ? {
             marked_at: watch.region_marked_at,
             missing_since: watch.region_missing_since,
-            wakes_this_hour: (await regionWakesThisHour(context.store.db, watch.id, now)).length,
+            wakes_this_hour: wakeCounts.get(watch.id) ?? 0,
             baseline: { untrusted: true, text: excerpt(baseline?.regionText ?? '') },
           }
         : null,
     });
   }
   return { watches: listed };
+}
+
+export async function applyPrincipalWatchAction(input: {
+  readonly errandId: string;
+  readonly watchId: string;
+  readonly op: 'pause' | 'cancel' | 'rearm';
+  readonly db?: DbDriver;
+}): Promise<
+  | { readonly ok: true; readonly watchId: string; readonly status: string }
+  | { readonly ok: false; readonly reason: string }
+> {
+  const db = input.db ?? getDb();
+  const watch = await getBrowserWatch(input.watchId, db);
+  if (!watch || watch.job_id !== input.errandId) return { ok: false, reason: 'not_found' };
+  if (watch.status === 'booking') return { ok: false, reason: 'booking_in_progress' };
+  const at = new Date().toISOString();
+  if (input.op === 'cancel') {
+    const withdrawn = await db.transaction(() => detachBrowserWatchCards(watch.job_id, 'cancelled', watch.id, db));
+    await finishDetachedWatchCardWithdrawals(db, withdrawn, watchCardWithdrawal(), 'withdrawn', {
+      ignoreWithdrawalErrors: true,
+    });
+    return { ok: true, watchId: watch.id, status: 'cancelled' };
+  }
+  if (input.op === 'pause') {
+    if (watch.status !== 'armed' && watch.status !== 'checking' && watch.status !== 'triggered') {
+      return { ok: false, reason: 'invalid_state' };
+    }
+    const updated = await db.run(
+      "UPDATE gws_ea_browser_watches SET status = 'blocked', pending_request_id = NULL, updated_at = ? WHERE id = ? AND job_id = ? AND status IN ('armed','checking','triggered')",
+      at,
+      watch.id,
+      input.errandId,
+    );
+    if (!updated.changes) return { ok: false, reason: 'invalid_state' };
+    return { ok: true, watchId: watch.id, status: 'blocked' };
+  }
+  if (watch.status !== 'blocked') return { ok: false, reason: 'invalid_state' };
+  if (watch.on_match === 'wake_to_book' && (!watch.approval_id || !watch.approval_finished_at)) {
+    return { ok: false, reason: 'approval_required' };
+  }
+  const clock = await loadPrincipalClock();
+  const nextAt = new Date(
+    watchStartAt(watchSitePolicy(watch.site), Date.now(), watchReleases(watch), clock),
+  ).toISOString();
+  const updated = await db.run(
+    "UPDATE gws_ea_browser_watches SET status = 'armed', pending_request_id = NULL, next_check_at = ?, updated_at = ? WHERE id = ? AND job_id = ? AND status = 'blocked'",
+    nextAt,
+    at,
+    watch.id,
+    input.errandId,
+  );
+  if (!updated.changes) return { ok: false, reason: 'invalid_state' };
+  return { ok: true, watchId: watch.id, status: 'armed' };
 }
 
 async function cancelErrandWatch(context: BrowserExecutionContext, watchId: string): Promise<Record<string, unknown>> {
@@ -840,14 +874,7 @@ async function cancelErrandWatch(context: BrowserExecutionContext, watchId: stri
   const withdrawn = await context.store.db.transaction(() =>
     detachBrowserWatchCards(watch.job_id, 'cancelled', watch.id, context.store.db),
   );
-  for (const approval of withdrawn) await finishApprovalWithdrawal(approval, watchCardWithdrawal());
-  for (const approval of withdrawn) {
-    await context.store.db.run(
-      'UPDATE gws_ea_browser_watches SET approval_finished_at = ? WHERE approval_id = ?',
-      new Date().toISOString(),
-      approval.approval_id,
-    );
-  }
+  await finishDetachedWatchCardWithdrawals(context.store.db, withdrawn, watchCardWithdrawal());
   return { status: 'cancelled', watch_id: watch.id };
 }
 

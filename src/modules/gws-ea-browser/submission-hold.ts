@@ -65,7 +65,7 @@ function carriesForms(read: readonly string[], forms: readonly string[]): boolea
   return forms.some((form) => read.some((text) => text.includes(form)));
 }
 
-function escapeRegExp(value: string): string {
+export function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
 }
 

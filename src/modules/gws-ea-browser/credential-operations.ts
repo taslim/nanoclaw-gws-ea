@@ -40,6 +40,8 @@ import {
   finishRequestedCancellation,
   resolveBrowserJob,
 } from './cancel.js';
+import { errandCockpit } from './errand-cockpit-session.js';
+import { ErrandControlCoordinator } from './errands.js';
 import { ensureLeanNavigationGuard, ErrandSiteBusyError } from './navigation-guard.js';
 import type { BrowserStopCause } from './operational-codes.js';
 import { BrowserStore, type BrowserRequest } from './db.js';
@@ -1583,16 +1585,39 @@ export async function executeFillCredentials(
   dependencies: CredentialOperationDependencies = DEFAULT_DEPENDENCIES,
 ): Promise<Record<string, unknown>> {
   const mode = content.mode;
-  if (mode === 'saved_login') {
-    return executeFillSecret(context, content);
+  errandCockpit.setSecretFillMask(context.job.id, true);
+  try {
+    let result: Record<string, unknown>;
+    if (mode === 'saved_login') {
+      result = await executeFillSecret(context, content);
+    } else if (mode === 'email_code_or_link') {
+      result = await executeSignInCode(context, content);
+    } else if (mode === 'create_or_rotate') {
+      result = await executeCredentialForm(context, content, dependencies);
+    } else {
+      throw invalidArgs('fill_credentials requires mode: saved_login, email_code_or_link, or create_or_rotate.');
+    }
+    const status = typeof result.status === 'string' ? result.status : '';
+    const DID_TOUCH_SITE = new Set([
+      'filled',
+      'submitted',
+      'cleared_after_submit',
+      'code_filled',
+      'link_opened',
+      'continued',
+      'account_created',
+      'password_changed',
+      'verification_requested',
+      'outcome_unknown',
+      'inconclusive',
+    ]);
+    if (DID_TOUCH_SITE.has(status) && (await context.store.db.hasTable('gws_ea_browser_errands'))) {
+      await new ErrandControlCoordinator(context.store.db).markCredentialFilled(context.job.id).catch(() => undefined);
+    }
+    return result;
+  } finally {
+    errandCockpit.setSecretFillMask(context.job.id, false);
   }
-  if (mode === 'email_code_or_link') {
-    return executeSignInCode(context, content);
-  }
-  if (mode === 'create_or_rotate') {
-    return executeCredentialForm(context, content, dependencies);
-  }
-  throw invalidArgs('fill_credentials requires mode: saved_login, email_code_or_link, or create_or_rotate.');
 }
 
 export const fillCredentialsAction: BrowserQueuedAction = {

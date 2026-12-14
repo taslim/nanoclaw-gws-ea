@@ -113,10 +113,6 @@ async function seedWatch(input: {
     at,
     input.nextCheckAt ?? at,
   );
-  await getDb().run(
-    "INSERT INTO gws_ea_browser_watch_job_claims(job_id,state) VALUES(?,'available') ON CONFLICT DO NOTHING",
-    errandId,
-  );
 }
 
 beforeEach(async () => {
@@ -374,6 +370,44 @@ describe('BrowserWatchScheduler generic watch execution', () => {
     });
     expect(chatAlerts).toHaveLength(1);
     expect(chatAlerts[0]?.text).toContain('tickets.example');
+
+    const persistedEvents = await getDb().all<{ kind: string; payload_json: string }>(
+      "SELECT kind, payload_json FROM gws_ea_browser_errand_events WHERE errand_id = ? AND kind = 'watch_availability_alert'",
+      errandId,
+    );
+    expect(persistedEvents).toHaveLength(1);
+    expect(persistedEvents[0]?.payload_json).toContain('watch-takeover');
+  });
+
+  it('recovers checking watches back to armed with pending_request_id cleared when post-claim execution throws', async () => {
+    await seedWatch({
+      id: 'watch-post-throw',
+      schemaOffer: { availability: 'SoldOut', price: '45.00', currency: 'USD', url: null },
+    });
+
+    const scheduler = createBrowserWatchScheduler(queue, {
+      calendar: freeCalendar,
+      random: () => {
+        throw new Error('Unexpected planner failure after claim');
+      },
+      check: async (): Promise<BrowserWatchCheckResult> => ({
+        status: 'checked',
+        playwrightVersion: '1.64.0',
+        schemaOffer: { availability: 'SoldOut', price: '45.00', currency: 'USD', url: null },
+        regionText: null,
+      }),
+    });
+
+    await expect(scheduler.tick()).rejects.toThrow('Unexpected planner failure after claim');
+
+    const recovered = await getBrowserWatch('watch-post-throw');
+    expect(recovered?.status).toBe('armed');
+    expect(recovered?.pending_request_id).toBeNull();
+    const checkRow = await getDb().get<{ outcome: string; finished_at: string | null }>(
+      "SELECT outcome, finished_at FROM gws_ea_browser_watch_checks WHERE site = 'tickets.example' ORDER BY started_at DESC LIMIT 1",
+    );
+    expect(checkRow?.outcome).toBe('failed');
+    expect(checkRow?.finished_at).not.toBeNull();
   });
 
   it('enforces single-wake atomic checking -> triggered CAS under concurrent evaluations', async () => {

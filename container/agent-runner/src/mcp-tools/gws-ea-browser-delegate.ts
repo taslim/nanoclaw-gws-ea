@@ -3,6 +3,7 @@
  * `settle_browser_hold`). `src/modules/gws-ea-browser/guidance.ts` decides which groups hold them.
  */
 import { requestTool } from '../action-request.js';
+import { stageFiles } from './gws-ea-email.js';
 import { registerTools } from './server.js';
 
 const SPEND_MANDATE = {
@@ -107,6 +108,7 @@ export const startBrowserErrand = requestTool({
   },
   required: ['title', 'goal', 'identity_context', 'mandate'],
   additionalProperties: false,
+  prepare: stageFiles,
   repeatable: false,
   timeoutMs: 120_000,
 });
@@ -114,17 +116,24 @@ export const startBrowserErrand = requestTool({
 export const manageBrowserErrand = requestTool({
   name: 'manage_browser_errand',
   description:
-    'Read host-derived state (read), send a follow-up instruction (message), narrow or update the mandate/goal (amend), or cancel an errand (cancel). ' +
+    'Read host-derived state (read), send a follow-up instruction (message), narrow or update the mandate/goal (amend), authorize an assistant signup or password change (authorize_credential), or cancel an errand (cancel). ' +
     'Caller must own the errand (main may read or cancel errands from groups that lost browser access). ' +
     'identity_context is immutable: changing profiles requires starting a new errand. Narrowing spend mode atomically revokes pending pre-press payment authorizations and cancels over-bound watches. ' +
-    'Outcomes: ok (read), sent (message), amended (amend), cancelled (cancel).',
+    'Outcomes: ok (read), sent (message), amended (amend), recorded (authorize_credential), cancelled / in_progress (cancel).',
   properties: {
     errand_id: { type: 'string', minLength: 1 },
-    operation: { type: 'string', enum: ['read', 'message', 'amend', 'cancel'] },
+    operation: { type: 'string', enum: ['read', 'message', 'amend', 'cancel', 'authorize_credential'] },
     message: { type: 'string', minLength: 1, maxLength: 4000, description: 'Required for message.' },
     mandate: MANDATE,
     goal: { type: 'string', minLength: 1, maxLength: 4000 },
     title: { type: 'string', minLength: 1, maxLength: 160 },
+    credential_operation: {
+      type: 'string',
+      enum: ['signup', 'change_password'],
+      description: 'Required for authorize_credential.',
+    },
+    site: { type: 'string', minLength: 1, description: 'Public site URL for authorize_credential.' },
+    username: { type: 'string', minLength: 1, description: 'Assistant account username for authorize_credential.' },
   },
   required: ['errand_id', 'operation'],
   additionalProperties: false,
@@ -135,15 +144,23 @@ export const manageBrowserErrand = requestTool({
 export const settleBrowserHold = requestTool({
   name: 'settle_browser_hold',
   description:
-    'Settle an unresolved unknown browser outcome (confirm_placed or confirm_not_placed from receipt email or principal confirmation) or answer an open principal decision (answer_decision) on an errand. ' +
-    'Only the errand owner or main may settle a hold. Outcomes: settled.',
+    'Settle an unresolved unknown browser outcome (confirm_placed with verified receipt_id or principal confirmation card, or confirm_not_placed via principal confirmation card), answer an ordinary open decide prompt (answer_decision — judge_confirm and unknown_disposition require direct principal action), or request principal release of an orphaned credential hold (release_credential_hold). ' +
+    'Only the errand owner or main may settle a hold. Outcomes: settled, awaiting_principal.',
   properties: {
     errand_id: { type: 'string', minLength: 1 },
-    disposition: { type: 'string', enum: ['confirm_placed', 'confirm_not_placed', 'answer_decision'] },
+    disposition: {
+      type: 'string',
+      enum: ['confirm_placed', 'confirm_not_placed', 'answer_decision', 'release_credential_hold'],
+    },
     decision_id: { type: 'string', description: 'Optional open decision id for answer_decision.' },
     choice: { type: 'string', minLength: 1, maxLength: 500, description: 'Principal choice for answer_decision.' },
     note: { type: 'string', maxLength: 1000 },
     source: { type: 'string', enum: ['email', 'principal'] },
+    receipt_id: {
+      type: 'string',
+      description: 'Host-verified receipt_id matching this errand; required when source is email.',
+    },
+    hold_id: { type: 'string', description: 'Credential attempt hold id for release_credential_hold.' },
     proof: { type: 'object', description: 'Optional confirmation proof object.' },
   },
   required: ['errand_id', 'disposition'],

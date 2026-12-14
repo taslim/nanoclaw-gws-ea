@@ -7,12 +7,12 @@ import type {
   PrincipalPageMount,
   PrincipalSubpathLinkContext,
 } from '../gws-ea-web/mounts.js';
-import { errandCockpit, stripUnsafeChars } from './errand-cockpit-session.js';
+import { ERRAND_ID_SOURCE, errandCockpit, stripUnsafeChars } from './errand-cockpit-session.js';
 import { ErrandControlCoordinator, type BrowserErrandRow } from './errands.js';
 import { registrableSite } from './navigation-guard.js';
 import { createTakeoverPageHandler, formatRemainingTime } from './takeover-page.js';
 
-export const ERRAND_ID_SOURCE = '[A-Za-z0-9][A-Za-z0-9_-]{0,63}';
+export { ERRAND_ID_SOURCE };
 const BROWSER_SUBPATH = new RegExp(`^\\/browser\\/(${ERRAND_ID_SOURCE})$`, 'u');
 
 function displaySite(site: string): string {

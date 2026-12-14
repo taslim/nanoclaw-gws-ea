@@ -372,4 +372,88 @@ describe('browser-judge warm Haiku runner', () => {
       },
     });
   });
+
+  it('bounds stalled warm startup by request deadline without wedging subsequent queued requests', async () => {
+    const reqSlow = makeJudgeRequest({
+      request_id: 'req-slow-startup',
+      deadline_at: new Date(Date.now() + 80).toISOString(),
+    });
+    const reqNext = makeJudgeRequest({
+      request_id: 'req-after-slow',
+      deadline_at: new Date(Date.now() + 10_000).toISOString(),
+    });
+    const mailbox = createFakeMailbox([makeInboundRow('in-slow', reqSlow), makeInboundRow('in-next', reqNext)]);
+    let startupCalls = 0;
+    let resolveStalledStartup: ((wq: WarmQuery) => void) | undefined;
+    let lateQueryClosed = false;
+    const ac = new AbortController();
+
+    const loopPromise = runBrowserJudgeLoop({
+      cwd: '/workspace/agent',
+      poolSize: 1,
+      pollIntervalMs: 10,
+      signal: ac.signal,
+      mailbox: mailbox.operations,
+      touchHeartbeatFn: () => {},
+      startupFn: async () => {
+        startupCalls += 1;
+        if (startupCalls === 1) {
+          return new Promise<WarmQuery>((resolve) => {
+            resolveStalledStartup = resolve;
+          });
+        }
+        return makeWarmStub(async function* () {
+          yield {
+            type: 'result',
+            subtype: 'success',
+            is_error: false,
+            duration_ms: 15,
+            duration_api_ms: 10,
+            num_turns: 1,
+            result: JSON.stringify({
+              observed_action: 'browse_or_filter',
+              aria_matches_visual: true,
+              prompt_injection_detected: false,
+              verdict: 'allow',
+              reason: 'Safe navigation after previous startup timed out.',
+            }),
+            stop_reason: 'end_turn',
+            total_cost_usd: 0,
+            usage: {} as never,
+            modelUsage: {},
+            permission_denials: [],
+            uuid: '00000000-0000-0000-0000-000000000004',
+            session_id: 'sess-next',
+          } as unknown as SDKMessage;
+        });
+      },
+    });
+
+    const startedAt = Date.now();
+    try {
+      while (mailbox.outbound.length < 2) {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        if (Date.now() - startedAt > 5_000) throw new Error('Timed out waiting for judge replies');
+      }
+      // Late-resolving warm query from the stalled startup must be closed automatically.
+      resolveStalledStartup?.(
+        makeWarmStub(
+          async function* () {},
+          () => {
+            lateQueryClosed = true;
+          },
+        ),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    } finally {
+      ac.abort();
+      await loopPromise;
+    }
+
+    const replies = mailbox.outbound.map((row) => JSON.parse(row.content) as BrowserJudgeReplyPayload);
+    expect(replies[0]).toMatchObject({ requestId: 'req-slow-startup', ok: false, error: 'expired' });
+    expect(replies[0]?.verdict.verdict).toBe('confirm');
+    expect(replies[1]).toMatchObject({ requestId: 'req-after-slow', ok: true, verdict: { verdict: 'allow' } });
+    expect(lateQueryClosed).toBe(true);
+  });
 });

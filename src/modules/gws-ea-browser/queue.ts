@@ -335,6 +335,26 @@ export class BrowserQueue {
             await this.finish(started, stopped('waiting_for_profile', true));
             return;
           }
+          if (errand.controller === 'completed' || errand.controller === 'cancelled') {
+            await operation.finish();
+            await this.finish(started, {
+              status: 'stopped',
+              reason: 'blocked_policy',
+              cause: 'errand_terminal',
+              repeat_safe: false,
+            });
+            return;
+          }
+          if (errand.controller === 'reconciling' && request.action !== 'browser') {
+            await operation.finish();
+            await this.finish(started, {
+              status: 'stopped',
+              reason: 'blocked_policy',
+              cause: 'reconciliation_required',
+              repeat_safe: true,
+            });
+            return;
+          }
           if (
             errand.controller === 'principal' ||
             errand.controller === 'principal_claiming' ||

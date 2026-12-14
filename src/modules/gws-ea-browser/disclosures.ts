@@ -1,8 +1,3 @@
-/**
- * Personal-data disclosure checks before a browser batch runs.
- * Stored private values (phone, DOB, home address) and principal email addresses never go onto a website
- * unless explicitly disclosed when creating the errand via `start_browser_errand`.
- */
 import path from 'node:path';
 
 import type { DbDriver } from '../../db/driver.js';

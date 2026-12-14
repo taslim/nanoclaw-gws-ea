@@ -289,9 +289,9 @@ function renderReceiptForwardForm(
     const opts = principalEmails
       .map((email) => `<option value="${escapeHtml(email)}">${escapeHtml(email)}</option>`)
       .join('');
-    return `<form method="post" action="${escapeHtml(href)}" data-send class="cockpit-decision-custom"><label class="sr-only" for="${escapeHtml(selectId)}">Forward to email</label><select id="${escapeHtml(selectId)}" name="to">${opts}</select><button class="button button-secondary" type="submit">${escapeHtml(multiEmailButtonLabel)}</button></form>`;
+    return `<form method="post" action="${escapeHtml(href)}" data-browser-action="forward" class="cockpit-decision-custom"><label class="sr-only" for="${escapeHtml(selectId)}">Forward to email</label><select id="${escapeHtml(selectId)}" name="to">${opts}</select><button class="button button-secondary" type="submit">${escapeHtml(multiEmailButtonLabel)}</button></form>`;
   }
-  return `<form method="post" action="${escapeHtml(href)}" data-send><button class="button button-secondary" type="submit">Forward to my email</button></form>`;
+  return `<form method="post" action="${escapeHtml(href)}" data-browser-action="forward"><button class="button button-secondary" type="submit">Forward to my email</button></form>`;
 }
 
 function renderReceiptList(
@@ -653,39 +653,39 @@ function renderErrandStatic(item: ErrandStaticViewData): string {
   const actions: string[] = [];
   if (item.controller === 'principal_frozen' || item.controller === 'principal_paused') {
     actions.push(
-      `<form method="post" action="${escapeHtml(baseHref)}/resume" data-send><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><button class="button button-primary" type="submit">${item.controller === 'principal_frozen' ? 'Resume control' : 'Take control'}</button></form>`,
+      `<form method="post" action="${escapeHtml(baseHref)}/resume" data-browser-action><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><button class="button button-primary" type="submit">${item.controller === 'principal_frozen' ? 'Resume control' : 'Take control'}</button></form>`,
     );
     actions.push(
-      `<form method="post" action="${escapeHtml(baseHref)}/handback" data-send><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><input type="hidden" name="mode" value="finished"><button class="button button-secondary" type="submit">I finished</button></form>`,
+      `<form method="post" action="${escapeHtml(baseHref)}/handback" data-browser-action><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><input type="hidden" name="mode" value="finished"><button class="button button-secondary" type="submit">I finished</button></form>`,
     );
     actions.push(
-      `<form method="post" action="${escapeHtml(baseHref)}/handback" data-send><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><input type="hidden" name="mode" value="cancel"><button class="button button-quiet" type="submit">Cancel</button></form>`,
+      `<form method="post" action="${escapeHtml(baseHref)}/handback" data-browser-action><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><input type="hidden" name="mode" value="cancel"><button class="button button-quiet" type="submit">Cancel</button></form>`,
     );
   } else if (item.controller === 'principal_interrupted') {
     actions.push(
-      `<form method="post" action="${escapeHtml(baseHref)}/handback" data-send><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><input type="hidden" name="mode" value="finished"><button class="button button-primary" type="submit">I finished</button></form>`,
+      `<form method="post" action="${escapeHtml(baseHref)}/handback" data-browser-action><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><input type="hidden" name="mode" value="finished"><button class="button button-primary" type="submit">I finished</button></form>`,
     );
     actions.push(
-      `<form method="post" action="${escapeHtml(baseHref)}/handback" data-send><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><input type="hidden" name="mode" value="cancel"><button class="button button-quiet" type="submit">Cancel</button></form>`,
+      `<form method="post" action="${escapeHtml(baseHref)}/handback" data-browser-action><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><input type="hidden" name="mode" value="cancel"><button class="button button-quiet" type="submit">Cancel</button></form>`,
     );
     if (item.currentUrl) {
       actions.push(
-        `<form method="post" action="${escapeHtml(baseHref)}/open-principal" data-send><input type="hidden" name="url" value="${escapeHtml(item.currentUrl)}"><button class="button button-secondary" type="submit">Open in a new Principal errand</button></form>`,
+        `<form method="post" action="${escapeHtml(baseHref)}/open-principal" data-browser-action><input type="hidden" name="url" value="${escapeHtml(item.currentUrl)}"><button class="button button-secondary" type="submit">Open in a new Principal errand</button></form>`,
       );
     }
   } else if (item.watch) {
     const watchId = escapeHtml(item.watch.watchId);
     if (item.watch.status === 'armed') {
       actions.push(
-        `<form method="post" action="${escapeHtml(baseHref)}/watch-action" data-send><input type="hidden" name="watchId" value="${watchId}"><input type="hidden" name="op" value="pause"><button class="button button-secondary" type="submit">Pause watch</button></form>`,
+        `<form method="post" action="${escapeHtml(baseHref)}/watch-action" data-browser-action><input type="hidden" name="watchId" value="${watchId}"><input type="hidden" name="op" value="pause"><button class="button button-secondary" type="submit">Pause watch</button></form>`,
       );
     } else if (item.watch.status === 'blocked') {
       actions.push(
-        `<form method="post" action="${escapeHtml(baseHref)}/watch-action" data-send><input type="hidden" name="watchId" value="${watchId}"><input type="hidden" name="op" value="rearm"><button class="button button-primary" type="submit">Rearm watch</button></form>`,
+        `<form method="post" action="${escapeHtml(baseHref)}/watch-action" data-browser-action><input type="hidden" name="watchId" value="${watchId}"><input type="hidden" name="op" value="rearm"><button class="button button-primary" type="submit">Rearm watch</button></form>`,
       );
     }
     actions.push(
-      `<form method="post" action="${escapeHtml(baseHref)}/watch-action" data-send><input type="hidden" name="watchId" value="${watchId}"><input type="hidden" name="op" value="cancel"><button class="button button-quiet" type="submit">Cancel watch</button></form>`,
+      `<form method="post" action="${escapeHtml(baseHref)}/watch-action" data-browser-action><input type="hidden" name="watchId" value="${watchId}"><input type="hidden" name="op" value="cancel"><button class="button button-quiet" type="submit">Cancel watch</button></form>`,
     );
   }
   actions.push(renderButton({ label: 'Back to Browser', variant: 'secondary', href: '/browser' }));
@@ -709,6 +709,67 @@ function renderNotFound(): string {
   )}`;
 }
 
+const BROWSER_JSON_FORM_SCRIPT = String.raw`
+  document.addEventListener('submit', async (event) => {
+    const form = event.target instanceof HTMLFormElement ? event.target : null;
+    if (!form || !form.hasAttribute('data-browser-action')) return;
+    event.preventDefault();
+    if (form.dataset.pending === '1') return;
+    form.dataset.pending = '1';
+    const submitBtn = form.querySelector('button[type="submit"]');
+    const originalLabel = submitBtn instanceof HTMLButtonElement ? submitBtn.textContent || '' : '';
+    if (submitBtn instanceof HTMLButtonElement) submitBtn.disabled = true;
+    let statusEl = form.querySelector('[data-action-status]');
+    if (!(statusEl instanceof HTMLElement)) {
+      statusEl = document.createElement('span');
+      statusEl.setAttribute('data-action-status', '1');
+      statusEl.setAttribute('role', 'status');
+      statusEl.className = 'row-sub';
+      form.appendChild(statusEl);
+    }
+    statusEl.textContent = '';
+    try {
+      const payload = {};
+      for (const [k, v] of new FormData(form).entries()) {
+        if (typeof v !== 'string') continue;
+        payload[k] = k === 'epoch' && /^\d+$/.test(v) ? Number(v) : v;
+      }
+      const res = await fetch(form.action, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify(payload),
+      });
+      const text = await res.text();
+      let data = {};
+      try { data = text ? JSON.parse(text) : {}; } catch { data = {}; }
+      if (!res.ok || data.ok === false) {
+        statusEl.textContent = (data && typeof data.error === 'string' && data.error) || 'Could not complete that action.';
+        if (submitBtn instanceof HTMLButtonElement) submitBtn.disabled = false;
+        return;
+      }
+      if (typeof data.href === 'string' && data.href) {
+        location.assign(data.href);
+        return;
+      }
+      if (form.dataset.browserAction === 'forward') {
+        statusEl.textContent = data.forwardedTo ? 'Forwarded to ' + String(data.forwardedTo) + '.' : 'Forwarded.';
+        if (submitBtn instanceof HTMLButtonElement) {
+          submitBtn.textContent = originalLabel || 'Forward to my email';
+          submitBtn.disabled = false;
+        }
+        return;
+      }
+      location.reload();
+    } catch {
+      statusEl.textContent = 'Connection failed — please try again.';
+      if (submitBtn instanceof HTMLButtonElement) submitBtn.disabled = false;
+    } finally {
+      delete form.dataset.pending;
+    }
+  });
+`;
+
 export function renderTakeoverPage(state: TakeoverPageState, shell: Shell, nonce: string): string {
   let title: string;
   let content: string;
@@ -720,17 +781,19 @@ export function renderTakeoverPage(state: TakeoverPageState, shell: Shell, nonce
     case 'list':
       title = 'Browser';
       content = renderList(state.view.sections);
+      script = BROWSER_JSON_FORM_SCRIPT;
       noscript = 'Turn on JavaScript to open or manage a browser errand.';
       break;
     case 'errand-cockpit':
       title = state.view.item.title || displaySite(state.view.item.site);
       content = renderErrandCockpit(state.view.item);
-      script = ERRAND_COCKPIT_SCRIPT;
+      script = `${BROWSER_JSON_FORM_SCRIPT}\n${ERRAND_COCKPIT_SCRIPT}`;
       noscript = 'Turn on JavaScript to watch or control this browser errand.';
       break;
     case 'errand-static':
       title = state.view.item.title || displaySite(state.view.item.site);
       content = renderErrandStatic(state.view.item);
+      script = BROWSER_JSON_FORM_SCRIPT;
       narrow = true;
       break;
     case 'not-found':

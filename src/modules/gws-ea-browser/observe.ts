@@ -163,10 +163,6 @@ function overlap(left: ScreenBox, right: ScreenBox): ScreenBox | undefined {
   return width > 0 && height > 0 ? { x, y, width, height } : undefined;
 }
 
-/**
- * Orders what the agent reads: visible controls top to bottom and left to right, then off-screen nodes
- * in document order. Dialog roles break ties between visible nodes in the same place.
- */
 function rankTree(roots: readonly AriaNode[], viewport: { width: number; height: number } | null): RankedTree {
   const placements = new Map<AriaNode, { readonly box?: ScreenBox; readonly visibleAt?: readonly [number, number] }>();
   const facts = new Map<AriaNode, NodeFacts>();
@@ -345,7 +341,6 @@ function unseenRefs(ranked: RankedTree, node: AriaNode): number {
     .reduce((total, child) => total + (typeof child.ref === 'string' ? 1 : 0) + unseenRefs(ranked, child), 0);
 }
 
-/** A cut part as the agent can read it, and what it still holds. */
 function cutEntry(ranked: RankedTree, node: AriaNode): string {
   const name =
     typeof node.name === 'string' && node.name
@@ -832,7 +827,7 @@ async function takeSnapshot(
     state.scope = scope;
     state.structure = structure;
     state.boxed = boxed;
-    return { structure: structuredClone(structure), boxed, document };
+    return { structure, boxed, document };
   }
   throw new BrowserRefError('stale_ref', 'observation_raced');
 }

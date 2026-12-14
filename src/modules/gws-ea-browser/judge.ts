@@ -14,6 +14,7 @@ import { inboundDbPath } from '../../mailbox/sqlite/paths.js';
 import { requestWake } from '../../request-wake.js';
 import { resolveSystemSession, writeSessionMessage } from '../../session-manager.js';
 import type { Session } from '../../types.js';
+import { getSessionsByAgentGroup } from '../../db/sessions.js';
 import { getBrowserJudgeAgentGroupId } from '../gws-ea-profile/db.js';
 import {
   ErrandControlCoordinator,
@@ -281,7 +282,11 @@ export function shouldInvokeMultimodalJudge(input: Layer2TriggerInput): boolean 
   if (
     input.errand.identity_context === 'principal' ||
     input.declaredEffect === 'pay_via_pay_tool' ||
-    input.isWakeToBook
+    input.isWakeToBook ||
+    input.primitive === 'upload' ||
+    input.primitive === 'download' ||
+    input.primitive === 'coordinate_click' ||
+    input.primitive === 'key'
   ) {
     return true;
   }
@@ -725,6 +730,53 @@ export function scrubJudgeInboundImage(agentGroupId: string, sessionId: string, 
   /* eslint-enable no-catch-all/no-catch-all */
 }
 
+/**
+ * Startup crash-recovery scrubber: removes any leftover `image_jpeg_base64`
+ * payloads persisted in `browser-judge` session inbound mailboxes if the host
+ * crashed between writing the judge request and executing its `finally` block.
+ */
+export async function scrubStaleJudgeInboundImages(): Promise<number> {
+  if (!(await getDb().hasTable('gws_ea_profile'))) return 0;
+  const judgeId = await getBrowserJudgeAgentGroupId();
+  if (!judgeId) return 0;
+  const sessions = await getSessionsByAgentGroup(judgeId);
+  let scrubbed = 0;
+  for (const session of sessions) {
+    const dbPath = inboundDbPath(judgeId, session.id);
+    if (!fs.existsSync(dbPath)) continue;
+    let db: Database.Database | undefined;
+    /* eslint-disable no-catch-all/no-catch-all -- best-effort startup scrub must not abort host boot */
+    try {
+      db = new Database(dbPath);
+      const rows = db
+        .prepare("SELECT id, content FROM messages_in WHERE kind = 'system' AND content LIKE '%image_jpeg_base64%'")
+        .all() as Array<{ id: string; content: string }>;
+      const update = db.prepare('UPDATE messages_in SET content = ? WHERE id = ?');
+      for (const row of rows) {
+        try {
+          const parsed: unknown = JSON.parse(row.content);
+          if (!isRecord(parsed) || typeof parsed.image_jpeg_base64 !== 'string' || parsed.image_jpeg_base64 === '') {
+            continue;
+          }
+          update.run(JSON.stringify({ ...parsed, image_jpeg_base64: '' }), row.id);
+          scrubbed += 1;
+        } catch {
+          // ignore malformed non-JSON rows
+        }
+      }
+    } catch (error) {
+      log.warn('Could not scrub stale browser-judge inbound screenshots on startup', {
+        sessionId: session.id,
+        error: String(error),
+      });
+    } finally {
+      db?.close();
+    }
+    /* eslint-enable no-catch-all/no-catch-all */
+  }
+  return scrubbed;
+}
+
 export async function prewarmBrowserJudge(): Promise<boolean> {
   if (!(await getDb().hasTable('gws_ea_profile'))) return false;
   const judgeId = (await getBrowserJudgeAgentGroupId()) ?? (await ensureBrowserJudgeGroup());
@@ -933,6 +985,7 @@ export function applyHostVerdictPolicy(input: {
   readonly verdict: BrowserJudgeVerdict;
   readonly rpcOk: boolean;
   readonly stepKey: string;
+  readonly confirmedByPrincipal?: boolean;
   readonly vetoTracker?: ConsecutiveVetoTracker;
   readonly maxConsecutiveVetoes?: number;
 }): HostPolicyDecision {
@@ -981,7 +1034,7 @@ export function applyHostVerdictPolicy(input: {
     (PRINCIPAL_COMMIT_OBSERVED_ACTIONS.has(verdict.observed_action) ||
       PRINCIPAL_COMMIT_DECLARED_EFFECTS.has(input.declaredEffect) ||
       verdict.recurring_terms_visible === true);
-  if (isPrincipalCommit || isConfirmAllSpendCommit) {
+  if ((isPrincipalCommit || isConfirmAllSpendCommit) && input.confirmedByPrincipal !== true) {
     return {
       decision: 'escalate',
       reason: verdict.reason,
@@ -989,7 +1042,10 @@ export function applyHostVerdictPolicy(input: {
       escalateOnlyForced: verdict.verdict === 'allow',
     };
   }
-  if (verdict.verdict === 'confirm' || verdict.observed_action === 'uncertain') {
+  if (
+    verdict.observed_action === 'uncertain' ||
+    (verdict.verdict === 'confirm' && input.confirmedByPrincipal !== true)
+  ) {
     return { decision: 'escalate', reason: verdict.reason, promptInjectionDetected: false, escalateOnlyForced: false };
   }
   input.vetoTracker?.reset(input.errandId);
@@ -1138,7 +1194,7 @@ export async function verifyBrowserActionAlignment(
     if (resolved) {
       witness = resolved;
       targetBox = resolved.snapshot.box;
-    } else if (errand.identity_context === 'principal') {
+    } else if (errand.identity_context === 'principal' && input.confirmedByPrincipal !== true) {
       const hostFacts: BrowserJudgeTrustedFacts = {
         ...baseFacts,
         target_box: {
@@ -1277,6 +1333,7 @@ export async function verifyBrowserActionAlignment(
       verdict: rpc.verdict,
       rpcOk: rpc.ok,
       stepKey,
+      confirmedByPrincipal: input.confirmedByPrincipal,
       vetoTracker: input.vetoTracker,
     });
     const binding = () =>

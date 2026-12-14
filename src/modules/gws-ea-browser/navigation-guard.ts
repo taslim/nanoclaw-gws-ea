@@ -233,7 +233,6 @@ export async function withErrandNavigationGuard<T>(
     readonly identityContext: BrowserIdentityContext;
     readonly leases: SiteLeaseStore;
     readonly windowId?: number;
-    readonly readOnly?: boolean;
     readonly onWakeWaiters?: (waiterIds: readonly string[]) => Promise<void>;
   },
   page: Page,
@@ -252,7 +251,6 @@ export async function withErrandNavigationGuard<T>(
   }
   return guard.runWithPolicy(
     {
-      ...(input.readOnly ? { readOnly: true } : {}),
       ...(leasedSite ? { leasedSite } : {}),
       async beforeNavigate(url, document) {
         if (!document.topLevel || input.identityContext === 'guest' || !registrableSite(url.href)) return 'allow';

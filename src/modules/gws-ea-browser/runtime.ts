@@ -137,6 +137,10 @@ export class BrowserRuntime {
   private migratedLegacyRoot: string | undefined;
   private lastFailure: { reason: 'browser_unavailable'; at: string } | null = null;
   private readonly disconnectListeners = new Set<() => void>();
+  private errandPageHooks: {
+    readonly onAttach?: (errandId: string, page: Page, tabManager: ErrandTabManager) => void;
+    readonly onDetach?: (errandId: string) => Promise<void> | void;
+  } = {};
 
   constructor(
     private readonly root?: string,
@@ -144,6 +148,13 @@ export class BrowserRuntime {
     private readonly chromePath: string = SYSTEM_CHROME,
     private readonly keepJobPage: (jobId: string) => Promise<boolean> = async () => true,
   ) {}
+
+  setErrandPageHooks(hooks: {
+    readonly onAttach?: (errandId: string, page: Page, tabManager: ErrandTabManager) => void;
+    readonly onDetach?: (errandId: string) => Promise<void> | void;
+  }): void {
+    this.errandPageHooks = hooks;
+  }
 
   private exclusive<T>(operation: () => Promise<T>): Promise<T> {
     const result = this.tail.then(operation);
@@ -418,6 +429,7 @@ export class BrowserRuntime {
         const page = await guestSlot.tabs.pageForJob(errandId);
         await this.assertAvailable();
         if (guestSlot.pageLost || page.isClosed()) throw new GuestContextLostError();
+        this.errandPageHooks.onAttach?.(errandId, page, guestSlot.tabs);
         return page;
       }
       await this.connection(identityContext);
@@ -427,6 +439,7 @@ export class BrowserRuntime {
       const page = await windows.pageForJob(errandId);
       await this.assertAvailable();
       if (!slot.windows || slot.windows !== windows || page.isClosed()) throw new BrowserUnavailableError();
+      this.errandPageHooks.onAttach?.(errandId, page, windows);
       return page;
     });
   }
@@ -436,6 +449,7 @@ export class BrowserRuntime {
   }
 
   async closeJob(jobId: string): Promise<void> {
+    await Promise.resolve(this.errandPageHooks.onDetach?.(jobId)).catch(() => undefined);
     const guest = this.guestContexts.get(jobId);
     if (guest) {
       this.guestContexts.delete(jobId);

@@ -13,7 +13,12 @@ interface BrowserContext {
   readonly deadline: number;
   readonly store: BrowserStore;
   readonly runtime: Pick<BrowserRuntime, 'pageForJob' | 'connection' | 'closeJob' | 'onDisconnected' | 'withActivity'> &
-    Partial<Pick<BrowserRuntime, 'existingPageForJob' | 'pageForErrand' | 'tabManagerForErrand' | 'compositorPage'>>;
+    Partial<
+      Pick<
+        BrowserRuntime,
+        'existingPageForJob' | 'existingPagesForErrand' | 'pageForErrand' | 'tabManagerForErrand' | 'compositorPage'
+      >
+    >;
   page(): Promise<Page>;
   /** Queued executors already own the exclusive job lock. Check again after any external wait. */
   assertActive(): Promise<void>;
@@ -25,17 +30,6 @@ export interface BrowserExecutionContext extends BrowserContext {
   readonly kind: 'request';
   readonly request: Pick<BrowserRequest, 'id'>;
   markCommitStarted(): Promise<void>;
-}
-
-export interface BrowserWatchExecutionContext extends BrowserContext {
-  readonly kind: 'watch_check';
-  readonly check: { readonly id: string };
-}
-
-export type BrowserOperationContext = BrowserExecutionContext | BrowserWatchExecutionContext;
-
-export function browserOperationId(context: BrowserOperationContext): string {
-  return context.kind === 'watch_check' ? context.check.id : context.request.id;
 }
 
 export interface BrowserQueuedAction {
@@ -144,8 +138,6 @@ export interface BrowserBatch {
 export interface BrowserBatchOptions {
   page?: Page;
   record?: boolean;
-  readOnly?: boolean;
-  siteAccess?: (url: URL) => Promise<string>;
   /** Optional isolated `about:blank` page for host-side judge / SoM compositing. */
   compositorPage?: Page;
   /** Optional alignment judge override for deterministic testing. */

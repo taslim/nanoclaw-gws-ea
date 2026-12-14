@@ -721,47 +721,67 @@ export async function executeBrowserPurchase(
           const watchId = typeof payload.watch_id === 'string' ? payload.watch_id : undefined;
           let matchedWatch: WatchRow | undefined;
           let matchedWatchBounds: WatchBounds | undefined;
-          if (watchId && (await db.hasTable('gws_ea_browser_watches'))) {
+          if (watchId) {
+            if (!(await db.hasTable('gws_ea_browser_watches'))) {
+              return {
+                status: 'stopped',
+                reason: 'blocked_policy',
+                cause: 'watch_site_mismatch',
+                detail: PAY_MESSAGES.watchSiteMismatch,
+                repeat_safe: false,
+              };
+            }
             matchedWatch = await getBrowserWatch(watchId, db);
-            if (matchedWatch) {
-              if (
-                matchedWatch.job_id !== context.job.id ||
-                matchedWatch.site.toLowerCase() !== checkoutSite.toLowerCase() ||
-                matchedWatch.on_match !== 'wake_to_book'
-              ) {
+            const activeWatchStatus =
+              matchedWatch !== undefined &&
+              (matchedWatch.status === 'armed' ||
+                matchedWatch.status === 'triggered' ||
+                matchedWatch.status === 'preparing' ||
+                matchedWatch.status === 'booking');
+            const watchApproved =
+              matchedWatch !== undefined &&
+              matchedWatch.approval_id !== null &&
+              matchedWatch.approval_finished_at !== null;
+            if (
+              !matchedWatch ||
+              !activeWatchStatus ||
+              !watchApproved ||
+              matchedWatch.job_id !== context.job.id ||
+              matchedWatch.site.toLowerCase() !== checkoutSite.toLowerCase() ||
+              matchedWatch.on_match !== 'wake_to_book'
+            ) {
+              return {
+                status: 'stopped',
+                reason: 'blocked_policy',
+                cause: 'watch_site_mismatch',
+                detail: PAY_MESSAGES.watchSiteMismatch,
+                repeat_safe: false,
+              };
+            }
+            matchedWatchBounds = boundsOf(matchedWatch);
+            if (
+              matchedWatchBounds.financial &&
+              (declared.currency.toUpperCase() !== matchedWatchBounds.financial.currency.toUpperCase() ||
+                declared.totalMinor > matchedWatchBounds.financial.maxTotalMinor)
+            ) {
+              return {
+                status: 'stopped',
+                reason: 'needs_principal',
+                cause: 'terms_over_bounds',
+                detail: PAY_MESSAGES.watchTermsOverBounds,
+                repeat_safe: false,
+              };
+            }
+            if (matchedWatchBounds.windows.length > 0) {
+              const calStatus = await checkWatchWindowsCalendar(matchedWatchBounds);
+              if (calStatus !== 'free') {
                 return {
                   status: 'stopped',
                   reason: 'blocked_policy',
-                  cause: 'watch_site_mismatch',
-                  detail: PAY_MESSAGES.watchSiteMismatch,
+                  cause: calStatus,
+                  detail: PAY_MESSAGES.watchCalendarBlocked,
                   repeat_safe: false,
                 };
-              }
-              matchedWatchBounds = boundsOf(matchedWatch);
-              if (
-                matchedWatchBounds.financial &&
-                (declared.currency.toUpperCase() !== matchedWatchBounds.financial.currency.toUpperCase() ||
-                  declared.totalMinor > matchedWatchBounds.financial.maxTotalMinor)
-              ) {
-                return {
-                  status: 'stopped',
-                  reason: 'needs_principal',
-                  cause: 'terms_over_bounds',
-                  detail: PAY_MESSAGES.watchTermsOverBounds,
-                  repeat_safe: false,
-                };
-              }
-              if (matchedWatchBounds.windows.length > 0) {
-                const calStatus = await checkWatchWindowsCalendar(matchedWatchBounds);
-                if (calStatus !== 'free') {
-                  return {
-                    status: 'stopped',
-                    reason: 'blocked_policy',
-                    cause: calStatus,
-                    detail: PAY_MESSAGES.watchCalendarBlocked,
-                    repeat_safe: false,
-                  };
-                }
               }
             }
           }
@@ -881,13 +901,23 @@ export async function executeBrowserPurchase(
             },
           };
 
-          // Watch-bound $0 or upfront-approved merchant-saved-card wake_to_book commit.
+          const errandMandate = errand ? parseErrandMandate(errand.mandate_json) : undefined;
+          const allowWatchBoundCommit =
+            errand?.identity_context !== 'principal' &&
+            (declared.totalMinor === 0 || errandMandate?.spend.mode !== 'confirm_all');
           const watchCoversSavedCard =
             matchedWatch !== undefined &&
             matchedWatch.approval_id !== null &&
+            matchedWatch.approval_finished_at !== null &&
             matchedWatchBounds?.financial !== undefined &&
             declared.totalMinor <= matchedWatchBounds.financial.maxTotalMinor;
-          if (!surface && watchId && (declared.totalMinor === 0 || watchCoversSavedCard)) {
+          if (
+            !surface &&
+            watchId &&
+            matchedWatch !== undefined &&
+            allowWatchBoundCommit &&
+            (declared.totalMinor === 0 || watchCoversSavedCard)
+          ) {
             return await executeWatchBoundBookingCommit(context, page, target, facts, watchId);
           }
 

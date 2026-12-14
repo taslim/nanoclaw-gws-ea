@@ -4,6 +4,7 @@
  * `ModalState`, single-transaction `ErrandControlCoordinator.admit()`, primitive-based
  * Haiku alignment verification (`judge.ts`), explicit `tabs` management, and selective vision.
  */
+import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { errors, type ElementHandle, type Page } from 'playwright-core';
 
@@ -13,7 +14,6 @@ import { sessionDir } from '../../session-manager.js';
 import {
   BrowserExecutionError,
   browserActionRefs,
-  browserOperationId,
   type BrowserAction,
   type BrowserActionData,
   type BrowserActionEffectDecl,
@@ -21,7 +21,7 @@ import {
   type BrowserBatch,
   type BrowserBatchOptions,
   type BrowserBatchResult,
-  type BrowserOperationContext,
+  type BrowserExecutionContext,
   type BrowserQueuedAction,
   type LeanBrowserOutcome,
 } from './actions.js';
@@ -37,13 +37,17 @@ import { addressFields, personalDataStop } from './disclosures.js';
 import {
   BROWSER_ACTION_EFFECTS,
   ErrandControlCoordinator,
+  hasErrandCredentialFilled,
   type AdmitDenialReason,
   type BrowserActionEffect,
+  type BrowserDecisionRow,
   type BrowserErrandRow,
   type BrowserIdentityContext,
 } from './errands.js';
 import { captureBrowserDownload, retainBrowserUpload, stageBrowserUpload } from './files.js';
 import {
+  buildOneUseDecisionBinding,
+  captureElementSnapshot,
   ConsecutiveVetoTracker,
   verifyBrowserActionAlignment,
   verifyPinnedHandleWitness,
@@ -469,7 +473,7 @@ function mapAdmitDenial(reason: AdmitDenialReason, controller?: string): LeanBat
   }
 }
 
-function mapRuntimeError(error: unknown, context: BrowserOperationContext, page: Page): LeanBatchStop {
+function mapRuntimeError(error: unknown, context: BrowserExecutionContext, page: Page): LeanBatchStop {
   if (error instanceof LeanBatchStop) return error;
   if (error instanceof BrowserRefError) return new LeanBatchStop(error.reason, error.cause);
   if (error instanceof ErrandSiteBusyError) return new LeanBatchStop('waiting_for_profile');
@@ -576,14 +580,171 @@ async function openEscalationDecision(
   };
 }
 
+const CHECKOUT_OR_SUBMIT_URL_RE =
+  /\/(?:checkout|cart|basket|order|orders|pay|payment|payments|billing|confirm|booking|bookings|reserve|reservation|purchase|subscribe|subscription|account|settings|delete|remove)(?:\/|$|[?#])/iu;
+const REJECTED_DECISION_CHOICE_RE = /^(?:no|deny|denied|reject|rejected|cancel|cancelled|stop|block|abort|decline)$/iu;
+
+function sha256Hex(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function isApprovedDecisionChoice(answerJson: string | null): boolean {
+  if (!answerJson) return false;
+  try {
+    const parsed: unknown = JSON.parse(answerJson);
+    if (!isRecord(parsed) || typeof parsed.consumed_at === 'string') return false;
+    const raw =
+      typeof parsed.choice === 'string'
+        ? parsed.choice.trim()
+        : typeof parsed.customText === 'string'
+          ? parsed.customText.trim()
+          : '';
+    if (!raw) return false;
+    return !REJECTED_DECISION_CHOICE_RE.test(raw);
+  } catch (error) {
+    if (error instanceof SyntaxError) return false;
+    throw error;
+  }
+}
+
+function parseDecisionBinding(bindingJson: string | null): OneUseDecisionBinding | undefined {
+  if (!bindingJson) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(bindingJson);
+    if (
+      !isRecord(parsed) ||
+      typeof parsed.decision_id !== 'string' ||
+      (parsed.actor !== 'agent' && parsed.actor !== 'principal') ||
+      typeof parsed.mandate_revision !== 'number' ||
+      typeof parsed.origin !== 'string' ||
+      typeof parsed.tab_id !== 'string' ||
+      typeof parsed.document_url !== 'string' ||
+      typeof parsed.target_digest !== 'string' ||
+      typeof parsed.material_facts_digest !== 'string' ||
+      typeof parsed.expires_at !== 'string'
+    ) {
+      return undefined;
+    }
+    return parsed as unknown as OneUseDecisionBinding;
+  } catch (error) {
+    if (error instanceof SyntaxError) return undefined;
+    throw error;
+  }
+}
+
+async function computeLiveTargetDigest(
+  page: Page,
+  action: BrowserAction,
+  primitive: BrowserActionPrimitive,
+  target: PinnedBrowserRef | undefined,
+  verifiedUrl: string,
+): Promise<string> {
+  if (target) {
+    const snap = await captureElementSnapshot(page, target.element).catch(() => undefined);
+    if (snap) return snap.digest;
+  }
+  if (action.kind === 'click' && 'x' in action) {
+    return sha256Hex(`coord:${action.x},${action.y}:${verifiedUrl}`);
+  }
+  const ref = 'ref' in action && typeof action.ref === 'string' ? action.ref : '';
+  return sha256Hex(`${primitive}:${ref}::${verifiedUrl}`);
+}
+
+async function detectHostFormSubmitOrCheckout(
+  action: BrowserAction,
+  target: PinnedBrowserRef | undefined,
+  verifiedUrl: string,
+): Promise<boolean> {
+  if (action.kind === 'upload' || action.kind === 'download' || action.kind === 'key') return true;
+  if (action.kind === 'click' && 'x' in action) return true;
+  const onCheckoutUrl = CHECKOUT_OR_SUBMIT_URL_RE.test(verifiedUrl);
+  if (!target) return onCheckoutUrl;
+  /* eslint-disable no-catch-all/no-catch-all -- unreadable element metadata fails closed to invoking alignment review */
+  try {
+    return await target.element.evaluate((el, checkoutUrl) => {
+      const node = el as unknown as {
+        tagName?: string;
+        getAttribute?: (name: string) => string | null;
+        closest?: (selector: string) => unknown;
+      };
+      const tag = (node.tagName ?? '').toUpperCase();
+      const type = (node.getAttribute?.('type') ?? '').toLowerCase();
+      const role = (node.getAttribute?.('role') ?? '').toLowerCase();
+      const inForm = Boolean(node.closest?.('form'));
+      if (node.getAttribute?.('formaction') !== null && node.getAttribute?.('formaction') !== undefined) return true;
+      if (tag === 'INPUT' && (type === 'submit' || type === 'image')) return true;
+      if (tag === 'BUTTON' && (type === 'submit' || (type === '' && inForm))) return true;
+      if (inForm && (tag === 'BUTTON' || role === 'button')) return true;
+      if (checkoutUrl && (tag === 'BUTTON' || role === 'button' || (tag === 'INPUT' && type === 'button'))) {
+        return true;
+      }
+      return false;
+    }, onCheckoutUrl);
+  } catch {
+    return true;
+  }
+  /* eslint-enable no-catch-all/no-catch-all */
+}
+
+async function findMatchingApprovedJudgeDecision(
+  coordinator: ErrandControlCoordinator,
+  errand: BrowserErrandRow,
+  live: {
+    readonly origin: string;
+    readonly tabId: string;
+    readonly documentUrl: string;
+    readonly targetDigest: string;
+  },
+): Promise<BrowserDecisionRow | undefined> {
+  const candidates = await coordinator.listAnsweredJudgeConfirmDecisions(errand.id);
+  const nowMs = Date.now();
+  for (const row of candidates) {
+    if (!isApprovedDecisionChoice(row.answer_json)) continue;
+    const binding = parseDecisionBinding(row.binding_json);
+    if (!binding) continue;
+    const expiresMs = Date.parse(binding.expires_at);
+    if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) continue;
+    if (
+      binding.actor === 'agent' &&
+      binding.mandate_revision === errand.mandate_revision &&
+      binding.origin === live.origin &&
+      binding.tab_id === live.tabId &&
+      binding.document_url === live.documentUrl &&
+      binding.target_digest === live.targetDigest
+    ) {
+      return row;
+    }
+  }
+  return undefined;
+}
+
+async function buildDeniedStop(
+  errand: BrowserErrandRow,
+  page: Page,
+  options: BrowserBatchOptions,
+  declaredEffect: BrowserActionEffect,
+  reason: AdmitDenialReason,
+  controller?: string,
+  binding?: OneUseDecisionBinding,
+): Promise<LeanBatchStop> {
+  const mapped = mapAdmitDenial(reason, controller);
+  if (reason === 'principal_confirmation_required') {
+    const card = await openEscalationDecision(errand, page, options, {
+      title: 'Confirm browser action',
+      summary: `Confirm ${declaredEffect} on ${sanitizeBrowserUrl(page, page.url()) ?? page.url()}.`,
+      reason: mapped.detail ?? 'principal_confirmation_required',
+      ...(binding ? { binding } : {}),
+    });
+    return new LeanBatchStop('needs_principal', 'principal_confirmation_required', mapped.detail, card);
+  }
+  return mapped;
+}
+
 export async function executeBrowserBatch(
-  context: BrowserOperationContext,
+  context: BrowserExecutionContext,
   payload: Record<string, unknown>,
   options: BrowserBatchOptions = {},
 ): Promise<BrowserBatchResult> {
-  if (options.siteAccess && (!options.page || !options.readOnly)) {
-    throw new Error('Signed-out site access requires an explicit read-only page');
-  }
   const { actions } = validateBrowserBatch(payload);
 
   // Never send the assistant's conversational email address onto any website.
@@ -616,11 +777,10 @@ export async function executeBrowserBatch(
     return await withErrandNavigationGuard(
       {
         errandId: context.job.id,
-        identityContext: options.siteAccess ? 'guest' : identityContext,
+        identityContext,
         leases: new SiteLeaseStore(db),
         ...(windowId !== undefined ? { windowId } : {}),
-        ...(options.readOnly ? { readOnly: true } : {}),
-        onWakeWaiters: (ids) => context.wakeWaiters(ids, `${browserOperationId(context)}:nav`),
+        onWakeWaiters: (ids) => context.wakeWaiters(ids, `${context.request.id}:nav`),
       },
       page,
       () => executeLeanBatch(context, actions, page, options, coordinator, errand, identityContext),
@@ -637,7 +797,7 @@ export async function executeBrowserBatch(
 }
 
 async function executeLeanBatch(
-  context: BrowserOperationContext,
+  context: BrowserExecutionContext,
   actions: readonly BrowserAction[],
   initialPage: Page,
   options: BrowserBatchOptions,
@@ -657,8 +817,14 @@ async function executeLeanBatch(
   let tabChanged = false;
   const postHandbackSnapshot = errand?.controller === 'reconciling';
   const compositorProfile = identityContext === 'assistant' ? 'assistant' : 'principal';
-  const compositorPage =
-    options.compositorPage ?? (await context.runtime.compositorPage?.(compositorProfile).catch(() => undefined));
+  let compositorPromise: Promise<Page | undefined> | undefined;
+  const getCompositorPage = (): Promise<Page | undefined> => {
+    if (options.compositorPage) return Promise.resolve(options.compositorPage);
+    compositorPromise ??= context.runtime.compositorPage
+      ? context.runtime.compositorPage(compositorProfile).catch(() => undefined)
+      : Promise.resolve(undefined);
+    return compositorPromise;
+  };
   let refs = new Map<string, PinnedBrowserRef>();
 
   const onNavigated = (frame: ReturnType<Page['mainFrame']>): void => {
@@ -696,14 +862,6 @@ async function executeLeanBatch(
 
       try {
         await context.assertActive();
-        if (options.readOnly && !isPassiveAction(action) && action.kind !== 'navigate') {
-          throw new LeanBatchStop('blocked_policy', 'effect_forbidden', 'Batch runs in read-only mode.');
-        }
-        if (action.kind !== 'navigate' && options.siteAccess && /^https?:/u.test(page.url())) {
-          if ((await options.siteAccess(new URL(page.url()))) !== 'ordinary') {
-            throw new LeanBatchStop('waiting_for_profile');
-          }
-        }
 
         if (coordinator && errand) {
           const refreshed = await coordinator.getErrand(errand.id);
@@ -738,35 +896,79 @@ async function executeLeanBatch(
         }
 
         // Single-transaction admission check + Layer 0/1/2 alignment verification.
-        if (coordinator && errand && context.kind === 'request' && !options.readOnly) {
+        const target = 'ref' in action && typeof action.ref === 'string' ? refs.get(action.ref) : undefined;
+        let matchedApprovedDecision: BrowserDecisionRow | undefined;
+        if (coordinator && errand) {
           const declaredEffect = defaultEffectForAction(action);
           const admitEffect = isPassiveAction(action) ? 'observe' : declaredEffect;
+          const verifiedUrl = sanitizeBrowserUrl(page, page.url()) ?? 'about:blank';
+          const origin = URL.canParse(verifiedUrl) ? new URL(verifiedUrl).origin : 'opaque';
+          const currentTabId = activeTabId();
+          const primitive = primitiveForAction(action);
+          const liveTargetDigest = !isPassiveAction(action)
+            ? await computeLiveTargetDigest(page, action, primitive, target, verifiedUrl)
+            : '';
+          if (!isPassiveAction(action)) {
+            matchedApprovedDecision = await findMatchingApprovedJudgeDecision(coordinator, errand, {
+              origin,
+              tabId: currentTabId,
+              documentUrl: verifiedUrl,
+              targetDigest: liveTargetDigest,
+            });
+          }
+          const confirmedByPrincipal = matchedApprovedDecision !== undefined;
           const admitted = await coordinator.admit({
             errandId: errand.id,
             expectedEpoch: errand.control_epoch,
             actor: 'agent',
             effect: admitEffect,
+            confirmedByPrincipal,
           });
           if (!admitted.admitted) {
-            const mapped = mapAdmitDenial(admitted.reason, admitted.controller);
-            if (admitted.reason === 'principal_confirmation_required') {
-              const card = await openEscalationDecision(errand, page, options, {
-                title: 'Confirm browser action',
-                summary: `Confirm ${declaredEffect} on ${sanitizeBrowserUrl(page, page.url()) ?? page.url()}.`,
-                reason: mapped.detail ?? 'principal_confirmation_required',
-              });
-              throw new LeanBatchStop('needs_principal', 'principal_confirmation_required', mapped.detail, card);
-            }
-            throw mapped;
+            const denyBinding =
+              admitted.reason === 'principal_confirmation_required'
+                ? buildOneUseDecisionBinding({
+                    decisionId: `dec-${randomUUID()}`,
+                    actor: 'agent',
+                    mandateRevision: errand.mandate_revision,
+                    origin,
+                    tabId: currentTabId,
+                    documentUrl: verifiedUrl,
+                    targetDigest: liveTargetDigest,
+                    materialFacts: { declaredEffect, primitive, verifiedUrl },
+                  })
+                : undefined;
+            throw await buildDeniedStop(
+              errand,
+              page,
+              options,
+              declaredEffect,
+              admitted.reason,
+              admitted.controller,
+              denyBinding,
+            );
           }
           errand = admitted.errand;
 
+          // Layer 1 deterministic secret-field refusal runs before Layer 2 judge or screenshots.
+          if (target) {
+            if (action.kind === 'type') {
+              await refuseSensitiveFieldEntry(target, action.text);
+            } else if (action.kind === 'select') {
+              await refuseSensitiveFieldEntry(target, action.value);
+            } else if (action.kind === 'key') {
+              await refuseSensitiveFieldEntry(target, SPACE_KEY.test(action.key) ? ' ' : undefined);
+            }
+          }
+
           // Primitive-based alignment verifier for mutating actions.
           if (!isPassiveAction(action)) {
-            const primitive = primitiveForAction(action);
             const targetRef = 'ref' in action && typeof action.ref === 'string' ? action.ref : undefined;
             const targetCoordinates =
               action.kind === 'click' && 'x' in action ? { x: action.x, y: action.y } : undefined;
+            const isFormSubmitOrCheckout = await detectHostFormSubmitOrCheckout(action, target, verifiedUrl);
+            const errandHadFillCredentials = hasErrandCredentialFilled(errand.latest_facts_json);
+            const compositorPage = options.composeJudgeImage ? undefined : await getCompositorPage();
             const alignment = await verifyBrowserActionAlignment({
               coordinator,
               errandId: errand.id,
@@ -775,7 +977,10 @@ async function executeLeanBatch(
               primitive,
               declaredEffect,
               page,
-              tabId: activeTabId(),
+              tabId: currentTabId,
+              confirmedByPrincipal,
+              isFormSubmitOrCheckout,
+              errandHadFillCredentials,
               ...(targetRef ? { targetRef } : {}),
               ...(targetCoordinates ? { targetCoordinates } : {}),
               ...(action.kind === 'key' ? { keyName: action.key } : {}),
@@ -790,16 +995,7 @@ async function executeLeanBatch(
             });
 
             if (alignment.status === 'denied') {
-              const mapped = mapAdmitDenial(alignment.reason);
-              if (alignment.reason === 'principal_confirmation_required') {
-                const card = await openEscalationDecision(errand, page, options, {
-                  title: 'Confirm browser action',
-                  summary: `Confirm ${declaredEffect} on ${sanitizeBrowserUrl(page, page.url()) ?? page.url()}.`,
-                  reason: mapped.detail ?? 'principal_confirmation_required',
-                });
-                throw new LeanBatchStop('needs_principal', 'principal_confirmation_required', mapped.detail, card);
-              }
-              throw mapped;
+              throw await buildDeniedStop(errand, page, options, declaredEffect, alignment.reason);
             }
             if (alignment.status === 'not_actionable') {
               throw new LeanBatchStop(
@@ -835,12 +1031,22 @@ async function executeLeanBatch(
               throw new LeanBatchStop('needs_principal', cause, alignment.reason, card);
             }
             if (alignment.status === 'allow') {
+              if (matchedApprovedDecision) {
+                const consumed = await coordinator.consumeAnsweredJudgeConfirmDecision(matchedApprovedDecision.id);
+                if (!consumed) {
+                  await alignment.witness?.dispose();
+                  throw new LeanBatchStop(
+                    'needs_principal',
+                    'judge_confirm',
+                    'Previously approved confirmation was already used or superseded; request fresh confirmation.',
+                  );
+                }
+              }
               witness = alignment.witness;
             }
           }
         }
 
-        const target = 'ref' in action && typeof action.ref === 'string' ? refs.get(action.ref) : undefined;
         if (!isPassiveAction(action)) repeatSafe = false;
 
         const settleBudget = {
@@ -916,18 +1122,13 @@ async function executeLeanBatch(
           }
 
           case 'navigate': {
-            if (options.siteAccess) {
-              const verdict = await options.siteAccess(new URL(action.url));
-              if (verdict !== 'ordinary') {
-                throw new LeanBatchStop(verdict === 'site_busy' ? 'waiting_for_profile' : 'blocked_policy');
-              }
-            } else if (identityContext !== 'guest') {
+            if (identityContext !== 'guest') {
               const lease = await new SiteLeaseStore(context.store.db).acquire(
                 context.job.id,
                 action.url,
                 identityContext,
               );
-              await context.wakeWaiters(lease.waitingJobs, `${browserOperationId(context)}:navigate`);
+              await context.wakeWaiters(lease.waitingJobs, `${context.request.id}:navigate`);
               if (!lease.acquired) throw new LeanBatchStop('waiting_for_profile');
             }
             await runModalRaced(page, async () => {
@@ -1100,13 +1301,6 @@ async function executeLeanBatch(
           }
 
           case 'download': {
-            if (context.kind === 'watch_check') {
-              throw new LeanBatchStop(
-                'blocked_policy',
-                'effect_forbidden',
-                'Downloads are disallowed during watch checks.',
-              );
-            }
             if (target) {
               const policy = await browserAvailability();
               if (!policy.available) throw new LeanBatchStop('transient_error', undefined, 'Browser is unavailable.');
@@ -1217,6 +1411,7 @@ async function executeLeanBatch(
   if (!page.isClosed() && !hasBlockingDialog) {
     /* eslint-disable no-catch-all/no-catch-all -- observation failure after action degrades cleanly without masking primary stop */
     try {
+      const obsCompositorPage = explicitAnnotate && !options.composeAnnotated ? await getCompositorPage() : undefined;
       observation = await observeErrandPage(page, context.assertActive, {
         remaining: context.remaining,
         signal: context.signal,
@@ -1224,7 +1419,7 @@ async function executeLeanBatch(
         ...(scopedWithin ? { within: scopedWithin, continuity: 'document' as const } : {}),
         ...(screenshotReason ? { screenshotReason } : {}),
         ...(explicitAnnotate ? { annotate: true } : {}),
-        ...(compositorPage ? { compositorPage } : {}),
+        ...(obsCompositorPage ? { compositorPage: obsCompositorPage } : {}),
         ...(options.composeAnnotated ? { composeAnnotated: options.composeAnnotated } : {}),
       });
     } catch (obsError) {

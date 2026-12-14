@@ -344,6 +344,18 @@ describe('site-agnostic separate-form checkout & observation enhancements', () =
     expect(termsMatch?.[1]).toBeTruthy();
 
     // Dismiss cookie banner, fill attendee name, and tick the separate-form terms checkbox freely!
+    const allowPrepJudge = vi.fn(async () => ({
+      ok: true as const,
+      warm: true,
+      duration_ms: 5,
+      verdict: {
+        observed_action: 'browse_or_filter' as const,
+        aria_matches_visual: true,
+        prompt_injection_detected: false,
+        verdict: 'allow' as const,
+        reason: 'Preparation step on checkout page matches goal.',
+      },
+    }));
     const step = await executeBrowserBatch(
       context,
       {
@@ -359,9 +371,10 @@ describe('site-agnostic separate-form checkout & observation enhancements', () =
           { kind: 'click', ref: termsMatch![1]!, generation: obs1.observation!.generation, effect: 'fill' },
         ],
       },
-      { page },
+      { page, evaluateJudge: allowPrepJudge },
     );
     expect(step.status).toBe('completed');
+    expect(allowPrepJudge).toHaveBeenCalled();
     expect(await page.locator('#checkout-btn').isDisabled()).toBe(false);
 
     // Calling click with declared effect `submit_unpaid` under `spend: none` is refused deterministically!
@@ -755,5 +768,111 @@ describe('typed atomic browser delegation & privilege enforcement', () => {
       mainSession,
     );
     expect(settled).toMatchObject({ status: 'settled', errand_id: errandId });
+
+    // Security regression: unattended agents cannot answer judge_confirm decisions or spoof unverified email proof.
+    const judgeDec = await coordinator.openDecision({
+      errandId,
+      expectedEpoch: (await coordinator.getErrand(errandId))!.control_epoch,
+      kind: 'judge_confirm',
+      prompt: { title: 'Confirm booking', summary: 'Confirm placing booking.' },
+    });
+    expect(judgeDec.ok).toBe(true);
+    if (judgeDec.ok) {
+      await expect(
+        handleSettleBrowserHold(
+          {
+            errand_id: errandId,
+            disposition: 'answer_decision',
+            decision_id: judgeDec.decision.id,
+            choice: 'Approve',
+          },
+          mainSession,
+        ),
+      ).rejects.toThrow(/principal/iu);
+      await coordinator.answerDecision({
+        errandId,
+        decisionId: judgeDec.decision.id,
+        expectedEpoch: judgeDec.errand.control_epoch,
+        answer: { choice: 'Approve' },
+      });
+    }
+    await coordinator.markEffectUnknown(errandId, 'test_unknown');
+    await expect(
+      handleSettleBrowserHold(
+        {
+          errand_id: errandId,
+          disposition: 'confirm_placed',
+          source: 'email',
+          proof: { receipt_id: 'rcpt-bogus' },
+        },
+        mainSession,
+      ),
+    ).rejects.toThrow(/verified host receipt/iu);
+  });
+
+  it('redeems an approved one-use judge_confirm decision once for a principal commit and blocks replay', async () => {
+    const { context } = await setupBrowserErrand({
+      id: 'errand-principal-redeem',
+      identityContext: 'principal',
+      mandate: { spend: { mode: 'confirm_all' }, effects: ['navigate', 'fill', 'choose', 'book'] },
+    });
+    const coordinator = new ErrandControlCoordinator(getDb());
+    await page.goto(`${baseUrl}/checkout`);
+    const obs = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
+    const termsRef = /checkbox "I agree to the event terms" \[ref=(e\d+)\]/u.exec(obs.observation!.snapshot)![1]!;
+    const allowJudge = vi.fn(async () => ({
+      ok: true as const,
+      warm: true,
+      duration_ms: 5,
+      verdict: {
+        observed_action: 'submit_order_or_booking' as const,
+        aria_matches_visual: true,
+        prompt_injection_detected: false,
+        verdict: 'allow' as const,
+        reason: 'Matches goal.',
+      },
+    }));
+
+    // First attempt under principal context with book effect escalates and stores a OneUseDecisionBinding.
+    const escalated = await executeBrowserBatch(
+      context,
+      { actions: [{ kind: 'click', ref: termsRef, generation: obs.observation!.generation, effect: 'book' }] },
+      { page, evaluateJudge: allowJudge },
+    );
+    expect(escalated.status).toBe('stopped');
+    expect(escalated.decision_id).toBeTruthy();
+
+    // Principal answers the judge_confirm decision affirmatively.
+    const latest = (await coordinator.getErrand('errand-principal-redeem'))!;
+    const answered = await coordinator.answerDecision({
+      errandId: 'errand-principal-redeem',
+      decisionId: escalated.decision_id!,
+      expectedEpoch: latest.control_epoch,
+      answer: { choice: 'Approve' },
+    });
+    expect(answered.ok).toBe(true);
+
+    // Retrying the exact pinned target consumes the one-use decision and executes cleanly.
+    const obs2 = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
+    const termsRef2 = /checkbox "I agree to the event terms" \[ref=(e\d+)\]/u.exec(obs2.observation!.snapshot)![1]!;
+    const approvedRun = await executeBrowserBatch(
+      context,
+      { actions: [{ kind: 'click', ref: termsRef2, generation: obs2.observation!.generation, effect: 'book' }] },
+      { page, evaluateJudge: allowJudge },
+    );
+    expect(approvedRun.status).toBe('completed');
+
+    // A second replay cannot reuse the already-consumed decision.
+    const obs3 = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
+    const termsRef3 = /checkbox "I agree to the event terms"[^\n]*\[ref=(e\d+)\]/u.exec(
+      obs3.observation!.snapshot,
+    )![1]!;
+    const replayed = await executeBrowserBatch(
+      context,
+      { actions: [{ kind: 'click', ref: termsRef3, generation: obs3.observation!.generation, effect: 'book' }] },
+      { page, evaluateJudge: allowJudge },
+    );
+    expect(replayed.status).toBe('stopped');
+    expect(replayed.reason).toBe('needs_principal');
   });
 });

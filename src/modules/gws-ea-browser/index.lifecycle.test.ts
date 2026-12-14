@@ -31,7 +31,7 @@ import * as startup from './start-sweep.js';
 import * as chrome from './chrome.js';
 import * as connection from './connection.js';
 import * as proxy from './proxy.js';
-import { JobWindows } from './windows.js';
+import { ErrandTabManager } from './windows.js';
 import { browserPaths, ensureBrowserPaths } from './paths.js';
 
 let root: string;
@@ -787,8 +787,8 @@ describe('optional host browser lifecycle', () => {
       browser,
       close,
     } as unknown as connection.ChromeConnection);
-    vi.spyOn(JobWindows.prototype, 'pageForJob').mockResolvedValue({} as Page);
-    const windowsClosed = vi.spyOn(JobWindows.prototype, 'close').mockResolvedValue();
+    vi.spyOn(ErrandTabManager.prototype, 'pageForJob').mockResolvedValue({} as Page);
+    const windowsClosed = vi.spyOn(ErrandTabManager.prototype, 'close').mockResolvedValue();
     let entered!: () => void;
     const probing = new Promise<void>((resolve) => {
       entered = resolve;

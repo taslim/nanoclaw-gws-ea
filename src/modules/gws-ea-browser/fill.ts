@@ -38,7 +38,7 @@ import {
 } from './page-privacy.js';
 import { carriesSecret, holdOnSite } from './submission-hold.js';
 import { settleAfterAction } from './vendor/settling.js';
-import { browserOperationId, type BrowserExecutionContext } from './actions.js';
+import type { BrowserExecutionContext } from './actions.js';
 
 export interface BrowserSignInField {
   readonly field: BrowserSecretField;
@@ -129,7 +129,7 @@ export async function withCredentialPageGuard<T>(
       identityContext,
       leases: new SiteLeaseStore(context.store.db),
       ...(windowId !== undefined ? { windowId } : {}),
-      onWakeWaiters: (ids) => context.wakeWaiters(ids, `${browserOperationId(context)}:credential-nav`),
+      onWakeWaiters: (ids) => context.wakeWaiters(ids, `${context.request.id}:credential-nav`),
     },
     page,
     step,
@@ -303,7 +303,7 @@ export async function fillBoundBrowserSecrets(
     if (!sameNativeCredentialBinding(rebound.native, binding.native)) return { status: 'origin_mismatch' };
     const identityContext = await resolveErrandIdentityContext(context);
     const lease = await new SiteLeaseStore(context.store.db).acquire(context.job.id, binding.origin, identityContext);
-    await context.wakeWaiters(lease.waitingJobs, `${browserOperationId(context)}:sign-in-lease`);
+    await context.wakeWaiters(lease.waitingJobs, `${context.request.id}:sign-in-lease`);
     if (!lease.acquired) return { status: 'site_busy' };
     assertBrowserSecretDiagnosticsSafe();
     values = await resolve();

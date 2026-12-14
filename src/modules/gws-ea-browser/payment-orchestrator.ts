@@ -686,12 +686,22 @@ export async function revokeIntentInProvider(
 
 export async function cleanErrandPaymentDom(
   errandId: string,
-  runtime?: Pick<BrowserExecutionContext['runtime'], 'existingPageForJob' | 'closeJob'>,
+  runtime?: Pick<BrowserExecutionContext['runtime'], 'existingPageForJob' | 'existingPagesForErrand' | 'closeJob'>,
 ): Promise<boolean> {
   const activeRuntime = runtime ?? orchestratorQueue?.()?.runtime;
-  const page = activeRuntime?.existingPageForJob?.(errandId);
-  if (!page || page.isClosed()) return true;
-  return cleanErrandPaymentDomOnPage(page, () => activeRuntime?.closeJob?.(errandId) ?? Promise.resolve());
+  const pages = activeRuntime?.existingPagesForErrand
+    ? activeRuntime.existingPagesForErrand(errandId)
+    : (() => {
+        const single = activeRuntime?.existingPageForJob?.(errandId);
+        return single ? [single] : [];
+      })();
+  let allClean = true;
+  for (const page of pages) {
+    if (page.isClosed()) continue;
+    const ok = await cleanErrandPaymentDomOnPage(page, () => activeRuntime?.closeJob?.(errandId) ?? Promise.resolve());
+    if (!ok) allClean = false;
+  }
+  return allClean;
 }
 
 export interface StartPaymentIntentOptions {
@@ -749,11 +759,7 @@ export async function startPaymentIntent(
   const identityContext = (await db.hasTable('gws_ea_browser_errands'))
     ? (await new ErrandControlCoordinator(db).getErrand(context.job.id))?.identity_context
     : undefined;
-  await new SiteLeaseStore(db).holdForPurchase(
-    context.job.id,
-    facts.site,
-    identityContext === 'assistant' ? 'assistant' : 'principal',
-  );
+  await new SiteLeaseStore(db).holdForPurchase(context.job.id, facts.site, identityContext ?? 'principal');
 
   const claimInput = {
     id: `payintent-${randomUUID()}`,
@@ -1284,17 +1290,25 @@ export async function claimWatchBookingInTx(
   const { watchId, errandId, attemptId, requestId, expectedSite } = input;
   if (!watchId || !(await db.hasTable('gws_ea_browser_watch_claims'))) return true;
   if (await db.hasTable('gws_ea_browser_watches')) {
-    const w = await db.get<{ job_id: string; site: string; status: string }>(
-      'SELECT job_id, site, status FROM gws_ea_browser_watches WHERE id = ?',
+    const w = await db.get<{
+      job_id: string;
+      site: string;
+      status: string;
+      on_match: string;
+      approval_id: string | null;
+      approval_finished_at: string | null;
+    }>(
+      'SELECT job_id, site, status, on_match, approval_id, approval_finished_at FROM gws_ea_browser_watches WHERE id = ?',
       watchId,
     );
     if (
-      w &&
-      (w.job_id !== errandId ||
-        w.site.toLowerCase() !== expectedSite.toLowerCase() ||
-        w.status === 'booked' ||
-        w.status === 'cancelled' ||
-        w.status === 'expired')
+      !w ||
+      w.job_id !== errandId ||
+      w.site.toLowerCase() !== expectedSite.toLowerCase() ||
+      w.on_match !== 'wake_to_book' ||
+      w.approval_id === null ||
+      w.approval_finished_at === null ||
+      (w.status !== 'armed' && w.status !== 'triggered' && w.status !== 'preparing' && w.status !== 'booking')
     ) {
       return false;
     }

@@ -211,7 +211,7 @@ RequestTakeControl ==
 
 AbortPrincipalClaim ==
   /\ controller = "principal_claiming"
-  /\ (~GuardJudgeRecheck \/ judgeState = "idle")
+  /\ (~GuardJudgeRecheck \/ claimReturnTo # "reconciling" \/ judgeState = "idle")
   /\ controller' = claimReturnTo
   /\ decisionEpoch' = IF claimReturnTo = "awaiting_decision" THEN epoch ELSE decisionEpoch
   /\ UNCHANGED <<claimReturnTo, epoch, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,

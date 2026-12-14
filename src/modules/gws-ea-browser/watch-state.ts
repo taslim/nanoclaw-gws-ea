@@ -62,7 +62,6 @@ export interface WatchRegionStep {
   readonly nth: number;
 }
 
-/** Minimal structural ARIA region locator (role, accessible name, nth, and ancestor landmarks). */
 export interface WatchRegionLocator {
   readonly frameUrl: string;
   readonly role: string;
@@ -167,9 +166,9 @@ export const watchDigest = (text: string): string => createHash('sha256').update
 export const boundsOf = (watch: Pick<WatchRow, 'bounds_json'>): WatchBounds =>
   JSON.parse(watch.bounds_json) as WatchBounds;
 
-export function watchIgnoreText(watch: Pick<WatchRow, 'ignore_text_json'>): readonly string[] {
+function parseNonEmptyStringArray(raw: string | null): readonly string[] {
   try {
-    const parsed: unknown = JSON.parse(watch.ignore_text_json || '[]');
+    const parsed: unknown = JSON.parse(raw || '[]');
     return Array.isArray(parsed)
       ? parsed.filter((item): item is string => typeof item === 'string' && item.length > 0)
       : [];
@@ -179,17 +178,11 @@ export function watchIgnoreText(watch: Pick<WatchRow, 'ignore_text_json'>): read
   }
 }
 
-export function watchSubtractiveSelectors(watch: Pick<WatchRow, 'subtractive_selectors_json'>): readonly string[] {
-  try {
-    const parsed: unknown = JSON.parse(watch.subtractive_selectors_json || '[]');
-    return Array.isArray(parsed)
-      ? parsed.filter((item): item is string => typeof item === 'string' && item.length > 0)
-      : [];
-  } catch (error) {
-    if (error instanceof SyntaxError) return [];
-    throw error;
-  }
-}
+export const watchIgnoreText = (watch: Pick<WatchRow, 'ignore_text_json'>): readonly string[] =>
+  parseNonEmptyStringArray(watch.ignore_text_json);
+
+export const watchSubtractiveSelectors = (watch: Pick<WatchRow, 'subtractive_selectors_json'>): readonly string[] =>
+  parseNonEmptyStringArray(watch.subtractive_selectors_json);
 
 export function watchConsentCookies(watch: Pick<WatchRow, 'consent_cookies_json'>): readonly WatchConsentCookie[] {
   try {
@@ -330,13 +323,37 @@ export async function regionWakesThisHour(db: DbDriver, watchId: string, now: nu
   return notices.filter((notice) => WAKE_EVENT.test(notice.event_key)).map((notice) => Date.parse(notice.created_at));
 }
 
-/** Anti-flap slowdown driven by recent wakes and false-positive `watch_page(rearm)` count. */
+export async function countRegionWakesThisHour(
+  db: DbDriver,
+  watchIds: readonly string[],
+  now: number,
+): Promise<Map<string, number>> {
+  const counts = new Map<string, number>();
+  if (watchIds.length === 0) return counts;
+  const placeholders = watchIds.map(() => '?').join(',');
+  const rows = await db.all<{ watch_id: string; event_key: string }>(
+    `SELECT watch_id, event_key FROM gws_ea_browser_watch_notices WHERE watch_id IN (${placeholders}) AND created_at > ?`,
+    ...watchIds,
+    new Date(now - 3_600_000).toISOString(),
+  );
+  for (const row of rows) {
+    if (WAKE_EVENT.test(row.event_key)) {
+      counts.set(row.watch_id, (counts.get(row.watch_id) ?? 0) + 1);
+    }
+  }
+  return counts;
+}
+
 export async function watchTriggerSlowdown(db: DbDriver, watches: readonly WatchRow[]): Promise<number> {
-  const now = Date.now();
+  if (watches.length === 0) return 1;
+  const wakeCounts = await countRegionWakesThisHour(
+    db,
+    watches.map((watch) => watch.id),
+    Date.now(),
+  );
   let slowdown = Infinity;
   for (const watch of watches) {
-    const wakes = (await regionWakesThisHour(db, watch.id, now)).length;
-    const effective = Math.max(wakes, watch.rearm_count);
+    const effective = Math.max(wakeCounts.get(watch.id) ?? 0, watch.rearm_count);
     slowdown = Math.min(slowdown, watchSlowdown(effective));
   }
   return Number.isFinite(slowdown) ? slowdown : 1;
@@ -411,15 +428,6 @@ export type RecordWatchCheckOutcome =
   | 'capped'
   | 'skipped';
 
-/**
- * Evaluates a completed steady-state watch check against the stored baseline:
- * 1. Silently re-captures `{ playwrightVersion, schemaOffer, regionText }` when Playwright upgraded.
- * 2. Detects Schema.org / OpenGraph `offers.availability` & price flips first, then filtered ARIA region diffs.
- * 3. Fails closed on principal calendar conflicts/errors for bound time windows.
- * 4. If principal controls/froze the errand or `effect_state = 'unknown'`, keeps watch paused and pushes an
- *    inline availability alert to `/browser/<errandId>` and chat without waking the agent.
- * 5. Otherwise atomically transitions `checking -> triggered` through `ErrandControlCoordinator.admit()` and queues the wake notice.
- */
 export async function recordGenericWatchCheck(
   db: DbDriver,
   watch: WatchRow,
@@ -442,7 +450,6 @@ export async function recordGenericWatchCheck(
     regionText: read.regionText,
   };
 
-  // Silent baseline re-capture across Playwright version upgrades (zero false wakes).
   if (storedVersion && storedVersion !== read.playwrightVersion && !read.regionMissingReason) {
     await db.run(
       `UPDATE gws_ea_browser_watches
@@ -457,7 +464,6 @@ export async function recordGenericWatchCheck(
     return 'recaptured_playwright_upgrade';
   }
 
-  // Handle missing region (two consecutive misses wake agent once to re-mark).
   if (current.region_json && read.regionMissingReason) {
     if (!current.region_missing_since) {
       await db.run(
@@ -497,7 +503,6 @@ export async function recordGenericWatchCheck(
   if (capped) return 'capped';
 
   const bounds = boundsOf(current);
-  // Fail-closed calendar check before waking `browser` on any bound window.
   if (bounds.windows.length > 0) {
     const calStatus = await checkWatchWindowsCalendar(bounds, options.calendar);
     if (calStatus !== 'free') {
@@ -517,8 +522,6 @@ export async function recordGenericWatchCheck(
     ? `Availability changed on ${current.site}: ${read.schemaOffer?.availability ?? 'updated'}${read.schemaOffer?.price ? ` (${read.schemaOffer.price} ${read.schemaOffer.currency ?? ''})`.trimEnd() : ''}`
     : `Watched page region changed on ${current.site}`;
 
-  // Takeover non-clobbering: while principal controls/froze the errand or effect_state is unknown,
-  // never wake the agent — keep watch paused and push inline alert to /browser/<errandId> and chat.
   if (isPrincipalControlledOrFrozen(errand) || errand.effect_state === 'unknown') {
     await db.run(
       `UPDATE gws_ea_browser_watches
@@ -530,20 +533,18 @@ export async function recordGenericWatchCheck(
       current.id,
       checkId,
     );
-    await db
-      .run(
-        `INSERT INTO gws_ea_browser_events (errand_id, control_epoch, event_type, actor, detail_json, created_at)
-         VALUES (?, ?, 'watch_availability_alert', 'system', ?, ?)`,
+    await coordinator
+      .recordWatchAlertEvent(
         errand.id,
         errand.control_epoch,
-        JSON.stringify({
+        {
           watch_id: current.id,
           site: current.site,
           change_kind: changeKind,
           summary,
           schema_offer: read.schemaOffer,
-        }),
-        at,
+        },
+        new Date(at),
       )
       .catch((error: unknown) => {
         log.warn('Failed to persist watch availability alert event', {
@@ -574,7 +575,6 @@ export async function recordGenericWatchCheck(
     return 'principal_alerted';
   }
 
-  // Verify single-transaction admission before atomically transitioning to `triggered`.
   const admitted = await coordinator.admit({
     errandId: errand.id,
     expectedEpoch: errand.control_epoch,
@@ -585,7 +585,6 @@ export async function recordGenericWatchCheck(
     return 'skipped';
   }
 
-  // Atomic `checking -> triggered` CAS ensures only one wake runs even under concurrent ticks.
   const transitioned = await db.transaction(async () => {
     const moved = await db.run(
       `UPDATE gws_ea_browser_watches
@@ -655,8 +654,17 @@ export async function deliverWatchNotices(db: DbDriver = getDb()): Promise<void>
   const notices = await db.all<{ watch_id: string; event_key: string; outcome_json: string }>(
     'SELECT * FROM gws_ea_browser_watch_notices WHERE delivered_at IS NULL ORDER BY created_at',
   );
+  const watchCache = new Map<string, WatchRow | undefined>();
+  const sessionIdCache = new Map<string, string | undefined>();
+  const sessionCache = new Map<string, Awaited<ReturnType<typeof getSession>>>();
   for (const notice of notices) {
-    const watch = await getBrowserWatch(notice.watch_id, db);
+    let watch: WatchRow | undefined;
+    if (watchCache.has(notice.watch_id)) {
+      watch = watchCache.get(notice.watch_id);
+    } else {
+      watch = await getBrowserWatch(notice.watch_id, db);
+      watchCache.set(notice.watch_id, watch);
+    }
     if (notice.event_key === 'legacy_watch_upgrade_cancelled' && watch) {
       await sendPrincipalNotice(legacyWatchRetiredNoticeText(watch.site), `legacy-watch-retired-${watch.id}`).catch(
         (error: unknown) => {
@@ -674,8 +682,24 @@ export async function deliverWatchNotices(db: DbDriver = getDb()): Promise<void>
       );
       continue;
     }
-    const sessionId = watch ? await resolveWatchSessionId(db, watch.job_id) : undefined;
-    const session = sessionId ? await getSession(sessionId) : undefined;
+    let sessionId: string | undefined;
+    if (watch) {
+      if (sessionIdCache.has(watch.job_id)) {
+        sessionId = sessionIdCache.get(watch.job_id);
+      } else {
+        sessionId = await resolveWatchSessionId(db, watch.job_id);
+        sessionIdCache.set(watch.job_id, sessionId);
+      }
+    }
+    let session: Awaited<ReturnType<typeof getSession>>;
+    if (sessionId) {
+      if (sessionCache.has(sessionId)) {
+        session = sessionCache.get(sessionId);
+      } else {
+        session = await getSession(sessionId);
+        sessionCache.set(sessionId, session);
+      }
+    }
     if (!session || session.status !== 'active') continue;
     try {
       await writeBrowserNotice(
@@ -741,25 +765,45 @@ export async function detachBrowserWatchCards(
   return withdrawn;
 }
 
+export async function finishDetachedWatchCardWithdrawals(
+  db: DbDriver,
+  approvals: readonly PendingApproval[],
+  note: string,
+  terminalState: 'withdrawn' | 'expired' = 'withdrawn',
+  options: { readonly ignoreWithdrawalErrors?: boolean; readonly checkTable?: boolean } = {},
+): Promise<void> {
+  if (approvals.length === 0) return;
+  for (const approval of approvals) {
+    const withdrawal = finishApprovalWithdrawal(approval, note, terminalState);
+    if (options.ignoreWithdrawalErrors) await withdrawal.catch(() => undefined);
+    else await withdrawal;
+  }
+  if (options.checkTable && !(await db.hasTable('gws_ea_browser_watches'))) return;
+  const finishedAt = new Date().toISOString();
+  for (const approval of approvals) {
+    await db.run(
+      'UPDATE gws_ea_browser_watches SET approval_finished_at = ? WHERE approval_id = ?',
+      finishedAt,
+      approval.approval_id,
+    );
+  }
+}
+
 export async function expireBrowserWatches(db: DbDriver = getDb()): Promise<void> {
   if (!(await db.hasTable('gws_ea_browser_watches'))) return;
   const watches = await db.all<WatchRow>(
     "SELECT * FROM gws_ea_browser_watches WHERE status IN ('awaiting_principal','armed','checking','triggered','preparing')",
   );
+  let expiredAny = false;
   for (const watch of watches) {
     if (Date.parse(boundsOf(watch).until) <= Date.now()) {
       const withdrawn = await db.transaction(() => detachBrowserWatchCards(watch.job_id, 'expired', watch.id, db));
-      for (const approval of withdrawn) {
-        await finishApprovalWithdrawal(approval, 'The availability watch expired.', 'expired');
-        await db.run(
-          'UPDATE gws_ea_browser_watches SET approval_finished_at = ? WHERE approval_id = ?',
-          new Date().toISOString(),
-          approval.approval_id,
-        );
-      }
-      await emitWatchNotice(watch, 'expired', 'expired');
+      await finishDetachedWatchCardWithdrawals(db, withdrawn, 'The availability watch expired.', 'expired');
+      await insertWatchNotice(db, watch, 'expired', 'expired');
+      expiredAny = true;
     }
   }
+  if (expiredAny) await deliverWatchNotices(db);
 }
 
 export async function recoverBrowserWatchState(queue: BrowserQueue): Promise<void> {

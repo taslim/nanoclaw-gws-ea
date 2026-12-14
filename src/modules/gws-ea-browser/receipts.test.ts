@@ -26,6 +26,7 @@ import { createAgentGroup } from '../../db/agent-groups.js';
 import { createMessagingGroup, createMessagingGroupAgent } from '../../db/messaging-groups.js';
 import { getSessionsByAgentGroup } from '../../db/sessions.js';
 import { inboundDbPath } from '../../mailbox/sqlite/paths.js';
+import { resolveSystemSession } from '../../session-manager.js';
 import { FORWARD_TO_PRINCIPAL_GUARD, forwardToPrincipalHandler } from '../gws-ea-inbox/outbound.js';
 import { setActiveInbox, type InboxRuntime } from '../gws-ea-inbox/runtime.js';
 import { createGmailApi, GoogleApiError, type GmailApi, type GmailMessage } from '../gws-ea-inbox/gmail-api.js';
@@ -1009,5 +1010,219 @@ describe('private receipt capture, opaque preview, and verbatim raw-MIME forward
     expect(sanitized).toContain('<p>Safe</p>');
     expect(sanitized).not.toContain('onclick');
     expect(sanitized).not.toContain('image/svg+xml');
+  });
+
+  it('validates and executes forwardToPrincipalHandler directly across invalid, forbidden, and happy-path requests', async () => {
+    const db = getDb();
+    const rawMime = buildRawReceiptMime({
+      from: 'orders@tix.example',
+      to: 'soji.web@assistant.example',
+      subject: 'Your concert pass',
+      html: '<p>Ticket ready</p><a href="https://tix.example/pass/1">Open pass</a>',
+      text: 'Ticket ready',
+    });
+    const receiptDir = path.join(tmpRoot, 'receipts', 'rcpt-handler-1');
+    fs.mkdirSync(receiptDir, { recursive: true, mode: 0o700 });
+    const rawPath = path.join(receiptDir, 'raw.eml');
+    fs.writeFileSync(rawPath, rawMime, { mode: 0o600 });
+
+    await db.run(
+      `INSERT INTO gws_ea_browser_receipts (
+         id, errand_id, matched_status, gmail_message_id, merchant_domain, sender_address,
+         recipient_address, subject, received_at, raw_mime_path, raw_mime_bytes, scrubbed_text, created_at
+       ) VALUES ('rcpt-handler-1', NULL, 'unmatched', 'gm-handler-1', 'tix.example', 'orders@tix.example',
+         'soji.web@assistant.example', 'Your concert pass', '2026-12-13T15:00:00.000Z', ?, ?, 'Ticket ready', '2026-12-13T15:00:00.000Z')`,
+      rawPath,
+      rawMime.byteLength,
+    );
+
+    const { gmail, sentMedia } = makeFakeGmail(new Map([['gm-handler-1', rawMime]]));
+    setActiveInbox({
+      gmail,
+      setup: () => undefined,
+      gmailAddress: async () => 'soji@assistant.example',
+      knownGmailAddress: () => 'soji@assistant.example',
+      now: () => new Date('2026-12-13T15:10:00.000Z'),
+      sleep: async () => undefined,
+      wakeSignIn: () => undefined,
+    });
+
+    const { session: mainSession } = await resolveSystemSession('ag-main', 'system:main:forward-handler-test');
+    const readResponse = (
+      reqId: string,
+    ): { ok: boolean; data?: Record<string, unknown>; error?: { code: string; message: string } } => {
+      const dbConn = new Database(inboundDbPath(mainSession.agent_group_id, mainSession.id), { readonly: true });
+      const row = dbConn.prepare('SELECT content FROM messages_in WHERE id = ?').get(`action-resp-${reqId}`) as
+        { content: string } | undefined;
+      dbConn.close();
+      expect(row).toBeDefined();
+      const parsed = JSON.parse(row!.content) as {
+        frame: { ok: boolean; data?: Record<string, unknown>; error?: { code: string; message: string } };
+      };
+      return parsed.frame;
+    };
+
+    // Invalid receipt_id format -> invalid-args.
+    await forwardToPrincipalHandler({ requestId: 'fwd-bad-id', receipt_id: '../etc/passwd' }, mainSession);
+    expect(readResponse('fwd-bad-id')).toMatchObject({ ok: false, error: { code: 'invalid-args' } });
+
+    // Non-string `to` -> invalid-args.
+    await forwardToPrincipalHandler(
+      { requestId: 'fwd-bad-to', receipt_id: 'rcpt-handler-1', to: ['a@b.com'] },
+      mainSession,
+    );
+    expect(readResponse('fwd-bad-to')).toMatchObject({ ok: false, error: { code: 'invalid-args' } });
+
+    // Unverified external recipient -> forbidden.
+    await forwardToPrincipalHandler(
+      { requestId: 'fwd-evil-to', receipt_id: 'rcpt-handler-1', to: 'attacker@evil.example' },
+      mainSession,
+    );
+    expect(readResponse('fwd-evil-to')).toMatchObject({ ok: false, error: { code: 'forbidden' } });
+    expect(sentMedia).toHaveLength(0);
+
+    // Valid principal recipient -> snake_case success payload and single media upload.
+    await forwardToPrincipalHandler(
+      { requestId: 'fwd-ok', receipt_id: 'rcpt-handler-1', to: 'taslim@principal.example' },
+      mainSession,
+    );
+    expect(readResponse('fwd-ok')).toMatchObject({
+      ok: true,
+      data: {
+        receipt_id: 'rcpt-handler-1',
+        to: 'taslim@principal.example',
+        forwarded: true,
+        already_forwarded: false,
+      },
+    });
+    expect(sentMedia).toHaveLength(1);
+  });
+
+  it('recursively strips nested dangerous MIME parts, drops unparsed raw message/rfc822 fallback, and formats Received in local timezone', () => {
+    const row: BrowserReceiptDbRow = {
+      id: 'rcpt-nest-1',
+      errand_id: 'errand-nest-1',
+      matched_status: 'matched',
+      gmail_message_id: 'gm-nest-1',
+      rfc822_message_id: '<nest@tix.example>',
+      merchant_domain: 'tix.example',
+      sender_address: 'tickets@tix.example',
+      recipient_address: 'soji.web@assistant.example',
+      subject: 'Signed ticket receipt',
+      received_at: '2026-12-13T15:00:00.000Z',
+      raw_mime_path: null,
+      raw_mime_bytes: 0,
+      sanitized_html_path: null,
+      scrubbed_text: 'Order #9921 confirmed for Lagos Jazz Night.',
+      links_json: '[]',
+      attachments_json: '[]',
+      forward_target_email: null,
+      forward_rfc822_message_id: null,
+      forward_message_id: null,
+      forwarded_at: null,
+      created_at: '2026-12-13T15:00:00.000Z',
+      expires_at: null,
+    };
+
+    // Nested multipart/signed -> multipart/related containing safe HTML, inline PNG, malicious SVG/HTML/ZIP, and detached signature.
+    const nestedSignedMime = Buffer.from(
+      [
+        'From: tickets@tix.example',
+        'To: soji.web@assistant.example',
+        'Subject: Signed ticket receipt',
+        'MIME-Version: 1.0',
+        'Content-Type: multipart/signed; boundary="sig_b"; protocol="application/pgp-signature"',
+        '',
+        '--sig_b',
+        'Content-Type: multipart/related; boundary="rel_b"',
+        '',
+        '--rel_b',
+        'Content-Type: text/html; charset=UTF-8',
+        'Content-Transfer-Encoding: 8bit',
+        '',
+        '<p>Ticket #9921</p><img src="cid:qr-nested@tix.example">',
+        '--rel_b',
+        'Content-Type: image/png; name="qr.png"',
+        'Content-Transfer-Encoding: base64',
+        'Content-ID: <qr-nested@tix.example>',
+        'Content-Disposition: inline; filename="qr.png"',
+        '',
+        VALID_PNG.toString('base64'),
+        '--rel_b',
+        'Content-Type: image/svg+xml; name="nested.svg"',
+        'Content-Transfer-Encoding: 8bit',
+        'Content-Disposition: inline; filename="nested.svg"',
+        '',
+        '<svg onload="alert(99)"/>',
+        '--rel_b',
+        'Content-Type: text/html; name="phish.html"',
+        'Content-Transfer-Encoding: 8bit',
+        'Content-Disposition: attachment; filename="phish.html"',
+        '',
+        '<script>evil()</script>',
+        '--rel_b',
+        'Content-Type: application/zip; name="payload.zip"',
+        'Content-Transfer-Encoding: base64',
+        'Content-Disposition: attachment; filename="payload.zip"',
+        '',
+        Buffer.from('PK\x03\x04evilzip', 'binary').toString('base64'),
+        '--rel_b',
+        'Content-Type: application/pdf; name="pass.pdf"',
+        'Content-Transfer-Encoding: base64',
+        'Content-Disposition: attachment; filename="pass.pdf"',
+        '',
+        Buffer.from('%PDF-1.4\n', 'utf8').toString('base64'),
+        '--rel_b--',
+        '--sig_b',
+        'Content-Type: application/pgp-signature; name="signature.asc"',
+        '',
+        '-----BEGIN PGP SIGNATURE-----',
+        '--sig_b--',
+        '',
+      ].join('\r\n'),
+      'utf8',
+    );
+
+    const composed = composeForwardedReceiptMime({
+      row,
+      rawMime: nestedSignedMime,
+      fromAddress: 'soji@assistant.example',
+      fromDisplayName: 'Soji',
+      toAddress: 'taslim@principal.example',
+      rfc822MessageId: '<fwd-nest@assistant.example>',
+      date: new Date('2026-12-13T15:05:00.000Z'),
+      timezone: 'America/New_York',
+      browserLink: `https://${HOST}/browser/errand-nest-1`,
+    });
+    const out = composed.mime.toString('utf8');
+    expect(out).toContain('Ticket #9921');
+    expect(out).toContain('Content-ID: <qr-nested@tix.example>');
+    expect(out).toContain('pass.pdf');
+    expect(out).not.toContain('nested.svg');
+    expect(out).not.toContain('alert(99)');
+    expect(out).not.toContain('phish.html');
+    expect(out).not.toContain('payload.zip');
+    expect(out).not.toContain('BEGIN PGP SIGNATURE');
+    expect(out).not.toContain('Received: 2026-12-13T15:00:00.000Z');
+    expect(out).toContain('10:00');
+
+    // Malformed / unparseable raw MIME falls back to scrubbed text + browser link rather than message/rfc822 attachment.
+    const unparseableRaw = Buffer.from('raw-payload-without-header-separator-<script>bad()</script>', 'utf8');
+    const fallbackComposed = composeForwardedReceiptMime({
+      row,
+      rawMime: unparseableRaw,
+      fromAddress: 'soji@assistant.example',
+      fromDisplayName: 'Soji',
+      toAddress: 'taslim@principal.example',
+      rfc822MessageId: '<fwd-fallback@assistant.example>',
+      date: new Date('2026-12-13T15:05:00.000Z'),
+      timezone: 'America/New_York',
+      browserLink: `https://${HOST}/browser/errand-nest-1`,
+    });
+    const fallbackOut = fallbackComposed.mime.toString('utf8');
+    expect(fallbackOut).not.toContain('message/rfc822');
+    expect(fallbackOut).not.toContain('<script>bad()</script>');
+    expect(fallbackOut).toContain('Order #9921 confirmed for Lagos Jazz Night.');
+    expect(fallbackOut).toContain(`https://${HOST}/browser/errand-nest-1`);
   });
 });

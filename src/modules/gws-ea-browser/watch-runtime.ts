@@ -3,6 +3,7 @@ import type { ElementHandle, Frame, Locator, Page } from 'playwright-core';
 import { getSession } from '../../db/sessions.js';
 import type { BrowserExecutionContext } from './actions.js';
 import { browserAvailability } from './availability.js';
+import type { BrowserIdentityContext } from './errands.js';
 import { credentialSiteHeldByOther, hasActiveTakeoverOnSite, SiteLeaseStore, type SiteLease } from './leases.js';
 import { registrableDomain } from './login-store.js';
 import { ensureLeanNavigationGuard, registrableSite } from './navigation-guard.js';
@@ -21,6 +22,7 @@ import { browserPageReplayUrl, collectSecretFields, redactPageText } from './pag
 import type { BrowserQueue } from './queue.js';
 import type { BrowserWatchCheckInput } from './scheduler.js';
 import { withSignedOutBrowserPage } from './signed-out.js';
+import { escapeRegExp } from './submission-hold.js';
 import { waitForStableDom } from './vendor/settling.js';
 import { WATCH_REGION_TEXT_LIMIT } from './watch-policy.js';
 import {
@@ -75,19 +77,11 @@ const VOLATILE_SPANS = Object.values(VOLATILE_REGION_TEXT).map(
   (pattern) => new RegExp(`(?:\\s*${SEPARATOR})?\\s*(?:${pattern.source})`, pattern.flags),
 );
 
-function escapeRegexLiteral(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-}
-
-/**
- * A region's accessibility snapshot as a watch compares it: its roles, names, states and text, without link addresses
- * (which carry sessions and cache keys), volatile text, or caller-supplied `ignoreText` literals.
- */
 export function normalizeWatchRegion(snapshot: string, ignoreText: readonly string[] = []): string {
   const customSpans = ignoreText
     .map((entry) => entry.trim())
     .filter((entry) => entry.length > 0)
-    .map((entry) => new RegExp(`(?:\\s*${SEPARATOR})?\\s*(?:${escapeRegexLiteral(entry)})`, 'giu'));
+    .map((entry) => new RegExp(`(?:\\s*${SEPARATOR})?\\s*(?:${escapeRegExp(entry)})`, 'giu'));
   const spans = customSpans.length > 0 ? [...VOLATILE_SPANS, ...customSpans] : VOLATILE_SPANS;
   const lines: string[] = [];
   for (const line of snapshot.split('\n')) {
@@ -123,10 +117,6 @@ export function canonicalWatchFrameUrl(rawUrl: string): string {
 
 type PlaywrightAriaRole = Parameters<Page['getByRole']>[0];
 
-/**
- * Extracts Schema.org JSON-LD (`offers.availability`, `price`, `priceCurrency`, `url`)
- * and OpenGraph/product availability metadata before falling back to ARIA region diffing.
- */
 export async function extractStructuredAvailability(page: Page): Promise<StructuredOfferSnapshot | null> {
   const raw = await page
     .evaluate<StructuredOfferSnapshot | null>(
@@ -185,9 +175,7 @@ export async function extractStructuredAvailability(page: Page): Promise<Structu
           if (!text || !text.trim()) continue;
           try {
             visit(JSON.parse(text), 0);
-          } catch {
-            // ignore malformed JSON-LD script blocks
-          }
+          } catch {}
         }
         if (offers.length === 1) return offers[0];
         if (offers.length > 1) {
@@ -370,10 +358,6 @@ const RESTORE_SUBTRACTIVE_FN = new Function(
 `,
 ) as (targetEl: unknown) => void;
 
-/**
- * Captures a minimal structural ARIA region locator (role, accessible name, nth, and ancestor landmark path)
- * directly from a pinned DOM element handle without any legacy locator registry.
- */
 export async function captureWatchRegionLocator(
   page: Page,
   target: PinnedBrowserRef,
@@ -417,10 +401,6 @@ export async function locateWatchRegion(page: Page, locator: WatchRegionLocator)
   return count > 0 ? target : undefined;
 }
 
-/**
- * Reads a marked region's ARIA snapshot while reversibly applying optional `subtractiveSelectors`
- * (`aria-hidden="true"` restored in `finally`), redacting secrets, and normalizing volatile + `ignoreText`.
- */
 export async function readWatchRegionText(
   page: Page,
   locator: WatchRegionLocator,
@@ -462,10 +442,6 @@ const CONSENT_COOKIE_NAME =
 const AUTH_OR_SENSITIVE_COOKIE_NAME =
   /(?:sess|session|auth|token|jwt|sid|csrf|xsrf|login|logged|user|account|uid|pass|secret|key|oauth|sso|id_token|access|refresh|cart|basket|checkout)/iu;
 
-/**
- * Extracts strictly non-authenticated, non-HttpOnly consent/cookie-banner cookies for `site`
- * so zero-LLM ephemeral guest polls do not get covered by a returning first-visit GDPR modal.
- */
 export async function extractNonAuthConsentCookies(page: Page, site: string): Promise<WatchConsentCookie[]> {
   const url = page.url();
   if (!URL.canParse(url)) return [];
@@ -598,12 +574,72 @@ export type GenericWatchSetupResult =
         | 'off_site_redirect';
     };
 
-/**
- * Prepares a generic availability watch during `watch_page(create)` or `watch_page(rearm)`:
- * - Captures structural ARIA region locator (if a `region` ref was passed) and non-auth consent cookies from the live page.
- * - Verifies signed-out replay on an ephemeral `guest` page with consent cookies injected and strict site pinning.
- * - Extracts Schema.org JSON-LD / OpenGraph availability + filtered region baseline + current Playwright version.
- */
+async function readSignedOutWatchBaseline(
+  context: BrowserExecutionContext,
+  input: {
+    readonly site: string;
+    readonly address: string;
+    readonly region?: WatchRegionLocator;
+    readonly consentCookies: readonly WatchConsentCookie[];
+    readonly ignoreText: readonly string[];
+    readonly subtractiveSelectors: readonly string[];
+    readonly enforceRegionLimit?: boolean;
+    readonly requireRegionOrSchema?: boolean;
+  },
+): Promise<GenericWatchSetupResult> {
+  const playwrightVersion = currentPlaywrightVersion();
+  return withSignedOutBrowserPage(await context.runtime.connection(), async (signedOut) => {
+    await context.assertActive();
+    const nav = await navigateSignedOutPinned(
+      signedOut,
+      input.site,
+      input.address,
+      input.consentCookies,
+      context.remaining(),
+      context.signal,
+    );
+    if (!nav.ok) {
+      return {
+        status: 'refused' as const,
+        reason: nav.reason === 'challenge' || nav.reason === 'off_site_redirect' ? nav.reason : 'not_at_address',
+      };
+    }
+    const schemaOffer = await extractStructuredAvailability(signedOut);
+    if (input.region) {
+      const signedOutText = await readWatchRegionText(signedOut, input.region, {
+        ignoreText: input.ignoreText,
+        subtractiveSelectors: input.subtractiveSelectors,
+      });
+      await context.assertActive();
+      if (signedOutText === undefined) return { status: 'refused' as const, reason: 'not_at_address' };
+      if (input.enforceRegionLimit && signedOutText.length > WATCH_REGION_TEXT_LIMIT) {
+        return { status: 'refused' as const, reason: 'region_too_large' };
+      }
+      return {
+        status: 'ready' as const,
+        address: input.address,
+        playwrightVersion,
+        schemaOffer,
+        region: {
+          locator: { ...input.region, frameUrl: canonicalWatchFrameUrl(signedOut.url()) },
+          text: signedOutText,
+        },
+        consentCookies: input.consentCookies,
+      };
+    }
+    if (input.requireRegionOrSchema && !schemaOffer) {
+      return { status: 'refused' as const, reason: 'region_required' };
+    }
+    return {
+      status: 'ready' as const,
+      address: input.address,
+      playwrightVersion,
+      schemaOffer,
+      consentCookies: input.consentCookies,
+    };
+  });
+}
+
 export async function prepareGenericWatchSetup(
   context: BrowserExecutionContext,
   input: {
@@ -619,6 +655,14 @@ export async function prepareGenericWatchSetup(
   if (await hasActiveTakeoverOnSite(input.site, db)) return { status: 'refused', reason: 'site_busy' };
   if (await credentialSiteHeldByOther(context.job.id, input.site)) return { status: 'refused', reason: 'site_busy' };
 
+  const errandRow = (await db.hasTable('gws_ea_browser_errands'))
+    ? await db.get<{ identity_context: BrowserIdentityContext }>(
+        'SELECT identity_context FROM gws_ea_browser_errands WHERE id = ?',
+        context.job.id,
+      )
+    : undefined;
+  const identityContext: BrowserIdentityContext = errandRow?.identity_context ?? 'assistant';
+
   const livePage = await context.page().catch(() => undefined);
   let capturedLocator: WatchRegionLocator | undefined;
   let liveSeenText: string | undefined;
@@ -628,7 +672,10 @@ export async function prepareGenericWatchSetup(
   if (livePage && !livePage.isClosed()) {
     const liveAddress = watchAddress(livePage, input.site);
     if (liveAddress) {
-      consentCookies = await extractNonAuthConsentCookies(livePage, input.site);
+      // Never copy cookies from a persistent profile into a signed-out watch; only guest contexts are cookie-clean.
+      if (identityContext === 'guest') {
+        consentCookies = await extractNonAuthConsentCookies(livePage, input.site);
+      }
       if (input.region) address = liveAddress;
     }
   }
@@ -666,67 +713,24 @@ export async function prepareGenericWatchSetup(
     address = replay;
   }
 
-  const lease = await new SiteLeaseStore(db).acquire(context.job.id, address);
-  await context.wakeWaiters(lease.waitingJobs, `${context.request.id}:watch-setup`);
-  if (!lease.acquired) return { status: 'refused', reason: 'site_busy' };
+  if (identityContext !== 'guest') {
+    const lease = await new SiteLeaseStore(db).acquire(context.job.id, address, identityContext);
+    await context.wakeWaiters(lease.waitingJobs, `${context.request.id}:watch-setup`);
+    if (!lease.acquired) return { status: 'refused', reason: 'site_busy' };
+  }
 
-  const playwrightVersion = currentPlaywrightVersion();
-  return withSignedOutBrowserPage(await context.runtime.connection(), async (signedOut) => {
-    await context.assertActive();
-    const nav = await navigateSignedOutPinned(
-      signedOut,
-      input.site,
-      address,
-      consentCookies,
-      context.remaining(),
-      context.signal,
-    );
-    if (!nav.ok) {
-      return {
-        status: 'refused' as const,
-        reason: nav.reason === 'challenge' || nav.reason === 'off_site_redirect' ? nav.reason : 'not_at_address',
-      };
-    }
-    const schemaOffer = await extractStructuredAvailability(signedOut);
-    if (capturedLocator) {
-      const signedOutText = await readWatchRegionText(signedOut, capturedLocator, {
-        ignoreText: input.ignoreText,
-        subtractiveSelectors: input.subtractiveSelectors,
-      });
-      await context.assertActive();
-      if (signedOutText === undefined) return { status: 'refused' as const, reason: 'not_at_address' };
-      if (signedOutText.length > WATCH_REGION_TEXT_LIMIT) {
-        return { status: 'refused' as const, reason: 'region_too_large' };
-      }
-      return {
-        status: 'ready' as const,
-        address,
-        playwrightVersion,
-        schemaOffer,
-        region: {
-          locator: { ...capturedLocator, frameUrl: canonicalWatchFrameUrl(signedOut.url()) },
-          text: signedOutText,
-        },
-        consentCookies,
-      };
-    }
-    if (!schemaOffer) {
-      return { status: 'refused' as const, reason: 'region_required' };
-    }
-    return {
-      status: 'ready' as const,
-      address,
-      playwrightVersion,
-      schemaOffer,
-      consentCookies,
-    };
+  return readSignedOutWatchBaseline(context, {
+    site: input.site,
+    address,
+    ...(capturedLocator ? { region: capturedLocator } : {}),
+    consentCookies,
+    ignoreText: input.ignoreText,
+    subtractiveSelectors: input.subtractiveSelectors,
+    enforceRegionLimit: true,
+    requireRegionOrSchema: true,
   });
 }
 
-/**
- * Refreshes a watch's baseline during `watch_page(rearm)` when no new region ref is provided,
- * loading the watch's pinned public URL signed out with its stored consent cookies and existing region locator.
- */
 export async function refreshWatchBaseline(
   context: BrowserExecutionContext,
   input: {
@@ -743,58 +747,9 @@ export async function refreshWatchBaseline(
   if (await hasActiveTakeoverOnSite(input.site, db)) return { status: 'refused', reason: 'site_busy' };
   if (await credentialSiteHeldByOther(context.job.id, input.site)) return { status: 'refused', reason: 'site_busy' };
 
-  const playwrightVersion = currentPlaywrightVersion();
-  return withSignedOutBrowserPage(await context.runtime.connection(), async (signedOut) => {
-    await context.assertActive();
-    const nav = await navigateSignedOutPinned(
-      signedOut,
-      input.site,
-      input.address,
-      input.consentCookies,
-      context.remaining(),
-      context.signal,
-    );
-    if (!nav.ok) {
-      return {
-        status: 'refused' as const,
-        reason: nav.reason === 'challenge' || nav.reason === 'off_site_redirect' ? nav.reason : 'not_at_address',
-      };
-    }
-    const schemaOffer = await extractStructuredAvailability(signedOut);
-    if (input.region) {
-      const signedOutText = await readWatchRegionText(signedOut, input.region, {
-        ignoreText: input.ignoreText,
-        subtractiveSelectors: input.subtractiveSelectors,
-      });
-      await context.assertActive();
-      if (signedOutText === undefined) return { status: 'refused' as const, reason: 'not_at_address' };
-      return {
-        status: 'ready' as const,
-        address: input.address,
-        playwrightVersion,
-        schemaOffer,
-        region: {
-          locator: { ...input.region, frameUrl: canonicalWatchFrameUrl(signedOut.url()) },
-          text: signedOutText,
-        },
-        consentCookies: input.consentCookies,
-      };
-    }
-    return {
-      status: 'ready' as const,
-      address: input.address,
-      playwrightVersion,
-      schemaOffer,
-      consentCookies: input.consentCookies,
-    };
-  });
+  return readSignedOutWatchBaseline(context, input);
 }
 
-/**
- * Zero-LLM steady-state watch check executed in an ephemeral signed-out `guest` page:
- * injects isolated non-auth consent cookies, enforces site pinning, checks Schema.org JSON-LD / OpenGraph first,
- * then diffs the targeted structural ARIA region with `ignoreText` and `subtractiveSelectors`.
- */
 export async function runBrowserWatchCheck(
   queue: BrowserQueue,
   input: BrowserWatchCheckInput,
@@ -803,8 +758,19 @@ export async function runBrowserWatchCheck(
   const db = queue.store.db;
   if (await hasActiveTakeoverOnSite(input.site, db)) return { status: 'site_busy' };
   if (await credentialSiteHeldByOther(input.jobId, input.site)) return { status: 'site_busy' };
-  const initial = await db.get<SiteLease>('SELECT * FROM gws_ea_browser_site_leases WHERE site = ?', input.site);
-  if (initial && initial.job_id !== input.jobId) return { status: 'site_busy' };
+  const existingSiteLeases = await db.all<SiteLease>(
+    'SELECT * FROM gws_ea_browser_site_leases WHERE site = ?',
+    input.site,
+  );
+  if (existingSiteLeases.some((row) => row.job_id !== input.jobId)) return { status: 'site_busy' };
+  const errandIdentity = (await db.hasTable('gws_ea_browser_errands'))
+    ? ((
+        await db.get<{ identity_context: BrowserIdentityContext }>(
+          'SELECT identity_context FROM gws_ea_browser_errands WHERE id = ?',
+          input.jobId,
+        )
+      )?.identity_context ?? 'assistant')
+    : 'principal';
 
   const locked = await queue.tryWithJobLocks([input.jobId], () =>
     queue.runtime.withActivity(async (): Promise<GenericWatchCheckRead> => {
@@ -838,13 +804,22 @@ export async function runBrowserWatchCheck(
 
       try {
         await assertActive();
-        const lease = await db.get<SiteLease>('SELECT * FROM gws_ea_browser_site_leases WHERE site = ?', input.site);
-        if (!lease) {
-          const acquired = await queue.leases.acquire(input.jobId, input.address);
-          if (!acquired.acquired) return { status: 'site_busy' };
-          temporaryLease = true;
-        } else if (lease.job_id !== input.jobId) {
+        const allLeases = await db.all<SiteLease>(
+          'SELECT * FROM gws_ea_browser_site_leases WHERE site = ?',
+          input.site,
+        );
+        if (allLeases.some((row) => row.job_id !== input.jobId)) {
           return { status: 'site_busy' };
+        }
+        if (errandIdentity !== 'guest') {
+          const ownProfileLease = allLeases.find(
+            (row) => row.job_id === input.jobId && row.identity_context === errandIdentity,
+          );
+          if (!ownProfileLease) {
+            const acquired = await queue.leases.acquire(input.jobId, input.address, errandIdentity);
+            if (!acquired.acquired) return { status: 'site_busy' };
+            temporaryLease = true;
+          }
         }
 
         const outcome = await operation.run<GenericWatchCheckRead>(async () =>
@@ -897,8 +872,11 @@ export async function runBrowserWatchCheck(
         return { status: 'failed' };
       } finally {
         await operation.finish();
-        if (temporaryLease) {
-          await queue.wakeWaiters(await queue.leases.release(input.jobId, input.site), `watch-check-${input.id}`);
+        if (temporaryLease && errandIdentity !== 'guest') {
+          await queue.wakeWaiters(
+            await queue.leases.release(input.jobId, input.site, undefined, errandIdentity),
+            `watch-check-${input.id}`,
+          );
         }
       }
     }),

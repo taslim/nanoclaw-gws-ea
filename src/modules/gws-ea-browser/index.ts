@@ -41,10 +41,16 @@ import {
 import { BrowserStore } from './db.js';
 import { ErrandControlCoordinator } from './errands.js';
 import { errandCockpit } from './errand-cockpit-session.js';
-import { registerBrowserJudgeDelivery } from './judge.js';
+import { registerBrowserJudgeDelivery, scrubStaleJudgeInboundImages } from './judge.js';
 import { BrowserQueue, registerBrowserActionDelivery } from './queue.js';
 import { browserAction } from './executor.js';
-import { configureBrowserDelegateHooks, registerBrowserDelegateDelivery } from './delegate.js';
+import {
+  configureBrowserDelegateHooks,
+  registerBrowserDelegateDelivery,
+  spawnPrincipalErrandWithSession,
+  wakeErrandAgentSession,
+} from './delegate.js';
+import { scrubTakeoverSecretInputs } from './page-privacy.js';
 
 import './capability.js';
 import { readVaultSiteInfo } from './fill.js';
@@ -146,6 +152,11 @@ const runtime = new BrowserRuntime(undefined, browserAdmissionReady, undefined, 
   );
 });
 
+runtime.setErrandPageHooks({
+  onAttach: (errandId, page, tabManager) => errandCockpit.attachErrand(errandId, page, { tabManager }),
+  onDetach: (errandId) => errandCockpit.detachErrand(errandId, 'Errand closed'),
+});
+
 configureErrandControlHooks({
   onStateChange: (errand) => errandCockpit.broadcastErrandState(errand),
   onDecisionChange: (errandId, decision) => errandCockpit.broadcastErrandDecision(errandId, decision),
@@ -159,14 +170,38 @@ configureErrandControlHooks({
     await errandCockpit.detachErrand(errandId, 'Errand closed');
     await runtime.closeJob(errandId);
   },
+  onScrubErrandTabs: async (errandId) => {
+    const pages = runtime.existingPagesForErrand(errandId);
+    let scrubbedCount = 0;
+    let unreadableFrame = false;
+    let permanentlyTainted = false;
+    for (const page of pages) {
+      if (page.isClosed()) continue;
+      const result = await scrubTakeoverSecretInputs(page);
+      scrubbedCount += result.scrubbedCount;
+      unreadableFrame = unreadableFrame || result.unreadableFrame;
+      permanentlyTainted = permanentlyTainted || result.permanentlyTainted;
+    }
+    if (unreadableFrame) {
+      await errandCockpit.detachErrand(errandId, 'Tab closed after unreadable frame');
+      await runtime.closeJob(errandId).catch(() => undefined);
+    }
+    return { scrubbedCount, unreadableFrame, permanentlyTainted };
+  },
   onResetErrandRefs: async (errandId) => {
-    const page = runtime.existingPageForJob(errandId);
-    if (page && !page.isClosed()) resetPageObservation(page);
+    for (const page of runtime.existingPagesForErrand(errandId)) {
+      if (!page.isClosed()) resetPageObservation(page);
+    }
   },
   onCancelRemotePayment: (intent, errandId) => reconcileRemotePaymentCancellation(getDb(), intent, errandId, { queue }),
   onCleanPaymentDom: async (errandId) => {
     await cleanErrandPaymentDom(errandId, runtime);
   },
+  onWakeErrandAgent: (errand, reason, payload) => wakeErrandAgentSession(errand, reason, payload),
+  onWakeWaitingErrands: async (errandIds) => {
+    await getBrowserQueue().wakeWaiters(errandIds, 'profile-lease-released');
+  },
+  onSpawnPrincipalErrand: (source, startUrl) => spawnPrincipalErrandWithSession(source, startUrl),
 });
 configureWatchAlertHook((alert) => errandCockpit.broadcastWatchAlert(alert));
 export function getBrowserRuntime(): BrowserRuntime {
@@ -203,6 +238,7 @@ onHostStart(async ({ signal }) => {
   const reconcile = async (): Promise<void> => {
     const ready = await optional(async () => {
       if (!recovered) {
+        await scrubStaleJudgeInboundImages().catch(() => undefined);
         await recoverBrowserSignInMail();
         await recoverAndStartBrowserQueue(activeQueue);
         startPaymentPoller(activeQueue, enqueuePurchaseCommit);
@@ -307,6 +343,9 @@ configureBrowserDelegateHooks({
   },
   cleanPaymentDom: async (errandId) => {
     await cleanErrandPaymentDom(errandId, runtime);
+  },
+  wakeWaitingErrands: async (errandIds) => {
+    await getBrowserQueue().wakeWaiters(errandIds, 'errand-hold-settled');
   },
 });
 registerBrowserJudgeDelivery();

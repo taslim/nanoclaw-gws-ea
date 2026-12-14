@@ -53,6 +53,7 @@ import type { BrowserExecutionContext } from './actions.js';
 import { cancelBrowserJob } from './cancel.js';
 import { BrowserStore } from './db.js';
 import {
+  applyPrincipalHoldSettlement,
   configureBrowserDelegateHooks,
   handleManageBrowserErrand,
   handleSettleBrowserHold,
@@ -71,6 +72,7 @@ import './index.js';
 import type { JudgeEvaluateFn } from './judge.js';
 import { SiteLeaseStore } from './leases.js';
 import * as loginStoreModule from './login-store.js';
+import { pageMayShowSecret, scrubTakeoverSecretInputs } from './page-privacy.js';
 import { PaymentIntentStore } from './payment-intent-store.js';
 import {
   pollExternalPaymentIntentsOnce,
@@ -1154,9 +1156,10 @@ describe('real-Chromium browser overhaul end-to-end flows', { timeout: 60_000 },
         cause: 'effect_outcome_unknown',
       });
 
-      // 5. Clearing the unknown hold via settle_browser_hold restores mutating action admission.
+      // 5. Clearing the unknown hold via settle_browser_hold requires principal confirmation card (never self-settled),
+      // and applying principal confirmation restores mutating action admission.
       const mainSession = (await resolveSystemSession('main', 'system:main:e2e-6')).session;
-      const settled = await handleSettleBrowserHold(
+      const held = await handleSettleBrowserHold(
         {
           errand_id: 'e2e-cockpit-loop',
           disposition: 'confirm_not_placed',
@@ -1164,7 +1167,15 @@ describe('real-Chromium browser overhaul end-to-end flows', { timeout: 60_000 },
         },
         mainSession,
       );
-      expect(settled).toMatchObject({ status: 'settled', effect_state: 'none' });
+      expect(held).toMatchObject({ status: 'awaiting_principal', errand_id: 'e2e-cockpit-loop' });
+      const currentEpoch = (await coordinator.getErrand('e2e-cockpit-loop'))!.control_epoch;
+      const settled = await applyPrincipalHoldSettlement({
+        errandId: 'e2e-cockpit-loop',
+        disposition: 'confirm_not_placed',
+        expectedEpoch: currentEpoch,
+      });
+      expect(settled.ok).toBe(true);
+      if (settled.ok) expect(settled.errand.effect_state).toBe('none');
     } finally {
       watchWs?.terminate();
       controlWs?.terminate();
@@ -1349,14 +1360,73 @@ describe('real-Chromium browser overhaul end-to-end flows', { timeout: 60_000 },
     await chooserTriggered;
     await vi.waitFor(async () => expect(await page.locator('#file-out').textContent()).toBe('passport.txt'));
 
-    // Verify mobile viewport rendering (390x844) loads the cockpit page cleanly and can drive <select> value changes.
+    // Verify mobile viewport rendering (390x844) loads the cockpit page cleanly and drives native <select> via control WebSocket bridge!
     const mobileClient = await browser.newContext({ viewport: { width: 390, height: 844 } });
     openContexts.push(mobileClient);
     const mobilePage = await mobileClient.newPage();
     await mobilePage.setContent(htmlText);
     expect(await mobilePage.locator('body').isVisible()).toBe(true);
-    await page.locator('#tier').selectOption('vip');
-    expect(await page.locator('#tier-out').textContent()).toBe('vip');
+
+    const wsMgr = new ErrandCockpitManager({
+      readPolicy: async () => ({ status: 'enabled', enabled: true, config: TEST_POLICY }),
+      isPrincipal: async (email) => email === PRINCIPAL_EMAIL,
+      onControlDisconnect: async () => undefined,
+    });
+    wsMgr.attachErrand('e2e-mobile-ux', page);
+    const upgradeHandler = wsMgr.createUpgradeHandler(TEST_POLICY);
+    const wsServer = http.createServer();
+    wsServer.on('upgrade', (req, socket, head) => {
+      upgradeHandler.handle(req, socket, head, {
+        email: PRINCIPAL_EMAIL,
+        expiresAtMs: Date.now() + 60_000,
+      });
+    });
+    await new Promise<void>((resolve) => wsServer.listen(0, '127.0.0.1', resolve));
+    const wsPort = (wsServer.address() as { port: number }).port;
+    const ctrlMessages: Array<Record<string, unknown>> = [];
+    const ctrlWs = new WebSocket(`ws://127.0.0.1:${wsPort}/browser/e2e-mobile-ux/ws?mode=control`, {
+      headers: { host: HOST },
+    });
+    try {
+      ctrlWs.on('message', (data, isBinary) => {
+        if (!isBinary) ctrlMessages.push(JSON.parse(data.toString('utf8')) as Record<string, unknown>);
+      });
+      await new Promise<void>((resolve, reject) => {
+        ctrlWs.once('open', () => resolve());
+        ctrlWs.once('error', reject);
+      });
+      await vi.waitFor(() =>
+        expect(ctrlMessages.some((m) => m.type === 'errand_state' && m.role === 'control')).toBe(true),
+      );
+      const box = await page.locator('#tier').boundingBox();
+      expect(box).not.toBeNull();
+      ctrlWs.send(
+        JSON.stringify({
+          type: 'pointerdown',
+          x: Math.round(box!.x + box!.width / 2),
+          y: Math.round(box!.y + box!.height / 2),
+          button: 'left',
+          clickCount: 1,
+        }),
+      );
+      await vi.waitFor(() => expect(ctrlMessages.some((m) => m.type === 'select_overlay')).toBe(true));
+      const selectOverlay = ctrlMessages.find((m) => m.type === 'select_overlay')!;
+      const options = selectOverlay.options as Array<{ index: number; value: string }>;
+      const vipOpt = options.find((opt) => opt.value === 'vip');
+      expect(vipOpt).toBeDefined();
+      ctrlWs.send(
+        JSON.stringify({
+          type: 'select_choose',
+          selectId: selectOverlay.selectId,
+          indices: [vipOpt!.index],
+        }),
+      );
+      await vi.waitFor(async () => expect(await page.locator('#tier-out').textContent()).toBe('vip'));
+    } finally {
+      ctrlWs.terminate();
+      await wsMgr.closeAll();
+      await new Promise<void>((resolve) => wsServer.close(() => resolve()));
+    }
   });
 
   it('10. runs generic Schema.org watch with consent-cookie jar, Playwright-version baseline refresh, release burst, calendar conflict, and takeover non-clobbering', async () => {
@@ -1734,5 +1804,57 @@ describe('real-Chromium browser overhaul end-to-end flows', { timeout: 60_000 },
     const cancelled = await coordinator.getErrand('e2e-teardown-fallback');
     expect(cancelled?.controller).toBe('cancelled');
     expect((await leases.acquire('other-errand', 'https://tix.example/checkout', 'assistant')).acquired).toBe(true);
+  });
+
+  it('13. scrubs light-DOM and open shadow-DOM secrets in real Chromium and permanently taints the document', async () => {
+    const { page } = await newIsolatedPage();
+    await page.setContent(`<!doctype html>
+      <html><body>
+        <input id="pw" type="password" value="SuperSecretPass!99" />
+        <input id="note" type="text" value="keep-ordinary-note" />
+        <div id="shadow-host"></div>
+        <script>
+          const root = document.getElementById('shadow-host').attachShadow({ mode: 'open' });
+          const otp = document.createElement('input');
+          otp.setAttribute('autocomplete', 'one-time-code');
+          otp.value = '847291';
+          root.appendChild(otp);
+        </script>
+      </body></html>`);
+
+    const scrubResult = await scrubTakeoverSecretInputs(page);
+    expect(scrubResult.unreadableFrame).toBe(false);
+    expect(scrubResult.scrubbedCount).toBeGreaterThanOrEqual(2);
+    expect(scrubResult.permanentlyTainted).toBe(true);
+
+    const remaining = await page.evaluate<{ pw: string; note: string; otp: string }>(
+      `(() => ({
+        pw: document.getElementById('pw').value,
+        note: document.getElementById('note').value,
+        otp: document.getElementById('shadow-host').shadowRoot.querySelector('input').value,
+      }))()`,
+    );
+    expect(remaining).toEqual({ pw: '', note: 'keep-ordinary-note', otp: '' });
+    // Document loader remains permanently tainted even after secret inputs are blanked.
+    expect(await pageMayShowSecret(page)).toBe(true);
+
+    // Unreadable frame during takeover scrub fails closed (`unreadableFrame: true`).
+    const unreadablePage = {
+      frames: () => [
+        {
+          evaluate: async () => {
+            throw new Error('Cross-origin frame detached');
+          },
+        },
+      ],
+      context: () => ({
+        newCDPSession: async () => {
+          throw new Error('CDP frame access refused');
+        },
+      }),
+    } as unknown as Page;
+    const failedScrub = await scrubTakeoverSecretInputs(unreadablePage);
+    expect(failedScrub.unreadableFrame).toBe(true);
+    expect(failedScrub.permanentlyTainted).toBe(true);
   });
 });

@@ -37,7 +37,7 @@ import { executeBrowserBatch } from './executor.js';
 import { observePage, type BrowserRef } from './observe.js';
 import { browserPaths } from './paths.js';
 import type { BrowserExecutionContext } from './actions.js';
-import { JobWindows } from './windows.js';
+import { ErrandTabManager } from './windows.js';
 
 const chromePath = process.env.GWS_EA_BROWSER_TEST_CHROME;
 const invoice = Buffer.concat([Buffer.from('%PDF-1.7\nNative invoice bytes\n'), Buffer.alloc(200_003, 41)]);
@@ -48,7 +48,7 @@ describe.skipIf(!chromePath)('native Chrome file transfers', { timeout: 30_000 }
   const sockets = new Set<Socket>();
   let server: Server;
   let connection: ChromeConnection;
-  let windows: JobWindows;
+  let windows: ErrandTabManager;
   let page: Page;
   let session: Session;
   let context: BrowserExecutionContext;
@@ -100,7 +100,7 @@ describe.skipIf(!chromePath)('native Chrome file transfers', { timeout: 30_000 }
       await spawnChrome({ chromePath, paths, proxyUrl: `http://127.0.0.1:${address.port}` }),
       paths,
     );
-    windows = new JobWindows(connection);
+    windows = new ErrandTabManager(connection);
   }, 30_000);
 
   beforeEach(async () => {
@@ -182,11 +182,24 @@ describe.skipIf(!chromePath)('native Chrome file transfers', { timeout: 30_000 }
     return { ref, generation: observation.generation };
   }
 
+  const allowFileTransferJudge = async () => ({
+    ok: true as const,
+    warm: true,
+    duration_ms: 5,
+    verdict: {
+      observed_action: 'download_or_upload' as const,
+      aria_matches_visual: true,
+      prompt_injection_detected: false,
+      verdict: 'allow' as const,
+      reason: 'File transfer matches errand goal.',
+    },
+  });
+
   it('hands a real Content-Disposition invoice into the job inbox once, with exact private bytes', async () => {
     const result = await executeBrowserBatch(
       context,
       { actions: [{ kind: 'download', ...(await target('Download invoice')) }] },
-      { record: false },
+      { record: false, evaluateJudge: allowFileTransferJudge },
     );
     expect(result.reason).toBeUndefined();
     expect(result).toMatchObject({
@@ -221,7 +234,7 @@ describe.skipIf(!chromePath)('native Chrome file transfers', { timeout: 30_000 }
     const replay = await executeBrowserBatch(
       context,
       { actions: [{ kind: 'download', ...(await target('Download invoice')) }] },
-      { record: false },
+      { record: false, evaluateJudge: allowFileTransferJudge },
     );
     expect(replay).toMatchObject({
       status: 'completed',
@@ -250,7 +263,7 @@ describe.skipIf(!chromePath)('native Chrome file transfers', { timeout: 30_000 }
           { kind: 'upload', ...(await target('Supporting document')), path: '/workspace/documents/supporting.txt' },
         ],
       },
-      { record: false },
+      { record: false, evaluateJudge: allowFileTransferJudge },
     );
     expect(result).toMatchObject({
       status: 'completed',

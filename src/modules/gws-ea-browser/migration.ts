@@ -22,11 +22,29 @@ function sqlMigration(
 async function backfillJobsToErrands(db: DbDriver): Promise<void> {
   if (!(await db.hasTable('gws_ea_browser_jobs'))) return;
   const defaultMandate = JSON.stringify({ spend: { mode: 'confirm_all' }, effects: ['navigate', 'fill', 'choose'] });
-  await db.run(
-    `INSERT OR IGNORE INTO gws_ea_browser_errands (id, thread_id, browser_session_id, source_agent_group_id, matter_id, title, goal, identity_context, mandate_json, mandate_revision, controller, control_epoch, created_at, updated_at)
-     SELECT id, thread_id, browser_session_id, source_agent_group_id, NULL, 'Browser errand', 'Migrated browser errand', 'principal', ?, 1, CASE WHEN cancelled = 1 THEN 'cancelled' ELSE 'agent' END, 1, created_at, updated_at FROM gws_ea_browser_jobs`,
-    defaultMandate,
-  );
+  const cols = await db.all<{ name: string }>('PRAGMA table_info(gws_ea_browser_jobs)');
+  const hasCancelRequestedCol = cols.some((col) => col.name === 'cancel_requested');
+  const mainGroupId = (await db.hasTable('gws_ea_profile'))
+    ? ((await db.get<{ main_agent_group_id: string | null }>('SELECT main_agent_group_id FROM gws_ea_profile LIMIT 1'))
+        ?.main_agent_group_id ?? null)
+    : null;
+  const latestFactsExpr = hasCancelRequestedCol
+    ? `CASE WHEN cancel_requested = 1 THEN '{"cancel_requested":true}' ELSE NULL END`
+    : 'NULL';
+  if (mainGroupId !== null) {
+    await db.run(
+      `INSERT OR IGNORE INTO gws_ea_browser_errands (id, thread_id, browser_session_id, source_agent_group_id, matter_id, title, goal, identity_context, mandate_json, mandate_revision, controller, control_epoch, latest_facts_json, created_at, updated_at)
+       SELECT id, thread_id, browser_session_id, source_agent_group_id, NULL, 'Browser errand', 'Migrated browser errand', CASE WHEN source_agent_group_id = ? THEN 'principal' ELSE 'assistant' END, ?, 1, CASE WHEN cancelled = 1 THEN 'cancelled' ELSE 'agent' END, 1, ${latestFactsExpr}, created_at, updated_at FROM gws_ea_browser_jobs`,
+      mainGroupId,
+      defaultMandate,
+    );
+  } else {
+    await db.run(
+      `INSERT OR IGNORE INTO gws_ea_browser_errands (id, thread_id, browser_session_id, source_agent_group_id, matter_id, title, goal, identity_context, mandate_json, mandate_revision, controller, control_epoch, latest_facts_json, created_at, updated_at)
+       SELECT id, thread_id, browser_session_id, source_agent_group_id, NULL, 'Browser errand', 'Migrated browser errand', 'assistant', ?, 1, CASE WHEN cancelled = 1 THEN 'cancelled' ELSE 'agent' END, 1, ${latestFactsExpr}, created_at, updated_at FROM gws_ea_browser_jobs`,
+      defaultMandate,
+    );
+  }
 }
 
 export const browserReservationBoundsMigration = sqlMigration(
@@ -515,7 +533,10 @@ export const browserWatchOverhaulMigration: BrowserMigration = {
           region_marked_at TEXT, region_missing_since TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, next_check_at TEXT NOT NULL
         );
         INSERT INTO gws_ea_browser_watches_next (id, job_id, site, address, bounds_json, on_match, ${watchCarry})
-        SELECT id, job_id, site, address, bounds_json, 'wake_to_book', ${watchCarry} FROM gws_ea_browser_watches
+        SELECT id, job_id, site, address, bounds_json,
+               CASE WHEN booking_recipe_id IS NOT NULL OR LOWER(site) = 'resy.com' OR approval_id IS NOT NULL THEN 'wake_to_book' ELSE 'wake_to_confirm' END,
+               ${watchCarry}
+        FROM gws_ea_browser_watches
         WHERE job_id IN (SELECT id FROM gws_ea_browser_errands);
         DROP TABLE gws_ea_browser_watches;
         ALTER TABLE gws_ea_browser_watches_next RENAME TO gws_ea_browser_watches;
@@ -532,20 +553,17 @@ export const browserWatchOverhaulMigration: BrowserMigration = {
         }
       }
     }
-    if (await db.hasTable('gws_ea_browser_watch_job_claims')) {
-      await db.exec(`
-        CREATE TABLE gws_ea_browser_watch_job_claims_next (
-          job_id TEXT PRIMARY KEY REFERENCES gws_ea_browser_errands(id),
-          state TEXT NOT NULL CHECK(state IN ('available','committing','booked','unknown')),
-          watch_id TEXT REFERENCES gws_ea_browser_watches(id), authority_id TEXT, attempt_id TEXT, request_id TEXT,
-          commit_started_at TEXT, last_action_index INTEGER, finished_at TEXT
-        );
-        INSERT INTO gws_ea_browser_watch_job_claims_next (job_id, state, watch_id, authority_id, attempt_id, request_id, commit_started_at, last_action_index, finished_at)
-        SELECT job_id, state, CASE WHEN watch_id IN (SELECT id FROM gws_ea_browser_watches) THEN watch_id ELSE NULL END, authority_id, attempt_id, request_id, commit_started_at, last_action_index, finished_at
-        FROM gws_ea_browser_watch_job_claims WHERE job_id IN (SELECT id FROM gws_ea_browser_errands);
-        DROP TABLE gws_ea_browser_watch_job_claims;
-        ALTER TABLE gws_ea_browser_watch_job_claims_next RENAME TO gws_ea_browser_watch_job_claims;
-      `);
+    if ((await db.hasTable('gws_ea_browser_watch_job_claims')) && (await db.hasTable('gws_ea_browser_watch_claims'))) {
+      const migratedAt = new Date().toISOString();
+      await db.run(
+        `INSERT OR IGNORE INTO gws_ea_browser_watch_claims (watch_id, errand_id, state, attempt_id, request_id, commit_started_at, finished_at, updated_at)
+         SELECT watch_id, job_id, state, attempt_id, request_id, commit_started_at, finished_at, COALESCE(finished_at, commit_started_at, ?)
+         FROM gws_ea_browser_watch_job_claims
+         WHERE watch_id IS NOT NULL
+           AND watch_id IN (SELECT id FROM gws_ea_browser_watches)
+           AND job_id IN (SELECT id FROM gws_ea_browser_errands)`,
+        migratedAt,
+      );
     }
   },
 };
@@ -564,6 +582,8 @@ const RETIRED_TABLES = [
   'gws_ea_browser_consent_grants',
   'gws_ea_browser_consent_stops',
   'gws_ea_browser_watch_recipe_links',
+  'gws_ea_browser_watch_job_claims',
+  'gws_ea_browser_watch_slot_claims',
   'gws_ea_browser_action_trace',
   'gws_ea_browser_recipes',
   'gws_ea_browser_incidents',
@@ -577,16 +597,26 @@ export const browserLegacyCleanupMigration: BrowserMigration = {
   disableForeignKeys: true,
   async up(db) {
     const at = new Date().toISOString();
+    const cancelledWatchApprovalIds: string[] = [];
     if (await db.hasTable('gws_ea_browser_watches')) {
-      const legacyWatches = await db.all<{ id: string; job_id: string; site: string }>(
-        `SELECT id, job_id, site FROM gws_ea_browser_watches
-         WHERE status IN ('awaiting_principal','armed','checking','triggered','preparing')
+      const legacyWatches = await db.all<{
+        id: string;
+        job_id: string;
+        site: string;
+        status: string;
+        approval_id: string | null;
+      }>(
+        `SELECT id, job_id, site, status, approval_id FROM gws_ea_browser_watches
+         WHERE status IN ('awaiting_principal','armed','checking','triggered','preparing','booking')
            AND (booking_recipe_id IS NOT NULL OR LOWER(site) = 'resy.com')`,
       );
       const hasNotices = await db.hasTable('gws_ea_browser_watch_notices');
       for (const watch of legacyWatches) {
+        if (watch.approval_id) cancelledWatchApprovalIds.push(watch.approval_id);
+        const nextStatus = watch.status === 'booking' ? 'outcome_unknown' : 'cancelled';
         await db.run(
-          "UPDATE gws_ea_browser_watches SET status = 'cancelled', pending_request_id = NULL, updated_at = ? WHERE id = ?",
+          'UPDATE gws_ea_browser_watches SET status = ?, pending_request_id = NULL, updated_at = ? WHERE id = ?',
+          nextStatus,
           at,
           watch.id,
         );
@@ -601,12 +631,20 @@ export const browserLegacyCleanupMigration: BrowserMigration = {
               errand_id: watch.job_id,
               watch_id: watch.id,
               site: watch.site,
-              status: 'cancelled',
+              status: nextStatus,
               reason: 'legacy_watch_retired',
             }),
             at,
           );
         }
+      }
+    }
+    if (await db.hasTable('pending_approvals')) {
+      await db.run(
+        "DELETE FROM pending_approvals WHERE status = 'pending' AND action IN ('browser_consent','browser_takeover','browser_reservation_guarantee')",
+      );
+      for (const approvalId of cancelledWatchApprovalIds) {
+        await db.run("DELETE FROM pending_approvals WHERE approval_id = ? AND status = 'pending'", approvalId);
       }
     }
     await db.exec(RETIRED_TABLES.map((t) => `DROP TABLE IF EXISTS ${t};`).join('\n'));

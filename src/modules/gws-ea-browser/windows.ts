@@ -407,7 +407,3 @@ async function closePageBounded(page: Page): Promise<void> {
   }
   if (page.isClosed()) await releaseBrowserUploads(page);
 }
-
-/** Backwards-clean alias while legacy callers migrate onto ErrandTabManager. */
-export const JobWindows = ErrandTabManager;
-export type JobWindows = ErrandTabManager;

@@ -4,16 +4,17 @@ import { getDb } from '../../db/connection.js';
 import type { DbDriver } from '../../db/driver.js';
 import { getSession, updateSession } from '../../db/sessions.js';
 import { ALLOW, DENY, defineGuardedAction } from '../../guard/index.js';
+import { isRecord } from '../../gws-ea/validation.js';
 import { withExistingMailboxSession } from '../../session-manager.js';
 import { formatLocalTimeWithZone } from '../../timezone.js';
 import type { PendingApproval, Session } from '../../types.js';
-import { finishApprovalWithdrawal } from '../approvals/lifecycle.js';
 import { getBrowserAgentGroupId } from '../gws-ea-profile/db.js';
 import { errandSource, hasBrowserAccess } from './access.js';
 import { browserAvailability } from './availability.js';
 import { credentialAttempts } from './credential-attempts.js';
 import { BrowserStore, type BrowserJob } from './db.js';
-import { ErrandControlCoordinator, type BrowserErrandRow } from './errands.js';
+import { errandCockpit } from './errand-cockpit-session.js';
+import { ErrandControlCoordinator, hasCancelRequested, type BrowserErrandRow } from './errands.js';
 import { registrableSite } from './navigation-guard.js';
 import { heldCredentialSites, SiteLeaseStore } from './leases.js';
 import {
@@ -22,11 +23,15 @@ import {
   PaymentIntentStore,
   type PaymentIntentRow,
 } from './payment-intent-store.js';
-import { detachIntentStatusCard, revokeIntentInProvider } from './payment-orchestrator.js';
+import {
+  cleanErrandPaymentDom,
+  detachIntentStatusCard,
+  reconcileRemotePaymentCancellation,
+} from './payment-orchestrator.js';
 import { currencyExponent, formatMoney, parseStoredPaymentFacts } from './payment-types.js';
 import type { BrowserQueue } from './queue.js';
 import { loadPrincipalClock } from './watch-policy.js';
-import { detachBrowserWatchCards } from './watch-state.js';
+import { detachBrowserWatchCards, finishDetachedWatchCardWithdrawals } from './watch-state.js';
 
 export type BrowserJobState = 'idle' | 'working' | 'awaiting_principal' | 'watching' | 'cancelled';
 
@@ -68,6 +73,7 @@ function errandAsBrowserJob(errand: BrowserErrandRow): BrowserJob {
     browser_session_id: errand.browser_session_id ?? '',
     source_agent_group_id: errand.source_agent_group_id,
     cancelled: errand.controller === 'cancelled' ? 1 : 0,
+    cancel_requested: hasCancelRequested(errand.latest_facts_json) ? 1 : 0,
     created_at: errand.created_at,
     updated_at: errand.updated_at,
   };
@@ -337,8 +343,8 @@ export async function cancelBrowserJobInTransaction(
         if (existing.latest_facts_json) {
           try {
             const parsed: unknown = JSON.parse(existing.latest_facts_json);
-            if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-              facts = { ...(parsed as Record<string, unknown>) };
+            if (isRecord(parsed)) {
+              facts = { ...parsed };
             }
           } catch (error) {
             if (!(error instanceof SyntaxError)) throw error;
@@ -398,29 +404,34 @@ export async function finishBrowserJobCancellation(
   const cleanup = await Promise.allSettled([
     (async () => {
       if (!result.revokingPaymentIntents?.length) return;
+      const db = getDb();
+      const coordinator = (await db.hasTable('gws_ea_browser_errands')) ? new ErrandControlCoordinator(db) : undefined;
       for (const intent of result.revokingPaymentIntents) {
-        await revokeIntentInProvider(getDb(), intent, { queue, skipStatusCardUpdate: true });
+        const reconciled = await reconcileRemotePaymentCancellation(db, intent, result.job.id, {
+          queue,
+          skipStatusCardUpdate: true,
+        });
+        if (reconciled.alreadySubmitted && coordinator) {
+          await coordinator
+            .markEffectUnknown(result.job.id, 'errand_cancelled_after_provider_settlement', { intentId: intent.id })
+            .catch(() => undefined);
+        }
       }
+      await cleanErrandPaymentDom(result.job.id, queue?.runtime).catch(() => undefined);
     })(),
     (async () => {
       if (!result.withdrawnCards?.length) return;
-      for (const card of result.withdrawnCards) {
-        await finishApprovalWithdrawal(card, 'Withdrawn: this browser errand was cancelled.', 'withdrawn').catch(
-          () => undefined,
-        );
-      }
-      if (await getDb().hasTable('gws_ea_browser_watches')) {
-        for (const card of result.withdrawnCards) {
-          await getDb().run(
-            'UPDATE gws_ea_browser_watches SET approval_finished_at = ? WHERE approval_id = ?',
-            new Date().toISOString(),
-            card.approval_id,
-          );
-        }
-      }
+      await finishDetachedWatchCardWithdrawals(
+        getDb(),
+        result.withdrawnCards,
+        'Withdrawn: this browser errand was cancelled.',
+        'withdrawn',
+        { ignoreWithdrawalErrors: true, checkTable: true },
+      );
     })(),
     (async () => {
       if (result.status !== 'cancelled') return;
+      await errandCockpit.detachErrand(result.job.id, 'Errand cancelled').catch(() => undefined);
       if (queue) {
         await queue.interruptJob(result.job.id, running);
         await queue.runtime.closeJob(result.job.id).catch(() => undefined);
@@ -448,20 +459,7 @@ export async function finishRequestedCancellation(jobId: string, queue: BrowserQ
     if (!(await db.hasTable('gws_ea_browser_errands'))) return undefined;
     const errand = await new ErrandControlCoordinator(db).getErrand(jobId);
     if (!errand || errand.controller === 'cancelled' || (await unresolvedWork(db, jobId))) return undefined;
-    let cancelRequested = false;
-    if (errand.latest_facts_json) {
-      try {
-        const parsed: unknown = JSON.parse(errand.latest_facts_json);
-        cancelRequested =
-          typeof parsed === 'object' &&
-          parsed !== null &&
-          !Array.isArray(parsed) &&
-          (parsed as Record<string, unknown>).cancel_requested === true;
-      } catch (error) {
-        if (!(error instanceof SyntaxError)) throw error;
-      }
-    }
-    if (!cancelRequested) return undefined;
+    if (!hasCancelRequested(errand.latest_facts_json)) return undefined;
     const cancelledErrand = await new ErrandControlCoordinator(db).cancelErrand({
       errandId: jobId,
       callerAgentGroupId: errand.source_agent_group_id,
@@ -488,12 +486,15 @@ export async function sweepBrowserJobSessions(
 ): Promise<void> {
   const cutoff = Date.parse(at) - JOB_IDLE_RETENTION_MS;
   if (!(await store.db.hasTable('gws_ea_browser_errands'))) return;
-  const jobs: BrowserJob[] = [];
-  for (const errand of await store.db.all<BrowserErrandRow>('SELECT * FROM gws_ea_browser_errands ORDER BY id')) {
-    if (!errand.browser_session_id) continue;
-    jobs.push(errandAsBrowserJob(errand));
-  }
-  for (const job of jobs) {
+  const candidates = await store.db.all<BrowserErrandRow>(
+    `SELECT e.* FROM gws_ea_browser_errands e
+     JOIN sessions s ON s.id = e.browser_session_id
+     WHERE s.status = 'active' AND s.container_status <> 'running'
+     ORDER BY e.id`,
+  );
+  for (const candidate of candidates) {
+    const job = errandAsBrowserJob(candidate);
+    if (job.cancel_requested === 1 && job.cancelled === 0) continue;
     const session = await getSession(job.browser_session_id);
     if (!session || session.status !== 'active' || session.container_status === 'running') continue;
     if (
@@ -506,8 +507,15 @@ export async function sweepBrowserJobSessions(
       )
     )
       continue;
-    const view = await readBrowserJob(job.thread_id, store);
-    if (!view || (view.state !== 'idle' && view.state !== 'cancelled')) continue;
+    if (
+      candidate.controller === 'awaiting_decision' ||
+      candidate.controller === 'principal' ||
+      candidate.controller === 'principal_claiming' ||
+      candidate.controller === 'principal_frozen' ||
+      candidate.controller === 'principal_paused' ||
+      candidate.controller === 'principal_interrupted'
+    )
+      continue;
     if ((await store.pending(job.id)).length > 0) continue;
     const mailbox = await withExistingMailboxSession(session.agent_group_id, session.id, (messages) => ({
       latest: Math.max(
@@ -562,6 +570,7 @@ export async function sweepBrowserJobSessions(
           errand.controller === 'principal_claiming' ||
           errand.controller === 'principal_frozen' ||
           errand.controller === 'principal_paused' ||
+          errand.controller === 'principal_interrupted' ||
           errand.controller === 'awaiting_decision');
       if (pending.length > 0 || lease || payment || watch || credential || errandHeld) return;
       await updateSession(session.id, { status: 'closed' });

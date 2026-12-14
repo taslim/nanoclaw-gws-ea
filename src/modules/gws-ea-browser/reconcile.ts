@@ -6,7 +6,8 @@ import { getBrowserAgentGroupId, getBrowserJudgeAgentGroupId } from '../gws-ea-p
 import { reconcileSealedGateway } from '../gws-ea-sealed-gateway/gateway.js';
 import { browserDelegators } from './access.js';
 import { browserConfigured } from './availability.js';
-import { ErrandControlCoordinator } from './errands.js';
+import { cancelBrowserJob } from './cancel.js';
+import { BrowserStore } from './db.js';
 import {
   BROWSER_JUDGE_NAME,
   BROWSER_NAME,
@@ -37,13 +38,13 @@ export async function reconcileBrowserGroup(root?: string): Promise<void> {
   });
 }
 
-/** Removes any raw A2A destinations touching a sealed group and re-projects affected sessions. */
 async function stripGroupDestinations(groupId: string, extraOwners: ReadonlySet<string> = new Set()): Promise<void> {
   const rows = await getDb().all<{ agent_group_id: string; local_name: string }>(
     "SELECT agent_group_id, local_name FROM agent_destinations WHERE agent_group_id = ? OR (target_type = 'agent' AND target_id = ?)",
     groupId,
     groupId,
   );
+  if (rows.length === 0) return;
   const owners = new Set([groupId, ...extraOwners, ...rows.map((row) => row.agent_group_id)]);
   for (const row of rows) await deleteDestination(row.agent_group_id, row.local_name);
   for (const owner of owners) await project(owner);
@@ -67,27 +68,19 @@ async function closingAdmissionOnFailure(work: () => Promise<void>): Promise<voi
   }
 }
 
-/**
- * Cancel every active errand in `gws_ea_browser_errands` whose group may not delegate now:
- * an unconfigured root cancels them all, and revoking a group's grant cancels its own.
- */
 async function cancelErrandsOutside(delegators: ReadonlySet<string>): Promise<Set<string>> {
   const sources = new Set<string>();
   const db = getDb();
 
   if (await db.hasTable('gws_ea_browser_errands')) {
-    const coordinator = new ErrandControlCoordinator(db);
-    const activeErrands = await db.all<{ id: string; source_agent_group_id: string }>(
-      "SELECT id, source_agent_group_id FROM gws_ea_browser_errands WHERE controller NOT IN ('completed', 'cancelled')",
+    const store = new BrowserStore(db);
+    const activeErrands = await db.all<{ id: string; thread_id: string; source_agent_group_id: string }>(
+      "SELECT id, thread_id, source_agent_group_id FROM gws_ea_browser_errands WHERE controller NOT IN ('completed', 'cancelled')",
     );
     for (const errand of activeErrands) {
       sources.add(errand.source_agent_group_id);
       if (!delegators.has(errand.source_agent_group_id)) {
-        await coordinator.cancelErrand({
-          errandId: errand.id,
-          callerAgentGroupId: errand.source_agent_group_id,
-          isPrincipal: true,
-        });
+        await cancelBrowserJob(errand.thread_id, store, errand.source_agent_group_id);
       }
     }
   }

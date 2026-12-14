@@ -1,9 +1,13 @@
 import { randomBytes } from 'node:crypto';
 
+import { TIMEZONE } from '../../config.js';
 import { getDb } from '../../db/connection.js';
 import { log } from '../../log.js';
+import { formatLocalTime } from '../../timezone.js';
 import { browserRoot } from '../gws-ea-browser/availability.js';
 import { browserReceiptsDir, readConfinedPrivateFile } from '../gws-ea-browser/paths.js';
+import { detectSafeRasterImageMime } from '../gws-ea-browser/receipts.js';
+import { loadPrincipalClock } from '../gws-ea-browser/watch-policy.js';
 import { getGwsEaProfile, principalRecognizer } from '../gws-ea-profile/db.js';
 import { escapeHtml } from '../gws-ea-web/kit/html.js';
 import { readWebPolicy } from '../gws-ea-web/policy.js';
@@ -283,15 +287,48 @@ function canonicalAllowedAttachmentMime(part: RawMimePart): string | undefined {
   return ALLOWED_FORWARD_MIMES.has(part.mimeType) ? part.mimeType : undefined;
 }
 
-function isBodySubtreePart(part: RawMimePart): boolean {
+function isSafeTextBodyPart(part: RawMimePart): boolean {
   const disp = part.contentDisposition.trim().toLowerCase();
   if (disp.startsWith('attachment')) return false;
-  if (part.mimeType === 'text/plain' || part.mimeType === 'text/html') return part.filename === '';
-  return (
-    part.mimeType === 'multipart/alternative' ||
-    part.mimeType === 'multipart/related' ||
-    part.mimeType === 'multipart/signed'
-  );
+  return (part.mimeType === 'text/plain' || part.mimeType === 'text/html') && part.filename === '';
+}
+
+function buildMinimalLeafPart(contentType: string, part: RawMimePart, extraHeaders: readonly string[] = []): Buffer {
+  const headers = [`Content-Type: ${oneLine(contentType)}`];
+  if (part.contentTransferEncoding && part.contentTransferEncoding !== '7bit') {
+    headers.push(`Content-Transfer-Encoding: ${oneLine(part.contentTransferEncoding)}`);
+  }
+  for (const h of extraHeaders) headers.push(h);
+  return Buffer.concat([Buffer.from(`${headers.join('\r\n')}\r\n\r\n`, 'latin1'), part.bodyBytes]);
+}
+
+function sanitizeInlineImagePart(part: RawMimePart): Buffer | undefined {
+  const disp = part.contentDisposition.trim().toLowerCase();
+  if (disp.startsWith('attachment')) return undefined;
+  if (!part.contentId && !part.mimeType.startsWith('image/')) return undefined;
+  const decoded = decodeRawMimePartBody(part);
+  const safeMime = detectSafeRasterImageMime(decoded);
+  if (!safeMime) return undefined;
+  const extra: string[] = ['Content-Disposition: inline'];
+  if (part.contentId) extra.push(`Content-ID: <${oneLine(part.contentId)}>`);
+  return buildMinimalLeafPart(safeMime, part, extra);
+}
+
+const MAX_FORWARD_MIME_DEPTH = 6;
+const MAX_FORWARD_MIME_PARTS = 64;
+
+function wrapMultipart(subtype: 'related' | 'alternative' | 'mixed', parts: readonly Buffer[]): Buffer {
+  const boundary = `=_fwd_sub_${randomBytes(10).toString('hex')}`;
+  const chunks: Buffer[] = [
+    Buffer.from(`Content-Type: multipart/${subtype}; boundary="${boundary}"\r\n\r\n`, 'latin1'),
+  ];
+  for (const child of parts) {
+    chunks.push(Buffer.from(`--${boundary}\r\n`, 'latin1'));
+    chunks.push(child);
+    chunks.push(Buffer.from('\r\n', 'latin1'));
+  }
+  chunks.push(Buffer.from(`--${boundary}--`, 'latin1'));
+  return Buffer.concat(chunks);
 }
 
 function rewritePartContentType(part: RawMimePart, nextMimeType: string): Buffer {
@@ -316,13 +353,15 @@ function buildBannerPart(input: {
   readonly row: BrowserReceiptDbRow;
   readonly browserLink: string | undefined;
   readonly omittedAttachments: readonly string[];
+  readonly timezone: string;
   readonly fallbackText?: string;
 }): Buffer {
   const boundary = `=_banner_${randomBytes(10).toString('hex')}`;
+  const receivedLabel = formatLocalTime(input.row.received_at, input.timezone);
   const lines = [
     `Forwarded receipt from ${oneLine(input.row.sender_address)} (verified domain: ${oneLine(input.row.merchant_domain)})`,
     `Original subject: ${oneLine(input.row.subject)}`,
-    `Received: ${oneLine(input.row.received_at)}`,
+    `Received: ${oneLine(receivedLabel)}`,
   ];
   if (input.omittedAttachments.length > 0) {
     lines.push(
@@ -390,70 +429,85 @@ export function composeForwardedReceiptMime(input: {
   readonly date: Date;
   readonly browserLink?: string;
   readonly maxBodyBytes?: number;
+  readonly timezone?: string;
 }): { readonly mime: Buffer; readonly omittedAttachments: readonly string[] } {
   const maxBodyBytes = input.maxBodyBytes ?? MAX_FORWARD_RAW_BODY_BYTES;
   const omittedAttachments: string[] = [];
   const forwardedParts: Buffer[] = [];
   let usedBytes = 0;
+  let inspectedParts = 0;
 
-  const parsed = splitRawMimeMessage(input.rawMime);
-  const attachPartIfWithinBudget = (partBytes: Buffer, label?: string): boolean => {
+  const tryReserveBytes = (partBytes: Buffer, label?: string): Buffer | undefined => {
     if (usedBytes + partBytes.byteLength > maxBodyBytes) {
       if (label) omittedAttachments.push(label);
-      return false;
+      return undefined;
     }
-    forwardedParts.push(partBytes);
     usedBytes += partBytes.byteLength;
-    return true;
+    return partBytes;
   };
 
-  if (parsed && parsed.mimeType === 'multipart/mixed' && parsed.boundary) {
-    const children = splitMultipartParts(parsed.bodyBytes, parsed.boundary);
-    for (const child of children) {
-      if (isBodySubtreePart(child)) {
-        attachPartIfWithinBudget(child.rawBytes);
-        continue;
+  const sanitizePart = (part: RawMimePart, depth: number): Buffer[] => {
+    if (depth > MAX_FORWARD_MIME_DEPTH || inspectedParts >= MAX_FORWARD_MIME_PARTS) return [];
+    inspectedParts += 1;
+    if (
+      (part.mimeType === 'multipart/mixed' ||
+        part.mimeType === 'multipart/related' ||
+        part.mimeType === 'multipart/alternative' ||
+        part.mimeType === 'multipart/signed') &&
+      part.boundary
+    ) {
+      const children = splitMultipartParts(part.bodyBytes, part.boundary);
+      if (part.mimeType === 'multipart/signed') {
+        const out: Buffer[] = [];
+        for (const child of children) {
+          if (child.mimeType === 'application/pgp-signature' || child.mimeType === 'application/pkcs7-signature') {
+            continue;
+          }
+          out.push(...sanitizePart(child, depth + 1));
+        }
+        return out;
       }
-      const allowedMime = canonicalAllowedAttachmentMime(child);
-      if (!allowedMime) continue;
-      const rewritten = rewritePartContentType(child, allowedMime);
-      const label = child.filename || allowedMime;
-      attachPartIfWithinBudget(rewritten, label);
+      if (part.mimeType === 'multipart/related' || part.mimeType === 'multipart/alternative') {
+        const sanitizedChildren: Buffer[] = [];
+        for (const child of children) {
+          sanitizedChildren.push(...sanitizePart(child, depth + 1));
+        }
+        if (sanitizedChildren.length === 0) return [];
+        if (sanitizedChildren.length === 1) return sanitizedChildren;
+        const subtype = part.mimeType === 'multipart/related' ? 'related' : 'alternative';
+        return [wrapMultipart(subtype, sanitizedChildren)];
+      }
+      const out: Buffer[] = [];
+      for (const child of children) {
+        out.push(...sanitizePart(child, depth + 1));
+      }
+      return out;
     }
-  } else if (
-    parsed &&
-    (parsed.mimeType === 'multipart/related' ||
-      parsed.mimeType === 'multipart/alternative' ||
-      parsed.mimeType === 'multipart/signed' ||
-      parsed.mimeType === 'text/html' ||
-      parsed.mimeType === 'text/plain') &&
-    parsed.bodyBytes.byteLength <= maxBodyBytes
-  ) {
-    const subtreeHeaders = [`Content-Type: ${oneLine(parsed.contentType)}`];
-    if (parsed.contentTransferEncoding && parsed.contentTransferEncoding !== '7bit') {
-      subtreeHeaders.push(`Content-Transfer-Encoding: ${oneLine(parsed.contentTransferEncoding)}`);
+
+    if (isSafeTextBodyPart(part)) {
+      const safe = buildMinimalLeafPart(part.contentType, part);
+      const reserved = tryReserveBytes(safe);
+      return reserved ? [reserved] : [];
     }
-    const subtreePart = Buffer.concat([
-      Buffer.from(`${subtreeHeaders.join('\r\n')}\r\n\r\n`, 'latin1'),
-      parsed.bodyBytes,
-    ]);
-    attachPartIfWithinBudget(subtreePart);
-  } else if (input.rawMime.byteLength <= maxBodyBytes) {
-    const rfc822Part = Buffer.concat([
-      Buffer.from(
-        [
-          'Content-Type: message/rfc822; name="receipt.eml"',
-          'Content-Disposition: attachment; filename="receipt.eml"',
-          'Content-Transfer-Encoding: 8bit',
-          '',
-          '',
-        ].join('\r\n'),
-        'latin1',
-      ),
-      input.rawMime,
-    ]);
-    attachPartIfWithinBudget(rfc822Part);
-  } else {
+    const inlineImg = sanitizeInlineImagePart(part);
+    if (inlineImg) {
+      const reserved = tryReserveBytes(inlineImg);
+      return reserved ? [reserved] : [];
+    }
+    const allowedMime = canonicalAllowedAttachmentMime(part);
+    if (allowedMime) {
+      const rewritten = rewritePartContentType(part, allowedMime);
+      const label = part.filename || allowedMime;
+      const reserved = tryReserveBytes(rewritten, label);
+      return reserved ? [reserved] : [];
+    }
+    return [];
+  };
+
+  const parsed = splitRawMimeMessage(input.rawMime);
+  if (parsed) {
+    forwardedParts.push(...sanitizePart(parsed, 0));
+  } else if (input.rawMime.byteLength > maxBodyBytes) {
     omittedAttachments.push('original message (>18 MB)');
   }
 
@@ -461,6 +515,7 @@ export function composeForwardedReceiptMime(input: {
     row: input.row,
     browserLink: input.browserLink,
     omittedAttachments,
+    timezone: input.timezone ?? TIMEZONE,
     ...(forwardedParts.length === 0 && input.row.scrubbed_text ? { fallbackText: input.row.scrubbed_text } : {}),
   });
 
@@ -693,6 +748,7 @@ export async function forwardPrivateReceiptToPrincipal(input: ForwardReceiptInpu
 
   const at = now();
   const browserLink = await optionalBrowserLink(row.errand_id);
+  const clock = await loadPrincipalClock().catch(() => undefined);
   const { mime, omittedAttachments } = composeForwardedReceiptMime({
     row,
     rawMime,
@@ -701,6 +757,7 @@ export async function forwardPrivateReceiptToPrincipal(input: ForwardReceiptInpu
     toAddress: targetEmail,
     rfc822MessageId,
     date: at,
+    timezone: clock?.(row.received_at) ?? TIMEZONE,
     ...(browserLink ? { browserLink } : {}),
   });
 
