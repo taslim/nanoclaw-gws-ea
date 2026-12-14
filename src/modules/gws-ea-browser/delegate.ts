@@ -373,7 +373,27 @@ export async function handleStartBrowserErrand(
     }
   });
   if (canLinkMatter) {
-    await placeInMatter(matterId, [{ kind: 'job', reference: threadId }]);
+    try {
+      await placeInMatter(matterId, [{ kind: 'job', reference: threadId }]);
+    } catch (error) {
+      await coordinator
+        .cancelErrand({
+          errandId,
+          callerAgentGroupId: session.agent_group_id,
+          isPrincipal: true,
+        })
+        .catch(() => undefined);
+      if (await db.hasTable('gws_ea_browser_jobs')) {
+        await db
+          .run(
+            'UPDATE gws_ea_browser_jobs SET cancelled = 1, updated_at = ? WHERE id = ?',
+            new Date().toISOString(),
+            errandId,
+          )
+          .catch(() => undefined);
+      }
+      throw error;
+    }
   }
 
   const briefLines = [
