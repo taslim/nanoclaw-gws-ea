@@ -2084,6 +2084,17 @@ export class ErrandControlCoordinator {
       const errand = await this.getErrand(input.errandId);
       if (!errand) return { ok: false, reason: 'not_found' };
       if (errand.effect_state === 'unknown') return { ok: false, reason: 'effect_outcome_unknown' };
+      if (await this.db.hasTable('gws_ea_browser_payment_intents')) {
+        const jobIds = await resolveErrandJobIds(this.db, errand);
+        const placeholders = jobIds.map(() => '?').join(', ');
+        const unresolvedIntent = await this.db.get<{ id: string }>(
+          `SELECT id FROM gws_ea_browser_payment_intents
+           WHERE job_id IN (${placeholders}) AND state IN ('committing', 'revoking', 'unconfirmed')
+           LIMIT 1`,
+          ...jobIds,
+        );
+        if (unresolvedIntent) return { ok: false, reason: 'effect_outcome_unknown' };
+      }
       if (errand.controller === 'completed') {
         await this.db.run(
           `UPDATE gws_ea_browser_errands
@@ -2130,11 +2141,7 @@ export class ErrandControlCoordinator {
         at,
         errand.id,
       );
-      const releasedWaitingErrandIds = await releaseWaitingErrandsForProfile(
-        this.db,
-        errand.principal_profile_lease,
-        at,
-      );
+      const releasedWaitingErrandIds = await findWaitingErrandsForProfile(this.db, errand.principal_profile_lease, at);
       await appendEvent(this.db, errand.id, nextEpoch, 'errand_completed', 'agent', {}, at);
       const updated = await this.getErrand(errand.id);
       if (!updated) throw new Error(`Errand ${errand.id} missing after completeErrand`);
