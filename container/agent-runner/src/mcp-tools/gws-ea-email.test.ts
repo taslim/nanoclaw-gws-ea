@@ -21,7 +21,6 @@ import {
   emailHandoff,
   emailSend,
   emailToPrincipal,
-  forwardToPrincipal,
   freeTime,
   signInReply,
   sortTools,
@@ -720,22 +719,6 @@ describe('requestAction', () => {
     const waiting = requestAction('tell_main', { account: 'x' }, { timeoutMs: 60_000, signal: controller.signal });
     controller.abort();
     expect(await waiting).toEqual({ status: 'cancelled' });
-  });
-
-  it('exposes handle-based forward_to_principal with opaque receipt_id only', async () => {
-    expect(forwardToPrincipal.tool.inputSchema.required).toEqual(['receipt_id']);
-    expect(forwardToPrincipal.tool.inputSchema.additionalProperties).toBe(false);
-    expect(Object.keys(forwardToPrincipal.tool.inputSchema.properties ?? {})).toEqual(['receipt_id', 'to']);
-    const { request, result } = await call(forwardToPrincipal, {
-      receipt_id: 'rcpt-1234',
-      to: 'principal@example.com',
-    });
-    expect(request).toMatchObject({
-      action: 'forward_to_principal',
-      receipt_id: 'rcpt-1234',
-      to: 'principal@example.com',
-    });
-    expect(text(result)).toContain('forward_to_principal done');
   });
 
   it('never lets a field overwrite the action or its request id', async () => {

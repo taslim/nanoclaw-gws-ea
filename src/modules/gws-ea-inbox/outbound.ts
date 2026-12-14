@@ -70,7 +70,6 @@ import {
   LINKS_UNCHECKED,
 } from '../gws-ea-workspace/link-access.js';
 import { buildMime, encodeRaw, normalizeAddress, parseGmailMessage, type ParsedMail } from './mime.js';
-import { forwardPrivateReceiptToPrincipal } from './receipt-forward.js';
 import { replyAll, threadRecipients, type Recipients } from './recipients.js';
 import { quotedBy, renderEmail, type QuotedMessage } from './render.js';
 import {
@@ -451,60 +450,3 @@ const emailSend: ActionAnswer = async (content, session, requestId) => {
 export const emailSendHandler = answeringAction(EMAIL_SEND_ACTION, emailSend);
 
 export const EMAIL_SEND_GUARD = answeredGuard(emailSendAction);
-
-// ---------------------------------------------------------------------------
-// forward_to_principal (handle-based verbatim raw-MIME receipt forwarding)
-// ---------------------------------------------------------------------------
-
-export const FORWARD_TO_PRINCIPAL_ACTION = 'forward_to_principal';
-const RECEIPT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u;
-
-const forwardToPrincipalAction = defineGuardedAction({
-  action: 'gws_ea_inbox.forward_to_principal',
-  decide: async ({ actor }) => {
-    if (actor.kind !== 'agent') return DENY('Only main may forward private receipts to the principal.');
-    if (actor.agentGroupId === (await getMainAgentGroupId())) return ALLOW("main, by the profile's pointer");
-    return DENY('Only main may forward private receipts to the principal.');
-  },
-});
-
-const forwardToPrincipal: ActionAnswer = async (content) => {
-  const receiptId = typeof content.receipt_id === 'string' ? content.receipt_id.trim() : '';
-  if (!RECEIPT_ID_PATTERN.test(receiptId)) {
-    throw invalidArgs('receipt_id must be the opaque receipt handle from the host receipt note.');
-  }
-  const toRaw = content.to;
-  if (toRaw !== undefined && typeof toRaw !== 'string') {
-    throw invalidArgs('to must be one of the principal’s verified email addresses.');
-  }
-  const result = await forwardPrivateReceiptToPrincipal({
-    receiptId,
-    ...(toRaw !== undefined ? { to: toRaw } : {}),
-  });
-  if (!result.ok) {
-    switch (result.code) {
-      case 'unverified_recipient':
-        throw forbidden(result.message);
-      case 'not_found':
-      case 'ambiguous_recipient':
-        throw invalidArgs(result.message);
-      case 'inbox_unavailable':
-      case 'raw_unavailable':
-      case 'no_principal_email':
-      case 'forward_in_progress':
-        throw new Error(result.message);
-    }
-  }
-  return {
-    receipt_id: result.receiptId,
-    to: result.to,
-    forwarded: true,
-    already_forwarded: result.alreadyForwarded,
-    forwarded_at: result.forwardedAt,
-    ...(result.omittedAttachments.length > 0 ? { omitted_attachments: result.omittedAttachments } : {}),
-  };
-};
-
-export const forwardToPrincipalHandler = answeringAction(FORWARD_TO_PRINCIPAL_ACTION, forwardToPrincipal);
-
-export const FORWARD_TO_PRINCIPAL_GUARD = answeredGuard(forwardToPrincipalAction);

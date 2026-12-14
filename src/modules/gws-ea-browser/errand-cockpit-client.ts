@@ -436,7 +436,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     if (overlay && overlayTitle && overlayMessage && overlayAction) {
       if (controller === 'completed' || controller === 'cancelled') {
         overlayTitle.textContent = controller === 'completed' ? 'Errand complete' : 'Errand cancelled';
-        overlayMessage.textContent = 'Reload to view the summary and captured receipts.';
+        overlayMessage.textContent = 'Reload to view the errand summary.';
         overlayAction.textContent = 'Reload page';
         overlayAction.hidden = false;
         overlayActionKind = 'reload';

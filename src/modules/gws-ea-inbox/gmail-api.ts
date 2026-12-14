@@ -47,8 +47,6 @@ export interface GmailMessage {
   /** Gmail's excerpt of the message's text, HTML-escaped: someone else's words. */
   readonly snippet?: string;
   readonly payload?: GmailMessagePart;
-  /** Entire RFC 5322 message encoded base64url (present only when fetched with `format: 'raw'`). */
-  readonly raw?: string;
 }
 
 export interface GmailMessageRef {
@@ -80,8 +78,8 @@ export interface GmailApi {
     readonly historyTypes: readonly GmailHistoryType[];
     readonly pageToken?: string;
   }): Promise<GmailHistoryPage>;
-  /** Undefined when the message no longer exists. `metadata` returns the reconciliation headers only; `raw` returns RFC 5322 bytes. */
-  getMessage(id: string, format?: 'full' | 'metadata' | 'raw'): Promise<GmailMessage | undefined>;
+  /** Undefined when the message no longer exists. `metadata` returns the reconciliation headers only. */
+  getMessage(id: string, format?: 'full' | 'metadata'): Promise<GmailMessage | undefined>;
   listMessages(input: {
     readonly q?: string;
     readonly labelIds?: readonly string[];
@@ -98,11 +96,6 @@ export interface GmailApi {
   getAttachment(messageId: string, attachmentId: string): Promise<string | undefined>;
   send(input: {
     readonly raw: string;
-    readonly threadId?: string;
-  }): Promise<{ readonly id: string; readonly threadId: string }>;
-  /** Sends raw `message/rfc822` MIME bytes directly via Gmail's media upload endpoint (supports up to 35 MB). */
-  sendRawMedia?(input: {
-    readonly mime: Uint8Array;
     readonly threadId?: string;
   }): Promise<{ readonly id: string; readonly threadId: string }>;
 }
@@ -231,12 +224,10 @@ function toMessage(value: unknown): GmailMessage {
   const record = value as Record<string, unknown>;
   const internalDate = text(record.internalDate);
   const snippet = text(record.snippet);
-  const raw = text(record.raw);
   return {
     ...ref,
     ...(internalDate === undefined ? {} : { internalDate }),
     ...(snippet === undefined ? {} : { snippet }),
-    ...(raw === undefined ? {} : { raw }),
     ...(record.payload === undefined ? {} : { payload: toPart(record.payload) }),
   };
 }
@@ -263,7 +254,6 @@ function toHistoryRecord(value: unknown): GmailHistoryRecord {
 }
 
 const GMAIL = 'https://gmail.googleapis.com/gmail/v1/users/me';
-const GMAIL_UPLOAD = 'https://gmail.googleapis.com/upload/gmail/v1/users/me';
 
 function query(params: Record<string, string | readonly string[] | number | undefined>): string {
   const search = new URLSearchParams();
@@ -313,7 +303,7 @@ export function createGmailApi(options: GoogleClientOptions): GmailApi {
     },
 
     async getMessage(id, format = 'full') {
-      const params = format === 'full' ? { format: 'full' } : format === 'raw' ? { format: 'raw' } : METADATA;
+      const params = format === 'full' ? { format: 'full' } : METADATA;
       const payload = await googleJson(options, `${GMAIL}/messages/${encodeURIComponent(id)}${query(params)}`, {
         allowNotFound: true,
       });
@@ -353,15 +343,6 @@ export function createGmailApi(options: GoogleClientOptions): GmailApi {
       const payload = await googleJson(options, `${GMAIL}/messages/send`, {
         method: 'POST',
         body: { raw: input.raw, ...(input.threadId === undefined ? {} : { threadId: input.threadId }) },
-      });
-      const ref = toRef(payload);
-      return { id: ref.id, threadId: ref.threadId };
-    },
-
-    async sendRawMedia(input) {
-      const payload = await googleJson(options, `${GMAIL_UPLOAD}/messages/send?uploadType=media`, {
-        method: 'POST',
-        content: { type: 'message/rfc822', data: input.mime },
       });
       const ref = toRef(payload);
       return { id: ref.id, threadId: ref.threadId };

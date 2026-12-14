@@ -2974,4 +2974,196 @@ describe('errand takeover control, payment revocation, fenced handback, decision
     expect(wakeWaiters).toHaveBeenCalledTimes(2);
     expect((await coordinator.getErrand('errand-cont-waiter'))?.waiting_for_profile).toBe(0);
   });
+
+  it('clears click-only eff-* unknown effect on Continue handback while keeping reconciliation required before agent actions', async () => {
+    const coordinator = await seedErrand('errand-captcha-continue', 'assistant');
+    await coordinator.requestTakeControl('errand-captcha-continue', 1);
+    await coordinator.markInputDrained('errand-captcha-continue', undefined, 2);
+    await coordinator.confirmPrincipalControl('errand-captcha-continue', 2);
+
+    const touched = await coordinator.recordPrincipalInteraction('errand-captcha-continue', 2, {
+      possibleSubmission: true,
+    });
+    expect(touched.ok).toBe(true);
+    if (!touched.ok) return;
+    expect(touched.errand.principal_touched).toBe(1);
+    expect(touched.errand.effect_state).toBe('unknown');
+    expect(touched.errand.effect_attempt_id).toMatch(/^eff-/u);
+
+    const wakeAgent = vi.fn().mockResolvedValue(undefined);
+    configureErrandControlHooks({ onWakeErrandAgent: wakeAgent });
+
+    const handedBack = await handbackErrand({
+      errandId: 'errand-captcha-continue',
+      expectedEpoch: 2,
+      mode: 'continue',
+    });
+    expect(handedBack.ok).toBe(true);
+    if (!handedBack.ok) return;
+    expect(handedBack.errand).toMatchObject({
+      controller: 'reconciling',
+      control_epoch: 3,
+      principal_touched: 1,
+      reconciliation_required: 1,
+      effect_state: 'none',
+      effect_attempt_id: null,
+      effect_proof_json: null,
+    });
+    expect(wakeAgent).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'errand-captcha-continue', controller: 'reconciling' }),
+      'principal_handback_reconcile',
+      expect.objectContaining({ effect_state: 'none' }),
+    );
+
+    // Agent still cannot act before reconciling the page, but can observe.
+    expect(
+      await coordinator.admit({
+        errandId: 'errand-captcha-continue',
+        expectedEpoch: 3,
+        actor: 'agent',
+        effect: 'book',
+      }),
+    ).toMatchObject({ admitted: false, reason: 'reconciliation_required' });
+    expect(
+      await coordinator.admit({
+        errandId: 'errand-captcha-continue',
+        expectedEpoch: 3,
+        actor: 'agent',
+        effect: 'observe',
+      }),
+    ).toMatchObject({ admitted: true });
+
+    // Once reconciliation exits, agent can book and pay without hitting effect_outcome_unknown.
+    const reconciled = await coordinator.exitReconciliation('errand-captcha-continue', 3, {
+      kind: 'no_confirmation_visible',
+    });
+    expect(reconciled.ok).toBe(true);
+    if (!reconciled.ok) return;
+    expect(reconciled.errand).toMatchObject({
+      controller: 'agent',
+      principal_touched: 0,
+      reconciliation_required: 0,
+      effect_state: 'none',
+    });
+    expect(
+      await coordinator.admit({
+        errandId: 'errand-captcha-continue',
+        expectedEpoch: 3,
+        actor: 'agent',
+        effect: 'book',
+      }),
+    ).toMatchObject({ admitted: true });
+    expect(
+      await coordinator.admit({
+        errandId: 'errand-captcha-continue',
+        expectedEpoch: 3,
+        actor: 'payment_commit',
+        effect: 'pay_via_pay_tool',
+      }),
+    ).toMatchObject({ admitted: true });
+  });
+
+  it('keeps effect_state unknown on Continue when a committing/unconfirmed payment intent or non-eff attempt exists', async () => {
+    for (const intentState of ['committing', 'unconfirmed'] as const) {
+      const errandId = `errand-cont-${intentState}`;
+      const coordinator = await seedErrand(errandId, 'assistant');
+      await seedPaymentIntent(`pi-${intentState}`, errandId, intentState, `ext-${intentState}`);
+      await coordinator.requestTakeControl(errandId, 1);
+      await coordinator.markInputDrained(errandId, undefined, 2);
+      const confirmed = await coordinator.confirmPrincipalControl(errandId, 2, { scopedPostPress3ds: true });
+      expect(confirmed.ok).toBe(true);
+      const touched = await coordinator.recordPrincipalInteraction(errandId, 2, { possibleSubmission: true });
+      expect(touched.ok).toBe(true);
+      if (!touched.ok) return;
+      const attemptId = touched.errand.effect_attempt_id;
+
+      const handedBack = await handbackErrand({
+        errandId,
+        expectedEpoch: 2,
+        mode: 'continue',
+      });
+      expect(handedBack.ok).toBe(true);
+      if (!handedBack.ok) return;
+      expect(handedBack.errand).toMatchObject({
+        controller: 'reconciling',
+        effect_state: 'unknown',
+        effect_attempt_id: attemptId,
+      });
+
+      const reconciled = await coordinator.exitReconciliation(errandId, 3, { kind: 'no_confirmation_visible' });
+      expect(reconciled.ok).toBe(true);
+      expect(
+        await coordinator.admit({
+          errandId,
+          expectedEpoch: 3,
+          actor: 'payment_commit',
+          effect: 'pay_via_pay_tool',
+        }),
+      ).toMatchObject({ admitted: false, reason: 'effect_outcome_unknown' });
+    }
+
+    // Also keep effect_state unknown when effect_attempt_id is not a principal-touch eff-* marker.
+    const hostErrandId = 'errand-cont-host-attempt';
+    const hostCoordinator = await seedErrand(hostErrandId, 'assistant');
+    await hostCoordinator.requestTakeControl(hostErrandId, 1);
+    await hostCoordinator.markInputDrained(hostErrandId, undefined, 2);
+    await hostCoordinator.confirmPrincipalControl(hostErrandId, 2);
+    await getDb().run(
+      `UPDATE gws_ea_browser_errands
+       SET principal_touched = 1, effect_state = 'unknown', effect_attempt_id = 'pay-host-1'
+       WHERE id = ?`,
+      hostErrandId,
+    );
+
+    const hostHandback = await handbackErrand({
+      errandId: hostErrandId,
+      expectedEpoch: 2,
+      mode: 'continue',
+    });
+    expect(hostHandback.ok).toBe(true);
+    if (!hostHandback.ok) return;
+    expect(hostHandback.errand).toMatchObject({
+      controller: 'reconciling',
+      effect_state: 'unknown',
+      effect_attempt_id: 'pay-host-1',
+    });
+  });
+
+  it('keeps effect_state unknown on Continue when possibleSubmission is explicitly true', async () => {
+    const coordinator = await seedErrand('errand-cont-explicit-ps', 'assistant');
+    await coordinator.requestTakeControl('errand-cont-explicit-ps', 1);
+    await coordinator.markInputDrained('errand-cont-explicit-ps', undefined, 2);
+    await coordinator.confirmPrincipalControl('errand-cont-explicit-ps', 2);
+    await coordinator.recordPrincipalInteraction('errand-cont-explicit-ps', 2, { possibleSubmission: true });
+
+    const handedBack = await handbackErrand({
+      errandId: 'errand-cont-explicit-ps',
+      expectedEpoch: 2,
+      mode: 'continue',
+      possibleSubmission: true,
+    });
+    expect(handedBack.ok).toBe(true);
+    if (!handedBack.ok) return;
+    expect(handedBack.errand).toMatchObject({
+      controller: 'reconciling',
+      control_epoch: 3,
+      principal_touched: 1,
+      reconciliation_required: 1,
+      effect_state: 'unknown',
+    });
+    expect(handedBack.errand.effect_attempt_id).toMatch(/^eff-/u);
+
+    const reconciled = await coordinator.exitReconciliation('errand-cont-explicit-ps', 3, {
+      kind: 'no_confirmation_visible',
+    });
+    expect(reconciled.ok).toBe(true);
+    expect(
+      await coordinator.admit({
+        errandId: 'errand-cont-explicit-ps',
+        expectedEpoch: 3,
+        actor: 'agent',
+        effect: 'book',
+      }),
+    ).toMatchObject({ admitted: false, reason: 'effect_outcome_unknown' });
+  });
 });
