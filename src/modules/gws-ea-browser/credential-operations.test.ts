@@ -44,11 +44,13 @@ import { upsertUserDm } from '../permissions/db/user-dms.js';
 import { upsertUser } from '../permissions/db/users.js';
 import './index.js';
 import { CredentialAttempts } from './credential-attempts.js';
+import * as authSubmitModule from './authentication-submit.js';
 import {
   credentialAuthorityRequest,
   credentialDestinationRefusal,
   executeCredentialForm,
   executeFillCredentials,
+  hasCredentialTransactionCue,
   recoverCredentialAttempts,
   notifyOrphanCredentialAttempts,
   registerCredentialAuthorityDelivery,
@@ -58,6 +60,7 @@ import {
 } from './credential-operations.js';
 import { orphanCredentialNotice } from './credential-wording.js';
 import * as fillModule from './fill.js';
+import * as observeModule from './observe.js';
 import { ensureContainerConfig, updateContainerConfigJson } from '../../db/container-configs.js';
 import { BrowserStore } from './db.js';
 import { testLoginStore } from './testing/login-store.js';
@@ -577,6 +580,186 @@ describe('the browser credential request', () => {
       ]) {
         expect(credentialDestinationRefusal(url, 'rotation', 'shop.example'), url).toBe('account_security');
       }
+    });
+
+    it('binds a password-change form when unrelated page footer/help text mentions order total, while still blocking checkout forms', async () => {
+      expect(
+        hasCredentialTransactionCue({
+          formText: 'Current password New password Change password',
+          adjacentText: 'Help: Where can I find my order total?',
+        }),
+      ).toBe(false);
+      expect(
+        hasCredentialTransactionCue({
+          formText: 'Current password New password Order total: $10.00 Change password',
+          adjacentText: '',
+        }),
+      ).toBe(true);
+      expect(
+        hasCredentialTransactionCue({
+          formText: 'Email Password Create account',
+          adjacentText: 'Order total $10.00 due today, charged to your Visa card ending 4242.',
+        }),
+      ).toBe(true);
+
+      await assistantLogin();
+      const prepared = await ask({ operation: 'change_password', site: ORIGIN, username: USERNAME });
+      expect(prepared.status).toBe('recorded');
+      const authority = String(prepared.authority);
+
+      const makeFacts = (
+        overrides: Partial<authSubmitModule.NativeCredentialFacts>,
+        action = `${ORIGIN}/account/change-password`,
+      ): authSubmitModule.NativeCredentialFacts => ({
+        origin: ORIGIN,
+        tag: 'INPUT',
+        id: '',
+        name: 'password',
+        type: 'password',
+        autocomplete: 'new-password',
+        required: true,
+        label: '',
+        href: '',
+        readonly: false,
+        disabled: false,
+        override: null,
+        form: {
+          action,
+          method: 'post',
+          target: '',
+          fields: [
+            {
+              name: 'current_password',
+              type: 'password',
+              autocomplete: 'current-password',
+              readonly: false,
+              disabled: false,
+            },
+            { name: 'new_password', type: 'password', autocomplete: 'new-password', readonly: false, disabled: false },
+          ],
+        },
+        ...overrides,
+      });
+
+      const bodyInnerText = vi
+        .fn()
+        .mockResolvedValue(
+          'Security\nCurrent password\nNew password\nChange password\nFooter: Where can I find my order total?',
+        );
+      const frameEvaluate = vi.fn();
+      const frame = {
+        url: () => `${ORIGIN}/account/security`,
+        isDetached: () => false,
+        locator: () => ({
+          innerText: bodyInnerText,
+          count: vi.fn().mockResolvedValue(1),
+        }),
+        evaluate: frameEvaluate,
+      };
+      const makeElement = (role: string) => ({
+        role,
+        ownerFrame: async () => frame,
+        dispose: async () => undefined,
+      });
+      const currentEl = makeElement('current_password');
+      const newEl = makeElement('new_password');
+      const activateEl = makeElement('activate');
+      const page = {
+        mainFrame: () => frame,
+        on: vi.fn(),
+        off: vi.fn(),
+      };
+      const context: BrowserExecutionContext = {
+        job: { id: job.thread_id! },
+        request: { id: 'req-bind-tx' },
+        store: new BrowserStore(getDb()),
+        page: async () => page,
+        assertActive: async () => undefined,
+        wakeWaiters: async () => undefined,
+        remaining: () => 60_000,
+      } as unknown as BrowserExecutionContext;
+
+      const pinRefs = () =>
+        new Map([
+          ['e1', { frame, element: currentEl }],
+          ['e2', { frame, element: newEl }],
+          ['e3', { frame, element: activateEl }],
+        ]) as unknown as Map<string, observeModule.PinnedBrowserRef>;
+      vi.spyOn(observeModule, 'pinBrowserRefs').mockImplementation(async () => pinRefs());
+      vi.spyOn(observeModule, 'disposeBrowserRefs').mockResolvedValue(undefined);
+      vi.spyOn(fillModule, 'withCredentialPageGuard').mockImplementation(async (_ctx, _page, run) => run());
+
+      const formPayload = {
+        authority,
+        current_password: ref(1),
+        new_password: ref(2),
+        activate: ref(3),
+      };
+
+      const inspectSpy = vi.spyOn(authSubmitModule, 'inspectNativeCredentialControl');
+      const mockBindings = (action: string, buttonLabel = 'Change password') => {
+        inspectSpy.mockImplementation(async (el) => {
+          const tagged = el as unknown as { role: string };
+          if (tagged.role === 'activate') {
+            return {
+              frameId: 'frame-1',
+              loaderId: 'loader-1',
+              controlBackendNodeId: 3,
+              formBackendNodeId: 10,
+              facts: makeFacts(
+                { tag: 'BUTTON', type: 'submit', name: '', autocomplete: '', label: buttonLabel },
+                action,
+              ),
+            };
+          }
+          return {
+            frameId: 'frame-1',
+            loaderId: 'loader-1',
+            controlBackendNodeId: tagged.role === 'current_password' ? 1 : 2,
+            formBackendNodeId: 10,
+            facts: makeFacts(
+              {
+                name: tagged.role,
+                autocomplete: tagged.role === 'current_password' ? 'current-password' : 'new-password',
+              },
+              action,
+            ),
+          };
+        });
+      };
+
+      // 1. Password-change form with unrelated footer/help text mentioning "order total" binds normally and reaches disclosure.
+      mockBindings(`${ORIGIN}/account/change-password`);
+      frameEvaluate.mockResolvedValue({
+        formText: 'Current password New password Change password',
+        adjacentText: 'Where can I find my order total?',
+      });
+      const discloseSpy = vi.spyOn(attempts, 'disclose').mockResolvedValue({ status: 'refused', reason: 'not_saved' });
+      const boundOutcome = await executeCredentialForm(context, formPayload, { attempts });
+      expect(boundOutcome).toEqual({ status: 'refused', reason: 'no_authority' });
+      expect(discloseSpy).toHaveBeenCalledTimes(1);
+
+      // 2. A form whose own text contains an order total cue is still refused with unsupported_control before disclosure.
+      discloseSpy.mockClear();
+      bodyInnerText.mockClear();
+      frameEvaluate.mockResolvedValue({
+        formText: 'Current password New password Order total $29.00 Change password',
+        adjacentText: '',
+      });
+      const txFormOutcome = await executeCredentialForm(context, formPayload, { attempts });
+      expect(txFormOutcome).toEqual({ status: 'refused', reason: 'unsupported_control' });
+      expect(discloseSpy).not.toHaveBeenCalled();
+      expect(bodyInnerText).not.toHaveBeenCalled();
+
+      // 3. An actual checkout destination URL is still refused with purchase_control before disclosure.
+      mockBindings(`${ORIGIN}/checkout/password`);
+      frameEvaluate.mockResolvedValue({
+        formText: 'Current password New password Change password',
+        adjacentText: '',
+      });
+      const checkoutOutcome = await executeCredentialForm(context, formPayload, { attempts });
+      expect(checkoutOutcome).toEqual({ status: 'refused', reason: 'purchase_control' });
+      expect(discloseSpy).not.toHaveBeenCalled();
     });
   });
 
@@ -1100,6 +1283,72 @@ describe("the principal's release of an attempt the host cannot settle", () => {
       threadId: null,
     });
     expect(await attempts.get(orphanId)).toMatchObject({ phase: 'rejected' });
+  });
+
+  it('reuses an open release card only for the current principal and pending status, issuing a fresh card when principal changes', async () => {
+    const orphanPrepared = await attempts.prepareSignup({
+      jobId: 'errand-orphan-principal-switch',
+      origin: ORIGIN,
+      username: 'v2_orphan_switch',
+    });
+    if (orphanPrepared.status !== 'prepared') throw new Error(orphanPrepared.status);
+    const orphanId = orphanPrepared.attempt.id;
+    await attempts.disclose(orphanId, { jobId: 'errand-orphan-principal-switch', origin: ORIGIN });
+    await attempts.markUnknown(orphanId, { signal: 'interrupted' });
+
+    // First request creates a pending release card for PRINCIPAL; repeating reuses it.
+    expect(
+      await credentialAuthorityRequest({ thread: '', operation: 'release', authority: orphanId }, main, { attempts }),
+    ).toEqual({ status: 'awaiting_principal' });
+    expect(
+      await credentialAuthorityRequest({ thread: '', operation: 'release', authority: orphanId }, main, { attempts }),
+    ).toEqual({ status: 'awaiting_principal' });
+    const firstCards = (await pending()).filter((row) => row.payload.includes(orphanId));
+    expect(firstCards).toHaveLength(1);
+    expect(firstCards[0]).toMatchObject({ approver_user_id: PRINCIPAL, status: 'pending' });
+
+    // Changing the selected principal must issue a fresh pending card for the new principal rather than reusing the old card.
+    const secondPrincipal = 'gchat:principal-2';
+    const at = new Date().toISOString();
+    await createMessagingGroup({
+      id: 'mg-principal-2-dm',
+      channel_type: 'gchat',
+      platform_id: 'spaces/dm-principal-2',
+      name: 'Taylor',
+      is_group: 0,
+      unknown_sender_policy: 'strict',
+      created_at: at,
+    });
+    await upsertUser({ id: secondPrincipal, kind: 'gchat', display_name: 'Taylor', created_at: at });
+    await bindVerifiedPrincipalUser(secondPrincipal, at);
+    await upsertUserDm({
+      user_id: secondPrincipal,
+      channel_type: 'gchat',
+      messaging_group_id: 'mg-principal-2-dm',
+      resolved_at: at,
+    });
+
+    expect(
+      await credentialAuthorityRequest({ thread: '', operation: 'release', authority: orphanId }, main, { attempts }),
+    ).toEqual({ status: 'awaiting_principal' });
+    const afterSwitchCards = (await pending()).filter((row) => row.payload.includes(orphanId));
+    expect(afterSwitchCards).toHaveLength(2);
+    const secondCard = afterSwitchCards.find((row) => row.approver_user_id === secondPrincipal);
+    expect(secondCard).toMatchObject({ approver_user_id: secondPrincipal, status: 'pending' });
+
+    // A non-pending row for the current principal must not suppress creating a fresh pending card.
+    await getDb().run(
+      "UPDATE pending_approvals SET status = 'rejected' WHERE approval_id = ?",
+      secondCard!.approval_id,
+    );
+    expect(
+      await credentialAuthorityRequest({ thread: '', operation: 'release', authority: orphanId }, main, { attempts }),
+    ).toEqual({ status: 'awaiting_principal' });
+    const pendingForSecond = (await pending()).filter(
+      (row) => row.payload.includes(orphanId) && row.approver_user_id === secondPrincipal && row.status === 'pending',
+    );
+    expect(pendingForSecond).toHaveLength(1);
+    expect(pendingForSecond[0]!.approval_id).not.toBe(secondCard!.approval_id);
   });
 });
 

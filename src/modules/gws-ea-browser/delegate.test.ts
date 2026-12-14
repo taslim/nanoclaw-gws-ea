@@ -16,18 +16,24 @@ vi.mock('../../request-wake.js', () => ({ requestWake: vi.fn(async () => true) }
 
 import { closeDb, createAgentGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
 import { resolveSystemSession, withExistingMailboxSession } from '../../session-manager.js';
+import * as approvalsLifecycle from '../approvals/lifecycle.js';
 import '../gws-ea-profile/index.js';
 import '../gws-ea-matters/index.js';
+import * as mattersDb from '../gws-ea-matters/db.js';
 import { closeMatter, getMatter, openMatter } from '../gws-ea-matters/db.js';
 import {
+  SETTLE_HOLD_APPROVAL_ACTION,
+  applyPrincipalHoldSettlement,
   configureBrowserDelegateHooks,
   handleErrandReport,
   handleManageBrowserErrand,
   handleStartBrowserErrand,
 } from './delegate.js';
+import { errandCockpit } from './errand-cockpit-session.js';
 import { ErrandControlCoordinator, parseErrandMandate } from './errands.js';
 import './index.js';
 import * as loginStoreModule from './login-store.js';
+import { PaymentIntentStore } from './payment-intent-store.js';
 import { configureBrowserAccess } from './testing/browser-access.js';
 import { useAvailableBrowser } from './testing/browser-runtime.js';
 import { testLoginStore } from './testing/login-store.js';
@@ -276,5 +282,192 @@ describe('browser errand delegation regressions', () => {
         mainSession,
       ),
     ).rejects.toThrow(/closed/iu);
+  });
+
+  it('cancels the newly created errand without sending its brief if placeInMatter fails', async () => {
+    const mainSession = (await resolveSystemSession('main', 'system:test:main-matter-fail')).session;
+    const opened = (
+      await openMatter({
+        title: 'Book hotel',
+        openLoop: 'Reserve room near venue.',
+        links: [],
+      })
+    ).matter;
+    vi.spyOn(mattersDb, 'placeInMatter').mockRejectedValueOnce(new Error('matter closed concurrently'));
+
+    await expect(
+      handleStartBrowserErrand(
+        {
+          title: 'Reserve room',
+          goal: 'Book refundable hotel room',
+          identity_context: 'assistant',
+          mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+          matter_id: opened.id,
+        },
+        mainSession,
+      ),
+    ).rejects.toThrow(/matter closed concurrently/iu);
+
+    const errands = await new ErrandControlCoordinator(getDb()).listErrands();
+    expect(errands).toHaveLength(1);
+    expect(errands[0]!.controller).toBe('cancelled');
+    const inbox = await withExistingMailboxSession('browser', errands[0]!.browser_session_id!, (mailbox) =>
+      mailbox.getInboundRecords(),
+    );
+    expect(inbox ?? []).toHaveLength(0);
+  });
+
+  it('scopes hold-settlement payment reconciliation strictly to the disposed attempt and leaves a later unconfirmed intent untouched', async () => {
+    const mainSession = (await resolveSystemSession('main', 'system:test:main-settle-scope')).session;
+    const started = await handleStartBrowserErrand(
+      {
+        title: 'Checkout item',
+        goal: 'Complete checkout',
+        identity_context: 'assistant',
+        mandate: { spend: { mode: 'confirm_all' }, effects: ['navigate', 'pay_via_pay_tool'] },
+      },
+      mainSession,
+    );
+    const errandId = String(started.errand_id);
+    const now = new Date().toISOString();
+    await getDb().run(
+      `INSERT INTO gws_ea_browser_payment_intents (
+         id, job_id, request_id, attempt_seq, site, provider_id, approval_mode, instrument_kind,
+         state, cancel_requested, idempotency_key, facts_json, bounds_json, surface_json, created_at, updated_at
+       ) VALUES ('pi-attempt-a', ?, 'req-a', 1, 'shop.example', 'link', 'host_card', 'card', 'unconfirmed', 0, 'idem-a', '{}', '{}', '{}', ?, ?)`,
+      errandId,
+      now,
+      now,
+    );
+    const coordinator = new ErrandControlCoordinator(getDb());
+    const unknownA = await coordinator.markEffectUnknown(errandId, 'commit_timeout_a', { intentId: 'pi-attempt-a' });
+    if (!unknownA.ok) throw new Error('expected unknownA');
+
+    // Seed an open settle-hold card so disposal detaches it and awaits finishApprovalWithdrawal.
+    await getDb().run(
+      `INSERT INTO pending_approvals (
+         approval_id, request_id, action, payload, created_at, status, title, options_json, approver_user_id
+       ) VALUES ('appr-open-a', 'req-appr-a', ?, ?, ?, 'pending', 'Confirm?', '[]', 'slack:U_PRINCIPAL')`,
+      SETTLE_HOLD_APPROVAL_ACTION,
+      JSON.stringify({
+        errandId,
+        disposition: 'confirm_not_placed',
+        expectedEpoch: unknownA.errand.control_epoch,
+        effectAttemptId: 'pi-attempt-a',
+      }),
+      now,
+    );
+
+    // During the awaited approval withdrawal window (after attempt A is disposed), a subsequent payment B becomes unconfirmed.
+    let insertedLaterIntent = false;
+    vi.spyOn(approvalsLifecycle, 'finishApprovalWithdrawal').mockImplementation(async () => {
+      if (!insertedLaterIntent) {
+        insertedLaterIntent = true;
+        const later = new Date(Date.now() + 1_000).toISOString();
+        await getDb().run(
+          `INSERT INTO gws_ea_browser_payment_intents (
+             id, job_id, request_id, attempt_seq, site, provider_id, approval_mode, instrument_kind,
+             state, cancel_requested, idempotency_key, facts_json, bounds_json, surface_json, created_at, updated_at
+           ) VALUES ('pi-attempt-b', ?, 'req-b', 2, 'shop.example', 'link', 'host_card', 'card', 'unconfirmed', 0, 'idem-b', '{}', '{}', '{}', ?, ?)`,
+          errandId,
+          later,
+          later,
+        );
+      }
+      return true;
+    });
+
+    const settled = await applyPrincipalHoldSettlement({
+      errandId,
+      disposition: 'confirm_not_placed',
+      expectedEpoch: unknownA.errand.control_epoch,
+      expectedAttemptId: 'pi-attempt-a',
+      proof: { source: 'principal_approval', approval_id: 'appr-settle-a' },
+    });
+    expect(settled.ok).toBe(true);
+    expect(insertedLaterIntent).toBe(true);
+
+    const store = new PaymentIntentStore(getDb());
+    expect((await store.get('pi-attempt-a'))?.state).toBe('aborted');
+    expect((await store.get('pi-attempt-b'))?.state).toBe('unconfirmed');
+  });
+
+  it('preserves a still-open decide prompt in cockpit broadcasts when settling an unknown effect as confirm_not_placed', async () => {
+    const mainSession = (await resolveSystemSession('main', 'system:test:main-decide-open')).session;
+    const started = await handleStartBrowserErrand(
+      {
+        title: 'Choose shipping',
+        goal: 'Select shipping speed',
+        identity_context: 'assistant',
+        mandate: { spend: { mode: 'confirm_all' }, effects: ['navigate', 'choose'] },
+      },
+      mainSession,
+    );
+    const errandId = String(started.errand_id);
+    const coordinator = new ErrandControlCoordinator(getDb());
+    const initial = (await coordinator.getErrand(errandId))!;
+    const opened = await coordinator.openDecision({
+      errandId,
+      expectedEpoch: initial.control_epoch,
+      kind: 'decide',
+      prompt: { title: 'Shipping speed', summary: 'Standard or express?', options: ['Standard', 'Express'] },
+    });
+    if (!opened.ok) throw new Error('expected open decide decision');
+
+    const marked = await coordinator.markEffectUnknown(errandId, 'ambiguous_submit');
+    if (!marked.ok) throw new Error('expected unknown effect');
+
+    const broadcastSpy = vi.spyOn(errandCockpit, 'broadcastErrandDecision');
+    const settled = await applyPrincipalHoldSettlement({
+      errandId,
+      disposition: 'confirm_not_placed',
+      expectedEpoch: marked.errand.control_epoch,
+      expectedAttemptId: marked.errand.effect_attempt_id!,
+      proof: { source: 'principal_approval', approval_id: 'appr-keep-decide' },
+    });
+    expect(settled.ok).toBe(true);
+    expect(broadcastSpy).toHaveBeenCalledWith(
+      errandId,
+      expect.objectContaining({ id: opened.decision.id, kind: 'decide', status: 'open' }),
+    );
+  });
+
+  it('deduplicates the unknown_hold_cleared browser wake when a restartSafe settlement approval replays', async () => {
+    const mainSession = (await resolveSystemSession('main', 'system:test:main-wake-dedup')).session;
+    const started = await handleStartBrowserErrand(
+      {
+        title: 'Submit booking',
+        goal: 'Submit booking form',
+        identity_context: 'assistant',
+        mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+      },
+      mainSession,
+    );
+    const errandId = String(started.errand_id);
+    const coordinator = new ErrandControlCoordinator(getDb());
+    const marked = await coordinator.markEffectUnknown(errandId, 'submit_timeout');
+    if (!marked.ok) throw new Error('expected unknown effect');
+
+    const settlementInput = {
+      errandId,
+      disposition: 'confirm_not_placed' as const,
+      expectedEpoch: marked.errand.control_epoch,
+      expectedAttemptId: marked.errand.effect_attempt_id!,
+      proof: { source: 'principal_approval', approval_id: 'appr-replay-wake-1' },
+    };
+
+    const first = await applyPrincipalHoldSettlement(settlementInput);
+    expect(first.ok).toBe(true);
+
+    // Replay the exact same settlement approval as happens when a restartSafe approval resumes after host restart.
+    const replay = await applyPrincipalHoldSettlement(settlementInput);
+    expect(replay.ok).toBe(true);
+
+    const browserSessionId = marked.errand.browser_session_id!;
+    const records =
+      (await withExistingMailboxSession('browser', browserSessionId, (mailbox) => mailbox.getInboundRecords())) ?? [];
+    const clearedWakes = records.filter((record) => record.content.includes('unknown_hold_cleared'));
+    expect(clearedWakes).toHaveLength(1);
+    expect(clearedWakes[0]!.id).toBe('errand-hold-cleared-appr-replay-wake-1');
   });
 });

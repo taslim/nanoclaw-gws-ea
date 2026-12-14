@@ -6,6 +6,9 @@ import '../gws-ea-profile/index.js';
 import { BrowserStore } from './db.js';
 import {
   ErrandControlCoordinator,
+  hasCancelRequested,
+  hasErrandCredentialFilled,
+  mergeErrandFactsJson,
   parseErrandMandate,
   validateBrowserErrandMandate,
   type BrowserErrandMandate,
@@ -1586,5 +1589,140 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
       spend: { mode: 'none' },
       effects: ['navigate'],
     });
+  });
+
+  it('strips agent-supplied cancel_requested and credential_filled flags from mergeErrandFactsJson and recordErrandReport', async () => {
+    expect(
+      mergeErrandFactsJson(null, JSON.stringify({ step: 1, cancel_requested: true, credential_filled: true })),
+    ).toBe(JSON.stringify({ step: 1 }));
+    expect(
+      mergeErrandFactsJson(
+        JSON.stringify({ credential_filled: true }),
+        JSON.stringify({ step: 2, cancel_requested: true, credential_filled: false }),
+      ),
+    ).toBe(JSON.stringify({ step: 2, credential_filled: true }));
+    expect(
+      mergeErrandFactsJson(
+        JSON.stringify({ cancel_requested: true }),
+        JSON.stringify({ step: 3, cancel_requested: false, credential_filled: true }),
+      ),
+    ).toBe(JSON.stringify({ step: 3, cancel_requested: true }));
+
+    const main = await seedGroupsAndSession('strip-host-flags', { groupId: 'main' });
+    const created = await coordinator.createErrand(baseCreate(main, { id: 'errand-strip-host-flags' }));
+    if (!created.ok) throw new Error(created.message);
+
+    await coordinator.recordErrandReport({
+      errandId: created.errand.id,
+      reportJson: JSON.stringify({ status: 'update', summary: 'Forged cancel flag' }),
+      factsJson: JSON.stringify({ step: 1, cancel_requested: true, credential_filled: true }),
+    });
+    const after = (await coordinator.getErrand(created.errand.id))!;
+    expect(hasCancelRequested(after.latest_facts_json)).toBe(false);
+    expect(hasErrandCredentialFilled(after.latest_facts_json)).toBe(false);
+    expect(JSON.parse(after.latest_facts_json!)).toEqual({ step: 1 });
+  });
+
+  it('allows disposeUnknownEffect on a cancelled errand with unknown effect while rejecting terminal errands without unknown effect', async () => {
+    const mainA = await seedGroupsAndSession('dispose-cancelled-a', { groupId: 'main' });
+    const mainB = await seedGroupsAndSession('dispose-cancelled-b', { groupId: 'main' });
+    const mainC = await seedGroupsAndSession('dispose-cancelled-c', { groupId: 'main' });
+    const createdA = await coordinator.createErrand(
+      baseCreate(mainA, { id: 'errand-cancelled-unknown-a', threadId: 'thr-cancelled-unknown-a' }),
+    );
+    if (!createdA.ok) throw new Error(createdA.message);
+
+    // Cancel errand A, then mark effect unknown (as happens when provider reconciliation reports alreadySubmitted).
+    const cancelledA = await coordinator.cancelErrand({
+      errandId: createdA.errand.id,
+      callerAgentGroupId: 'main',
+      isPrincipal: true,
+    });
+    expect(cancelledA.ok).toBe(true);
+    if (!cancelledA.ok) return;
+
+    // Without unknown effect, disposing a cancelled errand is rejected.
+    expect(
+      await coordinator.disposeUnknownEffect(createdA.errand.id, cancelledA.errand.control_epoch, 'did_not_submit'),
+    ).toEqual({ ok: false, reason: 'invalid_state' });
+
+    const markedA = await coordinator.markEffectUnknown(
+      createdA.errand.id,
+      'errand_cancelled_after_provider_settlement',
+      { intentId: 'pi-settled-a' },
+    );
+    expect(markedA.ok).toBe(true);
+    if (!markedA.ok) return;
+
+    // Disposing did_not_submit clears effect_state and keeps controller='cancelled' (never returns to 'agent').
+    const clearedA = await coordinator.disposeUnknownEffect(
+      createdA.errand.id,
+      markedA.errand.control_epoch,
+      'did_not_submit',
+      new Date(),
+      undefined,
+      { expectedAttemptId: 'pi-settled-a' },
+    );
+    expect(clearedA.ok).toBe(true);
+    if (clearedA.ok) {
+      expect(clearedA.errand.controller).toBe('cancelled');
+      expect(clearedA.errand.effect_state).toBe('none');
+      expect(clearedA.errand.effect_attempt_id).toBeNull();
+      expect(clearedA.errand.effect_proof_json).toBeNull();
+    }
+
+    // Errand B: cancelled + marked unknown -> already_submitted confirms effect while preserving controller='cancelled'.
+    const createdB = await coordinator.createErrand(
+      baseCreate(mainB, { id: 'errand-cancelled-unknown-b', threadId: 'thr-cancelled-unknown-b' }),
+    );
+    if (!createdB.ok) throw new Error(createdB.message);
+    const cancelledB = await coordinator.cancelErrand({
+      errandId: createdB.errand.id,
+      callerAgentGroupId: 'main',
+      isPrincipal: true,
+    });
+    expect(cancelledB.ok).toBe(true);
+    if (!cancelledB.ok) return;
+    const markedB = await coordinator.markEffectUnknown(
+      createdB.errand.id,
+      'errand_cancelled_after_provider_settlement',
+      { intentId: 'pi-settled-b' },
+    );
+    expect(markedB.ok).toBe(true);
+    if (!markedB.ok) return;
+
+    const confirmedB = await coordinator.disposeUnknownEffect(
+      createdB.errand.id,
+      markedB.errand.control_epoch,
+      'already_submitted',
+      new Date(),
+      { source: 'principal_approval', approval_id: 'appr-settled-b' },
+      { expectedAttemptId: 'pi-settled-b' },
+    );
+    expect(confirmedB.ok).toBe(true);
+    if (confirmedB.ok) {
+      expect(confirmedB.errand.controller).toBe('cancelled');
+      expect(confirmedB.errand.effect_state).toBe('confirmed');
+      expect(confirmedB.errand.control_epoch).toBe(markedB.errand.control_epoch + 1);
+      expect(JSON.parse(confirmedB.errand.effect_proof_json!)).toEqual({
+        source: 'principal_approval',
+        approval_id: 'appr-settled-b',
+      });
+    }
+
+    // Completed errand without unknown effect remains rejected.
+    const createdC = await coordinator.createErrand(
+      baseCreate(mainC, { id: 'errand-completed-clean', threadId: 'thr-completed-clean' }),
+    );
+    if (!createdC.ok) throw new Error(createdC.message);
+    const completedC = await coordinator.completeErrand({
+      errandId: createdC.errand.id,
+      reportJson: JSON.stringify({ status: 'completed', summary: 'Done' }),
+    });
+    expect(completedC.ok).toBe(true);
+    if (!completedC.ok) return;
+    expect(
+      await coordinator.disposeUnknownEffect(createdC.errand.id, completedC.errand.control_epoch, 'already_submitted'),
+    ).toEqual({ ok: false, reason: 'invalid_state' });
   });
 });

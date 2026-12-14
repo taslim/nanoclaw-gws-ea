@@ -339,8 +339,10 @@ export function hasErrandCredentialFilled(latestFactsJson: string | null): boole
 }
 
 /**
- * Merges incoming report facts with existing errand facts while preserving
- * host-owned lifecycle flags (`cancel_requested`, `credential_filled`).
+ * Merges incoming report facts with existing errand facts while keeping
+ * host-owned lifecycle flags (`cancel_requested`, `credential_filled`)
+ * strictly host-controlled (stripped from incoming facts and preserved
+ * only when already set on the existing row).
  */
 export function mergeErrandFactsJson(
   existingFactsJson: string | null,
@@ -349,11 +351,12 @@ export function mergeErrandFactsJson(
   if (incomingFactsJson == null) return existingFactsJson;
   const keepCancelRequested = hasCancelRequested(existingFactsJson);
   const keepCredentialFilled = hasErrandCredentialFilled(existingFactsJson);
-  if (!keepCancelRequested && !keepCredentialFilled) return incomingFactsJson;
   try {
     const parsed: unknown = JSON.parse(incomingFactsJson);
     if (!isRecord(parsed)) return existingFactsJson;
     const merged: Record<string, unknown> = { ...parsed };
+    delete merged.cancel_requested;
+    delete merged.credential_filled;
     if (keepCancelRequested) merged.cancel_requested = true;
     if (keepCredentialFilled) merged.credential_filled = true;
     return JSON.stringify(merged);
@@ -1951,7 +1954,9 @@ export class ErrandControlCoordinator {
     return this.db.transaction(async () => {
       const errand = await this.getErrand(errandId);
       if (!errand) return { ok: false, reason: 'not_found' };
-      if (TERMINAL_CONTROLLERS.has(errand.controller)) return { ok: false, reason: 'invalid_state' };
+      if (TERMINAL_CONTROLLERS.has(errand.controller) && errand.effect_state !== 'unknown') {
+        return { ok: false, reason: 'invalid_state' };
+      }
       if (errand.control_epoch !== expectedEpoch) return { ok: false, reason: 'stale_epoch' };
       if (errand.effect_state !== 'unknown') return { ok: false, reason: 'invalid_state' };
       if (options?.expectedAttemptId !== undefined && errand.effect_attempt_id !== options.expectedAttemptId) {
@@ -1993,11 +1998,12 @@ export class ErrandControlCoordinator {
       } else {
         const nextEpoch = expectedEpoch + 1;
         eventEpoch = nextEpoch;
+        const nextController: BrowserErrandController = errand.controller === 'cancelled' ? 'cancelled' : 'completed';
         const update = await this.db.run(
           `UPDATE gws_ea_browser_errands
            SET effect_state = 'confirmed',
                effect_proof_json = ?,
-               controller = 'completed',
+               controller = ?,
                control_epoch = ?,
                private_mode = 0,
                principal_touched = 0,
@@ -2008,6 +2014,7 @@ export class ErrandControlCoordinator {
                updated_at = ?
            WHERE ${whereClauses.join(' AND ')}`,
           JSON.stringify(proof ?? { source: 'principal_disposition', at }),
+          nextController,
           nextEpoch,
           at,
           ...whereParams,

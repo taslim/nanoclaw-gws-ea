@@ -773,18 +773,28 @@ export async function finishDetachedWatchCardWithdrawals(
   options: { readonly ignoreWithdrawalErrors?: boolean; readonly checkTable?: boolean } = {},
 ): Promise<void> {
   if (approvals.length === 0) return;
+  const succeededIds: string[] = [];
   for (const approval of approvals) {
     const withdrawal = finishApprovalWithdrawal(approval, note, terminalState);
-    if (options.ignoreWithdrawalErrors) await withdrawal.catch(() => undefined);
-    else await withdrawal;
+    if (options.ignoreWithdrawalErrors) {
+      const succeeded = await withdrawal.then(
+        () => true,
+        () => false,
+      );
+      if (succeeded) succeededIds.push(approval.approval_id);
+    } else {
+      await withdrawal;
+      succeededIds.push(approval.approval_id);
+    }
   }
+  if (succeededIds.length === 0) return;
   if (options.checkTable && !(await db.hasTable('gws_ea_browser_watches'))) return;
   const finishedAt = new Date().toISOString();
-  for (const approval of approvals) {
+  for (const approvalId of succeededIds) {
     await db.run(
       'UPDATE gws_ea_browser_watches SET approval_finished_at = ? WHERE approval_id = ?',
       finishedAt,
-      approval.approval_id,
+      approvalId,
     );
   }
 }

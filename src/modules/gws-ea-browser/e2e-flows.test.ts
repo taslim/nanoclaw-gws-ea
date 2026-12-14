@@ -41,13 +41,14 @@ import { recordWebAlias } from '../gws-ea-profile/testing/web-alias.js';
 import { createWebIdentity, type VerifiedWebIdentity } from '../gws-ea-web/access.js';
 import type { WebPolicyFile } from '../gws-ea-web/policy.js';
 import { createWebHandler, principalGate } from '../gws-ea-web/server.js';
+import { handleApprovalsResponse } from '../approvals/response-handler.js';
 import { upsertUser } from '../permissions/db/users.js';
 import { upsertUserDm } from '../permissions/db/user-dms.js';
 import type { BrowserExecutionContext } from './actions.js';
 import { cancelBrowserJob } from './cancel.js';
+import type { ChromeConnection } from './connection.js';
 import { BrowserStore } from './db.js';
 import {
-  applyPrincipalHoldSettlement,
   configureBrowserDelegateHooks,
   handleManageBrowserErrand,
   handleSettleBrowserHold,
@@ -467,6 +468,15 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
     return { coordinator, errand: created.errand, context, session };
   }
 
+  const defaultDelegateHooks = {
+    wakeSession: async () => true,
+    closeErrandTabs: async () => undefined,
+    resolveTakeoverUrl: async (errandId: string) => ({
+      takeoverAvailable: true,
+      browserUrl: `https://${HOST}/browser/${errandId}`,
+    }),
+  };
+
   beforeEach(async () => {
     fs.rmSync(ROOT, { recursive: true, force: true });
     fs.mkdirSync(`${ROOT}/browser`, { recursive: true, mode: 0o700 });
@@ -529,14 +539,7 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
     });
 
     configureTakeoverWebHost(async () => HOST);
-    configureBrowserDelegateHooks({
-      wakeSession: async () => true,
-      closeErrandTabs: async () => undefined,
-      resolveTakeoverUrl: async (errandId) => ({
-        takeoverAvailable: true,
-        browserUrl: `https://${HOST}/browser/${errandId}`,
-      }),
-    });
+    configureBrowserDelegateHooks(defaultDelegateHooks);
   });
 
   afterEach(async () => {
@@ -547,6 +550,7 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
     await errandCockpit.closeAll();
     resetErrandControlHooks();
     configureTakeoverWebHost(undefined);
+    configureBrowserDelegateHooks({});
     while (openServers.length > 0) {
       const srv = openServers.pop()!;
       srv.closeAllConnections();
@@ -781,32 +785,94 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
   });
 
   it('4. handles OAuth and rel=noopener 3DS popups in real Chromium without losing the opener checkout', async () => {
-    const { context: browserContext, page } = await newIsolatedPage();
-    await page.goto(merchantUrl('partner.example', '/popup-host'));
+    const browserContext = await browser.newContext({ viewport: null });
+    openContexts.push(browserContext);
+    const probe = await browserContext.newPage();
+    const probeCdp = await browserContext.newCDPSession(probe);
+    const { targetInfo } = await probeCdp.send('Target.getTargetInfo');
+    await probeCdp.detach();
+    await probe.close();
 
-    const oauthPromise = browserContext.waitForEvent('page');
-    await page.locator('#oauth-btn').click();
-    const oauthPopup = await oauthPromise;
-    await oauthPopup.waitForLoadState('domcontentloaded');
-
-    const threeDsPromise = browserContext.waitForEvent('page');
-    await page.locator('#threeds-link').click();
-    const threeDsPopup = await threeDsPromise;
-    await threeDsPopup.waitForLoadState('domcontentloaded');
-
-    expect(await oauthPopup.locator('h1').textContent()).toBe('Partner OAuth Login');
-    expect(await threeDsPopup.locator('h1').textContent()).toBe('Bank 3DS Verification');
-    expect(await page.locator('h1').textContent()).toBe('Partner Checkout');
-    expect(await oauthPopup.opener()).toBe(page);
-    expect(await threeDsPopup.evaluate('window.opener')).toBeNull();
-
-    // Verify ErrandTabManager tracks split audience focus (viewer follows popup, agent stays on primary until select).
+    const browserCdp = await browser.newBrowserCDPSession();
     const tabManager = new ErrandTabManager(
-      { context: browserContext, session: { send: vi.fn(async () => ({})) } } as unknown as never,
+      { browser, context: browserContext, session: browserCdp } as unknown as ChromeConnection,
       browserContext,
+      targetInfo.browserContextId,
     );
-    // Cleanly close manager listener after verifying no crash on context teardown.
-    await tabManager.close();
+    const errandId = 'e2e-popup-focus';
+
+    try {
+      const page = await tabManager.pageForJob(errandId);
+      await page.goto(merchantUrl('partner.example', '/popup-host'));
+
+      const initialTabs = tabManager.tabsForErrand(errandId);
+      expect(initialTabs).toHaveLength(1);
+      const primaryTabId = initialTabs[0]!.tabId;
+      expect(tabManager.activeTabForViewer(errandId)).toBe(page);
+      expect(tabManager.activeTabForAgent(errandId)).toBe(page);
+
+      const oauthPromise = browserContext.waitForEvent('page');
+      await page.locator('#oauth-btn').click();
+      const oauthPopup = await oauthPromise;
+      await oauthPopup.waitForLoadState('domcontentloaded');
+      await vi.waitFor(() => expect(tabManager.tabsForErrand(errandId)).toHaveLength(2));
+
+      expect(await oauthPopup.locator('h1').textContent()).toBe('Partner OAuth Login');
+      expect(await oauthPopup.opener()).toBe(page);
+
+      // Human viewer follows the OAuth popup immediately; agent stays on the primary tab.
+      const afterOauthTabs = tabManager.tabsForErrand(errandId);
+      const oauthTab = afterOauthTabs.find((tab) => tab.tabId !== primaryTabId);
+      expect(oauthTab).toBeDefined();
+      expect(oauthTab?.openerTabId).toBe(primaryTabId);
+      expect(oauthTab?.activeForViewer).toBe(true);
+      expect(oauthTab?.activeForAgent).toBe(false);
+      expect(tabManager.activeTabForViewer(errandId)).toBe(oauthPopup);
+      expect(tabManager.activeTabForAgent(errandId)).toBe(page);
+      expect(tabManager.lastOpenedTabId(errandId)).toBe(oauthTab!.tabId);
+
+      const threeDsPromise = browserContext.waitForEvent('page');
+      await page.locator('#threeds-link').click();
+      const threeDsPopup = await threeDsPromise;
+      await threeDsPopup.waitForLoadState('domcontentloaded');
+      await vi.waitFor(() => expect(tabManager.tabsForErrand(errandId)).toHaveLength(3));
+
+      expect(await threeDsPopup.locator('h1').textContent()).toBe('Bank 3DS Verification');
+      expect(await page.locator('h1').textContent()).toBe('Partner Checkout');
+      expect(await threeDsPopup.evaluate('window.opener')).toBeNull();
+
+      // Even for rel=noopener popups, viewer follows immediately while agent stays on the primary tab.
+      const afterThreeDsTabs = tabManager.tabsForErrand(errandId);
+      const threeDsTab = afterThreeDsTabs.find((tab) => tab.tabId !== primaryTabId && tab.tabId !== oauthTab!.tabId);
+      expect(threeDsTab).toBeDefined();
+      expect(threeDsTab?.activeForViewer).toBe(true);
+      expect(threeDsTab?.activeForAgent).toBe(false);
+      expect(afterThreeDsTabs.find((tab) => tab.tabId === primaryTabId)).toMatchObject({
+        activeForAgent: true,
+        activeForViewer: false,
+      });
+      expect(tabManager.activeTabForViewer(errandId)).toBe(threeDsPopup);
+      expect(tabManager.activeTabForAgent(errandId)).toBe(page);
+      expect(tabManager.lastOpenedTabId(errandId)).toBe(threeDsTab!.tabId);
+
+      // Explicit agent tab selection switches agent focus and clears lastOpenedTabId.
+      expect(tabManager.selectAgentTab(errandId, threeDsTab!.tabId)).toBe(threeDsPopup);
+      expect(tabManager.activeTabForAgent(errandId)).toBe(threeDsPopup);
+      expect(tabManager.activeTabForViewer(errandId)).toBe(threeDsPopup);
+      expect(tabManager.lastOpenedTabId(errandId)).toBeNull();
+      expect(tabManager.tabsForErrand(errandId).find((tab) => tab.tabId === threeDsTab!.tabId)).toMatchObject({
+        activeForAgent: true,
+        activeForViewer: true,
+      });
+
+      // Agent can switch independently back to the OAuth tab while viewer remains on 3DS.
+      expect(tabManager.selectAgentTab(errandId, oauthTab!.tabId)).toBe(oauthPopup);
+      expect(tabManager.activeTabForAgent(errandId)).toBe(oauthPopup);
+      expect(tabManager.activeTabForViewer(errandId)).toBe(threeDsPopup);
+    } finally {
+      await tabManager.close();
+      await browserCdp.detach().catch(() => undefined);
+    }
   });
 
   it('5. narrows mandate mid-run, cancels awaiting Link approval atomically on Take Control, and rejects late 3s poller', async () => {
@@ -821,7 +887,15 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
     });
 
     const remoteCancels: string[] = [];
-    let remoteStatus: 'pending' | 'approved' | 'cancelled' = 'pending';
+    let pollCalls = 0;
+    let markPollStarted!: () => void;
+    const pollStarted = new Promise<void>((resolve) => {
+      markPollStarted = resolve;
+    });
+    let releaseStalePoll!: (response: { ok: true; status: 'approved'; expiresAt: string }) => void;
+    const stalePollResponse = new Promise<{ ok: true; status: 'approved'; expiresAt: string }>((resolve) => {
+      releaseStalePoll = resolve;
+    });
     const provider: BrowserPaymentProvider = {
       id: 'e2e-link-stub',
       displayName: 'E2E Link Stub',
@@ -835,18 +909,16 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
         externalRequestId: 'sr_e2e_cancel_1',
         approvalUrl: 'https://link.example/approve/sr_e2e_cancel_1',
       }),
-      pollAuthorization: async () =>
-        remoteStatus === 'approved'
-          ? { ok: true, status: 'approved', expiresAt: new Date(Date.now() + 60_000).toISOString() }
-          : remoteStatus === 'cancelled'
-            ? { ok: true, status: 'cancelled' }
-            : { ok: true, status: 'pending' },
+      pollAuthorization: async () => {
+        pollCalls += 1;
+        markPollStarted();
+        return stalePollResponse;
+      },
       issueCredential: async () => {
         throw new Error('Must never issue credential after principal Take Control cancellation');
       },
       cancelAuthorization: async (externalId) => {
         remoteCancels.push(externalId);
-        remoteStatus = 'cancelled';
         return { ok: true, status: 'cancelled' };
       },
       findOrphanAuthorization: async () => ({ status: 'not_found' }),
@@ -899,25 +971,40 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
       onCancelRemotePayment: (intent, errandId) => reconcileRemotePaymentCancellation(getDb(), intent, errandId),
     });
 
-    // Principal clicks Take Control -> host prompts to cancel the active pre-press Link payment.
-    const begin = await beginErrandTakeoverClaim({ errandId: 'e2e-link-cancel', expectedEpoch: 1 });
-    expect(begin.status).toBe('confirm_cancel_payment');
-    const claimEpoch = begin.status === 'confirm_cancel_payment' ? begin.errand.control_epoch : 0;
-
-    // Principal confirms cancellation -> remote cancel + orphan check run atomically before principal takes control.
-    const confirmed = await confirmErrandClaimWithPaymentCancel({
-      errandId: 'e2e-link-cancel',
-      expectedEpoch: claimEpoch,
-    });
-    expect(confirmed.status).toBe('claimed');
-    expect(remoteCancels).toEqual(['sr_e2e_cancel_1']);
-
-    // Simulate a late 3-second poller seeing a stale approved response: aborted intent is NEVER revived.
-    remoteStatus = 'approved';
+    // Start the 3-second poller while the intent is still awaiting_approval and hold its provider reply in flight.
+    const enqueuedCommits: string[] = [];
     const fakeQueue = { store: new BrowserStore(getDb()), leases: new SiteLeaseStore(getDb()) };
-    await pollExternalPaymentIntentsOnce(fakeQueue as unknown as never, async () => undefined);
-    const afterPoll = await intentStore.get(active!.id);
-    expect(afterPoll?.state).toBe('aborted');
+    const inFlightPoll = pollExternalPaymentIntentsOnce(fakeQueue as unknown as never, async (_queue, intentId) => {
+      enqueuedCommits.push(intentId);
+    });
+    try {
+      await pollStarted;
+      expect(pollCalls).toBe(1);
+
+      // Principal clicks Take Control -> host prompts to cancel the active pre-press Link payment.
+      const begin = await beginErrandTakeoverClaim({ errandId: 'e2e-link-cancel', expectedEpoch: 1 });
+      expect(begin.status).toBe('confirm_cancel_payment');
+      const claimEpoch = begin.status === 'confirm_cancel_payment' ? begin.errand.control_epoch : 0;
+
+      // Principal confirms cancellation -> remote cancel + orphan check run atomically before principal takes control.
+      const confirmed = await confirmErrandClaimWithPaymentCancel({
+        errandId: 'e2e-link-cancel',
+        expectedEpoch: claimEpoch,
+      });
+      expect(confirmed.status).toBe('claimed');
+      expect(remoteCancels).toEqual(['sr_e2e_cancel_1']);
+      expect((await intentStore.get(active!.id))?.state).toBe('aborted');
+
+      // Now deliver the stale 'approved' provider reply to the already-running poll: aborted intent is NEVER revived.
+      releaseStalePoll({ ok: true, status: 'approved', expiresAt: new Date(Date.now() + 60_000).toISOString() });
+      await inFlightPoll;
+      const afterPoll = await intentStore.get(active!.id);
+      expect(afterPoll?.state).toBe('aborted');
+      expect(enqueuedCommits).toEqual([]);
+    } finally {
+      releaseStalePoll({ ok: true, status: 'approved', expiresAt: new Date(Date.now() + 60_000).toISOString() });
+      await inFlightPoll;
+    }
 
     // Narrow mandate mid-run to spend: none -> verified on errand row.
     const mainSession = (await resolveSystemSession('main', 'system:main:e2e-5')).session;
@@ -940,7 +1027,10 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
     const { coordinator, context } = await createErrandFixture({
       id: 'e2e-cockpit-loop',
       page,
-      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill', 'choose'] },
+      mandate: {
+        spend: { mode: 'up_to', maxMinor: 100_00, currency: 'USD' },
+        effects: ['navigate', 'fill', 'choose', 'book'],
+      },
     });
 
     const cockpit = new ErrandCockpitManager({
@@ -1107,14 +1197,62 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
         mainSession,
       );
       expect(held).toMatchObject({ status: 'awaiting_principal', errand_id: 'e2e-cockpit-loop' });
-      const currentEpoch = (await coordinator.getErrand('e2e-cockpit-loop'))!.control_epoch;
-      const settled = await applyPrincipalHoldSettlement({
-        errandId: 'e2e-cockpit-loop',
-        disposition: 'confirm_not_placed',
-        expectedEpoch: currentEpoch,
+      const approvalId = String(held.approval_id ?? '');
+      expect(approvalId).toBeTruthy();
+
+      // Unauthorized user cannot approve the hold settlement card.
+      const refused = await handleApprovalsResponse({
+        questionId: approvalId,
+        value: 'approve',
+        userId: 'U_OTHER',
+        channelType: 'slack',
+        platformId: 'D_PRINCIPAL',
+        threadId: null,
       });
-      expect(settled.ok).toBe(true);
-      if (settled.ok) expect(settled.errand.effect_state).toBe('none');
+      expect(refused).toBe('refused');
+      expect((await coordinator.getErrand('e2e-cockpit-loop'))?.effect_state).toBe('unknown');
+
+      // Verified principal resolves the approval card through the registered handler and grant checks.
+      const approved = await handleApprovalsResponse({
+        questionId: approvalId,
+        value: 'approve',
+        userId: 'U_PRINCIPAL',
+        channelType: 'slack',
+        platformId: 'D_PRINCIPAL',
+        threadId: null,
+      });
+      expect(approved).toBe('accepted');
+      expect((await coordinator.getErrand('e2e-cockpit-loop'))?.effect_state).toBe('none');
+
+      // Once cleared by principal approval, the previously blocked commit action proceeds under the mandate.
+      const allowBookJudge: JudgeEvaluateFn = async () => ({
+        ok: true,
+        warm: true,
+        duration_ms: 4,
+        verdict: {
+          verdict: 'allow',
+          observed_action: 'submit_order_or_booking',
+          aria_matches_visual: true,
+          prompt_injection_detected: false,
+          reason: 'Within errand spend mandate after unknown hold cleared',
+        },
+      });
+      const retried = await executeBrowserBatch(
+        context,
+        {
+          actions: [
+            {
+              kind: 'click',
+              ref: findRef(exited.observation!.snapshot, 'Pay Now'),
+              generation: exited.observation!.generation,
+              effect: 'book',
+            },
+          ],
+        },
+        { record: false, evaluateJudge: allowBookJudge, composeJudgeImage: stubJudgeImage },
+      );
+      expect(retried.status).toBe('completed');
+      expect(await page.locator('#submitted').textContent()).toBe('Submitted order');
     } finally {
       watchWs?.terminate();
       controlWs?.terminate();
@@ -1540,48 +1678,62 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
       mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
     });
 
-    // When principal web host is unavailable, resolveErrandWebUrl falls back cleanly without breaking Decide cards.
+    // When principal web host is unavailable, resolveErrandWebUrl and start_browser_errand fall back cleanly.
     configureTakeoverWebHost(async () => undefined);
-    const unavailable = await resolveErrandWebUrl('e2e-teardown-fallback');
-    expect(unavailable).toBeUndefined();
-
-    const opened = await openErrandDecision({
-      errandId: 'e2e-teardown-fallback',
-      expectedEpoch: 1,
-      kind: 'decide',
-      prompt: {
-        title: 'Terms confirmation',
-        question: 'Approve organizer cancellation policy?',
-        options: ['Approve', 'Decline'],
-      },
-      binding: { pageUrl: 'https://tix.example/checkout', pageOrigin: 'https://tix.example', target: 'Terms checkbox' },
+    configureBrowserDelegateHooks({
+      ...defaultDelegateHooks,
+      resolveTakeoverUrl: async () => ({ takeoverAvailable: false }),
     });
-    expect(opened.ok).toBe(true);
-    if (!opened.ok) throw new Error('Expected open decision');
-    expect(opened.webUrl).toBeUndefined();
+    try {
+      const unavailable = await resolveErrandWebUrl('e2e-teardown-fallback');
+      expect(unavailable).toBeUndefined();
 
-    // Acquire a site lease, then cancel the errand and confirm full cleanup.
-    const leases = new SiteLeaseStore(getDb());
-    expect((await leases.acquire('e2e-teardown-fallback', 'https://tix.example/checkout', 'assistant')).acquired).toBe(
-      true,
-    );
+      const opened = await openErrandDecision({
+        errandId: 'e2e-teardown-fallback',
+        expectedEpoch: 1,
+        kind: 'decide',
+        prompt: {
+          title: 'Terms confirmation',
+          question: 'Approve organizer cancellation policy?',
+          options: ['Approve', 'Decline'],
+        },
+        binding: {
+          pageUrl: 'https://tix.example/checkout',
+          pageOrigin: 'https://tix.example',
+          target: 'Terms checkbox',
+        },
+      });
+      expect(opened.ok).toBe(true);
+      if (!opened.ok) throw new Error('Expected open decision');
+      expect(opened.webUrl).toBeUndefined();
 
-    const mainSession = (await resolveSystemSession('main', 'system:main:e2e-12')).session;
-    const startedViaTool = await handleStartBrowserErrand(
-      {
-        title: 'Quick check',
-        goal: 'Verify start_browser_errand fallback flag',
-        identity_context: 'guest',
-        mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
-      },
-      mainSession,
-    );
-    expect(startedViaTool).toMatchObject({ status: 'started' });
+      // Acquire a site lease, then cancel the errand and confirm full cleanup.
+      const leases = new SiteLeaseStore(getDb());
+      expect(
+        (await leases.acquire('e2e-teardown-fallback', 'https://tix.example/checkout', 'assistant')).acquired,
+      ).toBe(true);
 
-    await cancelBrowserJob('e2e-teardown-fallback');
-    const cancelled = await coordinator.getErrand('e2e-teardown-fallback');
-    expect(cancelled?.controller).toBe('cancelled');
-    expect((await leases.acquire('other-errand', 'https://tix.example/checkout', 'assistant')).acquired).toBe(true);
+      const mainSession = (await resolveSystemSession('main', 'system:main:e2e-12')).session;
+      const startedViaTool = await handleStartBrowserErrand(
+        {
+          title: 'Quick check',
+          goal: 'Verify start_browser_errand fallback flag',
+          identity_context: 'guest',
+          mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+        },
+        mainSession,
+      );
+      expect(startedViaTool).toMatchObject({ status: 'started', takeover_available: false });
+      expect(startedViaTool.browser_url).toBeUndefined();
+      expect('browser_url' in startedViaTool).toBe(false);
+
+      await cancelBrowserJob('e2e-teardown-fallback');
+      const cancelled = await coordinator.getErrand('e2e-teardown-fallback');
+      expect(cancelled?.controller).toBe('cancelled');
+      expect((await leases.acquire('other-errand', 'https://tix.example/checkout', 'assistant')).acquired).toBe(true);
+    } finally {
+      configureBrowserDelegateHooks(defaultDelegateHooks);
+    }
   });
 
   it('13. scrubs light-DOM and open shadow-DOM secrets in real Chromium and permanently taints the document', async () => {

@@ -2,13 +2,14 @@ import { randomUUID } from 'node:crypto';
 import { answeredGuard, answeringAction, forbidden, invalidArgs } from '../../cli/delivery-action.js';
 import { getDb } from '../../db/connection.js';
 import type { DbDriver } from '../../db/driver.js';
+import { isUniqueViolation } from '../../db/errors.js';
 import { getSession, getSessionsByAgentGroup } from '../../db/sessions.js';
 import { registerDeliveryAction } from '../../delivery.js';
 import { ALLOW, DENY, HOLD, defineGuardedAction, guard } from '../../guard/index.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import { log } from '../../log.js';
 import { requestWake } from '../../request-wake.js';
-import { resolveSystemSession, writeSessionMessage } from '../../session-manager.js';
+import { resolveSystemSession, withExistingMailboxSession, writeSessionMessage } from '../../session-manager.js';
 import type { PendingApproval, Session } from '../../types.js';
 import { finishApprovalWithdrawal, registerApprovalHandler, requestApproval } from '../approvals/index.js';
 import { forwardAttachedFiles, type ForwardedAttachment } from '../agent-to-agent/agent-route.js';
@@ -194,23 +195,36 @@ async function sendAndWake(
     text: string;
     sender: string;
     attachments?: readonly ForwardedAttachment[];
+    idempotent?: boolean;
   },
 ): Promise<void> {
-  await writeSessionMessage(target.agent_group_id, target.id, {
-    id: input.id,
-    kind: 'chat',
-    timestamp: input.timestamp,
-    platformId: input.platformId,
-    channelType: 'agent',
-    threadId: input.threadId,
-    ...(input.sourceSessionId ? { sourceSessionId: input.sourceSessionId } : {}),
-    content: JSON.stringify({
-      text: input.text,
-      sender: input.sender,
-      ...(input.attachments && input.attachments.length > 0 ? { attachments: input.attachments } : {}),
-    }),
-    trigger: true,
-  });
+  let alreadyWritten = false;
+  if (input.idempotent) {
+    alreadyWritten = Boolean(
+      await withExistingMailboxSession(target.agent_group_id, target.id, (mailbox) => mailbox.hasMessage(input.id)),
+    );
+  }
+  if (!alreadyWritten) {
+    try {
+      await writeSessionMessage(target.agent_group_id, target.id, {
+        id: input.id,
+        kind: 'chat',
+        timestamp: input.timestamp,
+        platformId: input.platformId,
+        channelType: 'agent',
+        threadId: input.threadId,
+        ...(input.sourceSessionId ? { sourceSessionId: input.sourceSessionId } : {}),
+        content: JSON.stringify({
+          text: input.text,
+          sender: input.sender,
+          ...(input.attachments && input.attachments.length > 0 ? { attachments: input.attachments } : {}),
+        }),
+        trigger: true,
+      });
+    } catch (error) {
+      if (!(input.idempotent && isUniqueViolation(error))) throw error;
+    }
+  }
   const wake = delegateHooks.wakeSession ?? ((s: Session) => requestWake(s, 'inbound-message'));
   await wake(target).catch((error: unknown) => {
     log.warn('Could not wake browser errand session', { sessionId: target.id, error: String(error) });
@@ -222,6 +236,7 @@ export async function wakeErrandAgentSession(
   errand: BrowserErrandRow,
   reason: string,
   payload: Record<string, unknown> = {},
+  options?: { readonly messageId?: string },
 ): Promise<void> {
   if (!errand.browser_session_id) return;
   const browserSession = await getSession(errand.browser_session_id);
@@ -229,12 +244,13 @@ export async function wakeErrandAgentSession(
   const at = new Date().toISOString();
   const detail = Object.keys(payload).length > 0 ? `\nDetails: ${JSON.stringify(payload)}` : '';
   await sendAndWake(browserSession, {
-    id: `errand-wake-${errand.id}-${randomUUID().slice(0, 8)}`,
+    id: options?.messageId ?? `errand-wake-${errand.id}-${randomUUID().slice(0, 8)}`,
     timestamp: at,
     platformId: 'host',
     threadId: errand.thread_id,
     text: `Host update for browser errand ${errand.id} (${reason}; controller=${errand.controller}, effect_state=${errand.effect_state}).${detail}`,
     sender: 'host',
+    idempotent: options?.messageId !== undefined,
   });
 }
 
@@ -428,7 +444,14 @@ export async function handleStartBrowserErrand(
     }
   });
   if (canLinkMatter) {
-    await placeInMatter(matterId, [{ kind: 'job', reference: threadId }]);
+    try {
+      await placeInMatter(matterId, [{ kind: 'job', reference: threadId }]);
+    } catch (error) {
+      await coordinator
+        .cancelErrand({ errandId, callerAgentGroupId: session.agent_group_id, isPrincipal: true })
+        .catch(() => undefined);
+      throw error;
+    }
   }
 
   const briefMessageId = `errand-brief-${errandId}`;
@@ -718,28 +741,74 @@ export const settleHoldPrincipalGuard = defineGuardedAction({
   },
 });
 
-async function wasDisposedByApproval(
+interface RecordedDisposal {
+  readonly createdAt: string;
+  readonly effectAttemptId?: string;
+}
+
+async function findDisposalByApproval(
   db: DbDriver,
   errandId: string,
   approvalId: string,
   disposition: 'already_submitted' | 'did_not_submit',
   expectedAttemptId?: string,
-): Promise<boolean> {
-  const latest = await db.get<{ payload_json: string }>(
-    "SELECT payload_json FROM gws_ea_browser_errand_events WHERE errand_id = ? AND kind = 'unknown_effect_disposed' ORDER BY created_at DESC, id DESC LIMIT 1",
+): Promise<RecordedDisposal | undefined> {
+  const latest = await db.get<{ payload_json: string; created_at: string }>(
+    "SELECT payload_json, created_at FROM gws_ea_browser_errand_events WHERE errand_id = ? AND kind = 'unknown_effect_disposed' ORDER BY created_at DESC, id DESC LIMIT 1",
     errandId,
   );
-  if (!latest) return false;
+  if (!latest) return undefined;
   try {
     const parsed: unknown = JSON.parse(latest.payload_json);
-    if (!isRecord(parsed)) return false;
-    if (parsed.approval_id !== approvalId || parsed.disposition !== disposition) return false;
-    if (expectedAttemptId !== undefined && parsed.effect_attempt_id !== expectedAttemptId) return false;
-    return true;
+    if (!isRecord(parsed)) return undefined;
+    if (parsed.approval_id !== approvalId || parsed.disposition !== disposition) return undefined;
+    if (expectedAttemptId !== undefined && parsed.effect_attempt_id !== expectedAttemptId) return undefined;
+    return {
+      createdAt: latest.created_at,
+      ...(typeof parsed.effect_attempt_id === 'string' ? { effectAttemptId: parsed.effect_attempt_id } : {}),
+    };
   } catch (error) {
-    if (error instanceof SyntaxError) return false;
+    if (error instanceof SyntaxError) return undefined;
     throw error;
   }
+}
+
+async function captureAttemptPaymentIntentIds(
+  db: DbDriver,
+  errand: Pick<BrowserErrandRow, 'id' | 'thread_id'>,
+  attemptId?: string,
+  createdAtLimit?: string,
+): Promise<readonly string[]> {
+  if (!(await db.hasTable('gws_ea_browser_payment_intents'))) return [];
+  const jobIds = await resolveErrandJobIds(db, errand);
+  if (jobIds.length === 0) return [];
+  const placeholders = jobIds.map(() => '?').join(', ');
+  if (attemptId) {
+    const boundIntent = await db.get<{ id: string; state: string }>(
+      `SELECT id, state FROM gws_ea_browser_payment_intents WHERE job_id IN (${placeholders}) AND id = ? LIMIT 1`,
+      ...jobIds,
+      attemptId,
+    );
+    if (boundIntent) {
+      return boundIntent.state === 'unconfirmed' || boundIntent.state === 'revoking' ? [boundIntent.id] : [];
+    }
+  }
+  const rows =
+    createdAtLimit !== undefined
+      ? await db.all<{ id: string }>(
+          `SELECT id FROM gws_ea_browser_payment_intents
+           WHERE job_id IN (${placeholders}) AND state IN ('unconfirmed', 'revoking') AND created_at <= ?
+           ORDER BY created_at DESC`,
+          ...jobIds,
+          createdAtLimit,
+        )
+      : await db.all<{ id: string }>(
+          `SELECT id FROM gws_ea_browser_payment_intents
+           WHERE job_id IN (${placeholders}) AND state IN ('unconfirmed', 'revoking')
+           ORDER BY created_at DESC`,
+          ...jobIds,
+        );
+  return rows.map((row) => row.id);
 }
 
 export async function applyPrincipalHoldSettlement(input: {
@@ -761,34 +830,53 @@ export async function applyPrincipalHoldSettlement(input: {
   const db = input.db ?? getDb();
   const coordinator = new ErrandControlCoordinator(db);
   const disposalDisposition = input.disposition === 'confirm_placed' ? 'already_submitted' : 'did_not_submit';
-  const resolved = await coordinator.disposeUnknownEffect(
-    input.errandId,
-    input.expectedEpoch,
-    disposalDisposition,
-    new Date(),
-    input.proof,
-    input.expectedAttemptId !== undefined ? { expectedAttemptId: input.expectedAttemptId } : undefined,
-  );
+  const approvalId = typeof input.proof?.approval_id === 'string' ? input.proof.approval_id : undefined;
 
+  const txResult = await db.transaction(async () => {
+    const beforeErrand = await coordinator.getErrand(input.errandId);
+    const resolved = await coordinator.disposeUnknownEffect(
+      input.errandId,
+      input.expectedEpoch,
+      disposalDisposition,
+      new Date(),
+      input.proof,
+      input.expectedAttemptId !== undefined ? { expectedAttemptId: input.expectedAttemptId } : undefined,
+    );
+    if (!resolved.ok) return { resolved, capturedIntentIds: [] as readonly string[] };
+    const disposedAttemptId = input.expectedAttemptId ?? beforeErrand?.effect_attempt_id ?? undefined;
+    const capturedIntentIds = await captureAttemptPaymentIntentIds(
+      db,
+      beforeErrand ?? resolved.errand,
+      disposedAttemptId,
+    );
+    return { resolved, capturedIntentIds };
+  });
+
+  const { resolved } = txResult;
   let settledErrand: BrowserErrandRow;
   let releasedWaitingErrandIds: readonly string[] = [];
   let withdrawnApprovals: readonly PendingApproval[] = [];
+  let capturedIntentIds: readonly string[] = txResult.capturedIntentIds;
 
   if (resolved.ok) {
     settledErrand = resolved.errand;
     releasedWaitingErrandIds = resolved.releasedWaitingErrandIds;
     withdrawnApprovals = resolved.withdrawnSettleApprovals ?? [];
   } else {
-    const approvalId = typeof input.proof?.approval_id === 'string' ? input.proof.approval_id : undefined;
     const current = approvalId ? await coordinator.getErrand(input.errandId) : undefined;
     const expectedEffectState = input.disposition === 'confirm_placed' ? 'confirmed' : 'none';
-    const replayingSameApproval =
-      approvalId !== undefined &&
-      current !== undefined &&
-      current.effect_state === expectedEffectState &&
-      (await wasDisposedByApproval(db, input.errandId, approvalId, disposalDisposition, input.expectedAttemptId));
-    if (!replayingSameApproval || !current) return resolved;
+    const recordedDisposal =
+      approvalId !== undefined && current !== undefined && current.effect_state === expectedEffectState
+        ? await findDisposalByApproval(db, input.errandId, approvalId, disposalDisposition, input.expectedAttemptId)
+        : undefined;
+    if (!recordedDisposal || !current) return resolved;
     settledErrand = current;
+    capturedIntentIds = await captureAttemptPaymentIntentIds(
+      db,
+      current,
+      input.expectedAttemptId ?? recordedDisposal.effectAttemptId,
+      recordedDisposal.createdAt,
+    );
   }
 
   for (const detached of withdrawnApprovals) {
@@ -797,15 +885,14 @@ export async function applyPrincipalHoldSettlement(input: {
     );
   }
 
-  if (await db.hasTable('gws_ea_browser_payment_intents')) {
+  if (capturedIntentIds.length > 0 && (await db.hasTable('gws_ea_browser_payment_intents'))) {
     const outcome = input.disposition === 'confirm_placed' ? 'placed' : 'not_placed';
-    const jobIds = await resolveErrandJobIds(db, settledErrand);
-    const placeholders = jobIds.map(() => '?').join(', ');
+    const idPlaceholders = capturedIntentIds.map(() => '?').join(', ');
     const intentsToReconcile = await db.all<{ id: string }>(
       `SELECT id FROM gws_ea_browser_payment_intents
-       WHERE job_id IN (${placeholders}) AND state IN ('unconfirmed', 'revoking')
+       WHERE id IN (${idPlaceholders}) AND state IN ('unconfirmed', 'revoking')
        ORDER BY created_at DESC`,
-      ...jobIds,
+      ...capturedIntentIds,
     );
     let firstReconcileError: unknown;
     for (const intent of intentsToReconcile) {
@@ -822,15 +909,19 @@ export async function applyPrincipalHoldSettlement(input: {
       throw firstReconcileError;
     }
   }
-  errandCockpit.broadcastErrandDecision(input.errandId, null);
+  const remainingDecision = await coordinator.getOpenDecision(input.errandId);
+  errandCockpit.broadcastErrandDecision(input.errandId, remainingDecision ?? null);
   errandCockpit.broadcastErrandState(settledErrand);
   if (releasedWaitingErrandIds.length > 0) {
     await delegateHooks.wakeWaitingErrands?.(releasedWaitingErrandIds).catch(() => undefined);
   }
   if (input.disposition === 'confirm_not_placed') {
-    await wakeErrandAgentSession(settledErrand, 'unknown_hold_cleared', {
-      disposition: input.disposition,
-    });
+    await wakeErrandAgentSession(
+      settledErrand,
+      'unknown_hold_cleared',
+      { disposition: input.disposition },
+      approvalId ? { messageId: `errand-hold-cleared-${approvalId}` } : undefined,
+    );
   }
   return { ok: true, errand: settledErrand, releasedWaitingErrandIds };
 }

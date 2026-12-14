@@ -336,9 +336,10 @@ async function credentialReleaseRequest(
   const decision = await guard(credentialReleaseGuard, { actor: agentActor(session), payload });
   if (decision.effect !== 'hold') throw forbidden(decision.reason);
   const open = await db.get<{ present: number }>(
-    'SELECT 1 AS present FROM pending_approvals WHERE action = ? AND payload = ? LIMIT 1',
+    "SELECT 1 AS present FROM pending_approvals WHERE action = ? AND payload = ? AND approver_user_id = ? AND status = 'pending' LIMIT 1",
     CREDENTIAL_RELEASE_APPROVAL,
     JSON.stringify(payload),
+    decision.approverUserId,
   );
   if (open) return { status: 'awaiting_principal' };
   const approvalId = await requestApproval({
@@ -659,6 +660,184 @@ const CREDENTIAL_FINANCIAL_ROUTE =
 const CREDENTIAL_PURCHASE_LABEL =
   /\b(?:trial|subscribe|subscription|checkout|buy|pay|purchase|donate|upgrade|place\s+order)\b/iu;
 const CREDENTIAL_TRANSACTION_CUE = /\b(?:order\s+total|total\s+due|due\s+today|charged\s+to\s+your)\b/iu;
+const CREDENTIAL_ADJACENT_TRANSACTION_CUE =
+  /\b(?:(?:order\s+total|total\s+due|due\s+today)\s*[:-]?\s*(?:[$€£¥₹]|(?:USD|EUR|GBP|CAD|AUD)\s*)\d|charged\s+to\s+your)\b/iu;
+
+export interface BoundTransactionText {
+  readonly formText: string;
+  readonly adjacentText?: string;
+}
+
+/** Exported for testing: detects transaction cues associated with a bound credential form or adjacent checkout summary. */
+export function hasCredentialTransactionCue(scope: BoundTransactionText): boolean {
+  if (CREDENTIAL_TRANSACTION_CUE.test(scope.formText)) return true;
+  return Boolean(scope.adjacentText && CREDENTIAL_ADJACENT_TRANSACTION_CUE.test(scope.adjacentText));
+}
+
+interface PageDomNode {
+  readonly nodeType: number;
+  readonly nodeValue?: string | null;
+  readonly tagName?: string;
+  readonly innerText?: string;
+  readonly textContent?: string | null;
+  readonly childNodes: Iterable<PageDomNode>;
+  readonly children?: Iterable<PageDomNode>;
+  readonly parentElement?: PageDomNode | null;
+  readonly form?: PageDomNode | null;
+  readonly labels?: Iterable<PageDomNode> | null;
+  readonly type?: string;
+  readonly value?: string;
+  matches?(selector: string): boolean;
+  querySelector?(selector: string): PageDomNode | null;
+  getRootNode?(): { getElementById?(id: string): PageDomNode | null } | null;
+  getAttribute?(name: string): string | null;
+  closest?(selector: string): PageDomNode | null;
+  contains?(other: PageDomNode): boolean;
+}
+
+interface PageDocumentLike {
+  readonly body?: PageDomNode | null;
+  readonly documentElement?: PageDomNode | null;
+  getElementById?(id: string): PageDomNode | null;
+}
+
+function readBoundTransactionTextInPage(nodes: readonly unknown[]): BoundTransactionText {
+  const doc = (globalThis as { readonly document?: PageDocumentLike }).document;
+  const isElement = (node: unknown): node is PageDomNode =>
+    typeof node === 'object' && node !== null && (node as { nodeType?: unknown }).nodeType === 1;
+  const elements = Array.isArray(nodes) ? nodes.filter(isElement) : [];
+  if (elements.length === 0) return { formText: '', adjacentText: '' };
+  const [control, ...fields] = elements;
+  const chromeSelector =
+    'header, footer, nav, aside, [role="banner"], [role="contentinfo"], [role="navigation"], [role="complementary"]';
+  const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
+  const isChrome = (el: PageDomNode | null | undefined): boolean =>
+    Boolean(el && typeof el.matches === 'function' && el.matches(chromeSelector));
+  const collectText = (root: PageDomNode | null | undefined): string => {
+    if (!root || (root.tagName && skipTags.has(root.tagName)) || isChrome(root)) return '';
+    if (!root.querySelector?.(chromeSelector)) {
+      return String(root.innerText || root.textContent || '').trim();
+    }
+    const parts: string[] = [];
+    const walk = (node: PageDomNode): void => {
+      if (node.nodeType === 3) {
+        const text = String(node.nodeValue || '').trim();
+        if (text) parts.push(text);
+        return;
+      }
+      if (node.nodeType !== 1 || (node.tagName && skipTags.has(node.tagName)) || isChrome(node)) return;
+      for (const child of node.childNodes) walk(child);
+    };
+    walk(root);
+    return parts.join(' ');
+  };
+  const ariaRefText = (el: PageDomNode): string => {
+    const parts: string[] = [];
+    const rootNode = typeof el.getRootNode === 'function' ? el.getRootNode() : doc;
+    for (const attr of ['aria-labelledby', 'aria-describedby']) {
+      const ids = String(el.getAttribute?.(attr) || '')
+        .trim()
+        .split(/\s+/u)
+        .filter(Boolean);
+      for (const id of ids) {
+        const ref =
+          (rootNode && typeof rootNode.getElementById === 'function' ? rootNode.getElementById(id) : null) ||
+          doc?.getElementById?.(id) ||
+          null;
+        if (ref) {
+          const text = collectText(ref);
+          if (text) parts.push(text);
+        }
+      }
+    }
+    const ariaLabel = String(el.getAttribute?.('aria-label') || '').trim();
+    if (ariaLabel) parts.push(ariaLabel);
+    return parts.join(' ');
+  };
+  const labelText = (el: PageDomNode): string => {
+    const parts = [ariaRefText(el)];
+    if (el.labels) {
+      for (const label of el.labels) {
+        const text = collectText(label);
+        if (text) parts.push(text);
+      }
+    }
+    const own =
+      el.tagName === 'INPUT'
+        ? el.type === 'submit' || el.type === 'button' || el.type === 'reset'
+          ? String(el.value || '').trim()
+          : ''
+        : String(el.innerText || el.textContent || '').trim();
+    if (own) parts.push(own);
+    return parts.filter(Boolean).join(' ');
+  };
+  const formFor = (el: PageDomNode | undefined): PageDomNode | null =>
+    el ? (el.form ?? el.closest?.('form') ?? null) : null;
+  const formEl = formFor(fields[0] ?? control) ?? formFor(control);
+  const formParts: string[] = [];
+  const adjacentParts: string[] = [];
+  const collectAdjacent = (container: PageDomNode): void => {
+    const parent = container.parentElement;
+    if (!parent?.children) return;
+    for (const sibling of parent.children) {
+      if (
+        sibling === container ||
+        sibling.tagName === 'FORM' ||
+        (sibling.tagName && skipTags.has(sibling.tagName)) ||
+        isChrome(sibling)
+      ) {
+        continue;
+      }
+      const text = collectText(sibling);
+      if (text) adjacentParts.push(text);
+    }
+  };
+  if (formEl) {
+    const text = collectText(formEl);
+    if (text) formParts.push(text);
+    const formAria = ariaRefText(formEl);
+    if (formAria) formParts.push(formAria);
+    for (const el of elements) {
+      const textPart = labelText(el);
+      if (textPart) formParts.push(textPart);
+    }
+    collectAdjacent(formEl);
+  } else {
+    let lca: PageDomNode | null | undefined = elements[0];
+    while (lca && elements.some((el) => !lca?.contains?.(el))) lca = lca.parentElement;
+    if (lca && lca !== doc?.body && lca !== doc?.documentElement) {
+      const text = collectText(lca);
+      if (text) formParts.push(text);
+      collectAdjacent(lca);
+    } else {
+      for (const el of elements) {
+        const textPart = labelText(el);
+        if (textPart) formParts.push(textPart);
+      }
+      if (doc?.body?.children) {
+        for (const child of doc.body.children) {
+          if (child.tagName === 'FORM' || (child.tagName && skipTags.has(child.tagName)) || isChrome(child)) continue;
+          const text = collectText(child);
+          if (text) adjacentParts.push(text);
+        }
+      }
+    }
+  }
+  return {
+    formText: formParts.join(' '),
+    adjacentText: adjacentParts.join(' '),
+  };
+}
+
+async function readBoundTransactionText(
+  frame: Frame,
+  control: ElementHandle,
+  fields: readonly ElementHandle[],
+): Promise<BoundTransactionText> {
+  return frame
+    .evaluate(readBoundTransactionTextInPage, [control, ...fields])
+    .catch(() => ({ formText: '', adjacentText: '' }));
+}
 
 const ACTION_SELECTING_QUERY_PARAMS: ReadonlySet<string> = new Set([
   'action',
@@ -856,11 +1035,12 @@ async function bindGroup(
   checkForm(fields[0].binding.facts, group);
   checkForm(controlBinding.facts, group);
   if (scope.step === 'credentials') {
-    const bodyText = await frame
-      .locator('body')
-      .innerText({ timeout: 2_000 })
-      .catch(() => '');
-    if (CREDENTIAL_TRANSACTION_CUE.test(bodyText)) throw new StepStop('unsupported_control');
+    const transactionScope = await readBoundTransactionText(
+      frame,
+      control.element,
+      fields.map((field) => field.pinned.element),
+    );
+    if (hasCredentialTransactionCue(transactionScope)) throw new StepStop('unsupported_control');
   }
   const others =
     form === null

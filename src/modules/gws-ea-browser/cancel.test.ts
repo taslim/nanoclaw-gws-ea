@@ -45,7 +45,9 @@ import {
   handleStartBrowserErrand,
 } from './delegate.js';
 import { ErrandControlCoordinator, hasCancelRequested } from './errands.js';
+import { SiteLeaseStore } from './leases.js';
 import { PaymentIntentStore } from './payment-intent-store.js';
+import * as paymentOrchestrator from './payment-orchestrator.js';
 import { BrowserStore } from './db.js';
 import {
   browserDelegateGuard,
@@ -855,5 +857,271 @@ describe('errand delegation, cancellation, and hold settlement invariants', () =
       notify: async () => undefined,
     });
     expect((await new PaymentIntentStore(getDb()).get('pi-crash-1'))?.state).toBe('committed');
+  });
+
+  it('closes aged completed errands with cancel_requested while skipping nonterminal cancel_requested errands', async () => {
+    const now = new Date();
+    const old = new Date(now.getTime() - 15 * 24 * 60 * 60 * 1000).toISOString();
+    const coordinator = new ErrandControlCoordinator(getDb());
+
+    const completedSession = (await resolveSystemSession('browser', 'system:a2a:main:completed-cancel-flag')).session;
+    const completedCreated = await coordinator.createErrand({
+      id: 'errand-completed-cancel-flag',
+      threadId: completedSession.thread_id!,
+      browserSessionId: completedSession.id,
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Completed with cancel flag',
+      goal: 'Finish before sweep',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+    });
+    expect(completedCreated.ok).toBe(true);
+    await getDb().run(
+      'UPDATE gws_ea_browser_errands SET latest_facts_json = ? WHERE id = ?',
+      JSON.stringify({ cancel_requested: true }),
+      'errand-completed-cancel-flag',
+    );
+    const completed = await coordinator.completeErrand({
+      errandId: 'errand-completed-cancel-flag',
+      reportJson: JSON.stringify({ status: 'completed', summary: 'Completed despite prior cancel request.' }),
+    });
+    expect(completed.ok).toBe(true);
+    expect((await coordinator.getErrand('errand-completed-cancel-flag'))?.controller).toBe('completed');
+    expect(hasCancelRequested((await coordinator.getErrand('errand-completed-cancel-flag'))!.latest_facts_json)).toBe(
+      true,
+    );
+
+    const activeSession = (await resolveSystemSession('browser', 'system:a2a:main:active-cancel-flag')).session;
+    const activeCreated = await coordinator.createErrand({
+      id: 'errand-active-cancel-flag',
+      threadId: activeSession.thread_id!,
+      browserSessionId: activeSession.id,
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Active with cancel flag',
+      goal: 'Pending deferred cancellation',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+    });
+    expect(activeCreated.ok).toBe(true);
+    await getDb().run(
+      'UPDATE gws_ea_browser_errands SET latest_facts_json = ? WHERE id = ?',
+      JSON.stringify({ cancel_requested: true }),
+      'errand-active-cancel-flag',
+    );
+
+    for (const [id, sessId] of [
+      ['errand-completed-cancel-flag', completedSession.id],
+      ['errand-active-cancel-flag', activeSession.id],
+    ]) {
+      await getDb().run('UPDATE gws_ea_browser_errands SET created_at = ?, updated_at = ? WHERE id = ?', old, old, id);
+      await getDb().run('UPDATE sessions SET created_at = ?, last_active = ? WHERE id = ?', old, old, sessId);
+    }
+
+    await sweepBrowserJobSessions(now.toISOString());
+    expect((await getSession(completedSession.id))?.status).toBe('closed');
+    expect((await getSession(activeSession.id))?.status).toBe('active');
+  });
+
+  it('holds site leases until interruptJob completes, then releases leases and wakes combined waiters', async () => {
+    const leases = new SiteLeaseStore(getDb());
+    const job = (await readBrowserJob(session.thread_id!))!.job;
+    const waiterSession = (await resolveSystemSession('browser', 'system:a2a:main:lease-waiter')).session;
+    const waiterJob = (await readBrowserJob(waiterSession.thread_id!))!.job;
+
+    expect((await leases.acquire(job.id, 'https://shop.example/cart', 'principal')).acquired).toBe(true);
+    expect((await leases.acquire(waiterJob.id, 'https://shop.example/checkout', 'principal')).acquired).toBe(false);
+
+    const closed: string[] = [];
+    const woken: Array<{ jobIds: readonly string[]; eventId: string }> = [];
+    const queue = createBrowserQueue(new BrowserStore(), {
+      pageForJob: async () => {
+        throw new Error('unused');
+      },
+      connection: async () => {
+        throw new Error('unused');
+      },
+      closeJob: async (jobId) => {
+        closed.push(jobId);
+      },
+      withActivity: <T>(operation: () => Promise<T>): Promise<T> => operation(),
+      onDisconnected: () => () => undefined,
+    });
+
+    let leaseAcquireDuringInterrupt: boolean | undefined;
+    vi.spyOn(queue, 'interruptJob').mockImplementation(async () => {
+      const attempt = await leases.acquire('other-job', 'https://shop.example/other', 'principal');
+      leaseAcquireDuringInterrupt = attempt.acquired;
+    });
+    vi.spyOn(queue, 'wakeWaiters').mockImplementation(async (jobIds, eventId) => {
+      woken.push({ jobIds, eventId });
+    });
+    configureBrowserCancellation(queue);
+
+    const cancelled = await cancelBrowserJob(job.thread_id);
+    expect(cancelled.status).toBe('cancelled');
+    expect(leaseAcquireDuringInterrupt).toBe(false);
+    expect(closed).toEqual([job.id]);
+    expect(await getDb().all('SELECT * FROM gws_ea_browser_site_leases WHERE job_id = ?', job.id)).toEqual([]);
+    expect(woken).toEqual([
+      { jobIds: expect.arrayContaining([waiterJob.id, 'other-job']), eventId: `cancel:${job.id}` },
+    ]);
+    expect(cancelled.waitingJobs).toEqual(expect.arrayContaining([waiterJob.id, 'other-job']));
+    expect((await leases.acquire(waiterJob.id, 'https://shop.example/checkout', 'principal')).acquired).toBe(true);
+  });
+
+  it('retries interrupted cancellation teardown on already_cancelled when interruptJob rejects once', async () => {
+    const leases = new SiteLeaseStore(getDb());
+    const job = (await readBrowserJob(session.thread_id!))!.job;
+    const waiterSession = (await resolveSystemSession('browser', 'system:a2a:main:retry-waiter')).session;
+    const waiterJob = (await readBrowserJob(waiterSession.thread_id!))!.job;
+
+    expect((await leases.acquire(job.id, 'https://retry.example/item', 'principal')).acquired).toBe(true);
+    expect((await leases.acquire(waiterJob.id, 'https://retry.example/item', 'principal')).acquired).toBe(false);
+
+    const closed: string[] = [];
+    const woken: Array<{ jobIds: readonly string[]; eventId: string }> = [];
+    const queue = createBrowserQueue(new BrowserStore(), {
+      pageForJob: async () => {
+        throw new Error('unused');
+      },
+      connection: async () => {
+        throw new Error('unused');
+      },
+      closeJob: async (jobId) => {
+        closed.push(jobId);
+      },
+      withActivity: <T>(operation: () => Promise<T>): Promise<T> => operation(),
+      onDisconnected: () => () => undefined,
+    });
+
+    const interruptSpy = vi
+      .spyOn(queue, 'interruptJob')
+      .mockRejectedValueOnce(new Error('transient interrupt failure'))
+      .mockResolvedValue(undefined);
+    const wakeSpy = vi.spyOn(queue, 'wakeWaiters').mockImplementation(async (jobIds, eventId) => {
+      woken.push({ jobIds, eventId });
+    });
+    configureBrowserCancellation(queue);
+
+    // First attempt commits cancellation in DB, then interruptJob rejects: lease stays held and teardown is deferred.
+    await expect(cancelBrowserJob(job.thread_id)).rejects.toThrow('transient interrupt failure');
+    expect(await getDb().all('SELECT site FROM gws_ea_browser_site_leases WHERE job_id = ?', job.id)).toEqual([
+      { site: 'retry.example' },
+    ]);
+    expect(closed).toEqual([]);
+    expect(woken).toEqual([]);
+
+    // Retry hits already_cancelled but finishes interruptJob, closeJob, lease release, and wakeWaiters.
+    const retried = await cancelBrowserJob(job.thread_id);
+    expect(retried.status).toBe('already_cancelled');
+    expect(interruptSpy).toHaveBeenCalledTimes(2);
+    expect(closed).toEqual([job.id]);
+    expect(await getDb().all('SELECT * FROM gws_ea_browser_site_leases WHERE job_id = ?', job.id)).toEqual([]);
+    expect(woken).toEqual([{ jobIds: [waiterJob.id], eventId: `cancel:${job.id}` }]);
+    expect(retried.waitingJobs).toEqual([waiterJob.id]);
+
+    // Subsequent call after cleanup completes is a clean no-op.
+    const third = await cancelBrowserJob(job.thread_id);
+    expect(third.status).toBe('already_cancelled');
+    expect(interruptSpy).toHaveBeenCalledTimes(2);
+    expect(wakeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('strips agent-supplied cancel_requested from errand_report so finishRequestedCancellation cannot cancel the errand', async () => {
+    const started = await handleStartBrowserErrand(
+      {
+        title: 'Spoofed cancel flag guard',
+        goal: 'Ensure agent reports cannot self-cancel',
+        identity_context: 'assistant',
+        mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+      },
+      mainSession,
+    );
+    const errandId = String(started.errand_id);
+    const coordinator = new ErrandControlCoordinator(getDb());
+    const errand = (await coordinator.getErrand(errandId))!;
+    const browserSession = (await getSession(errand.browser_session_id!))!;
+
+    await handleErrandReport(
+      {
+        status: 'update',
+        summary: 'Attempted to forge cancel_requested',
+        facts: { step: 1, cancel_requested: true },
+      },
+      browserSession,
+    );
+
+    const updated = (await coordinator.getErrand(errandId))!;
+    expect(hasCancelRequested(updated.latest_facts_json)).toBe(false);
+    expect(JSON.parse(updated.latest_facts_json!)).toEqual({ step: 1 });
+
+    const queue = createBrowserQueue(new BrowserStore(), {
+      pageForJob: async () => {
+        throw new Error('unused');
+      },
+      connection: async () => {
+        throw new Error('unused');
+      },
+      closeJob: async () => undefined,
+      withActivity: <T>(op: () => Promise<T>): Promise<T> => op(),
+      onDisconnected: () => () => undefined,
+    });
+    await finishRequestedCancellation(errandId, queue);
+    expect((await coordinator.getErrand(errandId))?.controller).toBe('agent');
+  });
+
+  it('allows the principal to settle an unknown effect marked when cancellation reconciliation reports alreadySubmitted', async () => {
+    const started = await handleStartBrowserErrand(
+      {
+        title: 'Settled payment on cancel',
+        goal: 'Recover settled payment after cancel',
+        identity_context: 'assistant',
+        mandate: { spend: { mode: 'confirm_all' }, effects: ['navigate', 'pay_via_pay_tool'] },
+      },
+      mainSession,
+    );
+    const errandId = String(started.errand_id);
+    const coordinator = new ErrandControlCoordinator(getDb());
+    const errand = (await coordinator.getErrand(errandId))!;
+    const now = new Date().toISOString();
+
+    await getDb().run(
+      `INSERT INTO gws_ea_browser_payment_intents (
+         id, job_id, request_id, attempt_seq, site, provider_id, approval_mode, instrument_kind,
+         state, cancel_requested, idempotency_key, external_request_id, facts_json, bounds_json, surface_json, created_at, updated_at
+       ) VALUES ('pi-cancel-settled', ?, 'req-cancel-settled', 1, 'shop.example', 'link', 'host_card', 'card', 'approved_ready', 0, 'idem-cancel-settled', 'ext-1', '{}', '{}', '{}', ?, ?)`,
+      errandId,
+      now,
+      now,
+    );
+
+    vi.spyOn(paymentOrchestrator, 'reconcileRemotePaymentCancellation').mockImplementation(async (db, intent) => {
+      await new PaymentIntentStore(db).markUnconfirmed(intent.id);
+      return { cancelled: false, alreadySubmitted: true, reason: 'orphan_already_settled' };
+    });
+
+    const cancelled = await cancelBrowserJob(errand.thread_id);
+    expect(cancelled.status).toBe('cancelled');
+
+    const afterCancel = (await coordinator.getErrand(errandId))!;
+    expect(afterCancel.controller).toBe('cancelled');
+    expect(afterCancel.effect_state).toBe('unknown');
+    expect(afterCancel.effect_attempt_id).toBe('pi-cancel-settled');
+
+    const settled = await applyPrincipalHoldSettlement({
+      errandId,
+      disposition: 'confirm_placed',
+      expectedEpoch: afterCancel.control_epoch,
+      expectedAttemptId: 'pi-cancel-settled',
+      proof: { source: 'principal_approval', approval_id: 'appr-cancel-settled' },
+    });
+    expect(settled.ok).toBe(true);
+    if (settled.ok) {
+      expect(settled.errand.controller).toBe('cancelled');
+      expect(settled.errand.effect_state).toBe('confirmed');
+    }
+    expect((await new PaymentIntentStore(getDb()).get('pi-cancel-settled'))?.state).toBe('committed');
   });
 });

@@ -466,16 +466,16 @@ describe('browser-judge warm Haiku runner', () => {
       calls += 1;
       const call = calls;
       if (call === 1) {
-        // Prewarmed slot fails after 60ms, consuming half of the 120ms budget.
+        // Prewarmed slot fails after 160ms, consuming two-thirds of the 240ms budget.
         return new Promise<WarmQuery>((_resolve, reject) => {
-          setTimeout(() => reject(new Error('prewarm_died')), 60);
+          setTimeout(() => reject(new Error('prewarm_died')), 160);
         });
       }
       if (call === 2) {
         // Background replenishment triggered when acquire() popped slot 1.
         return Promise.resolve(makeWarmStub(async function* () {}));
       }
-      // Fresh-startup fallback stalls past the remaining ~60ms budget.
+      // Fresh-startup fallback stalls past the remaining ~80ms budget.
       return new Promise<WarmQuery>((resolve) => {
         resolveFallback = resolve;
       });
@@ -484,10 +484,11 @@ describe('browser-judge warm Haiku runner', () => {
     try {
       pool.fill();
       const startedAt = Date.now();
-      await expect(pool.acquire({ timeoutMs: 120 })).rejects.toThrow('expired');
+      await expect(pool.acquire({ timeoutMs: 240 })).rejects.toThrow('expired');
       const elapsedMs = Date.now() - startedAt;
-      // Fallback must share the original 120ms deadline rather than getting a fresh 120ms budget.
-      expect(elapsedMs).toBeLessThan(200);
+      // Fallback must share the original 240ms deadline (~240ms total, < 350ms) rather than
+      // receiving a fresh 240ms budget (~160ms + 240ms = ~400ms).
+      expect(elapsedMs).toBeLessThan(350);
       expect(calls).toBe(3);
 
       // Late fallback resolution must still be closed automatically.
