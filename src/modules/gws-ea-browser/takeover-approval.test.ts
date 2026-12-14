@@ -56,7 +56,7 @@ import { beginTakeoverSettlementLock, isTakeoverSettlingForJob } from './leases.
 import { cancelBrowserJob, configureBrowserCancellation, readBrowserJob } from './cancel.js';
 import { executeBrowserBatch } from './executor.js';
 import { isInteractiveChallenge } from './observe.js';
-import { registerPageSecret, releasePageSecret, sanitizeBrowserUrl } from './page-privacy.js';
+import { redactPageText, registerPageSecret, releasePageSecret, sanitizeBrowserUrl } from './page-privacy.js';
 import { reserveBrowserActionTrace } from './recording.js';
 import { executeRecipe, saveBrowserRecipe } from './recipes.js';
 import { runBrowserWatchCheck } from './watch-runtime.js';
@@ -69,8 +69,10 @@ import {
 } from './takeover-store.js';
 import { ErrandControlCoordinator } from './errands.js';
 import {
+  abortErrandTakeoverClaim,
   answerErrandDecision,
   beginErrandTakeoverClaim,
+  claimErrandControlOnDevice,
   configureErrandControlHooks,
   configureTakeoverSessionHooks,
   configureTakeoverWebHost,
@@ -118,8 +120,9 @@ function makeFakePage(options: FakePageOptions = {}): Page {
   const currentUrl = options.url ?? 'https://tickets.example/checkout';
   let closed = options.closed ?? false;
   const loaderId = options.loaderId ?? 'loader-1';
-  const inputHandles = (options.secretInputValues ?? []).map((value) => ({
-    inputValue: async () => value,
+  const cdpFieldValues = [...(options.secretInputValues ?? [])];
+  const inputHandles = cdpFieldValues.map((_value, index) => ({
+    inputValue: async () => cdpFieldValues[index] ?? '',
     dispose: async () => undefined,
   }));
   const frameLocator = () => ({
@@ -148,17 +151,50 @@ function makeFakePage(options: FakePageOptions = {}): Page {
     on() {},
     once() {},
     off() {},
-    send: async (method: string) => {
+    send: async (method: string, params?: Record<string, unknown>) => {
       if (options.unreadableFrame && method === 'Page.getFrameTree') {
         throw new Error('Frame tree unreadable');
       }
       if (method === 'Target.getTargetInfo') return { targetInfo: { targetId: `page-${loaderId}` } };
       if (method === 'Page.getFrameTree')
         return { frameTree: { frame: { id: 'main-frame', url: currentUrl, loaderId } } };
-      if (method === 'DOM.getDocument') return { root: { backendNodeId: 1, localName: 'document', children: [] } };
+      if (method === 'DOM.getDocument') {
+        return {
+          root: {
+            backendNodeId: 1,
+            localName: 'document',
+            children: cdpFieldValues.map((_value, index) => ({
+              backendNodeId: 100 + index,
+              localName: 'input',
+            })),
+          },
+        };
+      }
+      if (method === 'DOM.resolveNode') {
+        const nodeId = typeof params?.backendNodeId === 'number' ? params.backendNodeId : 100;
+        return { object: { objectId: `field-${nodeId}` } };
+      }
       if (method === 'Page.createIsolatedWorld') return { executionContextId: 1 };
       if (method === 'Runtime.evaluate') return { result: { value: true } };
-      if (method === 'Runtime.callFunctionOn') return { result: { value: [] } };
+      if (method === 'Runtime.callFunctionOn') {
+        const fnDecl = typeof params?.functionDeclaration === 'string' ? params.functionDeclaration : '';
+        if (fnDecl.includes('scrubTakeoverFields')) {
+          const nonEmpty = cdpFieldValues.filter((value) => value.length > 0);
+          for (let i = 0; i < cdpFieldValues.length; i += 1) {
+            cdpFieldValues[i] = '';
+          }
+          return {
+            result: {
+              value: {
+                values: nonEmpty,
+                clearedCount: nonEmpty.length,
+                allCleared: true,
+              },
+            },
+          };
+        }
+        return { result: { value: [] } };
+      }
       return {};
     },
     detach: async () => undefined,
@@ -2037,19 +2073,491 @@ describe('errand takeover control, payment revocation, fenced handback, decision
     await seedErrand('errand-multitab-scrub', 'guest');
     const tab1 = makeFakePage({ url: 'https://shop.example/a', secretInputValues: ['pw-1'] });
     const tab2 = makeFakePage({ url: 'https://shop.example/b', unreadableFrame: true });
-    const closeSpy = vi.spyOn(queue.runtime, 'closeJob').mockResolvedValue(undefined);
+    const closeSpy = vi.spyOn(queue.runtime, 'closeJob').mockImplementation(async () => {
+      await tab1.close();
+      await tab2.close();
+    });
     const runtimeWithMulti = queue.runtime as unknown as {
       existingPagesForErrand?: (errandId: string) => readonly Page[];
     };
     runtimeWithMulti.existingPagesForErrand = (id) => (id === 'errand-multitab-scrub' ? [tab1, tab2] : []);
 
     try {
+      const beforeHandles = await tab1.locator('input').elementHandles();
+      expect(await beforeHandles[0]?.inputValue()).toBe('pw-1');
+
       const claim = await beginErrandTakeoverClaim({ errandId: 'errand-multitab-scrub', expectedEpoch: 1 });
       expect(claim.status).toBe('claimed');
       expect(closeSpy).toHaveBeenCalledWith('errand-multitab-scrub');
+
+      const afterHandles = await tab1.locator('input').elementHandles();
+      expect(await afterHandles[0]?.inputValue()).toBe('');
+      expect(redactPageText(tab1, 'secret pw-1 here')).not.toContain('pw-1');
     } finally {
       delete runtimeWithMulti.existingPagesForErrand;
       closeSpy.mockRestore();
     }
+  });
+
+  it('refuses to transfer control on Claim, PaymentCancel, and Continue when an unreadable tab fails to close, and succeeds on retry once closed', async () => {
+    const coordinator = await seedErrand('errand-unreadable-claim', 'guest');
+    await seedErrand('errand-unreadable-continue', 'guest');
+    const badTabClaim = makeFakePage({ url: 'https://shop.example/a', unreadableFrame: true });
+    const badTabContinue = makeFakePage({ url: 'https://shop.example/b', unreadableFrame: true });
+
+    let shouldFailClose = true;
+    const closeSpy = vi.spyOn(queue.runtime, 'closeJob').mockImplementation(async (id) => {
+      if (shouldFailClose) throw new Error('CDP close failed');
+      if (id === 'errand-unreadable-claim') await badTabClaim.close();
+      if (id === 'errand-unreadable-continue') await badTabContinue.close();
+    });
+    const runtimeWithMulti = queue.runtime as unknown as {
+      existingPagesForErrand?: (errandId: string) => readonly Page[];
+    };
+    runtimeWithMulti.existingPagesForErrand = (id) => {
+      if (id === 'errand-unreadable-claim') return [badTabClaim];
+      if (id === 'errand-unreadable-continue') return [badTabContinue];
+      return [];
+    };
+
+    try {
+      // Claim fails closed when unreadable tab cannot be closed, retaining principal_claiming fence.
+      const failedClaim = await beginErrandTakeoverClaim({ errandId: 'errand-unreadable-claim', expectedEpoch: 1 });
+      expect(failedClaim.status).toBe('rejected');
+      if (failedClaim.status === 'rejected') {
+        expect(failedClaim.reason).toBe('unreadable_tab_open');
+      }
+      expect((await coordinator.getErrand('errand-unreadable-claim'))?.controller).toBe('principal_claiming');
+
+      // Once tab closure works, retrying claim at the claiming epoch completes the transfer.
+      shouldFailClose = false;
+      const retriedClaim = await beginErrandTakeoverClaim({ errandId: 'errand-unreadable-claim', expectedEpoch: 2 });
+      expect(retriedClaim.status).toBe('claimed');
+      expect((await coordinator.getErrand('errand-unreadable-claim'))?.controller).toBe('principal');
+
+      // Continue also fails closed while unreadable tab remains open, retaining principal fence, then succeeds once closed.
+      await coordinator.requestTakeControl('errand-unreadable-continue', 1);
+      await coordinator.markInputDrained('errand-unreadable-continue');
+      await coordinator.confirmPrincipalControl('errand-unreadable-continue', 2);
+      shouldFailClose = true;
+      const failedContinue = await handbackErrand({
+        errandId: 'errand-unreadable-continue',
+        expectedEpoch: 2,
+        mode: 'continue',
+      });
+      expect(failedContinue).toEqual({ ok: false, reason: 'unreadable_tab_open' });
+      expect((await coordinator.getErrand('errand-unreadable-continue'))?.controller).toBe('principal');
+
+      shouldFailClose = false;
+      const retriedContinue = await handbackErrand({
+        errandId: 'errand-unreadable-continue',
+        expectedEpoch: 2,
+        mode: 'continue',
+      });
+      expect(retriedContinue.ok).toBe(true);
+      if (retriedContinue.ok) {
+        expect(retriedContinue.errand.controller).toBe('agent');
+      }
+    } finally {
+      delete runtimeWithMulti.existingPagesForErrand;
+      closeSpy.mockRestore();
+    }
+  });
+
+  it('advances recoverPendingErrandDecisionWakes past 50 failing wakes via keyset pagination without retiring failed rows', async () => {
+    const coordinator = await seedErrand('errand-wake-page-0', 'guest');
+    const failingDecisionIds = new Set<string>();
+    const succeedingDecisionIds: string[] = [];
+
+    for (let i = 0; i < 52; i += 1) {
+      const id = `errand-wake-page-${i}`;
+      if (i > 0) await seedErrand(id, 'guest');
+      const opened = await openErrandDecision({
+        errandId: id,
+        expectedEpoch: 1,
+        kind: 'decide',
+        prompt: { title: `Pick ${i}` },
+      });
+      if (!opened.ok) throw new Error(opened.reason);
+      const answered = await coordinator.answerDecision({
+        errandId: id,
+        decisionId: opened.decision.id,
+        expectedEpoch: 1,
+        answer: { choice: `opt-${i}` },
+        now: new Date(Date.UTC(2026, 11, 14, 10, 0, i)),
+      });
+      if (!answered.ok) throw new Error(answered.reason);
+      if (i < 50) failingDecisionIds.add(opened.decision.id);
+      else succeedingDecisionIds.push(opened.decision.id);
+    }
+
+    configureErrandControlHooks({
+      onWakeErrandAgent: async (_errand, _reason, payload) => {
+        const decisionId = typeof payload?.decision_id === 'string' ? payload.decision_id : '';
+        if (failingDecisionIds.has(decisionId)) {
+          throw new Error('transient mailbox failure');
+        }
+      },
+    });
+
+    const delivered = await recoverPendingErrandDecisionWakes();
+    expect(delivered).toEqual(succeedingDecisionIds);
+    // All 50 failing rows remain undelivered and eligible for retry on future sweeps.
+    expect(await coordinator.listUndeliveredAnsweredDecisions(100)).toHaveLength(50);
+  });
+
+  it('does not retire an undelivered answered decision across a takeover claim and abort, and delivers it after abort', async () => {
+    const coordinator = await seedErrand('errand-abort-wake', 'guest');
+    const opened = await openErrandDecision({
+      errandId: 'errand-abort-wake',
+      expectedEpoch: 1,
+      kind: 'decide',
+      prompt: { title: 'Confirm seat' },
+    });
+    if (!opened.ok) throw new Error(opened.reason);
+
+    const wakeSpy = vi.fn().mockRejectedValueOnce(new Error('mailbox down')).mockResolvedValue(undefined);
+    configureErrandControlHooks({ onWakeErrandAgent: wakeSpy });
+
+    await expect(
+      answerErrandDecision({
+        errandId: 'errand-abort-wake',
+        decisionId: opened.decision.id,
+        expectedEpoch: 1,
+        answer: { choice: 'aisle' },
+        source: 'web',
+      }),
+    ).rejects.toThrow('mailbox down');
+
+    // Start takeover claim (epoch 1 -> 2): sweep during principal_claiming must NOT retire the wake.
+    const claimed = await coordinator.requestTakeControl('errand-abort-wake', 1);
+    expect(claimed.ok).toBe(true);
+    expect(await recoverPendingErrandDecisionWakes()).toEqual([]);
+    expect((await coordinator.getDecision(opened.decision.id))?.wake_delivered_at).toBeNull();
+
+    // Abort claim back to agent (epoch stays 2): decision is rebound and recovery delivers the wake.
+    const aborted = await abortErrandTakeoverClaim({ errandId: 'errand-abort-wake', expectedEpoch: 2 });
+    expect(aborted.ok).toBe(true);
+    const recovered = await recoverPendingErrandDecisionWakes();
+    expect(recovered).toEqual([opened.decision.id]);
+    expect(wakeSpy).toHaveBeenCalledTimes(2);
+    expect((await coordinator.getDecision(opened.decision.id))?.wake_delivered_at).not.toBeNull();
+  });
+
+  it('expires overdue open decisions during recovery and on late answer, returning errands to agent and waking them', async () => {
+    const coordinator = await seedErrand('errand-dec-exp-sweep', 'guest');
+    await seedErrand('errand-dec-exp-late', 'guest');
+    const t0 = new Date('2026-12-14T10:00:00.000Z');
+    const tExp = new Date('2026-12-14T10:05:00.000Z');
+    const tLate = new Date('2026-12-14T10:06:00.000Z');
+
+    const dSweep = await openErrandDecision({
+      errandId: 'errand-dec-exp-sweep',
+      expectedEpoch: 1,
+      kind: 'decide',
+      prompt: { title: 'Sweep expiry' },
+      expiresAt: tExp.toISOString(),
+      now: t0,
+    });
+    const dLate = await openErrandDecision({
+      errandId: 'errand-dec-exp-late',
+      expectedEpoch: 1,
+      kind: 'decide',
+      prompt: { title: 'Late answer expiry' },
+      expiresAt: tExp.toISOString(),
+      now: t0,
+    });
+    if (!dSweep.ok || !dLate.ok) throw new Error('open failed');
+
+    const wakeCalls: Array<{ errandId: string; reason: string; decisionId: unknown }> = [];
+    const decisionChanges: Array<{ errandId: string; decision: unknown }> = [];
+    configureErrandControlHooks({
+      onDecisionChange: (errandId, decision) => decisionChanges.push({ errandId, decision }),
+      onWakeErrandAgent: async (errand, reason, payload) => {
+        wakeCalls.push({ errandId: errand.id, reason, decisionId: payload?.decision_id });
+      },
+    });
+
+    // Late answer rejects, closes the decision as expired, returns errand to agent, and wakes agent.
+    const lateResult = await answerErrandDecision({
+      errandId: 'errand-dec-exp-late',
+      decisionId: dLate.decision.id,
+      expectedEpoch: 1,
+      answer: { choice: 'yes' },
+      source: 'web',
+      now: tLate,
+    });
+    expect(lateResult).toEqual({ ok: false, reason: 'decision_not_open' });
+    expect((await coordinator.getDecision(dLate.decision.id))?.status).toBe('expired');
+    expect((await coordinator.getErrand('errand-dec-exp-late'))?.controller).toBe('agent');
+    expect(wakeCalls).toContainEqual({
+      errandId: 'errand-dec-exp-late',
+      reason: 'decision_expired',
+      decisionId: dLate.decision.id,
+    });
+
+    // Recovery sweep expires remaining overdue open decisions and wakes their agents.
+    const recovered = await recoverPendingErrandDecisionWakes(tLate);
+    expect(recovered).toEqual([dSweep.decision.id]);
+    expect((await coordinator.getDecision(dSweep.decision.id))?.status).toBe('expired');
+    expect((await coordinator.getErrand('errand-dec-exp-sweep'))?.controller).toBe('agent');
+    expect(wakeCalls).toContainEqual({
+      errandId: 'errand-dec-exp-sweep',
+      reason: 'decision_expired',
+      decisionId: dSweep.decision.id,
+    });
+    expect(decisionChanges).toContainEqual({ errandId: 'errand-dec-exp-sweep', decision: null });
+  });
+
+  it('preserves possibleSubmission on Cancel handback and keeps terminal teardown retryable while fencing the profile', async () => {
+    const coordinator = await seedErrand('errand-cancel-ps', 'principal');
+    await seedErrand('errand-profile-waiter', 'principal');
+    await coordinator.requestTakeControl('errand-cancel-ps', 1);
+    await coordinator.markInputDrained('errand-cancel-ps');
+    await coordinator.confirmPrincipalControl('errand-cancel-ps', 2);
+
+    // Waiter attempts admission while principal holds the profile.
+    expect(
+      await coordinator.admit({
+        errandId: 'errand-profile-waiter',
+        expectedEpoch: 1,
+        actor: 'agent',
+        effect: 'navigate',
+      }),
+    ).toMatchObject({ admitted: false, reason: 'waiting_for_profile', leaseHolderErrandId: 'errand-cancel-ps' });
+
+    let failClose = true;
+    const wokenWaiters: string[] = [];
+    configureErrandControlHooks({
+      onCloseErrandTabs: async () => {
+        if (failClose) throw new Error('close tabs boom');
+      },
+      onWakeWaitingErrands: async (ids) => {
+        wokenWaiters.push(...ids);
+      },
+    });
+
+    // First Cancel attempt fails during onCloseErrandTabs: effect_state='unknown' is persisted, profile stays fenced.
+    await expect(
+      handbackErrand({
+        errandId: 'errand-cancel-ps',
+        expectedEpoch: 2,
+        mode: 'cancel',
+        possibleSubmission: true,
+      }),
+    ).rejects.toThrow('close tabs boom');
+    const midTeardown = await coordinator.getErrand('errand-cancel-ps');
+    expect(midTeardown).toMatchObject({
+      controller: 'cancelled',
+      effect_state: 'unknown',
+      input_draining: 1,
+      principal_profile_lease: 'principal',
+    });
+    expect(wokenWaiters).toEqual([]);
+    expect(
+      await coordinator.admit({
+        errandId: 'errand-profile-waiter',
+        expectedEpoch: 1,
+        actor: 'agent',
+        effect: 'navigate',
+      }),
+    ).toMatchObject({ admitted: false, reason: 'waiting_for_profile', leaseHolderErrandId: 'errand-cancel-ps' });
+
+    // Retrying Cancel with the same epoch finishes teardown, releases the profile, and wakes waiters.
+    failClose = false;
+    const retried = await handbackErrand({
+      errandId: 'errand-cancel-ps',
+      expectedEpoch: 2,
+      mode: 'cancel',
+      possibleSubmission: true,
+    });
+    expect(retried.ok).toBe(true);
+    if (retried.ok) {
+      expect(retried.errand).toMatchObject({
+        controller: 'cancelled',
+        effect_state: 'unknown',
+        input_draining: 0,
+        principal_profile_lease: null,
+      });
+    }
+    expect(wokenWaiters).toEqual(['errand-profile-waiter']);
+    expect(
+      await coordinator.admit({
+        errandId: 'errand-profile-waiter',
+        expectedEpoch: 1,
+        actor: 'agent',
+        effect: 'navigate',
+      }),
+    ).toMatchObject({ admitted: true });
+  });
+
+  it('retries failed sweepBrowserErrandHolds tab closes on subsequent sweeps and holds the profile until closed', async () => {
+    const coordinator = await seedErrand('errand-sweep-retry', 'assistant');
+    await seedErrand('errand-sweep-waiter', 'assistant');
+    const t0 = new Date('2026-12-14T10:00:00.000Z');
+    const tExpired = new Date('2026-12-14T13:00:00.000Z');
+
+    await coordinator.requestTakeControl('errand-sweep-retry', 1, t0);
+    await coordinator.markInputDrained('errand-sweep-retry', t0);
+    await coordinator.confirmPrincipalControl('errand-sweep-retry', 2, { now: t0, holdTtlMs: 60_000 });
+    await coordinator.pausePrincipalControl('errand-sweep-retry', 2, t0);
+    await coordinator.admit({
+      errandId: 'errand-sweep-waiter',
+      expectedEpoch: 1,
+      actor: 'agent',
+      effect: 'navigate',
+    });
+
+    let closeAttempts = 0;
+    const woken: string[] = [];
+    configureErrandControlHooks({
+      onCloseErrandTabs: async () => {
+        closeAttempts += 1;
+        if (closeAttempts === 1) throw new Error('temporary close failure');
+      },
+      onWakeWaitingErrands: async (ids) => {
+        woken.push(...ids);
+      },
+    });
+
+    // First sweep cancels the expired hold, fails to close tabs, and keeps the assistant profile fenced.
+    await sweepBrowserErrandHolds(tExpired);
+    expect(closeAttempts).toBe(1);
+    expect((await coordinator.getErrand('errand-sweep-retry'))?.principal_profile_lease).toBe('assistant');
+    expect((await coordinator.getErrand('errand-sweep-retry'))?.input_draining).toBe(1);
+    expect(woken).toEqual([]);
+
+    // Second sweep retries pending terminal teardown, closes tabs, releases the profile, and wakes waiter.
+    await sweepBrowserErrandHolds(tExpired);
+    expect(closeAttempts).toBe(2);
+    expect((await coordinator.getErrand('errand-sweep-retry'))?.principal_profile_lease).toBeNull();
+    expect((await coordinator.getErrand('errand-sweep-retry'))?.input_draining).toBe(0);
+    expect(woken).toEqual(['errand-sweep-waiter']);
+  });
+
+  it('prevents confirmErrandClaimWithPaymentCancel from revoking or cancelling payment after the claim is aborted', async () => {
+    const coordinator = await seedErrand('errand-abort-vs-pay', 'principal');
+    await seedPaymentIntent('pi-keep-1', 'errand-abort-vs-pay', 'awaiting_approval', 'ext-keep-1');
+
+    const claim = await beginErrandTakeoverClaim({ errandId: 'errand-abort-vs-pay', expectedEpoch: 1 });
+    expect(claim.status).toBe('confirm_cancel_payment');
+    if (claim.status !== 'confirm_cancel_payment') return;
+
+    const remoteCalls = vi.fn().mockResolvedValue({ cancelled: true });
+    configureErrandControlHooks({ onCancelRemotePayment: remoteCalls });
+
+    // Interleave a direct abortPrincipalClaim right after the initial errand read in confirmErrandClaimWithPaymentCancel.
+    const origGetErrand = ErrandControlCoordinator.prototype.getErrand;
+    let injectedAbort = false;
+    const getSpy = vi.spyOn(ErrandControlCoordinator.prototype, 'getErrand').mockImplementation(async function (
+      this: ErrandControlCoordinator,
+      id: string,
+    ) {
+      const row = await origGetErrand.call(this, id);
+      if (!injectedAbort && id === 'errand-abort-vs-pay' && row?.controller === 'principal_claiming') {
+        injectedAbort = true;
+        await coordinator.abortPrincipalClaim(
+          'errand-abort-vs-pay',
+          claim.errand.control_epoch,
+          'principal_kept_payment',
+        );
+      }
+      return row;
+    });
+
+    try {
+      const result = await confirmErrandClaimWithPaymentCancel({
+        errandId: 'errand-abort-vs-pay',
+        expectedEpoch: claim.errand.control_epoch,
+      });
+      expect(result.status).toBe('failed');
+      if (result.status === 'failed') {
+        expect(result.reason).toBe('stale_epoch');
+      }
+      expect(remoteCalls).not.toHaveBeenCalled();
+      expect(
+        await getDb().get<{ state: string }>("SELECT state FROM gws_ea_browser_payment_intents WHERE id = 'pi-keep-1'"),
+      ).toEqual({ state: 'awaiting_approval' });
+    } finally {
+      getSpy.mockRestore();
+    }
+
+    // Also test concurrent abortErrandTakeoverClaim winning before confirmErrandClaimWithPaymentCancel runs.
+    const claim2 = await beginErrandTakeoverClaim({ errandId: 'errand-abort-vs-pay', expectedEpoch: 2 });
+    expect(claim2.status).toBe('confirm_cancel_payment');
+    if (claim2.status !== 'confirm_cancel_payment') return;
+    const remoteCallsAfterAbort = vi.fn().mockResolvedValue({ cancelled: true });
+    configureErrandControlHooks({ onCancelRemotePayment: remoteCallsAfterAbort });
+
+    const [abortRes, confirmRes] = await Promise.all([
+      abortErrandTakeoverClaim({ errandId: 'errand-abort-vs-pay', expectedEpoch: claim2.errand.control_epoch }),
+      confirmErrandClaimWithPaymentCancel({
+        errandId: 'errand-abort-vs-pay',
+        expectedEpoch: claim2.errand.control_epoch,
+      }),
+    ]);
+    expect(abortRes.ok).toBe(true);
+    expect(confirmRes.status).toBe('failed');
+    expect(remoteCallsAfterAbort).not.toHaveBeenCalled();
+    expect(
+      await getDb().get<{ state: string }>("SELECT state FROM gws_ea_browser_payment_intents WHERE id = 'pi-keep-1'"),
+    ).toEqual({ state: 'awaiting_approval' });
+  });
+
+  it('prevents a stale Continue from scrubbing or closing tabs after another device rotates the control epoch', async () => {
+    const coordinator = await seedErrand('errand-stale-continue', 'guest');
+    await coordinator.requestTakeControl('errand-stale-continue', 1);
+    await coordinator.markInputDrained('errand-stale-continue');
+    await coordinator.confirmPrincipalControl('errand-stale-continue', 2);
+
+    const scrubbed = vi.fn().mockResolvedValue({ scrubbedCount: 0, unreadableFrame: false, permanentlyTainted: false });
+    const reset = vi.fn();
+    configureErrandControlHooks({
+      onDrainInput: async () => {
+        // Simulate Device B rotating the epoch while Device A awaits onDrainInput.
+        await coordinator.rotatePrincipalDeviceEpoch('errand-stale-continue', 2);
+      },
+      onScrubErrandTabs: scrubbed,
+      onResetErrandRefs: reset,
+    });
+
+    const stale = await handbackErrand({
+      errandId: 'errand-stale-continue',
+      expectedEpoch: 2,
+      mode: 'continue',
+    });
+    expect(stale).toEqual({ ok: false, reason: 'stale_epoch' });
+    expect(scrubbed).not.toHaveBeenCalled();
+    expect(reset).not.toHaveBeenCalled();
+
+    // Also verify concurrent claimErrandControlOnDevice serializes cleanly with Continue.
+    let releaseDeviceDrain!: () => void;
+    const deviceDrainStarted = new Promise<void>((resolve) => {
+      configureErrandControlHooks({
+        onDrainInput: async () => {
+          resolve();
+          await new Promise<void>((done) => {
+            releaseDeviceDrain = done;
+          });
+        },
+        onScrubErrandTabs: scrubbed,
+        onResetErrandRefs: reset,
+      });
+    });
+
+    const promotePromise = claimErrandControlOnDevice({ errandId: 'errand-stale-continue', expectedEpoch: 3 });
+    await deviceDrainStarted;
+    const continuePromise = handbackErrand({
+      errandId: 'errand-stale-continue',
+      expectedEpoch: 3,
+      mode: 'continue',
+    });
+    releaseDeviceDrain();
+
+    const [promoted, continued] = await Promise.all([promotePromise, continuePromise]);
+    expect(promoted.ok).toBe(true);
+    expect(continued).toEqual({ ok: false, reason: 'stale_epoch' });
+    expect(scrubbed).not.toHaveBeenCalled();
+    expect(reset).not.toHaveBeenCalled();
   });
 });

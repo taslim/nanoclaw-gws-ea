@@ -15,6 +15,7 @@ import './index.js';
 import { readShell } from '../gws-ea-web/kit/index.js';
 import type { WebPolicyFile } from '../gws-ea-web/policy.js';
 import { ERRAND_COCKPIT_SCRIPT } from './errand-cockpit-client.js';
+import * as loginStores from './login-store.js';
 import { ErrandControlCoordinator } from './errands.js';
 import { ErrandCockpitManager, errandCockpit } from './errand-cockpit-session.js';
 import {
@@ -37,6 +38,9 @@ import { browserTakeoverWebMount } from './takeover-mount.js';
 import { BROWSER_JSON_FORMS_SCRIPT } from './takeover-page-view.js';
 import { createTakeoverPageHandler } from './takeover-page.js';
 import { takeoverSessions } from './takeover-session.js';
+import { claimTakeover, recordChallengeStop } from './takeover-store.js';
+import { testLoginStore } from './testing/login-store.js';
+import type { ErrandTabManager, ErrandTabSummary } from './windows.js';
 import {
   buildEditingCommandParams,
   buildKeyEventParams,
@@ -1381,6 +1385,1314 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
     }
 
     watcher.close();
+  });
+
+  it('revalidates control ownership across async upgrade gap and preserves grant when unchanged', async () => {
+    const created = await coordinator.createErrand({
+      id: 'errand-upgrade-race',
+      threadId: 'thread-upgrade-race',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Upgrade Race',
+      goal: 'Verify control admission',
+      identityContext: 'principal',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+
+    const fake = makeFakePage('https://shop.example/pay');
+    errandCockpit.attachErrand('errand-upgrade-race', fake.page);
+    configureErrandControlHooks({
+      onStateChange: (e) => errandCockpit.broadcastErrandState(e),
+    });
+
+    const claimed = await beginErrandTakeoverClaim({ errandId: 'errand-upgrade-race', expectedEpoch: 1 });
+    if (claimed.status !== 'claimed') throw new Error('expected claimed');
+
+    // Pause getOpenDecision once so handback completes before upgrade finishes.
+    let decisionEntered!: () => void;
+    let releaseDecision!: () => void;
+    const enteredPromise = new Promise<void>((r) => {
+      decisionEntered = r;
+    });
+    const origGetOpenDecision = ErrandControlCoordinator.prototype.getOpenDecision;
+    const decisionSpy = vi
+      .spyOn(ErrandControlCoordinator.prototype, 'getOpenDecision')
+      .mockImplementationOnce(async function (this: ErrandControlCoordinator, id: string) {
+        decisionEntered();
+        await new Promise<void>((r) => {
+          releaseDecision = r;
+        });
+        return origGetOpenDecision.call(this, id);
+      });
+
+    try {
+      const staleCtrl = new WebSocket(`ws://127.0.0.1:${port}/browser/errand-upgrade-race/ws?mode=control`, {
+        headers: { host: HOST },
+      });
+      const staleMsgs: unknown[] = [];
+      staleCtrl.on('message', (data, isBinary) => {
+        if (!isBinary) staleMsgs.push(JSON.parse(data.toString('utf8')));
+      });
+      const openPromise = new Promise<void>((resolve, reject) => {
+        staleCtrl.once('open', () => resolve());
+        staleCtrl.once('error', reject);
+      });
+
+      await enteredPromise;
+      const handedBack = await handbackErrand({
+        errandId: 'errand-upgrade-race',
+        expectedEpoch: claimed.errand.control_epoch,
+        mode: 'continue',
+        possibleSubmission: true,
+      });
+      expect(handedBack.ok).toBe(true);
+      releaseDecision();
+      await openPromise;
+
+      const stateMsg = (await waitForMessage(staleMsgs, (m) => (m as { type?: string }).type === 'errand_state')) as {
+        role?: string;
+        controller?: string;
+        controlEpoch?: number;
+      };
+      expect(stateMsg.role).toBe('watch');
+      expect(stateMsg.controller).toBe('reconciling');
+      expect(stateMsg.controlEpoch).toBe(handedBack.ok ? handedBack.errand.control_epoch : -1);
+
+      // Stale socket must not be able to dispatch browser input.
+      staleCtrl.send(JSON.stringify({ type: 'text', text: 'must-not-type' }));
+      await waitForMessage(staleMsgs, (m) => (m as { code?: string }).code === 'watch_only');
+      expect(fake.cdp.calls.some((c) => c.method === 'Input.insertText')).toBe(false);
+      staleCtrl.close();
+    } finally {
+      decisionSpy.mockRestore();
+    }
+
+    // Positive path: fresh claim with unchanged epoch and no control socket grants control.
+    const latest = await coordinator.getErrand('errand-upgrade-race');
+    const reclaimed = await beginErrandTakeoverClaim({
+      errandId: 'errand-upgrade-race',
+      expectedEpoch: latest!.control_epoch,
+    });
+    if (reclaimed.status !== 'claimed') throw new Error('expected reclaimed');
+    const goodCtrl = new WebSocket(`ws://127.0.0.1:${port}/browser/errand-upgrade-race/ws?mode=control`, {
+      headers: { host: HOST },
+    });
+    const goodMsgs: unknown[] = [];
+    goodCtrl.on('message', (data, isBinary) => {
+      if (!isBinary) goodMsgs.push(JSON.parse(data.toString('utf8')));
+    });
+    await new Promise<void>((resolve, reject) => {
+      goodCtrl.once('open', () => resolve());
+      goodCtrl.once('error', reject);
+    });
+    const granted = (await waitForMessage(goodMsgs, (m) => (m as { type?: string }).type === 'errand_state')) as {
+      role?: string;
+      controller?: string;
+    };
+    expect(granted.role).toBe('control');
+    expect(granted.controller).toBe('principal');
+    goodCtrl.close();
+  });
+
+  it('fences tab switches, broadcasts new tab modal state, and discards stale navigation history', async () => {
+    const created = await coordinator.createErrand({
+      id: 'errand-tab-race',
+      threadId: 'thread-tab-race',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Tab Switch Race',
+      goal: 'Verify tab switch ordering and modals',
+      identityContext: 'principal',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+
+    const tabA = makeFakePage('https://a.example/step1');
+    const tabB = makeFakePage('https://b.example/step2');
+    const tabC = makeFakePage('https://c.example/step3');
+    attachModalController(tabA.page, { autoDismissDialogs: false });
+    attachModalController(tabB.page, { autoDismissDialogs: false });
+    attachModalController(tabC.page, { autoDismissDialogs: false });
+
+    // Open a file chooser on tab A.
+    tabA.emitter.emit('filechooser', { isMultiple: () => false, setFiles: vi.fn() } as unknown as FileChooser);
+
+    let detachAStarted!: () => void;
+    let releaseDetachA!: () => void;
+    const detachAStartedPromise = new Promise<void>((r) => {
+      detachAStarted = r;
+    });
+    let detachACompleted = false;
+    tabA.cdp.detach = async () => {
+      detachAStarted();
+      await new Promise<void>((r) => {
+        releaseDetachA = r;
+      });
+      detachACompleted = true;
+    };
+
+    let historyAStarted!: () => void;
+    let releaseHistoryA!: () => void;
+    const historyAStartedPromise = new Promise<void>((r) => {
+      historyAStarted = r;
+    });
+    let blockNextHistoryA = false;
+    const origSendA = tabA.cdp.send.bind(tabA.cdp);
+    tabA.cdp.send = async (method: string, params?: unknown) => {
+      if (method === 'Page.getNavigationHistory' && blockNextHistoryA) {
+        blockNextHistoryA = false;
+        historyAStarted();
+        await new Promise<void>((r) => {
+          releaseHistoryA = r;
+        });
+        return {
+          currentIndex: 1,
+          entries: [
+            { id: 1, url: 'https://a.example/prev' },
+            { id: 2, url: 'https://a.example/step1' },
+          ],
+        };
+      }
+      return origSendA(method, params);
+    };
+
+    let activeViewerTabId = 'tab-a';
+    const pages = new Map<string, Page>([
+      ['tab-a', tabA.page],
+      ['tab-b', tabB.page],
+      ['tab-c', tabC.page],
+    ]);
+    const tabListeners = new Set<(id: string, tabs: readonly ErrandTabSummary[]) => void>();
+    const makeSummaries = (): ErrandTabSummary[] => [
+      {
+        tabId: 'tab-a',
+        url: tabA.page.url(),
+        openerTabId: null,
+        activeForAgent: true,
+        activeForViewer: activeViewerTabId === 'tab-a',
+      },
+      {
+        tabId: 'tab-b',
+        url: tabB.page.url(),
+        openerTabId: 'tab-a',
+        activeForAgent: false,
+        activeForViewer: activeViewerTabId === 'tab-b',
+      },
+      {
+        tabId: 'tab-c',
+        url: tabC.page.url(),
+        openerTabId: 'tab-a',
+        activeForAgent: false,
+        activeForViewer: activeViewerTabId === 'tab-c',
+      },
+    ];
+    const fakeTabManager = {
+      tabsForErrand: () => makeSummaries(),
+      activeTabForViewer: () => pages.get(activeViewerTabId),
+      pageForTab: (_id: string, tabId: string) => pages.get(tabId),
+      selectViewerTab: (id: string, tabId: string) => {
+        activeViewerTabId = tabId;
+        const summary = makeSummaries();
+        for (const fn of tabListeners) fn(id, summary);
+      },
+      onTabChange: (fn: (id: string, tabs: readonly ErrandTabSummary[]) => void) => {
+        tabListeners.add(fn);
+        return () => tabListeners.delete(fn);
+      },
+    } as unknown as ErrandTabManager;
+
+    errandCockpit.attachErrand('errand-tab-race', tabA.page, { tabManager: fakeTabManager, tabId: 'tab-a' });
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/browser/errand-tab-race/ws?mode=watch`, {
+      headers: { host: HOST },
+    });
+    const msgs: unknown[] = [];
+    ws.on('message', (data, isBinary) => {
+      if (!isBinary) msgs.push(JSON.parse(data.toString('utf8')));
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve());
+      ws.once('error', reject);
+    });
+    await waitForMessage(
+      msgs,
+      (m) =>
+        (m as { type?: string; modal?: { kind?: string } }).type === 'modal' &&
+        (m as { modal?: { kind?: string } }).modal?.kind === 'filechooser',
+    );
+    await waitForMessage(msgs, (m) => (m as { type?: string }).type === 'state');
+
+    // Start a slow history lookup on tab A, then switch A -> B (slow detach) -> C.
+    blockNextHistoryA = true;
+    tabA.setUrl('https://a.example/step1-updated');
+    await historyAStartedPromise;
+
+    msgs.length = 0;
+    fakeTabManager.selectViewerTab('errand-tab-race', 'tab-b');
+    await detachAStartedPromise;
+    fakeTabManager.selectViewerTab('errand-tab-race', 'tab-c');
+
+    // Switching to tab C immediately clears tab A's modal and publishes tab C metadata.
+    await waitForMessage(
+      msgs,
+      (m) => (m as { type?: string; modal?: unknown }).type === 'modal' && (m as { modal?: unknown }).modal === null,
+    );
+    const tabCState = (await waitForMessage(
+      msgs,
+      (m) =>
+        (m as { type?: string; activeTabId?: string }).type === 'state' &&
+        (m as { activeTabId?: string }).activeTabId === 'tab-c',
+    )) as { canGoBack?: boolean; url?: string };
+    expect(tabCState.canGoBack).toBe(false);
+    expect(tabCState.url).toBe('https://c.example/step3');
+
+    // Release slow detach A and slow history lookup A -> neither may overwrite C or publish A's canGoBack!
+    releaseDetachA();
+    releaseHistoryA();
+    await new Promise((r) => setTimeout(r, 60));
+
+    expect(detachACompleted).toBe(true);
+    expect(errandCockpit.getActivePage('errand-tab-race')).toBe(tabC.page);
+    const leakedBackStates = msgs.filter(
+      (m) =>
+        (m as { type?: string; canGoBack?: boolean }).type === 'state' &&
+        (m as { canGoBack?: boolean }).canGoBack === true,
+    );
+    expect(leakedBackStates).toHaveLength(0);
+    ws.close();
+  });
+
+  it('fences queued and coalesced input on navigation while preserving dispatched releases and dropping stale ones', async () => {
+    const created = await coordinator.createErrand({
+      id: 'errand-input-fence',
+      threadId: 'thread-input-fence',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Input Fence',
+      goal: 'Fence queued input across navigation',
+      identityContext: 'principal',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+
+    const fake = makeFakePage('https://shop.example/form1');
+    let pauseFirstText = true;
+    let firstTextStarted!: () => void;
+    let releaseFirstText!: () => void;
+    const firstTextStartedPromise = new Promise<void>((r) => {
+      firstTextStarted = r;
+    });
+    const origSend = fake.cdp.send.bind(fake.cdp);
+    fake.cdp.send = async (method: string, params?: unknown) => {
+      if (method === 'Input.insertText' && pauseFirstText) {
+        pauseFirstText = false;
+        firstTextStarted();
+        await new Promise<void>((r) => {
+          releaseFirstText = r;
+        });
+      }
+      return origSend(method, params);
+    };
+
+    errandCockpit.attachErrand('errand-input-fence', fake.page);
+    const claimed = await beginErrandTakeoverClaim({ errandId: 'errand-input-fence', expectedEpoch: 1 });
+    if (claimed.status !== 'claimed') throw new Error('expected claimed');
+
+    const ctrl = new WebSocket(`ws://127.0.0.1:${port}/browser/errand-input-fence/ws?mode=control`, {
+      headers: { host: HOST },
+    });
+    const ctrlMsgs: unknown[] = [];
+    ctrl.on('message', (data, isBinary) => {
+      if (!isBinary) ctrlMsgs.push(JSON.parse(data.toString('utf8')));
+    });
+    await new Promise<void>((resolve, reject) => {
+      ctrl.once('open', () => resolve());
+      ctrl.once('error', reject);
+    });
+    await waitForMessage(
+      ctrlMsgs,
+      (m) =>
+        (m as { type?: string; role?: string }).type === 'errand_state' && (m as { role?: string }).role === 'control',
+    );
+    await waitForMessage(ctrlMsgs, (m) => (m as { type?: string }).type === 'frame_meta');
+
+    // First hold down a mouse button and key BEFORE navigation so they are dispatched.
+    ctrl.send(JSON.stringify({ type: 'pointerdown', x: 40, y: 40, button: 'left', clickCount: 1 }));
+    ctrl.send(JSON.stringify({ type: 'key', key: 'Shift', action: 'down', modifiers: 0 }));
+    await new Promise((r) => setTimeout(r, 40));
+    expect(
+      fake.cdp.calls.some(
+        (c) => c.method === 'Input.dispatchMouseEvent' && (c.params as { type?: string })?.type === 'mousePressed',
+      ),
+    ).toBe(true);
+
+    // Send a text input that pauses in CDP, then queue stale text, command, move, wheel, and release events.
+    ctrl.send(JSON.stringify({ type: 'text', text: 'first' }));
+    await firstTextStartedPromise;
+
+    ctrl.send(JSON.stringify({ type: 'text', text: 'stale-text-for-old-doc' }));
+    ctrl.send(JSON.stringify({ type: 'command', name: 'selectAll' }));
+    ctrl.send(JSON.stringify({ type: 'pointermove', x: 99, y: 99 }));
+    ctrl.send(JSON.stringify({ type: 'wheel', x: 99, y: 99, deltaX: 0, deltaY: 120 }));
+    // Release for already-dispatched left button & Shift key MUST still run after navigation;
+    // release for never-dispatched right button MUST be dropped!
+    ctrl.send(JSON.stringify({ type: 'pointerup', x: 40, y: 40, button: 'left', clickCount: 1 }));
+    ctrl.send(JSON.stringify({ type: 'pointerup', x: 40, y: 40, button: 'right', clickCount: 1 }));
+    ctrl.send(JSON.stringify({ type: 'key', key: 'Shift', action: 'up', modifiers: 0 }));
+    ctrl.send(JSON.stringify({ type: 'key', key: 'Control', action: 'up', modifiers: 0 }));
+    // Allow the WebSocket server to receive and enqueue all messages under the old generation before navigating.
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Navigate while queued items are waiting behind the paused text call.
+    fake.setUrl('https://shop.example/form2');
+    releaseFirstText();
+    await new Promise((r) => setTimeout(r, 60));
+
+    expect(
+      fake.cdp.calls.some(
+        (c) => c.method === 'Input.insertText' && (c.params as { text?: string })?.text === 'stale-text-for-old-doc',
+      ),
+    ).toBe(false);
+    expect(
+      fake.cdp.calls.some(
+        (c) =>
+          c.method === 'Input.dispatchKeyEvent' &&
+          Array.isArray((c.params as { commands?: unknown[] })?.commands) &&
+          (c.params as { commands?: string[] }).commands?.includes('selectAll'),
+      ),
+    ).toBe(false);
+    expect(
+      fake.cdp.calls.some(
+        (c) => c.method === 'Input.dispatchMouseEvent' && (c.params as { type?: string })?.type === 'mouseWheel',
+      ),
+    ).toBe(false);
+    expect(
+      fake.cdp.calls.some(
+        (c) =>
+          c.method === 'Input.dispatchMouseEvent' &&
+          (c.params as { type?: string; x?: number })?.type === 'mouseMoved' &&
+          (c.params as { x?: number }).x === 99,
+      ),
+    ).toBe(false);
+
+    // Dispatched left button and Shift key were released; undispatched right button and Control key were NOT released.
+    const releases = fake.cdp.calls.filter(
+      (c) => c.method === 'Input.dispatchMouseEvent' && (c.params as { type?: string })?.type === 'mouseReleased',
+    );
+    expect(releases.some((c) => (c.params as { button?: string })?.button === 'left')).toBe(true);
+    expect(releases.some((c) => (c.params as { button?: string })?.button === 'right')).toBe(false);
+
+    const keyUps = fake.cdp.calls.filter(
+      (c) => c.method === 'Input.dispatchKeyEvent' && (c.params as { type?: string })?.type === 'keyUp',
+    );
+    expect(keyUps.some((c) => (c.params as { key?: string })?.key === 'Shift')).toBe(true);
+    expect(keyUps.some((c) => (c.params as { key?: string })?.key === 'Control')).toBe(false);
+
+    ctrl.close();
+  });
+
+  it('keeps frames captured during secret fill ineligible for Watch across unmask and pending screenshots', async () => {
+    const created = await coordinator.createErrand({
+      id: 'errand-secret-fence',
+      threadId: 'thread-secret-fence',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Secret Fence',
+      goal: 'Fence secret fill frames',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+
+    const fake = makeFakePage('https://shop.example/login');
+    const SECRET_BYTES = Buffer.from('SECRET-FILL-FRAME');
+    const FRESH_BYTES = Buffer.from('FRESH-UNMASKED-FRAME');
+    let screenshotCount = 0;
+    const pendingPostUnmaskReleases: Array<() => void> = [];
+    let postUnmaskShotStarted!: () => void;
+    const postUnmaskShotPromise = new Promise<void>((r) => {
+      postUnmaskShotStarted = r;
+    });
+    const origSend = fake.cdp.send.bind(fake.cdp);
+    fake.cdp.send = async (method: string, params?: unknown) => {
+      if (method === 'Page.captureScreenshot') {
+        screenshotCount += 1;
+        if (screenshotCount >= 2) {
+          if (screenshotCount === 2) postUnmaskShotStarted();
+          await new Promise<void>((r) => {
+            pendingPostUnmaskReleases.push(r);
+          });
+          return { data: FRESH_BYTES.toString('base64') };
+        }
+      }
+      return origSend(method, params);
+    };
+
+    errandCockpit.attachErrand('errand-secret-fence', fake.page);
+
+    const connectWatcher = async (): Promise<{ ws: WebSocket; msgs: unknown[]; bins: Buffer[] }> => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/browser/errand-secret-fence/ws?mode=watch`, {
+        headers: { host: HOST },
+      });
+      const msgs: unknown[] = [];
+      const bins: Buffer[] = [];
+      ws.on('message', (data, isBinary) => {
+        if (isBinary) bins.push(Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer));
+        else msgs.push(JSON.parse(data.toString('utf8')));
+      });
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+      return { ws, msgs, bins };
+    };
+
+    const watcher1 = await connectWatcher();
+    await waitForMessage(watcher1.msgs, (m) => (m as { type?: string }).type === 'frame_meta');
+    const w1BinsBeforeMask = watcher1.bins.length;
+
+    // Mask for secret fill, emit a distinct screencast frame during fill, then unmask while replacement screenshots are pending.
+    errandCockpit.setSecretFillMask('errand-secret-fence', true);
+    fake.cdp.emit('Page.screencastFrame', {
+      data: SECRET_BYTES.toString('base64'),
+      metadata: { deviceWidth: 1280, deviceHeight: 800 },
+      sessionId: 501,
+    });
+    errandCockpit.setSecretFillMask('errand-secret-fence', false);
+    await postUnmaskShotPromise;
+
+    // Attach a brand-new watcher AND send frame_ack from watcher1 while post-unmask screenshots are still pending.
+    const watcher2 = await connectWatcher();
+    await waitForMessage(watcher2.msgs, (m) => (m as { type?: string }).type === 'errand_state');
+    watcher1.ws.send(JSON.stringify({ type: 'frame_ack', seq: 999 }));
+    await new Promise((r) => setTimeout(r, 50));
+
+    // Neither watcher may receive the frame captured during secret fill.
+    expect(watcher1.bins.length).toBe(w1BinsBeforeMask);
+    expect(watcher2.bins.length).toBe(0);
+
+    // Once the fresh post-unmask screenshots finish, both watchers receive ONLY the fresh frame (never secret bytes).
+    while (pendingPostUnmaskReleases.length > 0) pendingPostUnmaskReleases.shift()!();
+    await waitForMessage(watcher2.msgs, (m) => (m as { type?: string }).type === 'frame_meta');
+    await new Promise((r) => setTimeout(r, 40));
+    expect(watcher1.bins.length).toBeGreaterThan(w1BinsBeforeMask);
+    expect(watcher2.bins.length).toBeGreaterThan(0);
+    expect(watcher1.bins.some((b) => b.equals(SECRET_BYTES))).toBe(false);
+    expect(watcher2.bins.some((b) => b.equals(SECRET_BYTES))).toBe(false);
+    expect(watcher2.bins.some((b) => b.equals(FRESH_BYTES))).toBe(true);
+
+    watcher1.ws.close();
+    watcher2.ws.close();
+  });
+
+  it('sanitizes receipt link labels, domains, and attachment names; gates watch rearm against host blocks; and counts active challenge stops on agent errands in Home summary', async () => {
+    const db = getDb();
+    const now = '2026-12-13T10:00:00.000Z';
+    const created = await coordinator.createErrand({
+      id: 'errand-sanitize-watch',
+      threadId: 'thread-sanitize-watch',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Sanitize & Summary',
+      goal: 'Verify receipt sanitization, watch pause/block, and summary',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+
+    // Seed matching job + active challenge stop while errand is still controller='agent'.
+    await db.run(
+      `INSERT INTO sessions (id, agent_group_id, messaging_group_id, thread_id, agent_provider, status, container_status, last_active, created_at)
+       VALUES ('sess-sanitize-watch', 'browser', NULL, 'thread-sanitize-watch', 'claude', 'active', 'idle', ?, ?)`,
+      now,
+      now,
+    );
+    await db.run(
+      `INSERT INTO gws_ea_browser_jobs (id, thread_id, browser_session_id, source_agent_group_id, cancelled, created_at, updated_at)
+       VALUES ('errand-sanitize-watch', 'thread-sanitize-watch', 'sess-sanitize-watch', 'main', 0, ?, ?)`,
+      now,
+      now,
+    );
+    const loginFixture = testLoginStore(path.join(root, 'browser-vault'));
+    const loginSpy = vi.spyOn(loginStores, 'getLoginStore').mockResolvedValue(loginFixture.store);
+    try {
+      const stop = await recordChallengeStop(db, {
+        jobId: 'errand-sanitize-watch',
+        site: 'airline.example',
+        url: 'https://airline.example/verify',
+        fallbackUrl: 'https://airline.example/verify',
+        documentLoader: 'loader-1',
+      });
+      const claimedStop = await claimTakeover(db, { stopId: stop.id, jobId: 'errand-sanitize-watch' });
+      expect(claimedStop.ok).toBe(true);
+    } finally {
+      loginSpy.mockRestore();
+    }
+
+    // Home summary MUST count the active security check on the agent-controlled errand as needing attention.
+    const summary = await browserTakeoverWebMount.summary!();
+    const attention = await browserTakeoverWebMount.attention!();
+    expect(attention.some((item) => item.detail.includes('Security check'))).toBe(true);
+    expect(summary.line).toBe('1 needs you');
+
+    // Insert receipt with bidi overrides and control characters in link label, link domain, and attachment name.
+    await db.run(
+      `INSERT INTO gws_ea_browser_receipts (
+        id, errand_id, matched_status, gmail_message_id, merchant_domain, sender_address, recipient_address,
+        subject, received_at, raw_mime_bytes, scrubbed_text, links_json, attachments_json, created_at
+      ) VALUES (
+        'rcpt-bidi-1', 'errand-sanitize-watch', 'matched', 'gmail-bidi-1', 'trusted.example', 'orders@trusted.example', ?,
+        'Order\u202eReceipt', ?, 0, 'text', ?, ?, ?
+      )`,
+      PRINCIPAL,
+      now,
+      JSON.stringify([
+        { label: 'View\u202e\x07Ticket', href: 'https://evil.example/claim', domain: 'safe\u202e.example\x07' },
+        { label: 'Unsafe', href: 'javascript:alert(1)', domain: 'bad.example' },
+      ]),
+      JSON.stringify([
+        {
+          id: 'att-bidi-1',
+          name: 'ticket_\u202efdp.exe\x07',
+          mimeType: 'application/pdf',
+          size: 10,
+          savedLocally: true,
+        },
+        { id: 'att-skip', name: 'unsaved.pdf', mimeType: 'application/pdf', size: 10, savedLocally: false },
+      ]),
+      now,
+    );
+
+    const detailRes = await httpCall(port, {
+      path: '/browser/errand-sanitize-watch',
+      headers: { 'cf-access-jwt-assertion': PRINCIPAL },
+    });
+    expect(detailRes.status).toBe(200);
+    expect(detailRes.body).toContain('ViewTicket (safe.example)');
+    expect(detailRes.body).toContain('ticket_fdp.exe');
+    expect(detailRes.body).not.toContain('\u202e');
+    expect(detailRes.body).not.toContain('\x07');
+    expect(detailRes.body).not.toContain('javascript:alert(1)');
+    expect(detailRes.body).not.toContain('unsaved.pdf');
+    // Mobile Session actions sheet exposes remote Page back & Reload controls.
+    expect(detailRes.body).toContain('id="cockpit-mobile-back"');
+    expect(detailRes.body).toContain('data-mobile-back');
+    expect(detailRes.body).toContain('id="cockpit-mobile-reload"');
+    expect(detailRes.body).toContain('data-mobile-reload');
+
+    // Host-blocked watch vs principal-paused watch rearm gating.
+    const futureUntil = new Date(Date.now() + 3_600_000).toISOString();
+    const pastUntil = new Date(Date.now() - 3_600_000).toISOString();
+    await db.run(
+      `INSERT INTO gws_ea_browser_watches (id, job_id, site, address, bounds_json, status, booking_parameters_json, next_check_at, created_at, updated_at)
+       VALUES ('watch-host-blocked', 'errand-sanitize-watch', 'resy.example', 'https://resy.example/r', ?, 'blocked', '{}', '2026-12-13T12:00:00.000Z', ?, ?)`,
+      JSON.stringify({ until: futureUntil }),
+      now,
+      now,
+    );
+
+    // Host-blocked watch must NOT render Rearm watch and MUST reject rearm with 409.
+    const blockedView = await httpCall(port, {
+      path: '/browser/errand-sanitize-watch',
+      headers: { 'cf-access-jwt-assertion': PRINCIPAL },
+    });
+    expect(blockedView.status).toBe(200);
+    expect(blockedView.body).not.toContain('Rearm watch');
+
+    const hostRearmRes = await httpCall(port, {
+      method: 'POST',
+      path: '/browser/errand-sanitize-watch/watch-action',
+      headers: {
+        'cf-access-jwt-assertion': PRINCIPAL,
+        origin: `https://${HOST}`,
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ watchId: 'watch-host-blocked', op: 'rearm' }),
+    });
+    expect(hostRearmRes.status).toBe(409);
+
+    // Principal-paused watch CAN be rearmed while before its deadline, and rejected once past its deadline.
+    await db.run(
+      `INSERT INTO gws_ea_browser_watches (id, job_id, site, address, bounds_json, status, booking_parameters_json, next_check_at, created_at, updated_at)
+       VALUES ('watch-principal-pause', 'errand-sanitize-watch', 'tock.example', 'https://tock.example/r', ?, 'armed', '{}', '2026-12-13T12:00:00.000Z', ?, ?)`,
+      JSON.stringify({ until: futureUntil }),
+      now,
+      '2026-12-13T10:01:00.000Z',
+    );
+    const pauseOk = await httpCall(port, {
+      method: 'POST',
+      path: '/browser/errand-sanitize-watch/watch-action',
+      headers: {
+        'cf-access-jwt-assertion': PRINCIPAL,
+        origin: `https://${HOST}`,
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ watchId: 'watch-principal-pause', op: 'pause' }),
+    });
+    expect(pauseOk.status).toBe(200);
+
+    const pausedHtml = await httpCall(port, {
+      path: '/browser/errand-sanitize-watch',
+      headers: { 'cf-access-jwt-assertion': PRINCIPAL },
+    });
+    expect(pausedHtml.body).toContain('Rearm watch');
+
+    const rearmOk = await httpCall(port, {
+      method: 'POST',
+      path: '/browser/errand-sanitize-watch/watch-action',
+      headers: {
+        'cf-access-jwt-assertion': PRINCIPAL,
+        origin: `https://${HOST}`,
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ watchId: 'watch-principal-pause', op: 'rearm' }),
+    });
+    expect(rearmOk.status).toBe(200);
+
+    // Pause again, expire deadline, verify rearm is rejected with 409.
+    const pauseAgain = await httpCall(port, {
+      method: 'POST',
+      path: '/browser/errand-sanitize-watch/watch-action',
+      headers: {
+        'cf-access-jwt-assertion': PRINCIPAL,
+        origin: `https://${HOST}`,
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ watchId: 'watch-principal-pause', op: 'pause' }),
+    });
+    expect(pauseAgain.status).toBe(200);
+    await db.run(
+      'UPDATE gws_ea_browser_watches SET bounds_json = ? WHERE id = ?',
+      JSON.stringify({ until: pastUntil }),
+      'watch-principal-pause',
+    );
+    const expiredRearm = await httpCall(port, {
+      method: 'POST',
+      path: '/browser/errand-sanitize-watch/watch-action',
+      headers: {
+        'cf-access-jwt-assertion': PRINCIPAL,
+        origin: `https://${HOST}`,
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ watchId: 'watch-principal-pause', op: 'rearm' }),
+    });
+    expect(expiredRearm.status).toBe(409);
+  });
+});
+
+describe('ErrandCockpitClient behavioral regressions', () => {
+  interface MockElement {
+    id: string;
+    tagName: string;
+    hidden: boolean;
+    disabled: boolean;
+    tabIndex: number;
+    isConnected: boolean;
+    textContent: string;
+    value: string;
+    multiple: boolean;
+    files: Array<{ readonly name: string }>;
+    dataset: Record<string, string>;
+    attrs: Record<string, string>;
+    children: MockElement[];
+    parent: MockElement | null;
+    visible: boolean;
+    width: number;
+    height: number;
+    listeners: Map<string, Array<(ev: unknown) => void>>;
+    addEventListener(type: string, fn: (ev: unknown) => void): void;
+    dispatchEvent(type: string, ev?: Record<string, unknown>): void;
+    setAttribute(name: string, value: string): void;
+    getAttribute(name: string): string | null;
+    querySelectorAll(selector: string): MockElement[];
+    closest(selector: string): MockElement | null;
+    contains(other: MockElement | null): boolean;
+    getClientRects(): Array<{ width: number; height: number }>;
+    getBoundingClientRect(): { left: number; top: number; width: number; height: number };
+    setPointerCapture(): void;
+    focus(): void;
+    offsetParent: MockElement | null;
+    getContext?: () => Record<string, unknown>;
+  }
+
+  function mountCockpitClient(initialDataset: Record<string, string>) {
+    const byId = new Map<string, MockElement>();
+    const allElements: MockElement[] = [];
+    const docListeners = new Map<string, Array<(ev: unknown) => void>>();
+    const winListeners = new Map<string, Array<(ev: unknown) => void>>();
+    let activeElement: MockElement | null = null;
+
+    class FakeHTMLElement {
+      id = '';
+      tagName = 'DIV';
+      hidden = false;
+      disabled = false;
+      tabIndex = 0;
+      isConnected = true;
+      textContent = '';
+      value = '';
+      multiple = false;
+      files: Array<{ readonly name: string }> = [];
+      dataset: Record<string, string> = {};
+      attrs: Record<string, string> = {};
+      children: MockElement[] = [];
+      parent: MockElement | null = null;
+      visible = true;
+      width = 1280;
+      height = 800;
+      listeners = new Map<string, Array<(ev: unknown) => void>>();
+
+      get offsetParent(): MockElement | null {
+        return this.visible && !this.hidden ? (this as unknown as MockElement) : null;
+      }
+      addEventListener(type: string, fn: (ev: unknown) => void): void {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      dispatchEvent(type: string, ev: Record<string, unknown> = {}): void {
+        const event = { preventDefault: () => undefined, target: this, ...ev };
+        for (const fn of this.listeners.get(type) ?? []) fn(event);
+      }
+      setAttribute(name: string, value: string): void {
+        this.attrs[name] = value;
+      }
+      getAttribute(name: string): string | null {
+        return this.attrs[name] ?? null;
+      }
+      querySelectorAll(selector: string): MockElement[] {
+        const out: MockElement[] = [];
+        const walk = (node: MockElement): void => {
+          for (const child of node.children) {
+            if (matchesSimpleSelector(child, selector)) out.push(child);
+            walk(child);
+          }
+        };
+        walk(this as unknown as MockElement);
+        return out;
+      }
+      closest(selector: string): MockElement | null {
+        let cur: MockElement | null = this as unknown as MockElement;
+        while (cur) {
+          if (selector === '[hidden]' && cur.hidden) return cur;
+          cur = cur.parent;
+        }
+        return null;
+      }
+      contains(other: MockElement | null): boolean {
+        let cur = other;
+        while (cur) {
+          if (cur === (this as unknown as MockElement)) return true;
+          cur = cur.parent;
+        }
+        return false;
+      }
+      getClientRects(): Array<{ width: number; height: number }> {
+        return this.visible && !this.hidden && !this.closest('[hidden]') ? [{ width: 40, height: 32 }] : [];
+      }
+      getBoundingClientRect(): { left: number; top: number; width: number; height: number } {
+        return { left: 0, top: 0, width: this.width, height: this.height };
+      }
+      setPointerCapture(): void {
+        return undefined;
+      }
+      focus(): void {
+        activeElement = this as unknown as MockElement;
+      }
+    }
+    class FakeHTMLCanvasElement extends FakeHTMLElement {
+      override tagName = 'CANVAS';
+      drawCalls: unknown[][] = [];
+      getContext() {
+        return {
+          fillStyle: '',
+          fillRect: () => undefined,
+          drawImage: (...args: unknown[]) => {
+            this.drawCalls.push(args);
+          },
+        };
+      }
+    }
+    class FakeHTMLButtonElement extends FakeHTMLElement {
+      override tagName = 'BUTTON';
+    }
+    class FakeHTMLInputElement extends FakeHTMLElement {
+      override tagName = 'INPUT';
+    }
+    class FakeHTMLTextAreaElement extends FakeHTMLElement {
+      override tagName = 'TEXTAREA';
+    }
+
+    function matchesSimpleSelector(el: MockElement, selector: string): boolean {
+      for (const part of selector.split(',').map((s) => s.trim())) {
+        if (part.startsWith('#') && el.id === part.slice(1)) return true;
+        if (part.startsWith('[') && part.endsWith(']')) {
+          const inner = part.slice(1, -1);
+          if (inner in el.attrs) return true;
+        }
+        if (part.startsWith('button') && el.tagName === 'BUTTON' && !el.disabled) return true;
+        if (part.startsWith('input') && el.tagName === 'INPUT' && !el.disabled) return true;
+      }
+      return false;
+    }
+
+    function makeEl<T extends FakeHTMLElement>(
+      Ctor: new () => T,
+      id: string,
+      opts?: {
+        attrs?: Record<string, string>;
+        hidden?: boolean;
+        disabled?: boolean;
+        parent?: MockElement;
+        width?: number;
+        height?: number;
+      },
+    ): MockElement {
+      const el = new Ctor() as unknown as MockElement;
+      el.id = id;
+      if (opts?.attrs) el.attrs = { ...opts.attrs };
+      if (opts?.hidden !== undefined) el.hidden = opts.hidden;
+      if (opts?.disabled !== undefined) el.disabled = opts.disabled;
+      if (opts?.width !== undefined) el.width = opts.width;
+      if (opts?.height !== undefined) el.height = opts.height;
+      if (opts?.parent) {
+        el.parent = opts.parent;
+        opts.parent.children.push(el);
+      }
+      if (id) byId.set(id, el);
+      allElements.push(el);
+      return el;
+    }
+
+    const root = makeEl(FakeHTMLElement, 'cockpit-root');
+    root.dataset = {
+      errandId: 'errand-client-1',
+      wsPath: '/browser/errand-client-1/ws',
+      controller: 'agent',
+      controlEpoch: '1',
+      initialRole: 'watch',
+      ...initialDataset,
+    };
+    const frame = makeEl(FakeHTMLElement, 'takeover-frame');
+    const stage = makeEl(FakeHTMLElement, 'takeover-stage');
+    const canvas = makeEl(FakeHTMLCanvasElement, 'takeover-canvas', { width: 640, height: 400 });
+    makeEl(FakeHTMLElement, 'takeover-host');
+    makeEl(FakeHTMLElement, 'takeover-path');
+    makeEl(FakeHTMLElement, 'takeover-status-banner', { hidden: true });
+    makeEl(FakeHTMLElement, 'takeover-status-banner-text');
+    makeEl(FakeHTMLElement, 'takeover-connecting-label');
+    makeEl(FakeHTMLElement, 'takeover-toast', { hidden: true });
+    makeEl(FakeHTMLElement, 'takeover-overlay', { hidden: true });
+    makeEl(FakeHTMLElement, 'takeover-overlay-title');
+    makeEl(FakeHTMLElement, 'takeover-overlay-message');
+    makeEl(FakeHTMLButtonElement, 'takeover-overlay-action');
+    const desktopBackBtn = makeEl(FakeHTMLButtonElement, 'takeover-back', { disabled: true });
+    const desktopReloadBtn = makeEl(FakeHTMLButtonElement, 'takeover-reload');
+    const zoomFitBtn = makeEl(FakeHTMLButtonElement, '', { attrs: { 'data-zoom': 'fit' } });
+    const zoom100Btn = makeEl(FakeHTMLButtonElement, '', { attrs: { 'data-zoom': '1' } });
+    const primaryActionBtn = makeEl(FakeHTMLButtonElement, 'cockpit-primary-action');
+    const actionsToggleMobile = makeEl(FakeHTMLButtonElement, 'cockpit-actions-toggle', {
+      attrs: { 'data-actions-toggle': '' },
+    });
+    const actionsToggleDesktop = makeEl(FakeHTMLButtonElement, 'cockpit-actions-toggle-desktop', {
+      attrs: { 'data-actions-toggle': '' },
+    });
+    const actionsSheet = makeEl(FakeHTMLElement, 'cockpit-actions-sheet', { hidden: true });
+    const mobileBackBtn = makeEl(FakeHTMLButtonElement, 'cockpit-mobile-back', {
+      attrs: { 'data-mobile-back': '' },
+      disabled: true,
+      parent: actionsSheet,
+    });
+    const mobileReloadBtn = makeEl(FakeHTMLButtonElement, 'cockpit-mobile-reload', {
+      attrs: { 'data-mobile-reload': '' },
+      parent: actionsSheet,
+    });
+    const actionsCloseBtn = makeEl(FakeHTMLButtonElement, 'cockpit-actions-close', { parent: actionsSheet });
+    const paymentModal = makeEl(FakeHTMLElement, 'cockpit-payment-modal', { hidden: true });
+    makeEl(FakeHTMLElement, 'cockpit-payment-message', { parent: paymentModal });
+    makeEl(FakeHTMLButtonElement, 'cockpit-payment-keep', { parent: paymentModal });
+    makeEl(FakeHTMLButtonElement, 'cockpit-payment-cancel-confirm', { parent: paymentModal });
+    const fileModal = makeEl(FakeHTMLElement, 'cockpit-file-modal', { hidden: true });
+    const fileForm = makeEl(FakeHTMLElement, 'cockpit-file-form', { parent: fileModal });
+    const fileInput = makeEl(FakeHTMLInputElement, 'cockpit-file-input', { parent: fileForm });
+
+    interface FakeSocket {
+      url: string;
+      readyState: number;
+      binaryType: string;
+      sent: Array<Record<string, unknown>>;
+      listeners: Map<string, Array<(ev: unknown) => void>>;
+      addEventListener(type: string, fn: (ev: unknown) => void): void;
+      send(raw: string): void;
+      close(): void;
+      emitMessage(data: unknown): void;
+      emitClose(code: number): void;
+    }
+    const sockets: FakeSocket[] = [];
+    class MockWebSocket implements FakeSocket {
+      static readonly OPEN = 1;
+      static readonly CLOSED = 3;
+      readyState = 1;
+      binaryType = 'blob';
+      sent: Array<Record<string, unknown>> = [];
+      listeners = new Map<string, Array<(ev: unknown) => void>>();
+      constructor(public url: string) {
+        sockets.push(this);
+      }
+      addEventListener(type: string, fn: (ev: unknown) => void): void {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      send(raw: string): void {
+        this.sent.push(JSON.parse(raw) as Record<string, unknown>);
+      }
+      close(): void {
+        this.readyState = 3;
+      }
+      emitMessage(data: unknown): void {
+        for (const fn of this.listeners.get('message') ?? []) fn({ data });
+      }
+      emitClose(code: number): void {
+        this.readyState = 3;
+        for (const fn of this.listeners.get('close') ?? []) fn({ code });
+      }
+    }
+
+    const fetchMock = vi.fn<
+      (
+        url: string,
+        init?: Record<string, unknown>,
+      ) => Promise<{
+        ok: boolean;
+        status: number;
+        text: () => Promise<string>;
+        json: () => Promise<unknown>;
+      }>
+    >();
+    const createImageBitmapMock =
+      vi.fn<(blob: unknown) => Promise<{ width: number; height: number; close: ReturnType<typeof vi.fn> }>>();
+    const rafQueue = new Map<number, () => void>();
+    let nextRafId = 1;
+
+    const fakeDoc = {
+      body: { id: 'body', tabIndex: -1 },
+      documentElement: { id: 'html', tabIndex: -1 },
+      get activeElement() {
+        return activeElement;
+      },
+      getElementById: (id: string) => byId.get(id) ?? null,
+      querySelectorAll: (selector: string) => allElements.filter((el) => matchesSimpleSelector(el, selector)),
+      createElement: (tag: string) => (tag === 'canvas' ? new FakeHTMLCanvasElement() : new FakeHTMLElement()),
+      addEventListener: (type: string, fn: (ev: unknown) => void) => {
+        const list = docListeners.get(type) ?? [];
+        list.push(fn);
+        docListeners.set(type, list);
+      },
+    };
+    const fakeWin = {
+      devicePixelRatio: 1,
+      addEventListener: (type: string, fn: (ev: unknown) => void) => {
+        const list = winListeners.get(type) ?? [];
+        list.push(fn);
+        winListeners.set(type, list);
+      },
+    };
+
+    const runner = new Function(
+      'document',
+      'window',
+      'location',
+      'matchMedia',
+      'getComputedStyle',
+      'HTMLElement',
+      'HTMLCanvasElement',
+      'HTMLButtonElement',
+      'HTMLInputElement',
+      'HTMLTextAreaElement',
+      'FormData',
+      'Blob',
+      'WebSocket',
+      'fetch',
+      'createImageBitmap',
+      'requestAnimationFrame',
+      'cancelAnimationFrame',
+      ERRAND_COCKPIT_SCRIPT,
+    );
+    runner(
+      fakeDoc,
+      fakeWin,
+      { protocol: 'https:', host: HOST, reload: vi.fn(), assign: vi.fn() },
+      () => ({ matches: false }),
+      (el: MockElement) => ({ display: el.visible && !el.hidden ? 'block' : 'none', visibility: 'visible' }),
+      FakeHTMLElement,
+      FakeHTMLCanvasElement,
+      FakeHTMLButtonElement,
+      FakeHTMLInputElement,
+      FakeHTMLTextAreaElement,
+      class {
+        append(): void {
+          return undefined;
+        }
+      },
+      Blob,
+      MockWebSocket,
+      fetchMock,
+      createImageBitmapMock,
+      (cb: () => void) => {
+        const id = nextRafId++;
+        rafQueue.set(id, cb);
+        return id;
+      },
+      (id: number) => {
+        rafQueue.delete(id);
+      },
+    );
+
+    return {
+      root,
+      frame,
+      stage,
+      canvas: canvas as MockElement & { drawCalls: unknown[][] },
+      desktopBackBtn,
+      desktopReloadBtn,
+      mobileBackBtn,
+      mobileReloadBtn,
+      zoomFitBtn,
+      zoom100Btn,
+      primaryActionBtn,
+      actionsToggleMobile,
+      actionsToggleDesktop,
+      actionsSheet,
+      actionsCloseBtn,
+      paymentModal,
+      fileModal,
+      fileForm,
+      fileInput,
+      sockets,
+      fetchMock,
+      createImageBitmapMock,
+      getActiveElement: () => activeElement,
+      flushRaf: () => {
+        const entries = [...rafQueue.values()];
+        rafQueue.clear();
+        for (const fn of entries) fn();
+      },
+      dispose: () => {
+        for (const fn of winListeners.get('pagehide') ?? []) fn({});
+      },
+    };
+  }
+
+  it('closes only the submitted filechooser, discards stale status polls & socket bitmaps, syncs payment modal, keeps zoom coordinates in step, and restores modal focus', async () => {
+    const client = mountCockpitClient({
+      controller: 'principal_claiming',
+      controlEpoch: '7',
+      initialRole: 'watch',
+      pendingPaymentAmount: '$42.00',
+    });
+
+    try {
+      // 1. Payment modal opens on principal_claiming + pendingPaymentAmount, stays open on same claim, and closes when claim ends.
+      expect(client.paymentModal.hidden).toBe(false);
+      client.sockets[0].emitMessage(
+        JSON.stringify({ type: 'errand_state', controller: 'principal_claiming', controlEpoch: 7, role: 'watch' }),
+      );
+      expect(client.paymentModal.hidden).toBe(false);
+      client.sockets[0].emitMessage(
+        JSON.stringify({ type: 'errand_state', controller: 'agent', controlEpoch: 7, role: 'watch' }),
+      );
+      expect(client.paymentModal.hidden).toBe(true);
+
+      // 2. Mobile Page back & Reload mirror desktop state and dispatch WS commands.
+      expect(client.desktopBackBtn.disabled).toBe(true);
+      expect(client.mobileBackBtn.disabled).toBe(true);
+      client.sockets[0].emitMessage(JSON.stringify({ type: 'state', canGoBack: true, host: 'a.example', path: '/p' }));
+      expect(client.desktopBackBtn.disabled).toBe(false);
+      expect(client.mobileBackBtn.disabled).toBe(false);
+
+      // 3. Session actions dialog restores focus to opener, or local fallback when opener becomes hidden.
+      client.actionsToggleDesktop.dispatchEvent('click');
+      expect(client.actionsSheet.hidden).toBe(false);
+      client.actionsCloseBtn.dispatchEvent('click');
+      expect(client.actionsSheet.hidden).toBe(true);
+      expect(client.getActiveElement()).toBe(client.actionsToggleDesktop);
+
+      client.actionsToggleDesktop.dispatchEvent('click');
+      client.actionsToggleDesktop.visible = false;
+      client.actionsCloseBtn.dispatchEvent('click');
+      expect(client.getActiveElement()).toBe(client.actionsToggleMobile);
+
+      // Clicking mobile Back & Reload inside Session actions closes sheet and sends WS commands.
+      client.actionsToggleMobile.dispatchEvent('click');
+      client.mobileBackBtn.dispatchEvent('click');
+      expect(client.actionsSheet.hidden).toBe(true);
+      expect(client.sockets[0].sent.some((m) => m.type === 'back')).toBe(true);
+      client.actionsToggleMobile.dispatchEvent('click');
+      client.mobileReloadBtn.dispatchEvent('click');
+      expect(client.sockets[0].sent.some((m) => m.type === 'reload')).toBe(true);
+
+      // 4. Stale status poll response (epoch 7) cannot overwrite newer control transition (epoch 8).
+      let resolveStaleStatus!: (val: {
+        ok: boolean;
+        status: number;
+        text: () => Promise<string>;
+        json: () => Promise<unknown>;
+      }) => void;
+      client.sockets[0].emitMessage(
+        JSON.stringify({ type: 'errand_state', controller: 'principal_frozen', controlEpoch: 7, role: 'watch' }),
+      );
+      expect(client.primaryActionBtn.dataset.action).toBe('resume');
+      client.fetchMock.mockReset();
+      client.fetchMock.mockImplementationOnce(async (url: string) => {
+        if (url.endsWith('/resume')) throw new Error('network blip');
+        throw new Error('unexpected');
+      });
+      client.fetchMock.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveStaleStatus = resolve;
+          }),
+      );
+      client.fetchMock.mockImplementationOnce(async () => ({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ ok: true, controlEpoch: 8 }),
+        json: async () => ({ ok: true, controlEpoch: 8 }),
+      }));
+
+      // First click triggers /resume network error -> starts in-flight GET /status (epoch 7).
+      client.primaryActionBtn.dispatchEvent('click');
+      await new Promise((r) => setTimeout(r, 10));
+      // Second click succeeds -> enters principal control at epoch 8 on socket[1]!
+      client.primaryActionBtn.dispatchEvent('click');
+      await new Promise((r) => setTimeout(r, 10));
+      expect(client.frame.dataset.role).toBe('control');
+      expect(client.sockets).toHaveLength(2);
+
+      // Now stale epoch-7 /status resolves -> MUST be discarded!
+      resolveStaleStatus({
+        ok: true,
+        status: 200,
+        text: async () => '',
+        json: async () => ({ controller: 'principal_frozen', controlEpoch: 7, live: false }),
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(client.frame.dataset.role).toBe('control');
+
+      // 5. Socket-bound frame decoding & acks: socket A bitmap resolving after socket B replaces it is closed & ignored.
+      let resolveBitmapA!: (bm: { width: number; height: number; close: ReturnType<typeof vi.fn> }) => void;
+      const closeBitmapA = vi.fn();
+      client.createImageBitmapMock.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveBitmapA = resolve;
+          }),
+      );
+      const sockB = client.sockets[1];
+      sockB.emitMessage(
+        JSON.stringify({ type: 'frame_meta', seq: 10, capturedAtMs: Date.now(), width: 1280, height: 800 }),
+      );
+      sockB.emitMessage(new Blob([new Uint8Array([1, 2, 3])]));
+
+      // Replace sockB with sockC via another resume/control connect.
+      client.fetchMock.mockImplementationOnce(async () => ({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ ok: true, controlEpoch: 9 }),
+        json: async () => ({ ok: true, controlEpoch: 9 }),
+      }));
+      sockB.emitMessage(
+        JSON.stringify({ type: 'errand_state', controller: 'principal_frozen', controlEpoch: 8, role: 'watch' }),
+      );
+      client.primaryActionBtn.dispatchEvent('click');
+      await new Promise((r) => setTimeout(r, 10));
+      expect(client.sockets).toHaveLength(3);
+      const sockC = client.sockets[2];
+
+      const drawsBeforeStale = client.canvas.drawCalls.length;
+      resolveBitmapA({ width: 1280, height: 800, close: closeBitmapA });
+      await new Promise((r) => setTimeout(r, 10));
+      client.flushRaf();
+      expect(closeBitmapA).toHaveBeenCalledTimes(1);
+      expect(client.canvas.drawCalls.length).toBe(drawsBeforeStale);
+      expect(sockC.sent.some((m) => m.type === 'frame_ack' && m.seq === 10)).toBe(false);
+
+      // Current socket C frame paints and acknowledges normally.
+      const closeBitmapC = vi.fn();
+      client.createImageBitmapMock.mockResolvedValueOnce({ width: 1280, height: 800, close: closeBitmapC });
+      sockC.emitMessage(
+        JSON.stringify({ type: 'frame_meta', seq: 11, capturedAtMs: Date.now(), width: 1280, height: 800 }),
+      );
+      sockC.emitMessage(new Blob([new Uint8Array([4, 5, 6])]));
+      await new Promise((r) => setTimeout(r, 10));
+      client.flushRaf();
+      expect(closeBitmapC).toHaveBeenCalledTimes(1);
+      expect(sockC.sent.some((m) => m.type === 'frame_ack' && m.seq === 11)).toBe(true);
+
+      // 6. Desktop zoom change redraws synchronously so immediate click maps to the rendered 100% zoom frame (640px wide -> x=320 at midpoint).
+      const drawsBeforeZoom = client.canvas.drawCalls.length;
+      client.zoom100Btn.dispatchEvent('click');
+      expect(client.canvas.drawCalls.length).toBe(drawsBeforeZoom + 1);
+      client.canvas.dispatchEvent('pointerdown', {
+        pointerId: 1,
+        clientX: 320,
+        clientY: 200,
+        button: 0,
+        detail: 1,
+        pointerType: 'mouse',
+      });
+      const zoomedDown = sockC.sent.find((m) => m.type === 'pointerdown');
+      expect(zoomedDown).toMatchObject({ type: 'pointerdown', x: 320, y: 200 });
+
+      // 7. File chooser upload response only closes the chooser that submitted it.
+      sockC.emitMessage(
+        JSON.stringify({ type: 'modal', modal: { kind: 'filechooser', id: 'chooser-A', isMultiple: false } }),
+      );
+      expect(client.fileModal.hidden).toBe(false);
+      expect(client.fileModal.dataset.modalId).toBe('chooser-A');
+      client.fileInput.files = [{ name: 'doc.pdf' }];
+
+      let resolveUploadA!: (val: {
+        ok: boolean;
+        status: number;
+        text: () => Promise<string>;
+        json: () => Promise<unknown>;
+      }) => void;
+      client.fetchMock.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveUploadA = resolve;
+          }),
+      );
+      client.fileForm.dispatchEvent('submit');
+
+      // Chooser B arrives before upload A's HTTP response returns!
+      sockC.emitMessage(
+        JSON.stringify({ type: 'modal', modal: { kind: 'filechooser', id: 'chooser-B', isMultiple: false } }),
+      );
+      expect(client.fileModal.dataset.modalId).toBe('chooser-B');
+
+      resolveUploadA({ ok: true, status: 200, text: async () => '{}', json: async () => ({}) });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(client.fileModal.hidden).toBe(false);
+      expect(client.fileModal.dataset.modalId).toBe('chooser-B');
+
+      // Normal single-chooser path for chooser B closes on HTTP 200.
+      client.fileInput.files = [{ name: 'doc2.pdf' }];
+      client.fetchMock.mockResolvedValueOnce({ ok: true, status: 200, text: async () => '{}', json: async () => ({}) });
+      client.fileForm.dispatchEvent('submit');
+      await new Promise((r) => setTimeout(r, 10));
+      expect(client.fileModal.hidden).toBe(true);
+      expect(client.fileModal.dataset.modalId).toBe('');
+    } finally {
+      client.dispose();
+    }
   });
 });
 

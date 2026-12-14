@@ -47,6 +47,7 @@ export interface WatchIndexRow {
   readonly title: string;
   readonly site: string;
   readonly status: WatchStatus;
+  readonly statusLabel?: string;
   readonly nextCheckLabel: string;
   readonly boundsLabel: string;
   readonly href: string;
@@ -131,6 +132,7 @@ export interface ErrandStaticViewData {
   readonly watch?: {
     readonly watchId: string;
     readonly status: WatchStatus;
+    readonly pausedByPrincipal?: boolean;
     readonly boundsLabel: string;
     readonly nextCheckLabel: string;
     readonly alertMessage?: string;
@@ -1131,7 +1133,7 @@ function renderErrandRows(rows: readonly ErrandIndexRow[], label: string): strin
 function renderWatchRows(rows: readonly WatchIndexRow[]): string {
   if (rows.length === 0) return '';
   const items = rows.map((row) => {
-    const sub = [row.status, row.boundsLabel, row.nextCheckLabel].filter(Boolean).join(' · ');
+    const sub = [row.statusLabel ?? row.status, row.boundsLabel, row.nextCheckLabel].filter(Boolean).join(' · ');
     return renderRow({
       title: row.title,
       sub,
@@ -1350,6 +1352,8 @@ function renderErrandCockpit(item: ErrandCockpitViewData): string {
     <div id="cockpit-actions-sheet" class="cockpit-modal" role="dialog" aria-modal="true" aria-label="Handback and session actions" hidden>
       <div class="cockpit-modal-card">
         <h2>Session actions</h2>
+        <button id="cockpit-mobile-back" class="button button-secondary" type="button" data-mobile-back disabled>Page back</button>
+        <button id="cockpit-mobile-reload" class="button button-secondary" type="button" data-mobile-reload>Reload page</button>
         <button id="cockpit-finished-btn" class="button button-primary" type="button">I finished</button>
         <button id="cockpit-keep-paused-btn" class="button button-secondary" type="button">Keep paused (2h)</button>
         <button id="cockpit-cancel-btn" class="button button-quiet" type="button">Cancel errand</button>
@@ -1438,7 +1442,14 @@ function renderErrandStatic(item: ErrandStaticViewData): string {
     badgeLabel = 'Interrupted';
     tone = 'warning';
   } else if (item.watch) {
-    badgeLabel = item.watch.status === 'armed' ? 'Watching' : item.watch.status;
+    badgeLabel =
+      item.watch.status === 'armed'
+        ? 'Watching'
+        : item.watch.status === 'blocked' && item.watch.pausedByPrincipal
+          ? 'Paused'
+          : item.watch.status === 'blocked'
+            ? 'Blocked'
+            : item.watch.status;
     tone = item.watch.status === 'armed' ? 'accent' : 'neutral';
   }
 
@@ -1494,7 +1505,7 @@ function renderErrandStatic(item: ErrandStaticViewData): string {
       actions.push(
         `<form method="post" action="${escapeHtml(baseHref)}/watch-action" data-json-form="reload"><input type="hidden" name="watchId" value="${watchId}"><input type="hidden" name="op" value="pause"><button class="button button-secondary" type="submit">Pause watch</button></form>`,
       );
-    } else if (item.watch.status === 'blocked') {
+    } else if (item.watch.status === 'blocked' && item.watch.pausedByPrincipal) {
       actions.push(
         `<form method="post" action="${escapeHtml(baseHref)}/watch-action" data-json-form="reload"><input type="hidden" name="watchId" value="${watchId}"><input type="hidden" name="op" value="rearm"><button class="button button-primary" type="submit">Rearm watch</button></form>`,
       );

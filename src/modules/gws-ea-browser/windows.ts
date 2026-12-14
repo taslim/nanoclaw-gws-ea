@@ -3,7 +3,7 @@ import type { BrowserContext, Page } from 'playwright-core';
 
 import { createBackgroundPage, type ChromeConnection } from './connection.js';
 import { releaseBrowserUploads } from './files.js';
-import { hasLeanSubmissionHold } from './navigation-guard.js';
+import { hasLeanSubmissionHold, hasLeanSubmissionHoldSync } from './navigation-guard.js';
 import { pageHostnameIsPrivate, sanitizeBrowserUrl } from './page-privacy.js';
 import { pageTargetId } from './page-targets.js';
 
@@ -235,6 +235,7 @@ export class ErrandTabManager {
     this.pendingCreationTargetPromise = pendingTarget;
     let matchedPage: Page | undefined;
     try {
+      if (this.detached) throw new Error('Errand tab manager is closed');
       const existing = this.existingPageForJob(jobId);
       if (existing) return existing;
       const page = await createBackgroundPage(this.connection, this.context, this.browserContextId, {
@@ -249,7 +250,15 @@ export class ErrandTabManager {
       });
       matchedPage = page;
       this.pendingPages.add(page);
+      if (this.detached) {
+        await closePageBounded(page);
+        throw new Error('Errand tab manager is closed');
+      }
       const { targetId, windowId } = await resolvePageTargetAndWindow(this.connection, this.context, page);
+      if (this.detached) {
+        await closePageBounded(page);
+        throw new Error('Errand tab manager is closed');
+      }
       const tabId = `tab-${randomUUID().slice(0, 8)}`;
       const entry: ErrandTabInfo = {
         tabId,
@@ -325,6 +334,13 @@ export class ErrandTabManager {
     }
 
     const targetId = knownTargetId ?? (await resolvePageTargetAndWindow(this.connection, this.context, popup)).targetId;
+    for (const tab of [...set.tabs]) {
+      if (!tab.page.isClosed() && (await hasLeanSubmissionHold(tab.page))) {
+        await popup.close().catch(() => undefined);
+        return { attached: false, reason: 'submission_hold_active' };
+      }
+    }
+    // Revalidate all invariants synchronously right before registration so no hold or teardown can interleave.
     if (this.detached || this.errands.get(errandId) !== set) {
       await popup.close().catch(() => undefined);
       return { attached: false, reason: 'errand_not_found' };
@@ -335,10 +351,19 @@ export class ErrandTabManager {
     if (this.pageToErrand.has(popup)) {
       return { attached: false, reason: 'already_tracked' };
     }
+    const urlAfterAwait = typeof popup.url === 'function' ? popup.url() : 'about:blank';
+    if (!isAllowedPopupScheme(urlAfterAwait)) {
+      await popup.close().catch(() => undefined);
+      return { attached: false, reason: 'disallowed_scheme' };
+    }
     const liveTabsAfterAwait = set.tabs.filter((tab) => !tab.page.isClosed());
     if (liveTabsAfterAwait.length >= MAX_TABS_PER_ERRAND) {
       await popup.close().catch(() => undefined);
       return { attached: false, reason: 'max_tabs_reached' };
+    }
+    if (liveTabsAfterAwait.some((tab) => hasLeanSubmissionHoldSync(tab.page))) {
+      await popup.close().catch(() => undefined);
+      return { attached: false, reason: 'submission_hold_active' };
     }
 
     const tabId = `tab-${randomUUID().slice(0, 8)}`;

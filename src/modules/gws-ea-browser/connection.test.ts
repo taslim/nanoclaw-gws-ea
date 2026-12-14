@@ -358,7 +358,21 @@ describe('guest download boundary restoration and disposal ordering', () => {
   it('waits for an in-flight context download to finish restoring via waitForContextDownloads', async () => {
     const guestContext = {} as BrowserContext;
     const close = vi.fn(async () => undefined);
-    const send = vi.fn(async () => ({}));
+    let markDenyStarted!: () => void;
+    const denyStarted = new Promise<void>((resolve) => {
+      markDenyStarted = resolve;
+    });
+    let releaseDeny!: () => void;
+    const denyGate = new Promise<void>((resolve) => {
+      releaseDeny = resolve;
+    });
+    const send = vi.fn(async (method: string, params?: { behavior?: string }) => {
+      if (method === 'Browser.setDownloadBehavior' && params?.behavior === 'deny') {
+        markDenyStarted();
+        await denyGate;
+      }
+      return {};
+    });
     const conn = {
       browser: { isConnected: () => true },
       context: {} as BrowserContext,
@@ -371,8 +385,9 @@ describe('guest download boundary restoration and disposal ordering', () => {
     } as unknown as Page;
 
     let releaseOp!: () => void;
+    let running!: Promise<string>;
     const opStarted = new Promise<void>((resolve) => {
-      const running = withBrowserDownload(
+      running = withBrowserDownload(
         conn,
         page,
         join(tmpdir(), 'browser-download-wait-test'),
@@ -385,7 +400,6 @@ describe('guest download boundary restoration and disposal ordering', () => {
         },
         'guest-ctx-1',
       );
-      void running;
     });
     await opStarted;
 
@@ -395,8 +409,16 @@ describe('guest download boundary restoration and disposal ordering', () => {
     });
     await Promise.resolve();
     expect(waited).toBe(false);
+
     releaseOp();
-    await waiting;
+    await denyStarted;
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(waited).toBe(false);
+
+    releaseDeny();
+    const [, result] = await Promise.all([waiting, running]);
+    expect(result).toBe('ok');
     expect(waited).toBe(true);
     expect(close).not.toHaveBeenCalled();
   });

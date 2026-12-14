@@ -68,17 +68,20 @@ async function browserTakeoverSummary(): Promise<PageSummary> {
     let active = 0;
     const seenIds = new Set<string>();
     const openDecisions = new Set(openDecisionRows.map((row) => row.errand_id));
+    const validStops = stops.filter((stop) => stop.takeover_id !== null && TAKEOVER_ID_PATTERN.test(stop.takeover_id));
+    const activeStopJobIds = new Set(validStops.map((stop) => stop.job_id));
     for (const errand of errands) {
       seenIds.add(errand.id);
       const needsAttention =
         openDecisions.has(errand.id) ||
+        activeStopJobIds.has(errand.id) ||
         errand.controller === 'awaiting_decision' ||
         errand.controller === 'principal_frozen' ||
         errand.controller === 'principal_interrupted';
       if (needsAttention) errandNeedsYou += 1;
       else active += 1;
     }
-    for (const stop of stops) {
+    for (const stop of validStops) {
       if (!seenIds.has(stop.job_id)) legacyStops += 1;
     }
     const needsYou = errandNeedsYou + legacyStops;
