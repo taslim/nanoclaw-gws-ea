@@ -41,12 +41,20 @@ export interface WatchIndexRow {
   readonly href: string;
 }
 
-export interface ErrandIndexSections {
-  readonly needsYou: readonly ErrandIndexRow[];
-  readonly active: readonly ErrandIndexRow[];
-  readonly watches: readonly WatchIndexRow[];
-  readonly recentCompleted: readonly ErrandIndexRow[];
-}
+export type ErrandIndexSections =
+  | {
+      readonly kind: 'current';
+      readonly needsYou: readonly ErrandIndexRow[];
+      readonly live: readonly ErrandIndexRow[];
+      readonly pending: readonly ErrandIndexRow[];
+      readonly watches: readonly WatchIndexRow[];
+    }
+  | {
+      readonly kind: 'history';
+      readonly page: number;
+      readonly hasOlder: boolean;
+      readonly rows: readonly ErrandIndexRow[];
+    };
 
 export interface OpenDecisionViewData {
   readonly id: string;
@@ -77,6 +85,7 @@ export interface ErrandCockpitViewData {
 }
 
 export interface ErrandStaticViewData {
+  readonly statusLabel: string;
   readonly errandId: string;
   readonly title: string;
   readonly goal: string;
@@ -121,8 +130,14 @@ function displaySite(site: string): string {
 
 const STYLE = `
 .takeover-list .row-sub{font-variant-numeric:tabular-nums}
-main[data-view="errand-cockpit"]{max-width:calc(var(--measure) + 2 * var(--gutter));padding:20px var(--gutter) 48px}
-.takeover-frame{display:flex;flex-direction:column;gap:14px}
+body:has(main[data-view="errand-cockpit"]){display:flex;flex-direction:column;height:var(--vv-height,100dvh);min-height:0;overscroll-behavior:none}
+body:has(main[data-view="errand-cockpit"]) .shell{width:100%;flex:none;max-width:none}
+main[data-view="errand-cockpit"]{display:flex;flex-direction:column;flex:1;min-height:0;width:100%;max-width:none;padding:0 var(--gutter) 12px}
+#cockpit-root{flex:1;min-height:0}
+#cockpit-decision-banner{flex:none;max-height:32%;overflow:auto}
+@media (max-height:520px){body:has(main[data-view="errand-cockpit"]) .shell{display:none}.takeover-head-lead .back-link{display:none}main[data-view="errand-cockpit"]{padding:0}}
+
+.takeover-frame{display:flex;flex-direction:column;height:100%;gap:10px}
 .takeover-head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px}
 .takeover-head-lead{display:flex;flex-direction:column;gap:4px;min-width:0}
 .takeover-head-lead .back-link{min-height:32px;margin:-6px 0 0 -6px;width:fit-content}
@@ -130,7 +145,7 @@ main[data-view="errand-cockpit"]{max-width:calc(var(--measure) + 2 * var(--gutte
 .takeover-title{font:600 22px/1.2 var(--font);letter-spacing:-.025em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .takeover-head-actions{display:flex;align-items:center;gap:8px;flex-shrink:0}
 .takeover-mobile-dock-tools,.takeover-mobile-back,.takeover-fs-exit{display:none}
-.takeover-window{display:flex;flex-direction:column;border-radius:18px;background:var(--surface);box-shadow:var(--shadow-float);overflow:hidden}
+.takeover-window{display:flex;flex-direction:column;flex:1;min-height:0;border-radius:18px;background:var(--surface);box-shadow:var(--shadow-float);overflow:hidden}
 .takeover-bar{display:flex;align-items:center;gap:8px;min-height:52px;padding:8px 12px;background:var(--surface);border-bottom:1px solid var(--line)}
 .takeover-nav{display:flex;align-items:center;gap:2px;flex-shrink:0}
 .takeover-bar .icon-button{width:36px;min-height:36px;border-radius:10px}
@@ -156,9 +171,9 @@ main[data-view="errand-cockpit"]{max-width:calc(var(--measure) + 2 * var(--gutte
 #takeover-pan-toggle[aria-pressed="true"],[data-keys-toggle][aria-expanded="true"]{background:var(--accent-soft);color:var(--accent-text)}
 .takeover-frame[data-fullscreen="true"] .takeover-fs-enter,.takeover-frame:fullscreen .takeover-fs-enter{display:none}
 .takeover-frame[data-fullscreen="true"] .takeover-fs-exit,.takeover-frame:fullscreen .takeover-fs-exit{display:block}
-.takeover-stage{position:relative;width:100%;background:var(--fill);overflow:hidden;display:grid;place-items:center}
-.takeover-stage[data-connection="connecting"]{min-height:320px}
-.takeover-canvas{display:block;width:100%;height:auto;touch-action:none;-webkit-touch-callout:none;-webkit-user-select:none;user-select:none;background:#141416}
+.takeover-stage{position:relative;width:100%;container-type:size;flex:1;min-height:0;background:var(--fill);overflow:hidden;display:grid;place-items:center}
+.takeover-canvas{display:block;width:min(100cqi,calc(100cqb * var(--tab-ratio,1.6)));height:min(100cqb,calc(100cqi / var(--tab-ratio,1.6)));touch-action:none;-webkit-touch-callout:none;-webkit-user-select:none;user-select:none;background:#141416}
+.takeover-stage[data-zoomed="true"] .takeover-canvas{width:100%;height:100%;box-shadow:none}
 .takeover-canvas[data-pan-mode="true"]{cursor:grab}
 .takeover-canvas[data-pan-mode="true"]:active{cursor:grabbing}
 .takeover-canvas:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
@@ -190,7 +205,6 @@ main[data-view="errand-cockpit"]{max-width:calc(var(--measure) + 2 * var(--gutte
 .takeover-frame:fullscreen .takeover-title,.takeover-frame[data-fullscreen="true"] .takeover-title{font-size:16px}
 .takeover-frame:fullscreen .takeover-window,.takeover-frame[data-fullscreen="true"] .takeover-window{flex:1;min-height:0;border-radius:0;box-shadow:none}
 .takeover-frame:fullscreen .takeover-stage,.takeover-frame[data-fullscreen="true"] .takeover-stage{flex:1;min-height:0;container-type:size;background:#0e0e10}
-.takeover-frame:fullscreen .takeover-canvas,.takeover-frame[data-fullscreen="true"] .takeover-canvas{width:min(100cqi,calc(100cqb * 1.6));max-width:100%;max-height:100%;height:auto}
 @media (hover:hover) and (pointer:fine){.takeover-zoom-opt:not([aria-pressed="true"]):hover{color:var(--text)}.takeover-zoom-pill:hover{background:var(--surface)}}
 @media (pointer:coarse){.takeover-keys .button{min-height:44px;min-width:48px;border-radius:12px;font-size:14px}.takeover-text-bar input{min-height:46px;font-size:16px;border-radius:12px}.takeover-text-bar .button{min-height:46px;border-radius:12px}}
 @media (max-width:719px){
@@ -207,10 +221,7 @@ main[data-view="errand-cockpit"]>#outcome{margin:8px 12px 0;flex-shrink:0}
 .takeover-mobile-back{display:inline-flex;width:40px;min-height:40px;border-radius:12px}
 .takeover-omnibox{height:36px;padding:0 10px;border-radius:12px}
 .takeover-host{max-width:100%;font-size:13px}
-.takeover-stage{flex:1;min-height:0;container-type:size;background:var(--fill)}
-.takeover-stage[data-connection="connecting"]{min-height:0}
-.takeover-canvas{width:min(100cqi,calc(100cqb * 1.6));max-width:100%;max-height:100%;height:auto;box-shadow:0 2px 14px rgba(0,0,0,.08)}
-.takeover-stage[data-zoomed="true"] .takeover-canvas{width:100%;height:100%;box-shadow:none}
+.takeover-canvas{box-shadow:0 2px 14px rgba(0,0,0,.08)}
 .takeover-head{order:2;align-items:center;padding:10px 12px max(12px,env(safe-area-inset-bottom));gap:8px;border-top:1px solid var(--glass-edge);background:var(--glass);-webkit-backdrop-filter:blur(24px) saturate(180%);backdrop-filter:blur(24px) saturate(180%);box-shadow:inset 0 1px 0 var(--glass-highlight)}
 .takeover-mobile-dock-tools{display:flex;align-items:center;gap:6px;flex-shrink:0}
 .takeover-mobile-dock-tools .icon-button{width:48px;min-height:48px;border-radius:14px;background:var(--fill-strong);color:var(--text)}
@@ -291,31 +302,44 @@ function renderWatchRows(rows: readonly WatchIndexRow[]): string {
 }
 
 function renderList(sections?: ErrandIndexSections): string {
-  const heading = renderPageHeader({ title: 'Browser' });
-  const hasErrands =
-    sections !== undefined &&
-    (sections.needsYou.length > 0 ||
-      sections.active.length > 0 ||
-      sections.watches.length > 0 ||
-      sections.recentCompleted.length > 0);
-
-  if (!hasErrands || !sections) {
-    return `${heading}${renderEmptyState('No browser errands right now', 'globe')}`;
+  if (sections?.kind === 'history') {
+    const { rows, page, hasOlder } = sections;
+    const nav = [
+      ...(page > 1
+        ? [renderButton({ label: 'Newer', variant: 'secondary', href: `/browser?history=${page - 1}` })]
+        : []),
+      ...(hasOlder
+        ? [renderButton({ label: 'Older', variant: 'secondary', href: `/browser?history=${page + 1}` })]
+        : []),
+    ];
+    return [
+      renderBackLink('/browser', 'Browser'),
+      renderPageHeader({ title: 'Browser history' }),
+      rows.length ? renderErrandRows(rows, 'Inactive and finished') : renderEmptyState('No earlier errands', 'globe'),
+      nav.length ? renderActionBar(nav.join('')) : '',
+    ].join('');
   }
-
+  const heading = renderPageHeader({ title: 'Browser' });
+  const history = renderActionBar(renderButton({ label: 'History', variant: 'secondary', href: '/browser?history=1' }));
+  if (
+    !sections ||
+    !(sections.needsYou.length || sections.live.length || sections.pending.length || sections.watches.length)
+  ) {
+    return heading + renderEmptyState('No browser errands right now', 'globe') + history;
+  }
   return [
     heading,
     renderErrandRows(sections.needsYou, 'Needs you'),
-    renderErrandRows(sections.active, 'Active'),
+    renderErrandRows(sections.live, 'Live tabs'),
+    renderErrandRows(sections.pending, 'Pending'),
     renderWatchRows(sections.watches),
-    renderErrandRows(sections.recentCompleted, 'Recent completed'),
+    history,
   ].join('');
 }
 
 function renderErrandCockpit(item: ErrandCockpitViewData): string {
   const safeId = encodeURIComponent(item.errandId);
   const wsPath = `/browser/${safeId}/ws`;
-  const initialRole = item.controller === 'principal' ? 'control' : 'watch';
   const prettySite = displaySite(item.site) || item.title;
   const fullscreenIcons = `${icon('expand', 'takeover-fs-enter')}${icon('compress', 'takeover-fs-exit')}`;
   const decision = item.openDecision;
@@ -331,8 +355,8 @@ function renderErrandCockpit(item: ErrandCockpitViewData): string {
       ? `<button id="cockpit-open-principal-btn" class="button button-secondary takeover-chip" type="button">Open in a new Principal errand</button>`
       : '';
 
-  return `<section id="cockpit-root" data-errand-id="${escapeHtml(item.errandId)}" data-controller="${escapeHtml(item.controller)}" data-control-epoch="${String(item.controlEpoch)}" data-initial-role="${initialRole}" data-private-mode="${item.privateMode ? 'true' : 'false'}" data-ws-path="${escapeHtml(wsPath)}" data-current-url="${escapeHtml(item.currentUrl)}" data-open-decision-id="${escapeHtml(decision?.id ?? '')}" data-pending-payment-amount="${escapeHtml(item.pendingPaymentAmount ?? '')}">
-    <div id="takeover-frame" class="takeover-frame" data-connection="connecting" data-fullscreen="false" data-role="${initialRole}">
+  return `<section id="cockpit-root" data-errand-id="${escapeHtml(item.errandId)}" data-controller="${escapeHtml(item.controller)}" data-control-epoch="${String(item.controlEpoch)}" data-initial-role="watch" data-private-mode="${item.privateMode ? 'true' : 'false'}" data-ws-path="${escapeHtml(wsPath)}" data-current-url="${escapeHtml(item.currentUrl)}" data-open-decision-id="${escapeHtml(decision?.id ?? '')}" data-pending-payment-amount="${escapeHtml(item.pendingPaymentAmount ?? '')}">
+    <div id="takeover-frame" class="takeover-frame" data-connection="connecting" data-fullscreen="false" data-role="watch">
       <div class="takeover-head">
         <div class="takeover-head-lead">
           ${renderBackLink('/browser', 'Browser')}
@@ -340,7 +364,7 @@ function renderErrandCockpit(item: ErrandCockpitViewData): string {
             ${renderAppIcon({ name: prettySite, size: 32 })}
             <h1 class="takeover-title">${escapeHtml(item.title)}</h1>
             <span class="badge badge-plain">${escapeHtml(contextBadgeLabel(item.identityContext))}</span>
-            <span id="cockpit-mode-badge" class="badge badge-accent badge-plain">${initialRole === 'control' ? 'In your control' : 'Watching live'}</span>
+            <span id="cockpit-mode-badge" class="badge badge-accent badge-plain">Connecting…</span>
           </div>
         </div>
         <div class="takeover-mobile-dock-tools">
@@ -350,7 +374,7 @@ function renderErrandCockpit(item: ErrandCockpitViewData): string {
         <div class="takeover-head-actions">
           ${openPrincipalAction}
           <button id="cockpit-actions-toggle-desktop" class="button button-secondary takeover-chip takeover-desktop-actions" type="button" data-actions-toggle>Session actions</button>
-          <button id="cockpit-primary-action" class="button button-primary" type="button" data-action="${initialRole === 'control' ? 'continue' : 'claim'}">${initialRole === 'control' ? 'Continue from here' : 'Take control'}</button>
+          <button id="cockpit-primary-action" class="button button-primary" type="button" data-action="claim" disabled>Take control</button>
         </div>
       </div>
 
@@ -392,7 +416,7 @@ function renderErrandCockpit(item: ErrandCockpitViewData): string {
         </div>
 
         <div id="takeover-stage" class="takeover-stage" data-connection="connecting" data-zoom="fit" data-zoomed="false">
-          <canvas id="takeover-canvas" class="takeover-canvas" width="1280" height="800" tabindex="0" role="${initialRole === 'control' ? 'application' : 'img'}" aria-label="${initialRole === 'control' ? 'Interactive browser session in your control. Press Shift+Escape to leave the browser canvas.' : 'Live read-only view of the browser session. Select Take control to interact. Press Shift+Escape to leave the browser canvas.'}"></canvas>
+          <canvas id="takeover-canvas" class="takeover-canvas" width="1280" height="800" tabindex="0" role="img" aria-label="Live read-only view of the browser session. Select Take control to interact. Press Shift+Escape to leave the browser canvas."></canvas>
           <button id="takeover-zoom-pill" class="takeover-zoom-pill" type="button" hidden>Reset zoom</button>
           <div class="takeover-stage-pills">
             <div id="takeover-status-banner" class="takeover-status-banner" role="status" hidden><span id="takeover-status-banner-text"></span></div>
@@ -427,21 +451,31 @@ function renderErrandCockpit(item: ErrandCockpitViewData): string {
           </div>
         </div>
 
-        <p class="cockpit-note">Passkeys (WebAuthn) and Apple Pay are unavailable in remote Chrome — use card, password, bank transfer, or email sign-in instead.</p>
       </div>
     </div>
 
     <div id="cockpit-actions-sheet" class="cockpit-modal" role="dialog" aria-modal="true" aria-label="Handback and session actions" hidden>
       <div class="cockpit-modal-card">
         <h2>Session actions</h2>
+        <p class="cockpit-note">Passkeys and Apple Pay are unavailable in remote Chrome. Use a password, email sign-in or another payment method.</p>
         <button id="cockpit-mobile-back" class="button button-secondary" type="button" data-mobile-back disabled>Page back</button>
         <button id="cockpit-mobile-reload" class="button button-secondary" type="button" data-mobile-reload>Reload page</button>
         <button id="cockpit-finished-btn" class="button button-primary" type="button">I finished</button>
-        <button id="cockpit-keep-paused-btn" class="button button-secondary" type="button">Keep paused (2h)</button>
+        <button id="cockpit-keep-paused-btn" class="button button-secondary" type="button">Keep paused</button>
         <button id="cockpit-cancel-btn" class="button button-quiet" type="button">Cancel errand</button>
         <div class="cockpit-modal-actions">
           <button id="cockpit-actions-close" class="button button-secondary" type="button">Close</button>
         </div>
+      </div>
+    </div>
+
+    <div id="cockpit-handback-modal" class="cockpit-modal" role="dialog" aria-modal="true" aria-labelledby="cockpit-handback-title" hidden>
+      <div class="cockpit-modal-card">
+        <h2 id="cockpit-handback-title">Did you submit anything?</h2>
+        <p>That includes placing an order, booking, paying or sending a form. If you’re unsure, the assistant will check before doing anything else.</p>
+        <button id="cockpit-handback-check" class="button button-primary" type="button">I submitted or I’m not sure</button>
+        <button id="cockpit-handback-no" class="button button-secondary" type="button">I didn’t submit</button>
+        <button id="cockpit-handback-back" class="button button-quiet" type="button">Keep control</button>
       </div>
     </div>
 
@@ -509,8 +543,8 @@ function renderErrandCockpit(item: ErrandCockpitViewData): string {
 function renderErrandStatic(item: ErrandStaticViewData): string {
   const safeId = encodeURIComponent(item.errandId);
   const baseHref = `/browser/${safeId}`;
-  let badgeLabel = 'Completed';
-  let tone: BadgeTone = 'success';
+  let badgeLabel = item.controller === 'completed' ? 'Completed' : item.statusLabel;
+  let tone: BadgeTone = item.controller === 'completed' ? 'success' : 'neutral';
   if (item.controller === 'cancelled') {
     badgeLabel = 'Cancelled';
     tone = 'neutral';
@@ -531,7 +565,7 @@ function renderErrandStatic(item: ErrandStaticViewData): string {
           ? 'Paused'
           : item.watch.status === 'blocked'
             ? 'Blocked'
-            : item.watch.status;
+            : item.watch.status.replaceAll('_', ' ');
     tone = item.watch.status === 'armed' ? 'accent' : 'neutral';
   }
 
@@ -559,24 +593,22 @@ function renderErrandStatic(item: ErrandStaticViewData): string {
   ];
 
   const actions: string[] = [];
-  if (item.controller === 'principal_frozen' || item.controller === 'principal_paused') {
+  const disconnected =
+    item.controller === 'principal_interrupted' ||
+    item.controller === 'principal' ||
+    item.controller === 'principal_paused' ||
+    item.controller === 'principal_frozen';
+  if (!item.watch && disconnected) {
     actions.push(
-      `<form method="post" action="${escapeHtml(baseHref)}/resume" data-json-form="reload" data-browser-action><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><button class="button button-primary" type="submit">${item.controller === 'principal_frozen' ? 'Resume control' : 'Take control'}</button></form>`,
+      `<form method="post" action="${escapeHtml(baseHref)}/handback" data-json-form="reload" data-browser-action><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><input type="hidden" name="mode" value="continue"><button class="button button-primary" type="submit">Ask assistant to check</button></form>`,
     );
-    actions.push(
-      `<form method="post" action="${escapeHtml(baseHref)}/handback" data-json-form="reload" data-browser-action><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><input type="hidden" name="mode" value="finished"><button class="button button-secondary" type="submit">I finished</button></form>`,
-    );
-    actions.push(
-      `<form method="post" action="${escapeHtml(baseHref)}/handback" data-json-form="reload" data-browser-action><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><input type="hidden" name="mode" value="cancel"><button class="button button-quiet" type="submit">Cancel</button></form>`,
-    );
-  } else if (item.controller === 'principal_interrupted') {
     actions.push(
       `<form method="post" action="${escapeHtml(baseHref)}/handback" data-json-form="reload" data-browser-action><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><input type="hidden" name="mode" value="finished"><button class="button button-primary" type="submit">I finished</button></form>`,
     );
     actions.push(
       `<form method="post" action="${escapeHtml(baseHref)}/handback" data-json-form="reload" data-browser-action><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><input type="hidden" name="mode" value="cancel"><button class="button button-quiet" type="submit">Cancel</button></form>`,
     );
-    if (item.currentUrl) {
+    if (item.controller === 'principal_interrupted' && item.currentUrl) {
       actions.push(
         `<form method="post" action="${escapeHtml(baseHref)}/open-principal" data-json-form="navigate" data-browser-action><input type="hidden" name="url" value="${escapeHtml(item.currentUrl)}"><button class="button button-secondary" type="submit">Open in a new Principal errand</button></form>`,
       );
@@ -592,15 +624,17 @@ function renderErrandStatic(item: ErrandStaticViewData): string {
         `<form method="post" action="${escapeHtml(baseHref)}/watch-action" data-json-form="reload" data-browser-action><input type="hidden" name="watchId" value="${watchId}"><input type="hidden" name="op" value="rearm"><button class="button button-primary" type="submit">Rearm watch</button></form>`,
       );
     }
-    actions.push(
-      `<form method="post" action="${escapeHtml(baseHref)}/watch-action" data-json-form="reload" data-browser-action><input type="hidden" name="watchId" value="${watchId}"><input type="hidden" name="op" value="cancel"><button class="button button-quiet" type="submit">Cancel watch</button></form>`,
-    );
+    if (['awaiting_principal', 'armed', 'checking', 'triggered', 'preparing', 'blocked'].includes(item.watch.status)) {
+      actions.push(
+        `<form method="post" action="${escapeHtml(baseHref)}/watch-action" data-json-form="reload" data-browser-action><input type="hidden" name="watchId" value="${watchId}"><input type="hidden" name="op" value="cancel"><button class="button button-quiet" type="submit">Cancel watch</button></form>`,
+      );
+    }
   }
   actions.push(renderButton({ label: 'Back to Browser', variant: 'secondary', href: '/browser' }));
 
   const notice =
-    item.controller === 'principal_interrupted'
-      ? '<p class="cockpit-note">The host restarted while you were driving this checkout. Your assistant has not resumed automatically so nothing is submitted twice.</p>'
+    disconnected && !item.watch
+      ? '<p class="cockpit-note">The browser tab closed or the host restarted. Your assistant is paused. Ask it to check what happened before continuing.</p>'
       : '';
 
   return `${renderBackLink('/browser', 'Browser')}${renderPageHeader({

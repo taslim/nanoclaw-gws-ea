@@ -174,6 +174,53 @@ it('closes both idle and cancelled sessions at fourteen days while retaining the
   expect(await new BrowserStore().getJob(cancelledJob.id)).toBeDefined();
 });
 
+it.each(['triggered', 'blocked', 'outcome_unknown', 'unknown', 'waiting', 'handback', 'decision', 'reconciling'])(
+  'retains an idle worker for unresolved %s work',
+  async (kind) => {
+    const old = new Date(Date.now() - 15 * 24 * 60 * 60 * 1000).toISOString();
+    const db = getDb();
+    const job = (await readBrowserJob(session.thread_id!))!.job;
+    switch (kind) {
+      case 'unknown':
+        await db.run("UPDATE gws_ea_browser_errands SET effect_state = 'unknown' WHERE id = ?", job.id);
+        break;
+      case 'reconciling':
+        await db.run("UPDATE gws_ea_browser_errands SET controller = 'reconciling' WHERE id = ?", job.id);
+        break;
+      case 'waiting':
+        await db.run('UPDATE gws_ea_browser_errands SET waiting_for_profile = 1 WHERE id = ?', job.id);
+        break;
+      case 'handback':
+        await db.run('UPDATE gws_ea_browser_errands SET pending_handback_epoch = 1 WHERE id = ?', job.id);
+        break;
+      case 'decision':
+        await db.run(
+          `INSERT INTO gws_ea_browser_decisions
+        (id,errand_id,control_epoch,mandate_revision,kind,status,prompt_json,created_at)
+        VALUES ('d',?,1,1,'decide','answered','{}',?)`,
+          job.id,
+          old,
+        );
+        break;
+      default:
+        await db.run(
+          `INSERT INTO gws_ea_browser_watches
+        (id,job_id,site,address,bounds_json,status,booking_parameters_json,next_check_at,created_at,updated_at)
+        VALUES ('w',?,'dining.example','https://dining.example/','{}',?,'{}',?,?,?)`,
+          job.id,
+          kind,
+          old,
+          old,
+          old,
+        );
+    }
+    await db.run('UPDATE gws_ea_browser_errands SET created_at = ?, updated_at = ? WHERE id = ?', old, old, job.id);
+    await db.run('UPDATE sessions SET created_at = ?, last_active = ? WHERE id = ?', old, old, session.id);
+    await sweepBrowserJobSessions();
+    expect((await getSession(session.id))?.status).toBe('active');
+  },
+);
+
 it('keeps a session whose activity changed after inspection and never closes a pending request', async () => {
   const old = new Date(Date.now() - 15 * 24 * 60 * 60 * 1000).toISOString();
   const store = new BrowserStore();

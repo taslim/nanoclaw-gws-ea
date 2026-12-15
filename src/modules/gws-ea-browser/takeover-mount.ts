@@ -8,6 +8,7 @@ import type {
   PrincipalSubpathLinkContext,
 } from '../gws-ea-web/mounts.js';
 import { ERRAND_ID_SOURCE, errandCockpit, stripUnsafeChars } from './errand-cockpit-session.js';
+import { readErrandActivity } from './errand-activity.js';
 import { ErrandControlCoordinator, type BrowserErrandRow } from './errands.js';
 import { registrableSite } from './navigation-guard.js';
 import { createTakeoverPageHandler, formatRemainingTime } from './takeover-page.js';
@@ -43,36 +44,18 @@ async function browserTakeoverSummary(): Promise<PageSummary> {
   /* eslint-disable no-catch-all/no-catch-all -- Home summary stays fast and non-throwing when DB is uninitialized */
   try {
     const db = getDb();
-    const [hasErrands, hasDecisions] = await Promise.all([
-      db.hasTable('gws_ea_browser_errands'),
-      db.hasTable('gws_ea_browser_decisions'),
-    ]);
-    if (!hasErrands) return { line: 'Nothing waiting' };
-    const [errands, openDecisionRows] = await Promise.all([
-      db.all<Pick<BrowserErrandRow, 'id' | 'controller'>>(
-        "SELECT id, controller FROM gws_ea_browser_errands WHERE controller NOT IN ('completed', 'cancelled') ORDER BY updated_at DESC, id DESC",
-      ),
-      hasDecisions
-        ? db.all<{ errand_id: string }>("SELECT DISTINCT errand_id FROM gws_ea_browser_decisions WHERE status = 'open'")
-        : Promise.resolve([]),
-    ]);
-
-    let needsYou = 0;
-    let active = 0;
-    const openDecisions = new Set(openDecisionRows.map((row) => row.errand_id));
-    for (const errand of errands) {
-      const needsAttention =
-        openDecisions.has(errand.id) ||
-        errand.controller === 'awaiting_decision' ||
-        errand.controller === 'principal_frozen' ||
-        errand.controller === 'principal_interrupted';
-      if (needsAttention) needsYou += 1;
-      else active += 1;
+    if (!(await db.hasTable('gws_ea_browser_errands'))) return { line: 'Nothing waiting' };
+    const counts = { attention: 0, live: 0, pending: 0, watch: 0, history: 0 };
+    for (const { activity } of await readErrandActivity(db, (id) => errandCockpit.hasLiveErrand(id))) {
+      counts[activity.kind] += 1;
     }
-    if (needsYou === 0 && active === 0) return { line: 'Nothing waiting' };
-    if (needsYou > 0 && active > 0) return { line: `${needsYou} needs you · ${active} active` };
-    if (needsYou > 0) return { line: needsYou === 1 ? '1 needs you' : `${needsYou} need you` };
-    return { line: active === 1 ? '1 active' : `${active} active` };
+    const parts = [
+      counts.attention ? (counts.attention === 1 ? '1 needs you' : `${counts.attention} need you`) : '',
+      counts.live ? `${counts.live} live` : '',
+      counts.pending ? `${counts.pending} pending` : '',
+      counts.watch ? `${counts.watch} watching` : '',
+    ];
+    return { line: parts.filter(Boolean).join(' · ') || 'Nothing waiting' };
   } catch {
     return { line: '' };
   }
@@ -83,64 +66,25 @@ async function browserTakeoverAttention(): Promise<readonly AttentionItem[]> {
   /* eslint-disable no-catch-all/no-catch-all -- Home attention stays fast and non-throwing when DB is uninitialized */
   try {
     const db = getDb();
-    const [hasErrands, hasDecisions] = await Promise.all([
-      db.hasTable('gws_ea_browser_errands'),
-      db.hasTable('gws_ea_browser_decisions'),
-    ]);
-    if (!hasErrands) return [];
-    const [errands, openDecisions] = await Promise.all([
-      db.all<Pick<BrowserErrandRow, 'id' | 'title' | 'current_url' | 'controller' | 'hold_expires_at'>>(
-        hasDecisions
-          ? "SELECT id, title, current_url, controller, hold_expires_at FROM gws_ea_browser_errands WHERE controller NOT IN ('completed', 'cancelled') AND (controller IN ('awaiting_decision', 'principal', 'principal_frozen', 'principal_paused', 'principal_interrupted') OR id IN (SELECT errand_id FROM gws_ea_browser_decisions WHERE status = 'open')) ORDER BY updated_at DESC, id DESC"
-          : "SELECT id, title, current_url, controller, hold_expires_at FROM gws_ea_browser_errands WHERE controller IN ('awaiting_decision', 'principal', 'principal_frozen', 'principal_paused', 'principal_interrupted') ORDER BY updated_at DESC, id DESC",
-      ),
-      hasDecisions
-        ? db.all<{ errand_id: string; kind: string; expires_at: string | null }>(
-            "SELECT errand_id, kind, expires_at FROM gws_ea_browser_decisions WHERE status = 'open' ORDER BY created_at ASC",
-          )
-        : Promise.resolve([]),
-    ]);
-
+    if (!(await db.hasTable('gws_ea_browser_errands'))) return [];
     const items: AttentionItem[] = [];
     const nowMs = Date.now();
-    const decisionByErrand = new Map(openDecisions.map((row) => [row.errand_id, row]));
-
-    for (const errand of errands) {
-      const openDecision = decisionByErrand.get(errand.id);
-      const needsAttention =
-        openDecision !== undefined ||
-        errand.controller === 'awaiting_decision' ||
-        errand.controller === 'principal' ||
-        errand.controller === 'principal_frozen' ||
-        errand.controller === 'principal_paused' ||
-        errand.controller === 'principal_interrupted';
-      if (!needsAttention) continue;
+    for (const { errand, activity } of await readErrandActivity(db, (id) => errandCockpit.hasLiveErrand(id))) {
+      if (activity.kind !== 'attention') continue;
       const site = errandDisplaySite(errand);
-      const remaining = formatRemainingTime(openDecision?.expires_at ?? errand.hold_expires_at, nowMs);
-      let detail: string;
-      let action = 'Open';
-      let urgent = true;
-      if (openDecision || errand.controller === 'awaiting_decision') {
-        detail = remaining ? `Decision needed · ${remaining}` : 'Decision needed';
-        action = 'Review';
-      } else if (errand.controller === 'principal_frozen') {
-        detail = remaining ? `Control paused · ${remaining}` : 'Control paused';
-        action = 'Resume';
-      } else if (errand.controller === 'principal_interrupted') {
-        detail = 'Interrupted after restart';
-      } else if (errand.controller === 'principal_paused') {
-        detail = remaining ? `Paused · ${remaining}` : 'Paused';
-        urgent = false;
-      } else {
-        detail = remaining ? `In your control · ${remaining}` : 'In your control';
-      }
+      const remaining = formatRemainingTime(activity.expiresAt, nowMs);
       items.push({
         title: stripUnsafeChars(errand.title) || site,
-        detail,
+        detail: remaining ? `${activity.label} · ${remaining}` : activity.label,
         href: `/browser/${encodeURIComponent(errand.id)}`,
-        action,
+        action:
+          errand.decision_id || errand.controller === 'awaiting_decision'
+            ? 'Review'
+            : errand.controller === 'principal_frozen'
+              ? 'Resume'
+              : 'Open',
         app: { name: site },
-        urgent,
+        urgent: errand.controller !== 'principal_paused' || Boolean(errand.decision_id),
       });
     }
     return items;
@@ -157,7 +101,7 @@ async function allowBrowserTakeoverSubpathLink(
   const db = getDb();
   const errandMatch = BROWSER_SUBPATH.exec(pathname);
   if (errandMatch && (await db.hasTable('gws_ea_browser_errands'))) {
-    const errand = await new ErrandControlCoordinator(db).getErrand(errandMatch[1]);
+    const errand = await new ErrandControlCoordinator(db).getErrand(decodeURIComponent(errandMatch[1]));
     if (errand) {
       return context?.hostAuthored === true || context?.sourceIsMain === true;
     }

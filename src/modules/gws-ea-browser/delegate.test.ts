@@ -28,6 +28,7 @@ import {
   handleErrandReport,
   handleManageBrowserErrand,
   handleStartBrowserErrand,
+  wakeErrandAgentSession,
 } from './delegate.js';
 import { errandCockpit } from './errand-cockpit-session.js';
 import { ErrandControlCoordinator, parseErrandMandate } from './errands.js';
@@ -443,6 +444,44 @@ describe('browser errand delegation regressions', () => {
       errandId,
       expect.objectContaining({ id: opened.decision.id, kind: 'decide', status: 'open' }),
     );
+  });
+
+  it('retries a failed handback wake after the durable write without duplicating the message', async () => {
+    const main = (await resolveSystemSession('main', 'system:test:handback')).session;
+    const started = await handleStartBrowserErrand(
+      {
+        title: 'Review booking',
+        goal: 'Check availability',
+        identity_context: 'assistant',
+        mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+      },
+      main,
+    );
+    const errand = await new ErrandControlCoordinator(getDb()).getErrand(String(started.errand_id));
+    if (!errand?.browser_session_id) throw new Error('Expected a browser worker');
+    const wake = vi.fn().mockRejectedValueOnce(new Error('worker interrupted')).mockResolvedValue(true);
+    configureBrowserDelegateHooks({ wakeSession: wake });
+    const messageId = 'errand-handback-' + errand.id + '-3';
+    const notify = () =>
+      wakeErrandAgentSession(errand, 'principal_handback_reconcile', {}, { messageId, retryWake: true });
+    await expect(notify()).rejects.toThrow('worker interrupted');
+    await notify();
+    expect(wake).toHaveBeenCalledTimes(2);
+    const records = await withExistingMailboxSession('browser', errand.browser_session_id, (m) =>
+      m.getInboundRecords(),
+    );
+    expect(records?.filter((record) => record.id === messageId)).toHaveLength(1);
+    await expect(
+      wakeErrandAgentSession(
+        { ...errand, browser_session_id: null },
+        'principal_handback_reconcile',
+        {},
+        {
+          messageId,
+          retryWake: true,
+        },
+      ),
+    ).rejects.toThrow('unavailable');
   });
 
   it('deduplicates the unknown_hold_cleared browser wake when a restartSafe settlement approval replays', async () => {

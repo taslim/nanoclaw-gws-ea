@@ -652,6 +652,12 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       expect(blockedRetry.status).toBe('stopped');
       expect(blockedRetry.reason).toBe('needs_principal');
       expect(blockedRetry.cause).toBe('effect_outcome_unknown');
+      const unlabeled = await executeBrowserBatch(context, { actions: [{ kind: 'click', x: 100, y: 50 }] }, { page });
+      expect(unlabeled).toMatchObject({
+        status: 'stopped',
+        reason: 'needs_principal',
+        cause: 'effect_outcome_unknown',
+      });
     });
 
     it('blocks undisclosed stored private values in type and navigate with blocked_policy (undisclosed_private_value)', async () => {

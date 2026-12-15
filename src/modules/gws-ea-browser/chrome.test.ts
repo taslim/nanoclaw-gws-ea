@@ -53,6 +53,7 @@ describe('dedicated Chrome profile and launch', () => {
         '--no-startup-window',
         '--disable-quic',
         '--deny-permission-prompts',
+        '--disable-blink-features=FileSystemAccessLocal',
         // A page restored from the back/forward cache would skip the document gate.
         '--disable-back-forward-cache',
       ]),

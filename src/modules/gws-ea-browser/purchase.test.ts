@@ -40,6 +40,7 @@ import './index.js';
 import type { BrowserExecutionContext } from './actions.js';
 import { BrowserStore, type BrowserJob, type BrowserRequest } from './db.js';
 import { ErrandControlCoordinator } from './errands.js';
+import { createBrowserQueue, getBrowserRuntime } from './index.js';
 import type { BrowserJudgeVerdict, JudgeEvaluateFn } from './judge.js';
 import { SiteLeaseStore } from './leases.js';
 import * as loginStoreModule from './login-store.js';
@@ -59,6 +60,7 @@ import {
   executeAuthorizedPurchase,
   executeBrowserPurchase,
   recordUnknownBrowserPurchaseRequest,
+  sweepBrowserPurchaseState,
   validatePurchaseRequest,
 } from './purchase.js';
 import type { BrowserQueue } from './queue.js';
@@ -629,7 +631,11 @@ describe('lean pay tool validation and Layer 0/1 mandate enforcement', () => {
         browserSession.id,
         now,
       );
-      await recordUnknownBrowserPurchaseRequest('req-watch-crash');
+      const queue = createBrowserQueue(new BrowserStore(db), getBrowserRuntime());
+      await sweepBrowserPurchaseState(queue);
+      expect((await coordinator.getErrand(errandId))?.effect_state).toBe('none');
+      await db.run("UPDATE gws_ea_browser_requests SET answered_at = ? WHERE id = 'req-watch-crash'", now);
+      await sweepBrowserPurchaseState(queue);
       expect(
         await db.get<{ state: string }>(
           'SELECT state FROM gws_ea_browser_watch_claims WHERE watch_id = ?',
@@ -680,6 +686,44 @@ describe('lean pay tool validation and Layer 0/1 mandate enforcement', () => {
       surfaceSpy.mockRestore();
       verifySpy.mockRestore();
     }
+  });
+
+  it('recovers an answered purchase only once its job is idle, including a request that arrives before settlement', async () => {
+    const db = getDb();
+    const now = new Date().toISOString();
+    const queue = createBrowserQueue(new BrowserStore(db), getBrowserRuntime());
+    const store = new PaymentIntentStore(db);
+    await db.run(
+      `INSERT INTO gws_ea_browser_requests (id, job_id, session_id, request_id, action, payload_json, budget_ms, accepted_at, answered_at)
+       VALUES ('swept', ?, ?, 'swept', 'pay', '{}', 60000, ?, ?), ('later', ?, ?, 'later', 'browser', '{}', 60000, ?, NULL)`,
+      errandId,
+      browserSession.id,
+      now,
+      now,
+      errandId,
+      browserSession.id,
+      now,
+    );
+    await db.run(
+      `INSERT INTO gws_ea_browser_payment_intents
+       (id, job_id, request_id, attempt_seq, site, provider_id, approval_mode, instrument_kind, state,
+        cancel_requested, idempotency_key, facts_json, bounds_json, surface_json, expires_at, created_at, updated_at)
+       VALUES ('late-commit', ?, 'swept', 1, 'books.example', 'link', 'external', 'card', 'committing',
+               0, 'late-commit', '{}', '{}', '{}', ?, ?, ?)`,
+      errandId,
+      now,
+      now,
+      now,
+    );
+    await sweepBrowserPurchaseState(queue);
+    expect((await store.get('late-commit'))?.state).toBe('committing');
+    await db.run("UPDATE gws_ea_browser_requests SET started_at = ? WHERE id = 'later'", now);
+    await recordUnknownBrowserPurchaseRequest('swept', { onlyWhenIdle: true });
+    expect((await store.get('late-commit'))?.state).toBe('committing');
+    await db.run("UPDATE gws_ea_browser_requests SET answered_at = ? WHERE id = 'later'", now);
+    await sweepBrowserPurchaseState(queue);
+    expect((await store.get('late-commit'))?.state).toBe('unconfirmed');
+    expect((await new ErrandControlCoordinator(db).getErrand(errandId))?.effect_state).toBe('unknown');
   });
 
   it('marks a committing replacement payment intent unconfirmed during interrupted-request recovery even when the payload intent is revoking', async () => {

@@ -573,12 +573,11 @@ export class BrowserQueue {
     for (const request of await this.store.pending()) this.wake(request.job_id);
   }
 
-  /** Soft-yields any in-flight agent operation on `jobId` for principal takeover without closing its live tab. */
-  yieldJobForTakeover(jobId: string): boolean {
-    const ops = this.runningByJob.get(jobId);
-    if (!ops || ops.size === 0) return false;
+  /** The abort signal settles run() immediately. Playwright may still dispatch input until finish() resolves. */
+  async yieldJobForTakeover(jobId: string): Promise<void> {
+    const ops = [...(this.runningByJob.get(jobId) ?? [])];
     for (const op of ops) op.yieldForTakeover();
-    return true;
+    await Promise.all(ops.map((op) => op.finish()));
   }
 
   /** Call after the cancellation transaction, outside every DB lock. `running` answers for itself. */

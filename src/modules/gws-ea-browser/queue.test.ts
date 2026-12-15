@@ -755,6 +755,50 @@ it('does not strand acceptance at the final empty-read boundary', async () => {
   await queue.stop();
 });
 
+it('waits for the browser action itself to settle before yielding control without closing the tab', async () => {
+  let release!: () => void;
+  let entered!: (signal: AbortSignal) => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const started = new Promise<AbortSignal>((resolve) => {
+    entered = resolve;
+  });
+  const events: string[] = [];
+  actions = {
+    ...actions,
+    browser: {
+      validate: () => ({}),
+      async execute(context) {
+        entered(context.signal);
+        await held;
+        events.push('action settled');
+        return { status: 'completed' };
+      },
+    },
+  };
+  const closeJob = vi.fn(runtime.closeJob);
+  const queue = createQueue({ ...runtime, closeJob });
+  try {
+    await recoverAndStartBrowserQueue(queue);
+    await queue.accept('browser', {}, session, 'yield-drain');
+    const signal = await started;
+    const transfer = Promise.resolve(queue.yieldJobForTakeover('system:a2a:main-q:errand')).then(() => {
+      events.push('yielded');
+    });
+    expect(signal.reason).toBe('takeover_yield');
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    release();
+    await transfer;
+    await queue.idle();
+    expect(events).toEqual(['action settled', 'yielded']);
+    expect(closeJob).not.toHaveBeenCalled();
+  } finally {
+    release();
+    await queue.stop();
+  }
+});
+
 it('keeps a timed-out job locked until its late operation settles and forbids any late page access', async () => {
   let release!: () => void;
   let entered!: () => void;

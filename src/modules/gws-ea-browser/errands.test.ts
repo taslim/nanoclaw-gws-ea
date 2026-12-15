@@ -18,6 +18,7 @@ import {
   browserDisclosuresMigration,
   browserErrandFkRepointMigration,
   browserErrandsMigration,
+  browserHandbackMigration,
   browserLegacyCleanupMigration,
   browserPaymentIntentsMigration,
   browserPurchaseMigration,
@@ -107,6 +108,7 @@ beforeEach(async () => {
   await browserErrandFkRepointMigration.up(db);
   await browserWatchOverhaulMigration.up(db);
   await browserLegacyCleanupMigration.up(db);
+  await browserHandbackMigration.up(db);
   coordinator = new ErrandControlCoordinator(db);
 });
 
@@ -642,11 +644,14 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
     // Startup crash recovery transitions principal* -> principal_interrupted and clears profile lease.
     const interruptedIds = await coordinator.markInterruptedOnCrash();
     expect(interruptedIds).toContain(errandId);
+    expect(await coordinator.handbackContinue(errandId, 3)).toMatchObject({ ok: false, reason: 'stale_epoch' });
     expect(await coordinator.getErrand(errandId)).toMatchObject({
       controller: 'principal_interrupted',
+      control_epoch: 4,
+      hold_expires_at: null,
       principal_profile_lease: null,
     });
-    expect(await coordinator.admit({ errandId, expectedEpoch: 3, actor: 'agent', effect: 'navigate' })).toMatchObject({
+    expect(await coordinator.admit({ errandId, expectedEpoch: 4, actor: 'agent', effect: 'navigate' })).toMatchObject({
       admitted: false,
       reason: 'not_agent_controlled',
       controller: 'principal_interrupted',
@@ -1078,7 +1083,7 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
     expect(expiredCancel.ok).toBe(true);
     if (expiredCancel.ok) {
       expect(expiredCancel.errand.controller).toBe('cancelled');
-      expect(expiredCancel.errand.control_epoch).toBe(3);
+      expect(expiredCancel.errand.control_epoch).toBe(paused.errand.control_epoch + 1);
     }
 
     // Resume from freeze also refuses expired holds.

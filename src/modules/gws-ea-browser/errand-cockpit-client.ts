@@ -42,6 +42,9 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   const fileInput = $('cockpit-file-input'), fileCancelBtn = $('cockpit-file-cancel');
   const selectModal = $('cockpit-select-modal'), selectList = $('cockpit-select-list');
   const selectConfirmBtn = $('cockpit-select-confirm'), selectCancelBtn = $('cockpit-select-cancel');
+  const handbackModal = $('cockpit-handback-modal');
+  const checkSubmissionBtn = $('cockpit-handback-check'), noSubmissionBtn = $('cockpit-handback-no');
+  let handbackPrompt = null;
   const finishConfirmModal = $('cockpit-finish-modal'), finishConfirmBtn = $('cockpit-finish-confirm');
   const finishBackBtn = $('cockpit-finish-back');
 
@@ -53,11 +56,14 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   const basePath = '/browser/' + encodeURIComponent(errandId);
   if (!errandId || !wsBase) return;
 
-  const phoneMedia = matchMedia('(max-width: 719px)');
   let controller = root.dataset.controller || 'agent';
+  let holdDeadline = '';
   let controlEpoch = Number(root.dataset.controlEpoch || '1') || 1;
   let role = root.dataset.initialRole === 'control' ? 'control' : 'watch';
-  let pausedForPrivacy = false;
+  let viewerId = '';
+  let imageGeneration = 0;
+  let lastAcknowledged = 0;
+  let pausedForPrivacy = root.dataset.privateMode === 'true';
   let secretMasked = false;
   let noLiveTab = false;
   let unavailableStatus = 0;
@@ -159,6 +165,16 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     }
   }
 
+  function isOlderControlState(data) {
+    return typeof data.controlEpoch === 'number' && data.controlEpoch < controlEpoch;
+  }
+
+  function showHoldDeadline(iso) {
+    const expiry = Date.parse(iso);
+    holdDeadline = Number.isFinite(expiry) ? new Date(expiry).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '';
+    if (keepPausedBtn) keepPausedBtn.textContent = holdDeadline ? 'Pause until ' + holdDeadline : 'Keep paused';
+  }
+
   function invalidateStatusReads() {
     statusGeneration += 1;
   }
@@ -170,7 +186,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
         headers: { 'content-type': 'application/json' },
         credentials: 'same-origin',
         cache: 'no-store',
-        body: JSON.stringify(body),
+        body: JSON.stringify({ ...body, viewerId }),
       });
       const text = await res.text();
       let parsed = {};
@@ -212,9 +228,10 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       const data = await res.json();
       if (disposed || gen !== statusGeneration) return { stale: true, data: null, status: res.status };
       if (!data || typeof data !== 'object') return { stale: false, data: null, status: res.status };
-      if (typeof data.controlEpoch === 'number' && data.controlEpoch < controlEpoch) {
+      if (isOlderControlState(data)) {
         return { stale: true, data: null, status: res.status };
       }
+      showHoldDeadline(data.holdExpiresAt);
       if (typeof data.controller === 'string') controller = data.controller;
       if (typeof data.controlEpoch === 'number') controlEpoch = data.controlEpoch;
       if (controller !== 'principal') role = 'watch';
@@ -229,7 +246,11 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       else if (data.live === true) noLiveTab = false;
       updateModeChrome();
       syncPendingPaymentModal();
-      if (isTerminalController()) {
+      if (controller === 'principal_interrupted' && noLiveTab) {
+        recoveryStopped = true;
+        stopStatusPoll();
+        location.reload();
+      } else if (isTerminalController()) {
         recoveryStopped = true;
         stopStatusPoll();
         if (reconnectTimer !== undefined) {
@@ -238,7 +259,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
         }
       } else if (data.live === true && !recoveryStopped && (statusPollActive || !hasPendingRecoveryOrSocket())) {
         statusPollDelayMs = 2000;
-        connect(role);
+        connect();
       } else if (data.live === false && !recoveryStopped && !statusPollActive && !hasPendingRecoveryOrSocket()) {
         scheduleStatusPoll(statusPollDelayMs);
       }
@@ -329,6 +350,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     modalOpeners.delete(el);
     el.hidden = true;
     if (el === selectModal) activeSelectId = '';
+    if (el === handbackModal) handbackPrompt = null;
     if (activeFocusTrapEl === el) {
       activeFocusTrapEl = null;
       if (!restoreFocus) return;
@@ -339,7 +361,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       }
       if (isVisibleFocusable(opener)) {
         opener.focus();
-      } else if (el === actionsSheet || el === finishConfirmModal || el === paymentModal) {
+      } else if (el === actionsSheet || el === finishConfirmModal || el === handbackModal || el === paymentModal) {
         const fallback = localFocusFallback();
         if (fallback) fallback.focus();
         else canvas.focus();
@@ -353,6 +375,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     closeModal(selectModal);
     closeModal(actionsSheet);
     closeModal(finishConfirmModal);
+    closeModal(handbackModal);
   }
 
   document.addEventListener('keydown', (event) => {
@@ -389,6 +412,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
 
   function updateModeChrome() {
     const isControl = role === 'control' && controller === 'principal';
+    const attaching = role === 'attaching';
     canvas.setAttribute('role', isControl ? 'application' : 'img');
     canvas.setAttribute(
       'aria-label',
@@ -397,10 +421,14 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
         : 'Live read-only view of the browser session. Select Take control to interact. Press Shift+Escape to leave the browser canvas.',
     );
     if (frame) frame.dataset.role = isControl ? 'control' : 'watch';
-    if (modeBadge) modeBadge.textContent = isControl ? 'In your control' : (BADGE_LABELS[controller] || 'Watching live');
+    if (modeBadge) modeBadge.textContent = attaching ? 'Connecting control…' : isControl ? 'In your control' : (BADGE_LABELS[controller] || 'Watching live');
     if (primaryActionBtn) {
-      if (isControl) {
-        primaryActionBtn.textContent = 'Continue from here';
+      if (attaching || (controller === 'principal_claiming' && actionInFlight && !pendingPaymentAmount)) {
+        primaryActionBtn.textContent = attaching ? 'Connecting control…' : 'Waiting for the browser…';
+        primaryActionBtn.disabled = true;
+        primaryActionBtn.dataset.action = 'none';
+      } else if (isControl) {
+        primaryActionBtn.textContent = 'Hand back';
         primaryActionBtn.dataset.action = 'continue';
         primaryActionBtn.disabled = false;
       } else if (controller === 'principal_claiming') {
@@ -425,7 +453,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
         primaryActionBtn.dataset.action = 'claim';
         primaryActionBtn.disabled = controller === 'completed' || controller === 'cancelled';
       }
-      if (unavailableStatus) primaryActionBtn.disabled = true;
+      if (unavailableStatus || noLiveTab || actionInFlight || !viewerId) primaryActionBtn.disabled = true;
     }
 
     if (controller === 'completed' || controller === 'cancelled') {
@@ -445,6 +473,10 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
         'Reload page',
         'reload',
       );
+    } else if (attaching) {
+      setOverlay('Connecting control', 'Waiting for the first private view of this tab.', '', 'none');
+    } else if (controller === 'principal_frozen' || controller === 'principal_paused') {
+      setOverlay('Control paused', holdDeadline ? 'Your tab is still open. Resume before ' + holdDeadline + '.' : 'Your tab is still open. Resume when you are ready.', 'Resume control', 'resume');
     } else if (pausedForPrivacy) {
       setOverlay(
         'Paused for private control',
@@ -452,13 +484,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
         'Take control on this device',
         'claim-device',
       );
-    } else if (controller === 'principal_frozen') {
-      setOverlay(
-        'Connection paused',
-        'Your checkout is still open. Tap Resume control when you are ready to continue.',
-        'Resume control',
-        'resume',
-      );
+
     } else if (secretMasked && !isControl) {
       setOverlay(
         'Private field in progress',
@@ -480,32 +506,28 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   }
 
   function viewMetrics() {
-    const portraitExpanded = phoneMedia.matches && isZoomed();
-    if (stage) stage.dataset.zoomed = portraitExpanded ? 'true' : 'false';
+    const zoomed = isZoomed();
+    if (stage) stage.dataset.zoomed = String(zoomed);
+    canvas.style.setProperty('--tab-ratio', String(frameW / frameH));
     const rect = canvas.getBoundingClientRect();
-    const cssW = rect.width > 0 ? rect.width : frameW, cssH = rect.height > 0 ? rect.height : frameH;
-    let viewW = frameW;
-    if (zoomMode === '1') viewW = Math.min(frameW, Math.max(120, cssW));
-    else if (zoomMode === '2') viewW = Math.min(frameW, Math.max(120, cssW / 2));
-    else if (zoomMode === 'custom') viewW = Math.min(frameW, Math.max(120, frameW / clamp(customScale, 1, 3.5)));
-    let viewH, drawX = 0, drawY = 0, drawW = cssW, drawH = cssH;
-    if (portraitExpanded && cssW > 0 && cssH > 0) {
-      const idealViewH = viewW * (cssH / cssW);
-      if (idealViewH <= frameH) viewH = idealViewH;
-      else { viewH = frameH; drawH = cssW * (frameH / viewW); drawY = (cssH - drawH) / 2; }
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
-      const targetW = Math.max(1, Math.round(cssW * dpr)), targetH = Math.max(1, Math.round(cssH * dpr));
-      if (canvas.width !== targetW || canvas.height !== targetH) { canvas.width = targetW; canvas.height = targetH; }
-    } else {
-      viewH = Math.min(frameH, viewW * (frameH / frameW));
-      if (canvas.width !== frameW || canvas.height !== frameH) { canvas.width = frameW; canvas.height = frameH; }
-    }
+    const cssW = rect.width || frameW, cssH = rect.height || frameH;
+    const fit = Math.min(cssW / frameW, cssH / frameH);
+    const scale = !zoomed ? fit : zoomMode === 'custom' ? fit * customScale : Number(zoomMode);
+    const viewW = Math.min(frameW, cssW / scale);
+    const viewH = Math.min(frameH, cssH / scale);
+    const drawW = viewW * scale, drawH = viewH * scale;
+    const drawX = (cssW - drawW) / 2, drawY = (cssH - drawH) / 2;
+    // Preserve source pixels in Fit. A CSS pixel is not necessarily a camera pixel or a Chrome coordinate.
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const targetW = zoomed ? Math.round(cssW * dpr) : frameBuffer.width;
+    const targetH = zoomed ? Math.round(cssH * dpr) : frameBuffer.height;
+    if (canvas.width !== targetW || canvas.height !== targetH) { canvas.width = targetW; canvas.height = targetH; }
     const maxPanX = Math.max(0, frameW - viewW), maxPanY = Math.max(0, frameH - viewH);
     panX = clamp(panX, 0, maxPanX);
     panY = clamp(panY, 0, maxPanY);
     if (zoomPill) {
-      zoomPill.hidden = !isZoomed();
-      if (!zoomPill.hidden) zoomPill.textContent = (Math.round((frameW / Math.max(1, viewW)) * 10) / 10).toFixed(1) + '× · Reset';
+      zoomPill.hidden = !zoomed;
+      if (zoomed) zoomPill.textContent = (zoomMode === 'custom' ? customScale : scale).toFixed(1) + '× · Reset';
     }
     return { rect, cssW, cssH, viewW, viewH, maxPanX, maxPanY, drawX, drawY, drawW, drawH };
   }
@@ -528,9 +550,16 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     const sy = (panY / frameH) * frameBuffer.height;
     const sw = (viewW / frameW) * frameBuffer.width;
     const sh = (viewH / frameH) * frameBuffer.height;
+    ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(frameBuffer, sx, sy, sw, sh, dx, dy, dw, dh);
     displayedView = { cssW, cssH, drawX, drawY, drawW, drawH, panX, panY, viewW, viewH, frameW, frameH };
-    if (bufferedFrameMeta) displayedFrameMeta = bufferedFrameMeta;
+    if (bufferedFrameMeta) {
+      displayedFrameMeta = bufferedFrameMeta;
+      if (displayedFrameMeta.seq > lastAcknowledged) {
+        lastAcknowledged = displayedFrameMeta.seq;
+        sendWs({ type: 'frame_ack', seq: displayedFrameMeta.seq });
+      }
+    }
   }
 
   function scheduleRender() {
@@ -548,32 +577,30 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     }
   }
 
-  function mapClientToChrome(clientX, clientY) {
+  function mapClientToChrome(clientX, clientY, clip = false) {
     const rect = canvas.getBoundingClientRect();
     const view = displayedView;
-    if (!view || view.drawW <= 0 || view.drawH <= 0) {
-      const m = viewMetrics();
-      if (m.drawW <= 0 || m.drawH <= 0) return { x: 0, y: 0 };
-      const normX = clamp((clientX - rect.left - m.drawX) / m.drawW, 0, 1);
-      const normY = clamp((clientY - rect.top - m.drawY) / m.drawH, 0, 1);
-      return {
-        x: clamp(Math.round(panX + normX * m.viewW), 0, frameW),
-        y: clamp(Math.round(panY + normY * m.viewH), 0, frameH),
-      };
-    }
-    const scaleX = view.cssW > 0 && rect.width > 0 ? rect.width / view.cssW : 1;
-    const scaleY = view.cssH > 0 && rect.height > 0 ? rect.height / view.cssH : 1;
-    const drawX = view.drawX * scaleX;
-    const drawY = view.drawY * scaleY;
-    const drawW = view.drawW * scaleX;
-    const drawH = view.drawH * scaleY;
-    if (drawW <= 0 || drawH <= 0) return { x: 0, y: 0 };
-    const normX = clamp((clientX - rect.left - drawX) / drawW, 0, 1);
-    const normY = clamp((clientY - rect.top - drawY) / drawH, 0, 1);
+    if (!view || !rect.width || !rect.height || !view.drawW || !view.drawH) return null;
+    const x = ((clientX - rect.left) * view.cssW / rect.width - view.drawX) / view.drawW;
+    const y = ((clientY - rect.top) * view.cssH / rect.height - view.drawY) / view.drawH;
+    if (!clip && (x < 0 || x >= 1 || y < 0 || y >= 1)) return null;
     return {
-      x: clamp(Math.round(view.panX + normX * view.viewW), 0, view.frameW),
-      y: clamp(Math.round(view.panY + normY * view.viewH), 0, view.frameH),
+      x: clamp(Math.floor(view.panX + x * view.viewW), 0, view.frameW - 1),
+      y: clamp(Math.floor(view.panY + y * view.viewH), 0, view.frameH - 1),
     };
+  }
+
+  function clearImage() {
+    imageGeneration += 1;
+    lastAcknowledged = 0;
+    hasFrame = false;
+    incomingFrameMeta = pendingFrame = bufferedFrameMeta = displayedFrameMeta = displayedView = null;
+    canvas.width = canvas.width;
+    frameBuffer.width = frameBuffer.width;
+    activePointers.clear();
+    primaryPointerId = panningPointerId = undefined;
+    pendingTouch = null;
+    pinchSuppressUntilZero = twoFingerActive = false;
   }
 
   async function decodeLatestBlob() {
@@ -584,7 +611,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     let bitmap = null;
     try {
       bitmap = await createImageBitmap(frameItem.blob);
-      if (disposed || frameItem.wsGen !== wsGeneration) {
+      if (disposed || frameItem.wsGen !== wsGeneration || frameItem.imageGeneration !== imageGeneration) {
         return;
       }
       if (frameBufferCtx) {
@@ -597,9 +624,6 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
         hasFrame = true;
         if (connectingLabel) connectingLabel.hidden = true;
         scheduleRender();
-      }
-      if (frameItem.meta && frameItem.meta.seq > 0) {
-        sendWs({ type: 'frame_ack', seq: frameItem.meta.seq });
       }
     } catch {
       // ignore corrupt frame
@@ -703,7 +727,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
         noLiveTab = false;
         statusPollDelayMs = 2000;
         updateModeChrome();
-        connect(role);
+        connect();
         return;
       }
       statusPollDelayMs = Math.min(15000, Math.round(statusPollDelayMs * 1.8));
@@ -755,7 +779,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     if (statusBanner) statusBanner.hidden = true;
   }
 
-  function connect(requestedMode) {
+  function connect() {
     if (disposed) return;
     unavailableStatus = 0;
     recoveryStopped = false;
@@ -775,9 +799,12 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     const gen = ++wsGeneration;
     incomingFrameMeta = null;
     pendingFrame = null;
-    const modeQuery = requestedMode === 'control' ? '?mode=control' : '?mode=watch';
+    viewerId = '';
+    role = 'watch';
+    clearImage();
+    updateModeChrome();
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(proto + '//' + location.host + wsBase + modeQuery);
+    const ws = new WebSocket(proto + '//' + location.host + wsBase);
     ws.binaryType = 'blob';
     currentWs = ws;
 
@@ -792,7 +819,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       if (event.data instanceof Blob) {
         const meta = incomingFrameMeta;
         incomingFrameMeta = null;
-        pendingFrame = { blob: event.data, meta, wsGen: gen };
+        pendingFrame = { blob: event.data, meta, wsGen: gen, imageGeneration };
         void decodeLatestBlob();
         return;
       }
@@ -811,10 +838,18 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
           };
           break;
         case 'errand_state':
+          if (isOlderControlState(msg)) break;
           invalidateStatusReads();
+          showHoldDeadline(msg.holdExpiresAt);
           if (typeof msg.controller === 'string') controller = msg.controller;
           if (typeof msg.controlEpoch === 'number') controlEpoch = msg.controlEpoch;
-          if (typeof msg.role === 'string') role = msg.role === 'control' ? 'control' : 'watch';
+          if (typeof msg.viewerId === 'string') viewerId = msg.viewerId;
+          if (typeof msg.role === 'string') {
+            if (msg.role !== role || msg.pausedForPrivacy) {
+              if (msg.role !== 'control') clearImage();
+            }
+            role = msg.role === 'control' || msg.role === 'attaching' ? msg.role : 'watch';
+          }
           pausedForPrivacy = Boolean(msg.pausedForPrivacy);
           if (controller !== 'principal_claiming') pendingPaymentAmount = '';
           if (role !== 'control') closeControlOverlays();
@@ -846,6 +881,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
           break;
         case 'mask':
           secretMasked = Boolean(msg.masked);
+          if (secretMasked) clearImage();
           updateModeChrome();
           break;
         case 'decision':
@@ -877,6 +913,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
           break;
         case 'replaced':
           statusGeneration += 1;
+          clearImage();
           role = 'watch';
           pausedForPrivacy = true;
           pendingPaymentAmount = '';
@@ -906,6 +943,10 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     ws.addEventListener('close', (ev) => {
       if (disposed || currentWs !== ws || gen !== wsGeneration) return;
       currentWs = undefined;
+      viewerId = '';
+      role = 'watch';
+      clearImage();
+      updateModeChrome();
       incomingFrameMeta = null;
       pendingFrame = null;
       setDialogSubmitting(false);
@@ -955,7 +996,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       reconnectTimer = setTimeout(() => {
         reconnectTimer = undefined;
         if (disposed || recoveryStopped || isTerminalController()) return;
-        connect('watch');
+        connect();
       }, delay);
     });
   }
@@ -1055,20 +1096,19 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     openModal(selectModal);
   }
 
-  function enterPrincipalControl(data) {
-    statusGeneration += 1;
-    if (typeof data.controlEpoch === 'number') controlEpoch = data.controlEpoch;
-    pendingPaymentAmount = '';
-    controller = 'principal';
-    role = 'control';
-    pausedForPrivacy = false;
-    syncPendingPaymentModal();
-    updateModeChrome();
-    connect('control');
+  function transferMessage(data, fallback) {
+    const messages = {
+      no_live_tab: 'This tab closed before control could transfer. Check the errand for recovery options.',
+      page_changing: 'The page is still changing. Try again when it settles.',
+      viewer_not_ready: 'The live view disconnected. Reconnect and try again.',
+      input_draining: 'The browser is still finishing an action. Try again shortly.',
+      stale_epoch: 'Control has changed. Check the current view.',
+    };
+    return (data && messages[data.error]) || fallback;
   }
 
   function syncFromErrorData(data) {
-    if (!data || typeof data !== 'object') return;
+    if (!data || typeof data !== 'object' || isOlderControlState(data)) return;
     let changed = false;
     if (typeof data.controlEpoch === 'number') {
       controlEpoch = data.controlEpoch;
@@ -1104,9 +1144,10 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       }
       if (!res.ok) {
         syncFromErrorData(res.data);
-        showToast((res.data && res.data.error) || 'Could not take control right now.');
+        showToast(transferMessage(res.data, 'Could not take control right now.'));
         return;
       }
+      if (isOlderControlState(res.data)) return;
       if (res.data.status === 'confirm_cancel_payment') {
         statusGeneration += 1;
         if (typeof res.data.controlEpoch === 'number') controlEpoch = res.data.controlEpoch;
@@ -1115,9 +1156,6 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
         updateModeChrome();
         openPendingPaymentModal(pendingPaymentAmount);
         return;
-      }
-      if (res.data.status === 'claimed') {
-        enterPrincipalControl(res.data);
       }
     });
   }
@@ -1130,6 +1168,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
         showToast('Connection lost — refreshed session status.');
         return;
       }
+      if (isOlderControlState(res.data)) return;
       closeModal(paymentModal);
       if (res.ok) {
         statusGeneration += 1;
@@ -1152,18 +1191,32 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
         showToast('Connection lost — refreshed session status.');
         return;
       }
-      if (res.ok && res.data.ok) {
-        enterPrincipalControl(res.data);
-      } else {
+      if (!res.ok || !res.data.ok) {
         syncFromErrorData(res.data);
-        showToast((res.data && res.data.error) || fallback);
+        showToast(transferMessage(res.data, fallback));
       }
     });
   }
 
-  async function requestHandback(mode, btn) {
+  async function requestHandback(mode, btn, possibleSubmission) {
     await withActionLock(btn, async () => {
-      const res = await postJson('/handback', { epoch: controlEpoch, mode });
+      const epoch = controlEpoch;
+      if (typeof possibleSubmission === 'boolean' && (!handbackPrompt || handbackPrompt.epoch !== epoch)) {
+        closeModal(handbackModal);
+        void refreshStatusFromServer();
+        return;
+      }
+      const res = await postJson('/handback', {
+        epoch, mode, askBeforeReturn: mode === 'continue', possibleSubmission,
+        touchId: handbackPrompt && handbackPrompt.touchId,
+      });
+      if (mode === 'continue' && res.data.error === 'confirm_submission' && typeof res.data.touchId === 'string') {
+        if (epoch === controlEpoch) {
+          handbackPrompt = { epoch, touchId: res.data.touchId };
+          openModal(handbackModal, primaryActionBtn);
+        }
+        return;
+      }
       if (res.networkError) {
         void refreshStatusFromServer();
         showToast('Connection lost — refreshed session status.');
@@ -1176,14 +1229,17 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       }
       closeModal(actionsSheet);
       closeModal(finishConfirmModal);
+      closeModal(handbackModal);
       if (mode === 'continue') {
+        if (isOlderControlState(res.data)) return;
         statusGeneration += 1;
         role = 'watch';
-        controller = 'reconciling';
+        controller = res.data.controller || 'reconciling';
         if (typeof res.data.controlEpoch === 'number') controlEpoch = res.data.controlEpoch;
         updateModeChrome();
-        connect('watch');
-        showToast('Handed back. Checking what changed…');
+        showToast(res.data.delivery === 'pending'
+          ? 'Handed back. Waiting to reach the assistant. We’ll retry automatically.'
+          : controller === 'agent' ? 'Handed back.' : 'Handed back. Checking what changed…');
       } else {
         location.reload();
       }
@@ -1222,7 +1278,6 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       if (res.ok && res.data.status === 'claimed') {
         pendingPaymentAmount = '';
         closeModal(paymentModal);
-        enterPrincipalControl(res.data);
       } else {
         syncFromErrorData(res.data);
         if (controller !== 'principal_claiming') closeModal(paymentModal);
@@ -1246,6 +1301,9 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     closeModal(actionsSheet, false);
     openModal(finishConfirmModal, sheetOpener);
   });
+  on(checkSubmissionBtn, 'click', () => void requestHandback('continue', checkSubmissionBtn, true));
+  on(noSubmissionBtn, 'click', () => void requestHandback('continue', noSubmissionBtn, false));
+  on($('cockpit-handback-back'), 'click', () => closeModal(handbackModal));
   on(finishConfirmBtn, 'click', () => void requestHandback('finished', finishConfirmBtn));
   on(finishBackBtn, 'click', () => closeModal(finishConfirmModal));
   on(keepPausedBtn, 'click', () => void requestHandback('keep_paused', keepPausedBtn));
@@ -1316,6 +1374,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     void withActionLock(submitBtn instanceof HTMLButtonElement ? submitBtn : null, async () => {
       const formData = new FormData();
       formData.append('modalId', modalId);
+      formData.append('viewerId', viewerId);
       formData.append('epoch', String(controlEpoch));
       for (const file of fileInput.files) formData.append('file', file, file.name);
       try {
@@ -1361,7 +1420,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   });
   on(selectCancelBtn, 'click', () => closeModal(selectModal));
 
-  // Pointer & pinch/pan over fixed 1280x800 viewport.
+  // A touch becomes either a tap on release, scrolling, or a local pinch. Never press during a swipe.
   on(canvas, 'pointerdown', (event) => {
     canvas.setPointerCapture(event.pointerId);
     activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
@@ -1369,8 +1428,8 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       pendingTouch = null;
       if (primaryPointerId !== undefined) {
         const pt = activePointers.get(primaryPointerId) || { x: event.clientX, y: event.clientY };
-        const coords = mapClientToChrome(pt.x, pt.y);
-        if (role === 'control') {
+        const coords = mapClientToChrome(pt.x, pt.y, true);
+        if (role === 'control' && coords) {
           sendWs({ type: 'pointerup', x: coords.x, y: coords.y, button: primaryPointerButton, clickCount: 1 });
         }
         primaryPointerId = undefined;
@@ -1392,10 +1451,12 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     }
     if (!displayedFrameMeta) return;
     const coords = mapClientToChrome(event.clientX, event.clientY);
+    if (!coords) return;
     const button = event.button === 2 ? 'right' : event.button === 1 ? 'middle' : 'left';
     const clickCount = event.detail >= 3 ? 3 : event.detail === 2 ? 2 : 1;
     if (event.pointerType === 'touch') {
       pendingTouch = {
+        phase: 'tap',
         pointerId: event.pointerId,
         clientX: event.clientX,
         clientY: event.clientY,
@@ -1428,15 +1489,20 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       const pts = [...activePointers.values()];
       const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
       const midX = (pts[0].x + pts[1].x) / 2, midY = (pts[0].y + pts[1].y) / 2;
+      const anchor = mapClientToChrome(pinchMidX, pinchMidY, true);
       if (lastPinchDist > 10 && dist > 10) {
+        if (zoomMode !== 'custom' && displayedView) {
+          customScale = displayedView.drawW / displayedView.viewW /
+            Math.min(displayedView.cssW / frameW, displayedView.cssH / frameH);
+        }
         zoomMode = 'custom';
         customScale = clamp(customScale * (dist / lastPinchDist), 1, 3.5);
         lastPinchDist = dist;
       }
-      const { drawW, drawH, viewW, viewH, maxPanX, maxPanY } = viewMetrics();
-      if (drawW > 0 && drawH > 0) {
-        panX = clamp(panX - ((midX - pinchMidX) / drawW) * viewW, 0, maxPanX);
-        panY = clamp(panY - ((midY - pinchMidY) / drawH) * viewH, 0, maxPanY);
+      const { rect, drawX, drawY, drawW, drawH, viewW, viewH, maxPanX, maxPanY } = viewMetrics();
+      if (anchor && drawW > 0 && drawH > 0) {
+        panX = clamp(anchor.x - (midX - rect.left - drawX) * viewW / drawW, 0, maxPanX);
+        panY = clamp(anchor.y - (midY - rect.top - drawY) * viewH / drawH, 0, maxPanY);
       }
       pinchMidX = midX;
       pinchMidY = midY;
@@ -1454,31 +1520,22 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       return scheduleRender();
     }
     if (pendingTouch && pendingTouch.pointerId === event.pointerId) {
-      const movedDist = Math.hypot(event.clientX - pendingTouch.clientX, event.clientY - pendingTouch.clientY);
-      if (movedDist >= TOUCH_DRAG_THRESHOLD_PX) {
-        const touch = pendingTouch;
-        pendingTouch = null;
-        if (role === 'control') {
-          primaryPointerId = touch.pointerId;
-          primaryPointerButton = touch.button;
-          sendWs({
-            type: 'pointerdown',
-            x: touch.coords.x,
-            y: touch.coords.y,
-            button: touch.button,
-            clickCount: touch.clickCount,
-            frameSeq: touch.frameSeq,
-            frameCapturedAtMs: touch.frameCapturedAtMs,
-          });
-          const coords = mapClientToChrome(event.clientX, event.clientY);
-          sendWs({ type: 'pointermove', x: coords.x, y: coords.y });
-        }
+      const touch = pendingTouch;
+      const dx = touch.clientX - event.clientX, dy = touch.clientY - event.clientY;
+      if (touch.phase === 'tap' && Math.hypot(dx, dy) < TOUCH_DRAG_THRESHOLD_PX) return;
+      touch.phase = 'scroll';
+      touch.clientX = event.clientX;
+      touch.clientY = event.clientY;
+      const view = displayedView;
+      if (role === 'control' && view) {
+        sendWs({ type: 'wheel', x: touch.coords.x, y: touch.coords.y,
+          deltaX: dx * view.viewW / view.drawW, deltaY: dy * view.viewH / view.drawH });
       }
       return;
     }
-    if (role !== 'control') return;
+    if (role !== 'control' || event.pointerType === 'touch') return;
     const coords = mapClientToChrome(event.clientX, event.clientY);
-    sendWs({ type: 'pointermove', x: coords.x, y: coords.y });
+    if (coords) sendWs({ type: 'pointermove', x: coords.x, y: coords.y });
   });
 
   function finishPointer(event) {
@@ -1497,7 +1554,8 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     if (pendingTouch && pendingTouch.pointerId === event.pointerId) {
       const touch = pendingTouch;
       pendingTouch = null;
-      if (event.type === 'pointerup' && !pinchSuppressUntilZero && role === 'control') {
+      if (event.type === 'pointerup' && touch.phase === 'tap' && !pinchSuppressUntilZero && role === 'control' &&
+          Math.hypot(touch.clientX - event.clientX, touch.clientY - event.clientY) < TOUCH_DRAG_THRESHOLD_PX) {
         sendWs({
           type: 'pointerdown',
           x: touch.coords.x,
@@ -1507,15 +1565,14 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
           frameSeq: touch.frameSeq,
           frameCapturedAtMs: touch.frameCapturedAtMs,
         });
-        const upCoords = mapClientToChrome(event.clientX, event.clientY);
-        sendWs({ type: 'pointerup', x: upCoords.x, y: upCoords.y, button: touch.button, clickCount: 1 });
+        sendWs({ type: 'pointerup', x: touch.coords.x, y: touch.coords.y, button: touch.button, clickCount: 1 });
       }
     }
     if (primaryPointerId === event.pointerId) {
       primaryPointerId = undefined;
       if (role === 'control') {
-        const coords = mapClientToChrome(event.clientX, event.clientY);
-        sendWs({ type: 'pointerup', x: coords.x, y: coords.y, button: primaryPointerButton, clickCount: 1 });
+        const coords = mapClientToChrome(event.clientX, event.clientY, true);
+        if (coords) sendWs({ type: 'pointerup', x: coords.x, y: coords.y, button: primaryPointerButton, clickCount: 1 });
       }
     }
     if (activePointers.size === 0) {
@@ -1524,12 +1581,15 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   }
   on(canvas, 'pointerup', finishPointer);
   on(canvas, 'pointercancel', finishPointer);
+  on(canvas, 'lostpointercapture', finishPointer);
 
   on(canvas, 'wheel', (event) => {
     event.preventDefault();
     if (role !== 'control') return;
     const coords = mapClientToChrome(event.clientX, event.clientY);
-    sendWs({ type: 'wheel', x: coords.x, y: coords.y, deltaX: event.deltaX, deltaY: event.deltaY });
+    if (!coords) return;
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? frameH : 1;
+    sendWs({ type: 'wheel', x: coords.x, y: coords.y, deltaX: event.deltaX * unit, deltaY: event.deltaY * unit });
   }, { passive: false });
 
   on(canvas, 'keydown', (event) => {
@@ -1592,13 +1652,27 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     if (actionsSheet && !actionsSheet.hidden && actionsSheet.contains(btn)) closeModal(actionsSheet);
     sendWs({ type: 'reload' });
   });
-  on(zoomPill, 'click', () => { zoomMode = 'fit'; customScale = 1; panX = 0; panY = 0; renderFrameNow(); });
+  function fitTab() {
+    zoomMode = 'fit';
+    customScale = 1;
+    panX = panY = 0;
+    panMode = false;
+    canvas.dataset.panMode = 'false';
+    if (panToggle) {
+      panToggle.hidden = true;
+      panToggle.setAttribute('aria-pressed', 'false');
+    }
+    for (const z of zoomButtons) z.setAttribute('aria-pressed', String(z.getAttribute('data-zoom') === 'fit'));
+    renderFrameNow();
+  }
+  on(zoomPill, 'click', fitTab);
   for (const btn of zoomButtons) on(btn, 'click', () => {
     const next = btn.getAttribute('data-zoom') || 'fit';
+    if (next === 'fit') return fitTab();
     zoomMode = next;
     customScale = next === '2' ? 2 : 1;
     for (const z of zoomButtons) z.setAttribute('aria-pressed', z === btn ? 'true' : 'false');
-    if (panToggle) panToggle.hidden = next === 'fit';
+    if (panToggle) panToggle.hidden = false;
     renderFrameNow();
   });
   on(panToggle, 'click', () => {
@@ -1613,7 +1687,20 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     for (const t of fullscreenToggles) t.setAttribute('aria-pressed', next ? 'true' : 'false');
   });
 
+  const stageResize = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleRender) : null;
+  if (stageResize && stage) stageResize.observe(stage);
+  function sizeViewport() {
+    const viewport = window.visualViewport;
+    if (viewport && viewport.scale === 1) document.body.style.setProperty('--vv-height', viewport.height + 'px');
+    scheduleRender();
+  }
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', sizeViewport);
+    sizeViewport();
+  }
   window.addEventListener('pagehide', () => {
+    if (stageResize) stageResize.disconnect();
+    if (window.visualViewport) window.visualViewport.removeEventListener('resize', sizeViewport);
     disposed = true;
     wsGeneration += 1;
     recoveryStopped = true;
@@ -1628,5 +1715,5 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
 
   updateModeChrome();
   syncPendingPaymentModal();
-  connect(role);
+  connect();
 `;

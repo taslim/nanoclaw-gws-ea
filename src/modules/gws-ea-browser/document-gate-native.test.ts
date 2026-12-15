@@ -22,6 +22,7 @@ import {
   browserDisclosuresMigration,
   browserErrandFkRepointMigration,
   browserErrandsMigration,
+  browserHandbackMigration,
   browserLegacyCleanupMigration,
   browserPaymentIntentsMigration,
   browserPurchaseMigration,
@@ -71,6 +72,7 @@ async function jobDb(...jobs: string[]): Promise<SqliteDriver> {
   await browserSiteLeasesProfileMigration.up(db);
   await browserErrandFkRepointMigration.up(db);
   await browserLegacyCleanupMigration.up(db);
+  await browserHandbackMigration.up(db);
   const coordinator = new ErrandControlCoordinator(db);
   for (const job of jobs) {
     await db.run(

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import type { CDPSession, Frame, Page } from 'playwright-core';
@@ -14,7 +15,12 @@ import { getModalController } from './vendor/modal-state.js';
 import { ErrandControlCoordinator, type BrowserDecisionRow, type BrowserErrandRow } from './errands.js';
 import { registrableSite, setPageTakeoverNavigation } from './navigation-guard.js';
 import { pageHostnameIsPrivate, sanitizeBrowserUrl } from './page-privacy.js';
-import { freezeErrandOnDisconnect } from './takeover-approval.js';
+import {
+  freezeErrandOnDisconnect,
+  recoverLostViewer,
+  type ControlViewer,
+  type ViewerFailure,
+} from './takeover-approval.js';
 import {
   buildEditingCommandParams,
   buildKeyEventParams,
@@ -34,7 +40,7 @@ import type { ErrandTabManager, ErrandTabSummary } from './windows.js';
 
 export const ERRAND_VIEWPORT_WIDTH = 1_280;
 export const ERRAND_VIEWPORT_HEIGHT = 800;
-const SCREENCAST_QUALITY = 75;
+const SCREENCAST_QUALITY = 78;
 const MAX_WS_BUFFERED_BYTES = 512 * 1024;
 const DEFAULT_WATCH_MAX_FPS = 15;
 const DEFAULT_CONTROL_MAX_FPS = 24;
@@ -51,7 +57,10 @@ const MAX_DISCRETE_EVENTS_PER_SEC = 40;
 const MAX_CONTINUOUS_EVENTS_PER_SEC = 200;
 const FATAL_UTF8 = new TextDecoder('utf-8', { fatal: true });
 const BIDI_MARKS = /[\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
-export const ERRAND_ID_SOURCE = '[A-Za-z0-9][A-Za-z0-9_-]{0,63}';
+// Both the standalone errand id and the canonical encodeURIComponent form of a delegated
+// thread are persisted as errand keys. Match the entire path segment before decoding once.
+export const ERRAND_ID_SOURCE =
+  '(?:[A-Za-z0-9][A-Za-z0-9_-]{0,63}|system%3Aa2a%3A[A-Za-z0-9_-]{1,128}%3A[A-Za-z0-9_-]{1,160})';
 const WS_ROUTE_RE = new RegExp(`^\\/browser\\/(${ERRAND_ID_SOURCE})\\/ws$`, 'u');
 
 export function stripUnsafeChars(value: string): string {
@@ -87,7 +96,15 @@ function sendJson(ws: WebSocket, payload: Record<string, unknown>): void {
 }
 
 function broadcast(cockpit: LiveErrandCockpit, payload: Record<string, unknown>): void {
-  for (const client of cockpit.clients.values()) sendJson(client.ws, payload);
+  for (const client of cockpit.clients.values()) {
+    if (
+      (payload.type === 'modal' || payload.type === 'state') &&
+      (cockpit.secretMasked || cockpit.privateMode) &&
+      client.clientId !== cockpit.control.clientId
+    )
+      continue;
+    sendJson(client.ws, payload);
+  }
 }
 
 function closeSocketBounded(ws: WebSocket, code: number, reason: string): void {
@@ -152,11 +169,22 @@ interface LatestFrame {
   readonly tabId: string;
   readonly width: number;
   readonly height: number;
-  readonly jpeg: Buffer;
+  readonly pixels: Buffer;
+  readonly source: 'motion' | 'still';
   readonly watchEligible: boolean;
 }
 
-type CockpitClientRole = 'watch' | 'control';
+type CockpitClientRole = 'watch' | 'attaching' | 'control';
+
+type ViewerControl =
+  | { phase: 'watch'; clientId?: undefined }
+  | { phase: 'attaching'; clientId: number; afterSeq: number; finish: (painted: boolean) => void }
+  | { phase: 'control' | 'draining'; clientId: number };
+
+function clearControl(cockpit: LiveErrandCockpit): void {
+  if (cockpit.control.phase === 'attaching') cockpit.control.finish(false);
+  cockpit.control = { phase: 'watch' };
+}
 
 interface DispatchedInputTarget {
   readonly page: Page;
@@ -188,6 +216,7 @@ type CockpitSwitchState =
 
 interface CockpitClient {
   readonly clientId: number;
+  readonly viewerId: string;
   readonly ws: WebSocket;
   readonly identity: VerifiedWebIdentity;
   readonly policyDigest: string;
@@ -195,6 +224,12 @@ interface CockpitClient {
   maxFps: number;
   lastSentSeq: number;
   lastSentAtMs: number;
+  lastBytes: number;
+  readonly sentFrames: Map<
+    number,
+    { readonly capturedAtMs: number; readonly width: number; readonly height: number; rendered: boolean }
+  >;
+  renderedSeq: number;
   inFlightSend: boolean;
   pushTimer: NodeJS.Timeout | undefined;
   readonly heartbeatTimer: NodeJS.Timeout;
@@ -256,6 +291,8 @@ interface LiveErrandCockpit {
   latestErrand: BrowserErrandRow | undefined;
   minControlEpoch: number;
   frameFenceGeneration: number;
+  frameFenceAtMs: number;
+  refreshTimer: NodeJS.Timeout | undefined;
   switchGeneration: number;
   switchState: CockpitSwitchState;
   pageGeneration: number;
@@ -263,9 +300,10 @@ interface LiveErrandCockpit {
   frameSeq: number;
   minAcceptedClickSeq: number;
   latestFrame: LatestFrame | undefined;
+  lastMotion: Pick<LatestFrame, 'width' | 'height' | 'pixels'> | undefined;
+  surfaceRefresh: NodeJS.Timeout | undefined;
   readonly clients: Map<number, CockpitClient>;
-  activeControlClientId: number | undefined;
-  controlDisconnecting: boolean;
+  control: ViewerControl;
   readonly pendingInteractions: Set<Promise<void>>;
   readonly inputQueue: Array<QueuedInputTask>;
   pendingMove: PendingMove | undefined;
@@ -280,7 +318,7 @@ interface LiveErrandCockpit {
 }
 
 const clientRole = (cockpit: LiveErrandCockpit, clientId: number): CockpitClientRole =>
-  cockpit.activeControlClientId === clientId ? 'control' : 'watch';
+  cockpit.control.clientId !== clientId ? 'watch' : cockpit.control.phase === 'attaching' ? 'attaching' : 'control';
 
 const clearPendingInput = (cockpit: LiveErrandCockpit): void => {
   cockpit.inputQueue.length = 0;
@@ -366,10 +404,24 @@ type ParsedCockpitMessage =
   | { readonly type: 'modal_filechooser_cancel'; readonly id: string }
   | { readonly type: 'frame_ack'; readonly seq: number };
 
-const parseCoord = (raw: unknown, max: number): number | undefined =>
-  typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 && raw <= MAX_COORDINATE_BOUND
-    ? Math.min(raw, max)
-    : undefined;
+function validFrameDimensions(width: number, height: number): boolean {
+  return width > 0 && height > 0 && width <= MAX_COORDINATE_BOUND && height <= MAX_COORDINATE_BOUND;
+}
+
+function invalidateFrames(cockpit: LiveErrandCockpit): void {
+  cockpit.frameFenceGeneration += 1;
+  cockpit.frameFenceAtMs = Date.now();
+  cockpit.minAcceptedClickSeq = cockpit.frameSeq + 1;
+  cockpit.latestFrame = undefined;
+  cockpit.lastMotion = undefined;
+  if (cockpit.surfaceRefresh) clearTimeout(cockpit.surfaceRefresh);
+  cockpit.surfaceRefresh = undefined;
+  if (cockpit.refreshTimer) clearTimeout(cockpit.refreshTimer);
+  cockpit.refreshTimer = undefined;
+}
+
+const parseCoord = (raw: unknown): number | undefined =>
+  typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 && raw <= MAX_COORDINATE_BOUND ? raw : undefined;
 const parseButton = (raw: unknown): MouseButtonName | undefined =>
   raw === undefined ? 'left' : raw === 'left' || raw === 'middle' || raw === 'right' ? raw : undefined;
 const parseClickCount = (raw: unknown): 1 | 2 | 3 | undefined =>
@@ -393,8 +445,8 @@ function parseCockpitMessage(rawText: string): ParsedCockpitMessage | undefined 
         : undefined;
     case 'pointerdown':
     case 'pointerup': {
-      const x = parseCoord(parsed.x, ERRAND_VIEWPORT_WIDTH);
-      const y = parseCoord(parsed.y, ERRAND_VIEWPORT_HEIGHT);
+      const x = parseCoord(parsed.x);
+      const y = parseCoord(parsed.y);
       const button = parseButton(parsed.button);
       const clickCount = parseClickCount(parsed.clickCount);
       if (x === undefined || y === undefined || !button || !clickCount) return undefined;
@@ -414,13 +466,13 @@ function parseCockpitMessage(rawText: string): ParsedCockpitMessage | undefined 
       };
     }
     case 'pointermove': {
-      const x = parseCoord(parsed.x, ERRAND_VIEWPORT_WIDTH);
-      const y = parseCoord(parsed.y, ERRAND_VIEWPORT_HEIGHT);
+      const x = parseCoord(parsed.x);
+      const y = parseCoord(parsed.y);
       return x !== undefined && y !== undefined ? { type: 'pointermove', x, y } : undefined;
     }
     case 'wheel': {
-      const x = parseCoord(parsed.x, ERRAND_VIEWPORT_WIDTH);
-      const y = parseCoord(parsed.y, ERRAND_VIEWPORT_HEIGHT);
+      const x = parseCoord(parsed.x);
+      const y = parseCoord(parsed.y);
       if (
         x === undefined ||
         y === undefined ||
@@ -542,6 +594,23 @@ export class ErrandCockpitManager {
       });
   }
 
+  viewerState(errandId: string): 'missing' | 'watch' | 'control' {
+    const cockpit = this.cockpits.get(errandId);
+    if (!cockpit || cockpit.page.isClosed()) return 'missing';
+    if (cockpit.control.phase === 'watch') return 'watch';
+    const client = cockpit.clients.get(cockpit.control.clientId);
+    return client?.ws.readyState === WebSocket.OPEN && client.identity.expiresAtMs > Date.now() ? 'control' : 'watch';
+  }
+
+  hasViewer(errandId: string): boolean {
+    const cockpit = this.cockpits.get(errandId);
+    if (!cockpit || cockpit.page.isClosed()) return false;
+    for (const client of cockpit.clients.values()) {
+      if (client.ws.readyState === WebSocket.OPEN && client.identity.expiresAtMs > Date.now()) return true;
+    }
+    return false;
+  }
+
   hasLiveErrand(errandId: string): boolean {
     const cockpit = this.cockpits.get(errandId);
     return cockpit !== undefined && !cockpit.page.isClosed();
@@ -615,6 +684,8 @@ export class ErrandCockpitManager {
       latestErrand: undefined,
       minControlEpoch: 0,
       frameFenceGeneration: 0,
+      frameFenceAtMs: 0,
+      refreshTimer: undefined,
       switchGeneration: 0,
       switchState: { status: 'idle' },
       pageGeneration: 0,
@@ -622,9 +693,10 @@ export class ErrandCockpitManager {
       frameSeq: 0,
       minAcceptedClickSeq: 0,
       latestFrame: undefined,
+      lastMotion: undefined,
+      surfaceRefresh: undefined,
       clients: new Map(),
-      activeControlClientId: undefined,
-      controlDisconnecting: false,
+      control: { phase: 'watch' },
       pendingInteractions: new Set(),
       inputQueue: [],
       pendingMove: undefined,
@@ -662,15 +734,22 @@ export class ErrandCockpitManager {
     const cockpit = this.cockpits.get(errandId);
     if (!cockpit) return Promise.resolve();
     this.cockpits.delete(errandId);
-    return this.teardownCockpit(cockpit, closeReason);
+    const grant = cockpit.latestErrand;
+    return this.teardownCockpit(cockpit, closeReason).finally(() => {
+      // Teardown can run inside an existing transfer. Queue recovery after it releases the lock.
+      if (grant?.controller.startsWith('principal')) {
+        void recoverLostViewer(errandId, grant.control_epoch).catch(() => {
+          log.warn('Lost browser tab recovery deferred to sweep', { errandId });
+        });
+      }
+    });
   }
 
   setSecretFillMask(errandId: string, masked: boolean): void {
     const cockpit = this.cockpits.get(errandId);
     if (!cockpit) return;
     cockpit.secretMasked = masked;
-    cockpit.frameFenceGeneration += 1;
-    cockpit.latestFrame = undefined;
+    invalidateFrames(cockpit);
     for (const client of cockpit.clients.values()) {
       if (clientRole(cockpit, client.clientId) === 'watch') {
         if (masked && client.pushTimer) {
@@ -689,7 +768,7 @@ export class ErrandCockpitManager {
     if (!cockpit || !cdp) return;
     /* eslint-disable no-catch-all/no-catch-all -- best-effort visual highlight must never fail errand execution */
     try {
-      if (!rect || cockpit.activeControlClientId !== undefined) {
+      if (!rect || cockpit.control.clientId !== undefined) {
         await cdp.send('Overlay.hideHighlight');
         return;
       }
@@ -712,19 +791,92 @@ export class ErrandCockpitManager {
     await this.highlightWatchRect(errandId, null);
   }
 
+  /** Only the authenticated viewer that made the POST can receive the private stream. */
+  controlViewer(errandId: string, viewerId: unknown): ControlViewer {
+    const cockpit = this.cockpits.get(errandId);
+    const client = cockpit && [...cockpit.clients.values()].find((entry) => entry.viewerId === viewerId);
+    const target = cockpit?.targetGeneration;
+    const page = cockpit?.page;
+    const check = (): ViewerFailure | undefined => {
+      if (!cockpit || !page || page.isClosed() || this.cockpits.get(errandId) !== cockpit) return 'no_live_tab';
+      if (cockpit.page !== page || cockpit.targetGeneration !== target || cockpit.switchState.status !== 'idle')
+        return 'page_changing';
+      if (
+        !client ||
+        client.ws.readyState !== WebSocket.OPEN ||
+        client.identity.expiresAtMs <= Date.now() ||
+        cockpit.clients.get(client.clientId) !== client
+      )
+        return 'viewer_not_ready';
+      return undefined;
+    };
+    return {
+      check,
+      attach: async (errand) => {
+        if (
+          !cockpit ||
+          !client ||
+          check() ||
+          errand.id !== errandId ||
+          errand.controller !== 'principal' ||
+          errand.control_epoch < cockpit.minControlEpoch ||
+          cockpit.control.phase !== 'watch'
+        )
+          return false;
+        return new Promise<boolean>((resolve) => {
+          const timer = setTimeout(() => finish(false), 8_000);
+          timer.unref();
+          const finish = (painted: boolean): void => {
+            clearTimeout(timer);
+            if (cockpit.control.phase !== 'attaching' || cockpit.control.finish !== finish) return resolve(false);
+            const ready =
+              painted &&
+              !check() &&
+              client.controlEpoch === errand.control_epoch &&
+              client.controlEpoch >= cockpit.minControlEpoch;
+            if (ready) {
+              cockpit.control = { phase: 'control', clientId: client.clientId };
+              sendJson(client.ws, errandStatePayload(errand, 'control', false));
+            } else {
+              cockpit.control = { phase: 'watch' };
+              client.maxFps = this.watchMaxFps;
+            }
+            resolve(ready);
+          };
+          client.controlEpoch = errand.control_epoch;
+          client.maxFps = this.controlMaxFps;
+          invalidateFrames(cockpit);
+          cockpit.control = { phase: 'attaching', clientId: client.clientId, afterSeq: cockpit.frameSeq, finish };
+          this.broadcastErrandState(errand);
+          sendJson(client.ws, { type: 'modal', modal: getModalController(cockpit.page)?.publicStates()[0] ?? null });
+          void this.broadcastPageMeta(cockpit);
+          void this.ensureScreencast(cockpit).then(() => this.captureBootstrapScreenshot(cockpit));
+        });
+      },
+    };
+  }
+
+  beginDrain(errandId: string): Promise<void> {
+    const cockpit = this.cockpits.get(errandId);
+    if (cockpit?.control.phase === 'control')
+      cockpit.control = { phase: 'draining', clientId: cockpit.control.clientId };
+    return this.drainInput(errandId);
+  }
+
+  finishDrain(errandId: string): void {
+    const cockpit = this.cockpits.get(errandId);
+    if (cockpit?.control.phase === 'draining')
+      cockpit.control = { phase: 'control', clientId: cockpit.control.clientId };
+  }
+
   async drainInput(errandId: string): Promise<void> {
     const cockpit = this.cockpits.get(errandId);
     if (!cockpit) return;
     clearPendingInput(cockpit);
-    const active =
-      cockpit.activeControlClientId !== undefined ? cockpit.clients.get(cockpit.activeControlClientId) : undefined;
+    const active = cockpit.control.clientId !== undefined ? cockpit.clients.get(cockpit.control.clientId) : undefined;
     if (active) this.enqueueSyntheticReleases(cockpit, active);
-    await Promise.race([
-      Promise.all([cockpit.inputDrainPromise, cockpit.cleanupQueue, cockpit.toolbarQueue]).then(() =>
-        Promise.allSettled([...cockpit.pendingInteractions]),
-      ),
-      new Promise<void>((resolve) => setTimeout(resolve, INPUT_DRAIN_MS).unref()),
-    ]);
+    await Promise.all([cockpit.inputDrainPromise, cockpit.cleanupQueue, cockpit.toolbarQueue]);
+    await Promise.allSettled([...cockpit.pendingInteractions]);
     await this.cancelPendingFileChoosers(cockpit);
   }
 
@@ -736,12 +888,19 @@ export class ErrandCockpitManager {
     const pending = Promise.resolve()
       .then(() => this.onPrincipalInteracted(cockpit.errandId, expectedEpoch, possibleSubmission))
       .catch(() => false);
-    const tracked = pending.then(() => undefined);
+    this.trackInteraction(cockpit, pending);
+    return pending;
+  }
+
+  private trackInteraction(cockpit: LiveErrandCockpit, pending: Promise<unknown>): void {
+    const tracked = pending.then(
+      () => undefined,
+      () => undefined,
+    );
     cockpit.pendingInteractions.add(tracked);
     void tracked.finally(() => {
       cockpit.pendingInteractions.delete(tracked);
     });
-    return pending;
   }
 
   async evictPriorController(errandId: string, newEpoch: number): Promise<void> {
@@ -749,10 +908,9 @@ export class ErrandCockpitManager {
     if (!cockpit) return;
     cockpit.minControlEpoch = Math.max(cockpit.minControlEpoch, newEpoch);
     await this.drainInput(errandId);
-    const active =
-      cockpit.activeControlClientId !== undefined ? cockpit.clients.get(cockpit.activeControlClientId) : undefined;
+    const active = cockpit.control.clientId !== undefined ? cockpit.clients.get(cockpit.control.clientId) : undefined;
     if (active && active.controlEpoch < newEpoch) {
-      cockpit.activeControlClientId = undefined;
+      clearControl(cockpit);
       active.maxFps = this.watchMaxFps;
       sendJson(active.ws, { type: 'replaced', message: 'Control moved to another device.' });
       closeSocketBounded(active.ws, 4409, 'Replaced by another device');
@@ -777,7 +935,7 @@ export class ErrandCockpitManager {
     cockpit.privateMode = errand.private_mode === 1;
 
     if (errand.controller !== 'principal') {
-      cockpit.activeControlClientId = undefined;
+      clearControl(cockpit);
       void setPageTakeoverNavigation(cockpit.page, false);
       for (const client of cockpit.clients.values()) {
         client.controlEpoch = errand.control_epoch;
@@ -785,10 +943,10 @@ export class ErrandCockpitManager {
       }
     } else {
       void setPageTakeoverNavigation(cockpit.page, true);
-      if (cockpit.activeControlClientId !== undefined) {
-        const controller = cockpit.clients.get(cockpit.activeControlClientId);
+      if (cockpit.control.clientId !== undefined) {
+        const controller = cockpit.clients.get(cockpit.control.clientId);
         if (controller && controller.controlEpoch !== errand.control_epoch) {
-          cockpit.activeControlClientId = undefined;
+          clearControl(cockpit);
           controller.maxFps = this.watchMaxFps;
         }
       }
@@ -796,7 +954,7 @@ export class ErrandCockpitManager {
 
     if (cockpit.privateMode) {
       for (const client of cockpit.clients.values()) {
-        if (client.clientId !== cockpit.activeControlClientId && client.pushTimer) {
+        if (client.clientId !== cockpit.control.clientId && client.pushTimer) {
           clearTimeout(client.pushTimer);
           client.pushTimer = undefined;
         }
@@ -804,12 +962,11 @@ export class ErrandCockpitManager {
     }
     for (const client of cockpit.clients.values()) {
       const role = clientRole(cockpit, client.clientId);
-      sendJson(client.ws, errandStatePayload(errand, role, errand.private_mode === 1 && role !== 'control'));
+      sendJson(client.ws, errandStatePayload(errand, role, errand.private_mode === 1 && role === 'watch'));
     }
 
     if (wasPrivateMode && !cockpit.privateMode) {
-      cockpit.frameFenceGeneration += 1;
-      cockpit.latestFrame = undefined;
+      invalidateFrames(cockpit);
       void this.captureBootstrapScreenshot(cockpit);
     }
     this.schedulePushForAllClients(cockpit);
@@ -839,8 +996,22 @@ export class ErrandCockpitManager {
     }
   }
 
+  isControllingViewer(errandId: string, viewerId: string): boolean {
+    const cockpit = this.cockpits.get(errandId);
+    if (!cockpit || cockpit.control.phase !== 'control') return false;
+    const client = cockpit.clients.get(cockpit.control.clientId);
+    return (
+      !!client &&
+      client.viewerId === viewerId &&
+      client.ws.readyState === WebSocket.OPEN &&
+      this.isActiveController(cockpit, client)
+    );
+  }
+
   async resolveFileChooser(input: {
     readonly errandId: string;
+    readonly viewerId: string;
+    readonly page: Page;
     readonly modalId: string;
     readonly expectedEpoch: number;
     readonly filePaths: readonly string[];
@@ -851,10 +1022,19 @@ export class ErrandCockpitManager {
     if (!errand || errand.controller !== 'principal' || errand.control_epoch !== input.expectedEpoch) {
       return { ok: false, reason: 'stale_epoch' };
     }
-    const controller = getModalController(cockpit.page);
-    if (!controller) return { ok: false, reason: 'no_modal' };
-    if (!(await controller.resolveFileChooser(input.modalId, input.filePaths)))
-      return { ok: false, reason: 'modal_not_found' };
+    const active = (): boolean =>
+      cockpit.page === input.page &&
+      !input.page.isClosed() &&
+      this.isControllingViewer(input.errandId, input.viewerId) &&
+      this.getPendingFileChooser(input.errandId, input.modalId) !== undefined;
+    const controller = getModalController(input.page);
+    if (!controller || !active()) return { ok: false, reason: 'no_modal' };
+    // Selection can submit a form. Record it before Chrome sees the file and drain through setFiles.
+    const recorded = await this.recordInteraction(cockpit, input.expectedEpoch, true);
+    if (recorded === false || !active()) return { ok: false, reason: 'stale_epoch' };
+    const selection = controller.resolveFileChooser(input.modalId, input.filePaths);
+    this.trackInteraction(cockpit, selection);
+    if (!(await selection)) return { ok: false, reason: 'modal_not_found' };
     broadcast(cockpit, { type: 'modal', modal: controller.publicStates()[0] ?? null });
     return { ok: true };
   }
@@ -879,7 +1059,7 @@ export class ErrandCockpitManager {
           refuseUpgrade(socket);
           return;
         }
-        void this.handleErrandUpgrade(wss, match[1], request, socket, head, identity, policyDigest);
+        void this.handleErrandUpgrade(wss, decodeURIComponent(match[1]), request, socket, head, identity, policyDigest);
       },
       close: async () => {
         await this.closeAll('Server closing');
@@ -948,7 +1128,6 @@ export class ErrandCockpitManager {
         return;
       }
 
-      const requestedMode = new URLSearchParams((request.url ?? '').split('?', 2)[1] ?? '').get('mode');
       socket.off('error', ignoreErr);
       wss.handleUpgrade(request, socket, head, (ws) => {
         const liveCockpit = this.cockpits.get(errandId);
@@ -963,13 +1142,7 @@ export class ErrandCockpitManager {
             (known.control_epoch === freshErrand.control_epoch && known.updated_at > freshErrand.updated_at))
             ? known
             : freshErrand;
-        const grantControl =
-          requestedMode === 'control' &&
-          authoritative.controller === 'principal' &&
-          authoritative.control_epoch >= liveCockpit.minControlEpoch &&
-          liveCockpit.activeControlClientId === undefined &&
-          !liveCockpit.controlDisconnecting;
-        this.attachClient(liveCockpit, authoritative, openDecision, ws, identity, policyDigest, grantControl);
+        this.attachClient(liveCockpit, authoritative, openDecision, ws, identity, policyDigest);
       });
     } catch {
       socket.off('error', ignoreErr);
@@ -991,7 +1164,7 @@ export class ErrandCockpitManager {
     const onNav = (frame: Frame): void => {
       if (cockpit.page !== page || frame !== page.mainFrame()) return;
       cockpit.targetGeneration += 1;
-      cockpit.minAcceptedClickSeq = cockpit.frameSeq + 1;
+      invalidateFrames(cockpit);
       cockpit.activeSelectId = undefined;
       cockpit.pendingMove = undefined;
       cockpit.pendingWheel = undefined;
@@ -1043,11 +1216,9 @@ export class ErrandCockpitManager {
       cockpit.screencastActive = false;
       cockpit.screencastStarting = false;
       cockpit.activeSelectId = undefined;
-      cockpit.frameFenceGeneration += 1;
-      cockpit.latestFrame = undefined;
+      invalidateFrames(cockpit);
       cockpit.pageGeneration += 1;
       cockpit.targetGeneration += 1;
-      cockpit.minAcceptedClickSeq = cockpit.frameSeq + 1;
 
       const droppedTasks = cockpit.inputQueue.splice(0, cockpit.inputQueue.length);
       for (const task of droppedTasks) task.onDrop?.();
@@ -1109,7 +1280,7 @@ export class ErrandCockpitManager {
       cockpit.pageGeneration += 1;
       cockpit.switchState = { status: 'idle' };
       if (oldPage !== targetPage) void setPageTakeoverNavigation(oldPage, false);
-      if (cockpit.activeControlClientId !== undefined) {
+      if (cockpit.control.clientId !== undefined) {
         void setPageTakeoverNavigation(targetPage, true);
       }
       this.bindPageListeners(cockpit, targetPage);
@@ -1146,24 +1317,23 @@ export class ErrandCockpitManager {
     ws: WebSocket,
     identity: VerifiedWebIdentity,
     policyDigest: string,
-    grantControl: boolean,
   ): void {
     const clientId = ++this.nextClientId;
-    const role: CockpitClientRole =
-      grantControl && cockpit.activeControlClientId === undefined && !cockpit.controlDisconnecting
-        ? 'control'
-        : 'watch';
     const heartbeatTimer = setInterval(() => void this.runClientHeartbeat(cockpit, clientId), this.heartbeatIntervalMs);
     heartbeatTimer.unref();
     const client: CockpitClient = {
       clientId,
+      viewerId: randomUUID(),
       ws,
       identity,
       policyDigest,
       controlEpoch: errand.control_epoch,
-      maxFps: role === 'control' ? this.controlMaxFps : this.watchMaxFps,
+      maxFps: this.watchMaxFps,
       lastSentSeq: 0,
       lastSentAtMs: 0,
+      lastBytes: 0,
+      sentFrames: new Map(),
+      renderedSeq: 0,
       inFlightSend: false,
       pushTimer: undefined,
       heartbeatTimer,
@@ -1176,38 +1346,22 @@ export class ErrandCockpitManager {
       dispatchedKeys: new Map(),
     };
     cockpit.clients.set(clientId, client);
-    if (role === 'control') {
-      cockpit.activeControlClientId = clientId;
-      cockpit.privateMode = true;
-      void setPageTakeoverNavigation(cockpit.page, true);
-      void this.clearWatchOverlay(cockpit.errandId);
-      const pausedPayload = errandStatePayload({ ...errand, private_mode: 1 }, 'watch', true);
-      for (const other of cockpit.clients.values()) {
-        if (other.clientId !== clientId) {
-          if (other.pushTimer) {
-            clearTimeout(other.pushTimer);
-            other.pushTimer = undefined;
-          }
-          sendJson(other.ws, pausedPayload);
-        }
-      }
-    } else if (errand.private_mode === 1) {
+    if (errand.private_mode === 1) {
       cockpit.privateMode = true;
       for (const other of cockpit.clients.values()) {
-        if (other.clientId !== cockpit.activeControlClientId && other.pushTimer) {
+        if (other.clientId !== cockpit.control.clientId && other.pushTimer) {
           clearTimeout(other.pushTimer);
           other.pushTimer = undefined;
         }
       }
     }
-    const pausedForPrivacy =
-      (cockpit.privateMode || errand.private_mode === 1) && clientId !== cockpit.activeControlClientId;
-    sendJson(ws, errandStatePayload(errand, role, pausedForPrivacy));
+    const pausedForPrivacy = cockpit.privateMode || errand.private_mode === 1;
+    sendJson(ws, errandStatePayload(errand, 'watch', pausedForPrivacy, { viewerId: client.viewerId }));
     if (openDecision) sendJson(ws, decisionPayload(openDecision));
-    if (cockpit.secretMasked && role === 'watch') sendJson(ws, { type: 'mask', masked: true, reason: 'secret_fill' });
+    if (cockpit.secretMasked) sendJson(ws, { type: 'mask', masked: true, reason: 'secret_fill' });
     const activeModal =
       cockpit.switchState.status === 'idle' ? (getModalController(cockpit.page)?.publicStates()[0] ?? null) : null;
-    sendJson(ws, { type: 'modal', modal: activeModal });
+    if (!pausedForPrivacy) sendJson(ws, { type: 'modal', modal: activeModal });
 
     ws.on('pong', () => {
       client.awaitingPong = false;
@@ -1231,25 +1385,21 @@ export class ErrandCockpitManager {
     if (client.pushTimer) clearTimeout(client.pushTimer);
     client.pushTimer = undefined;
     if (terminate) client.ws.terminate();
-    if (cockpit.activeControlClientId === clientId) {
-      cockpit.controlDisconnecting = true;
-      cockpit.activeControlClientId = undefined;
-      try {
-        void setPageTakeoverNavigation(cockpit.page, false);
-        clearPendingInput(cockpit);
-        this.enqueueSyntheticReleases(cockpit, client);
-        await Promise.race([
-          Promise.all([cockpit.inputDrainPromise, cockpit.cleanupQueue]).then(() =>
-            Promise.allSettled([...cockpit.pendingInteractions]),
-          ),
-          new Promise<void>((resolve) => setTimeout(resolve, INPUT_DRAIN_MS).unref()),
-        ]);
+    if (cockpit.control.clientId === clientId) {
+      const attaching = cockpit.control.phase === 'attaching';
+      clearControl(cockpit);
+      void setPageTakeoverNavigation(cockpit.page, false);
+      clearPendingInput(cockpit);
+      this.enqueueSyntheticReleases(cockpit, client);
+      if (!attaching) {
+        await this.drainInput(cockpit.errandId);
         await this.onControlDisconnect(cockpit.errandId, client.controlEpoch);
-      } finally {
-        cockpit.controlDisconnecting = false;
       }
     }
-    if (cockpit.clients.size === 0 && cockpit.cdp && !cockpit.page.isClosed()) await this.stopScreencast(cockpit);
+    if (cockpit.clients.size === 0) {
+      invalidateFrames(cockpit);
+      if (cockpit.cdp && !cockpit.page.isClosed()) await this.stopScreencast(cockpit);
+    }
   }
 
   private async runClientHeartbeat(cockpit: LiveErrandCockpit, clientId: number): Promise<void> {
@@ -1325,7 +1475,7 @@ export class ErrandCockpitManager {
       cockpit.cdpPage = allocatedPage;
       cockpit.cdpPageGeneration = allocatedPageGen;
       const activeController =
-        cockpit.activeControlClientId !== undefined ? cockpit.clients.get(cockpit.activeControlClientId) : undefined;
+        cockpit.control.clientId !== undefined ? cockpit.clients.get(cockpit.control.clientId) : undefined;
       if (
         activeController &&
         this.isActiveController(cockpit, activeController) &&
@@ -1367,8 +1517,8 @@ export class ErrandCockpitManager {
         await cdp.send('Page.startScreencast', {
           format: 'jpeg',
           quality: SCREENCAST_QUALITY,
-          maxWidth: ERRAND_VIEWPORT_WIDTH,
-          maxHeight: ERRAND_VIEWPORT_HEIGHT,
+          maxWidth: 1440,
+          maxHeight: 900,
           everyNthFrame: 1,
         });
         if (this.cockpits.get(cockpit.errandId) === cockpit && cockpit.cdp === cdp && !cockpit.page.isClosed()) {
@@ -1395,70 +1545,93 @@ export class ErrandCockpitManager {
 
   private recordFrame(
     cockpit: LiveErrandCockpit,
-    jpeg: Buffer,
-    width = ERRAND_VIEWPORT_WIDTH,
-    height = ERRAND_VIEWPORT_HEIGHT,
+    pixels: Buffer,
+    width: number,
+    height: number,
+    source: 'motion' | 'still',
+    capturedAtMs: number,
   ): void {
-    cockpit.frameSeq += 1;
+    const previous = cockpit.latestFrame;
+    if (previous && (previous.width !== width || previous.height !== height)) {
+      cockpit.minAcceptedClickSeq = cockpit.frameSeq + 1;
+    }
+    if (cockpit.refreshTimer) clearTimeout(cockpit.refreshTimer);
+    // A motion frame is cheap to send. Once the tab stops changing, replace it with a native detail frame.
+    // Refresh an idle controller before its last displayed view expires, even on a completely static page.
+    if (source === 'motion' || cockpit.control.clientId !== undefined || !cockpit.screencastActive) {
+      cockpit.refreshTimer = setTimeout(
+        () => {
+          cockpit.refreshTimer = undefined;
+          void this.captureBootstrapScreenshot(cockpit);
+        },
+        source === 'motion' ? 300 : Math.max(500, this.maxClickFrameAgeMs * 0.65),
+      );
+      cockpit.refreshTimer.unref();
+    }
     cockpit.latestFrame = {
-      seq: cockpit.frameSeq,
-      capturedAtMs: Date.now(),
+      seq: ++cockpit.frameSeq,
+      capturedAtMs,
       tabId: cockpit.activeTabId,
       width,
       height,
-      jpeg,
-      watchEligible: !cockpit.secretMasked,
+      pixels,
+      source,
+      watchEligible: !cockpit.secretMasked && !cockpit.privateMode,
     };
     this.schedulePushForAllClients(cockpit);
   }
 
   private async captureBootstrapScreenshot(cockpit: LiveErrandCockpit): Promise<void> {
-    const capturedCdp = cockpit.cdp;
-    const capturedPage = cockpit.page;
-    const capturedTabId = cockpit.activeTabId;
-    const capturedGen = cockpit.targetGeneration;
-    const capturedFenceGen = cockpit.frameFenceGeneration;
-    if (
-      !capturedCdp ||
-      capturedPage.isClosed() ||
-      cockpit.clients.size === 0 ||
-      (cockpit.secretMasked && cockpit.activeControlClientId === undefined)
-    ) {
-      return;
-    }
-    /* eslint-disable no-catch-all/no-catch-all -- transient screenshot failures are superseded by screencast frames */
+    const cdp = cockpit.cdp,
+      page = cockpit.page;
+    const gen = cockpit.targetGeneration,
+      fence = cockpit.frameFenceGeneration,
+      seq = cockpit.frameSeq;
+    const current = (): boolean =>
+      this.cockpits.get(cockpit.errandId) === cockpit &&
+      cockpit.page === page &&
+      cockpit.cdp === cdp &&
+      cockpit.targetGeneration === gen &&
+      cockpit.frameFenceGeneration === fence &&
+      cockpit.frameSeq === seq &&
+      (!(cockpit.secretMasked || cockpit.privateMode) || cockpit.control.clientId !== undefined) &&
+      !page.isClosed() &&
+      cockpit.clients.size > 0;
+    if (!cdp || !current()) return;
     try {
-      const shot = await capturedCdp.send('Page.captureScreenshot', { format: 'jpeg', quality: SCREENCAST_QUALITY });
-      if (
-        !shot?.data ||
-        this.cockpits.get(cockpit.errandId) !== cockpit ||
-        cockpit.page !== capturedPage ||
-        cockpit.cdp !== capturedCdp ||
-        cockpit.activeTabId !== capturedTabId ||
-        cockpit.targetGeneration !== capturedGen ||
-        cockpit.frameFenceGeneration !== capturedFenceGen ||
-        (cockpit.secretMasked && cockpit.activeControlClientId === undefined) ||
-        capturedPage.isClosed() ||
-        cockpit.clients.size === 0
-      ) {
-        return;
+      const { cssVisualViewport: metrics } = await cdp.send('Page.getLayoutMetrics');
+      if (!current()) return;
+      const width = Math.round(metrics.clientWidth),
+        height = Math.round(metrics.clientHeight);
+      if (!validFrameDimensions(width, height)) return;
+      const capturedAt = Date.now();
+      // An OS window can be shorter than its emulated viewport. An implicit capture then
+      // clips the content but reports the CSS height, displacing every tap near the bottom.
+      const clip = { x: metrics.pageX ?? 0, y: metrics.pageY ?? 0, width, height, scale: metrics.scale || 1 };
+      // Avoid lossless multi-megabyte photos and large displays monopolizing a slow link.
+      let data =
+        width * height <= 2_500_000
+          ? (await cdp.send('Page.captureScreenshot', { format: 'png', clip, captureBeyondViewport: false })).data
+          : undefined;
+      if (!current()) return;
+      if (!data || data.length > 1_400_000) {
+        data = (
+          await cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: 94, clip, captureBeyondViewport: false })
+        ).data;
       }
-      const jpeg = Buffer.from(shot.data, 'base64');
-      cockpit.frameSeq += 1;
-      cockpit.latestFrame = {
-        seq: cockpit.frameSeq,
-        capturedAtMs: Date.now(),
-        tabId: capturedTabId,
-        width: ERRAND_VIEWPORT_WIDTH,
-        height: ERRAND_VIEWPORT_HEIGHT,
-        jpeg,
-        watchEligible: !cockpit.secretMasked,
-      };
-      this.schedulePushForAllClients(cockpit);
+      if (!current() || !data || Date.now() - capturedAt > this.maxClickFrameAgeMs) return;
+      this.recordFrame(cockpit, Buffer.from(data, 'base64'), width, height, 'still', capturedAt);
+      // eslint-disable-next-line no-catch-all/no-catch-all -- a navigating or closed CDP target may temporarily refuse capture
     } catch {
-      // ignore
+      // The tab may be navigating. Retry a static tab even if Chrome sends no motion frames.
+      if (current() && !cockpit.refreshTimer) {
+        cockpit.refreshTimer = setTimeout(() => {
+          cockpit.refreshTimer = undefined;
+          void this.captureBootstrapScreenshot(cockpit);
+        }, 1000);
+        cockpit.refreshTimer.unref();
+      }
     }
-    /* eslint-enable no-catch-all/no-catch-all */
   }
 
   private handleScreencastFrame(
@@ -1466,30 +1639,48 @@ export class ErrandCockpitManager {
     cdp: CDPSession,
     event: {
       readonly data: string;
-      readonly metadata: { readonly deviceWidth: number; readonly deviceHeight: number };
+      readonly metadata: { readonly deviceWidth: number; readonly deviceHeight: number; readonly timestamp?: number };
       readonly sessionId: number;
     },
   ): void {
     void cdp.send('Page.screencastFrameAck', { sessionId: event.sessionId }).catch(() => undefined);
+    const capturedAtMs =
+      event.metadata.timestamp === undefined ? Date.now() : Math.floor(event.metadata.timestamp * 1000);
+    const width = Math.round(event.metadata.deviceWidth),
+      height = Math.round(event.metadata.deviceHeight);
     if (
       this.cockpits.get(cockpit.errandId) !== cockpit ||
       cockpit.cdp !== cdp ||
       cockpit.page.isClosed() ||
       cockpit.clients.size === 0 ||
-      (cockpit.secretMasked && cockpit.activeControlClientId === undefined)
-    ) {
+      ((cockpit.secretMasked || cockpit.privateMode) && cockpit.control.clientId === undefined) ||
+      !validFrameDimensions(width, height) ||
+      capturedAtMs < cockpit.frameFenceAtMs ||
+      (cockpit.latestFrame && capturedAtMs < cockpit.latestFrame.capturedAtMs)
+    )
+      return;
+    // Chrome may emit a duplicate screencast frame when captureScreenshot runs. Never replace a
+    // sharp still with that duplicate or start a capture → repaint → capture loop.
+    const pixels = Buffer.from(event.data, 'base64');
+    const last = cockpit.lastMotion;
+    if (last?.width === width && last.height === height && last.pixels.equals(pixels)) return;
+    cockpit.lastMotion = { width, height, pixels };
+    // CDP's motion metadata describes the surface, which may be cropped. Bootstrap the
+    // page geometry from a clipped screenshot and remeasure on resize before accepting input.
+    const verified = cockpit.latestFrame;
+    if (!verified || verified.width !== width || verified.height !== height) {
+      if (verified && (last?.width !== width || last.height !== height))
+        cockpit.minAcceptedClickSeq = cockpit.frameSeq + 1;
+      if (!cockpit.surfaceRefresh) {
+        cockpit.surfaceRefresh = setTimeout(() => {
+          cockpit.surfaceRefresh = undefined;
+          void this.captureBootstrapScreenshot(cockpit);
+        }, 80);
+        cockpit.surfaceRefresh.unref();
+      }
       return;
     }
-
-    const w =
-      Number.isFinite(event.metadata.deviceWidth) && event.metadata.deviceWidth > 0
-        ? Math.round(event.metadata.deviceWidth)
-        : ERRAND_VIEWPORT_WIDTH;
-    const h =
-      Number.isFinite(event.metadata.deviceHeight) && event.metadata.deviceHeight > 0
-        ? Math.round(event.metadata.deviceHeight)
-        : ERRAND_VIEWPORT_HEIGHT;
-    this.recordFrame(cockpit, Buffer.from(event.data, 'base64'), w, h);
+    this.recordFrame(cockpit, pixels, width, height, 'motion', capturedAtMs);
   }
 
   private schedulePushForAllClients(cockpit: LiveErrandCockpit): void {
@@ -1498,14 +1689,10 @@ export class ErrandCockpitManager {
 
   private canReceiveFrames(cockpit: LiveErrandCockpit, client: CockpitClient, frame: LatestFrame): boolean {
     if (client.ws.readyState !== WebSocket.OPEN) return false;
-    const isController =
-      cockpit.activeControlClientId !== undefined && client.clientId === cockpit.activeControlClientId;
+    const isController = cockpit.control.clientId !== undefined && client.clientId === cockpit.control.clientId;
     if (
       !isController &&
-      (cockpit.privateMode ||
-        cockpit.activeControlClientId !== undefined ||
-        cockpit.secretMasked ||
-        !frame.watchEligible)
+      (cockpit.privateMode || cockpit.control.clientId !== undefined || cockpit.secretMasked || !frame.watchEligible)
     ) {
       return false;
     }
@@ -1523,7 +1710,9 @@ export class ErrandCockpitManager {
     ) {
       return;
     }
-    const minIntervalMs = Math.max(16, Math.floor(1_000 / Math.max(1, client.maxFps)));
+    const budget = cockpit.control.clientId === client.clientId ? 2_100_000 : 1_000_000;
+    const byteInterval = frame.source === 'motion' ? Math.min(200, (client.lastBytes * 1000) / budget) : 0;
+    const minIntervalMs = Math.max(16, byteInterval, Math.floor(1_000 / Math.max(1, client.maxFps)));
     const delayMs = Math.max(0, minIntervalMs - (Date.now() - client.lastSentAtMs));
     const flush = (): void => {
       client.pushTimer = undefined;
@@ -1537,6 +1726,14 @@ export class ErrandCockpitManager {
       client.inFlightSend = true;
       client.lastSentSeq = latest.seq;
       client.lastSentAtMs = Date.now();
+      client.lastBytes = latest.pixels.length;
+      client.sentFrames.set(latest.seq, {
+        capturedAtMs: latest.capturedAtMs,
+        width: latest.width,
+        height: latest.height,
+        rendered: false,
+      });
+      while (client.sentFrames.size > 32) client.sentFrames.delete(client.sentFrames.keys().next().value!);
       sendJson(client.ws, {
         type: 'frame_meta',
         seq: latest.seq,
@@ -1546,7 +1743,7 @@ export class ErrandCockpitManager {
         height: latest.height,
       });
       try {
-        client.ws.send(latest.jpeg, { binary: true }, () => {
+        client.ws.send(latest.pixels, { binary: true }, () => {
           client.inFlightSend = false;
           if (cockpit.latestFrame && cockpit.latestFrame.seq > client.lastSentSeq)
             this.schedulePushForClient(cockpit, client);
@@ -1624,8 +1821,8 @@ export class ErrandCockpitManager {
       site,
       isErrorPage,
       canGoBack: Boolean(prevEntry?.url && prevEntry.url !== 'about:blank'),
-      viewportWidth: ERRAND_VIEWPORT_WIDTH,
-      viewportHeight: ERRAND_VIEWPORT_HEIGHT,
+      viewportWidth: cockpit.latestFrame?.width,
+      viewportHeight: cockpit.latestFrame?.height,
       activeTabId: capturedTabId,
       tabs: this.getTabs(cockpit.errandId),
     });
@@ -1643,16 +1840,36 @@ export class ErrandCockpitManager {
     const msg = parseCockpitMessage(decoded);
     if (!msg) return closeSocketBounded(client.ws, 1008, 'Invalid message');
     if (msg.type === 'frame_ack') {
+      const presented = client.sentFrames.get(msg.seq);
+      if (
+        !presented ||
+        msg.seq < cockpit.minAcceptedClickSeq ||
+        msg.seq <= client.renderedSeq ||
+        Date.now() - presented.capturedAtMs > this.maxClickFrameAgeMs
+      )
+        return;
+      presented.rendered = true;
+      client.renderedSeq = msg.seq;
+      const transfer = cockpit.control;
+      if (
+        transfer.phase === 'attaching' &&
+        transfer.clientId === client.clientId &&
+        msg.seq > transfer.afterSeq &&
+        msg.seq >= cockpit.minAcceptedClickSeq &&
+        msg.seq <= client.lastSentSeq
+      ) {
+        transfer.finish(true);
+      }
       if (cockpit.latestFrame && cockpit.latestFrame.seq > client.lastSentSeq)
         this.schedulePushForClient(cockpit, client);
       return;
     }
     if (msg.type === 'switch_tab') {
       if (
-        (cockpit.privateMode || cockpit.activeControlClientId !== undefined) &&
+        (cockpit.privateMode || cockpit.control.clientId !== undefined) &&
         !this.isActiveController(cockpit, client)
       ) {
-        if (cockpit.activeControlClientId !== client.clientId) {
+        if (cockpit.control.clientId !== client.clientId) {
           sendJson(client.ws, {
             type: 'toast',
             code: 'watch_only',
@@ -1669,7 +1886,7 @@ export class ErrandCockpitManager {
       return;
     }
     if (!this.isActiveController(cockpit, client)) {
-      if (cockpit.activeControlClientId !== client.clientId) {
+      if (cockpit.control.clientId !== client.clientId) {
         sendJson(client.ws, {
           type: 'toast',
           code: 'watch_only',
@@ -1685,9 +1902,21 @@ export class ErrandCockpitManager {
       return closeSocketBounded(client.ws, 1008, 'Rate limit exceeded');
     }
 
+    const presented = client.sentFrames.get(client.renderedSeq);
+    if (
+      (msg.type === 'pointermove' || msg.type === 'wheel') &&
+      (!presented ||
+        client.renderedSeq < cockpit.minAcceptedClickSeq ||
+        msg.x >= presented.width ||
+        msg.y >= presented.height)
+    )
+      return;
     switch (msg.type) {
       case 'pointerdown': {
-        if (msg.frameSeq !== undefined && msg.frameSeq < cockpit.minAcceptedClickSeq) {
+        // A delayed press belongs to the image at pointer-down, never a newer one acknowledged in transit.
+        const seq = msg.frameSeq ?? 0;
+        const image = client.sentFrames.get(seq);
+        if (!image?.rendered || seq < cockpit.minAcceptedClickSeq || msg.x >= image.width || msg.y >= image.height) {
           sendJson(client.ws, {
             type: 'toast',
             code: 'stale_frame',
@@ -1695,7 +1924,7 @@ export class ErrandCockpitManager {
           });
           return;
         }
-        if (msg.frameCapturedAtMs !== undefined && now - msg.frameCapturedAtMs > this.maxClickFrameAgeMs) {
+        if (now - Math.min(image.capturedAtMs, msg.frameCapturedAtMs ?? Infinity) > this.maxClickFrameAgeMs) {
           sendJson(client.ws, {
             type: 'toast',
             code: 'stale_frame',
@@ -1719,7 +1948,7 @@ export class ErrandCockpitManager {
               if (
                 this.cockpits.get(cockpit.errandId) !== cockpit ||
                 cockpit.switchState.status !== 'idle' ||
-                cockpit.activeControlClientId !== client.clientId ||
+                cockpit.control.clientId !== client.clientId ||
                 client.controlEpoch !== expectedEpoch ||
                 client.controlEpoch < cockpit.minControlEpoch ||
                 cockpit.cdp !== cdp ||
@@ -1733,8 +1962,8 @@ export class ErrandCockpitManager {
                 cockpit.page !== expectedPage ||
                 cockpit.pageGeneration !== expectedPageGen ||
                 cockpit.targetGeneration !== expectedGen ||
-                (msg.frameSeq !== undefined && msg.frameSeq < cockpit.minAcceptedClickSeq) ||
-                (msg.frameCapturedAtMs !== undefined && Date.now() - msg.frameCapturedAtMs > this.maxClickFrameAgeMs);
+                seq < cockpit.minAcceptedClickSeq ||
+                Date.now() - image.capturedAtMs > this.maxClickFrameAgeMs;
               if (stale) {
                 client.heldButtons.delete(msg.button);
                 sendJson(client.ws, {
@@ -2054,7 +2283,7 @@ export class ErrandCockpitManager {
           await cdp.send('Page.navigateToHistoryEntry', { entryId: prev.id }).catch(() => undefined);
           if (
             this.cockpits.get(cockpit.errandId) !== cockpit ||
-            cockpit.activeControlClientId !== client.clientId ||
+            cockpit.control.clientId !== client.clientId ||
             client.controlEpoch !== epoch ||
             client.controlEpoch < cockpit.minControlEpoch ||
             cockpit.page !== page ||
@@ -2077,7 +2306,7 @@ export class ErrandCockpitManager {
           await cdp.send('Page.reload').catch(() => undefined);
           if (
             this.cockpits.get(cockpit.errandId) !== cockpit ||
-            cockpit.activeControlClientId !== client.clientId ||
+            cockpit.control.clientId !== client.clientId ||
             client.controlEpoch !== epoch ||
             client.controlEpoch < cockpit.minControlEpoch ||
             cockpit.page !== page ||
@@ -2129,7 +2358,12 @@ export class ErrandCockpitManager {
   }
 
   private isActiveController(cockpit: LiveErrandCockpit, client: CockpitClient): boolean {
-    return cockpit.activeControlClientId === client.clientId && client.controlEpoch >= cockpit.minControlEpoch;
+    return (
+      cockpit.control.phase === 'control' &&
+      cockpit.control.clientId === client.clientId &&
+      client.identity.expiresAtMs > Date.now() &&
+      client.controlEpoch >= cockpit.minControlEpoch
+    );
   }
 
   private captureInputFence(cockpit: LiveErrandCockpit, client: CockpitClient): InputFence {
@@ -2178,7 +2412,7 @@ export class ErrandCockpitManager {
     return (
       this.cockpits.get(cockpit.errandId) === cockpit &&
       cockpit.switchState.status === 'idle' &&
-      cockpit.activeControlClientId === fence.clientId &&
+      cockpit.control.clientId === fence.clientId &&
       client.clientId === fence.clientId &&
       client.controlEpoch === fence.controlEpoch &&
       client.controlEpoch >= cockpit.minControlEpoch &&
@@ -2312,7 +2546,7 @@ export class ErrandCockpitManager {
     const isStillOwner = (): boolean =>
       this.cockpits.get(cockpit.errandId) === cockpit &&
       cockpit.switchState.status === 'idle' &&
-      cockpit.activeControlClientId === expectedClientId &&
+      cockpit.control.clientId === expectedClientId &&
       client.controlEpoch === expectedEpoch &&
       client.controlEpoch >= cockpit.minControlEpoch &&
       cockpit.page === expectedPage &&
@@ -2387,10 +2621,7 @@ export class ErrandCockpitManager {
     if (!client.dispatchedButtons.size && !client.dispatchedKeys.size && !cockpit.inputDraining) return;
     cockpit.cleanupQueue = cockpit.cleanupQueue
       .then(async () => {
-        await Promise.race([
-          previousDrain.catch(() => undefined),
-          new Promise<void>((resolve) => setTimeout(resolve, INPUT_DRAIN_MS).unref()),
-        ]);
+        await previousDrain.catch(() => undefined);
         await this.releaseDispatchedInputs(client);
       })
       .catch(() => undefined);
@@ -2412,9 +2643,10 @@ export class ErrandCockpitManager {
     cockpit.frameFenceGeneration += 1;
     cockpit.detachPageListeners();
     cockpit.detachTabListeners();
-    cockpit.activeControlClientId = undefined;
+    clearControl(cockpit);
     if (!cockpit.page.isClosed()) void setPageTakeoverNavigation(cockpit.page, false);
     clearPendingInput(cockpit);
+    invalidateFrames(cockpit);
     const existingClients = [...cockpit.clients.values()];
     for (const client of existingClients) {
       clearInterval(client.heartbeatTimer);

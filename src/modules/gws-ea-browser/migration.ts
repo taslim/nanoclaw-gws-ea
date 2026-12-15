@@ -586,6 +586,13 @@ const RETIRED_TABLES = [
   'gws_ea_browser_jobs',
 ] as const;
 
+export const browserHandbackMigration = sqlMigration(
+  'module:gws-ea-browser:handback',
+  `ALTER TABLE gws_ea_browser_errands ADD COLUMN principal_touch_id TEXT;
+   ALTER TABLE gws_ea_browser_errands ADD COLUMN pending_handback_epoch INTEGER;
+   CREATE INDEX gws_ea_browser_pending_handback ON gws_ea_browser_errands(id) WHERE pending_handback_epoch IS NOT NULL;`,
+);
+
 export const browserLegacyCleanupMigration: BrowserMigration = {
   version: 1,
   name: 'module:gws-ea-browser:legacy-cleanup',

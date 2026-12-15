@@ -23,6 +23,7 @@ import {
   browserFreeAttemptsRetiredMigration,
   browserGenericCheckoutMigration,
   browserIncidentsMigration,
+  browserHandbackMigration,
   browserLegacyCleanupMigration,
   browserPaymentIntentsMigration,
   browserPurchaseMigration,
@@ -58,7 +59,7 @@ import {
   spawnPrincipalErrandWithSession,
   wakeErrandAgentSession,
 } from './delegate.js';
-import { scrubTakeoverSecretInputs } from './page-privacy.js';
+import { scrubTakeoverSecretInputsAcrossPages } from './page-privacy.js';
 
 import './capability.js';
 import { readVaultSiteInfo } from './fill.js';
@@ -134,6 +135,7 @@ registerMigration(browserSiteLeasesProfileMigration);
 registerMigration(browserErrandFkRepointMigration);
 registerMigration(browserWatchOverhaulMigration);
 registerMigration(browserLegacyCleanupMigration);
+registerMigration(browserHandbackMigration);
 
 const runtime = new BrowserRuntime(undefined, browserAdmissionReady, undefined, async (jobId) => {
   const store = new BrowserStore();
@@ -166,6 +168,7 @@ const runtime = new BrowserRuntime(undefined, browserAdmissionReady, undefined, 
 });
 
 runtime.setErrandPageHooks({
+  hasViewer: (id) => errandCockpit.hasViewer(id),
   onAttach: (errandId, page, tabManager) => errandCockpit.attachErrand(errandId, page, { tabManager }),
   onDetach: (errandId) => errandCockpit.detachErrand(errandId, 'Errand closed'),
 });
@@ -240,36 +243,19 @@ export async function withdrawRetiredBrowserTakeoverApprovals(): Promise<number>
 }
 
 configureErrandControlHooks({
+  onViewerState: (errandId) => errandCockpit.viewerState(errandId),
   onStateChange: (errand) => errandCockpit.broadcastErrandState(errand),
   onDecisionChange: (errandId, decision) => errandCockpit.broadcastErrandDecision(errandId, decision),
   onControlEvict: (errandId, newEpoch) => errandCockpit.evictPriorController(errandId, newEpoch),
   onClearWatchOverlay: (errandId) => errandCockpit.clearWatchOverlay(errandId),
-  onDrainInput: (errandId) => errandCockpit.drainInput(errandId),
-  onYieldAgent: (errandId) => {
-    queue?.yieldJobForTakeover(errandId);
-  },
+  onDrainInput: (errandId) => errandCockpit.beginDrain(errandId),
+  onDrainFinished: (errandId) => errandCockpit.finishDrain(errandId),
+  onYieldAgent: (errandId) => queue?.yieldJobForTakeover(errandId),
   onCloseErrandTabs: async (errandId) => {
     await errandCockpit.detachErrand(errandId, 'Errand closed');
     await closeErrandTabsAndReleaseLeasesIfClosed(errandId);
   },
-  onScrubErrandTabs: async (errandId) => {
-    const pages = runtime.existingPagesForErrand(errandId);
-    let scrubbedCount = 0;
-    let unreadableFrame = false;
-    let permanentlyTainted = false;
-    for (const page of pages) {
-      if (page.isClosed()) continue;
-      const result = await scrubTakeoverSecretInputs(page);
-      scrubbedCount += result.scrubbedCount;
-      unreadableFrame = unreadableFrame || result.unreadableFrame;
-      permanentlyTainted = permanentlyTainted || result.permanentlyTainted;
-    }
-    if (unreadableFrame) {
-      await errandCockpit.detachErrand(errandId, 'Tab closed after unreadable frame');
-      await closeErrandTabsAndReleaseLeasesIfClosed(errandId);
-    }
-    return { scrubbedCount, unreadableFrame, permanentlyTainted };
-  },
+  onScrubErrandTabs: (errandId) => scrubTakeoverSecretInputsAcrossPages(runtime.existingPagesForErrand(errandId)),
   onResetErrandRefs: async (errandId) => {
     for (const page of runtime.existingPagesForErrand(errandId)) {
       if (!page.isClosed()) resetPageObservation(page);
@@ -279,7 +265,8 @@ configureErrandControlHooks({
   onCleanPaymentDom: async (errandId) => {
     await cleanErrandPaymentDom(errandId, runtime);
   },
-  onWakeErrandAgent: (errand, reason, payload) => wakeErrandAgentSession(errand, reason, payload),
+  onWakeErrandAgent: (errand, reason, payload, messageId) =>
+    wakeErrandAgentSession(errand, reason, payload, { messageId, retryWake: messageId !== undefined }),
   onWakeWaitingErrands: async (errandIds) => {
     await getBrowserQueue().wakeWaiters(errandIds, 'profile-lease-released');
   },

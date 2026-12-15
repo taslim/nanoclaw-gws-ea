@@ -57,8 +57,8 @@ is optional assistant identity.
 
 The `web` connector gives each assistant a stable address such as
 `aya.example.com`. HTML artifacts live at `/artifacts`. The principal’s home at
-`/` links their own pages: saved logins at `/logins` and connected apps at
-`/connections`. Main sends their links with `principal_page`. There is one connector install
+`/` links to saved logins at `/logins`, connected apps at `/connections` and
+browser errands at `/browser`. Main sends their links with `principal_page`. There is one connector install
 and no separate feature switch. Cloudflare Access covers the whole hostname
 except two public routes: public artifacts at `/artifacts/public`, and client
 documents at `/oauth-client`, which sign-in services fetch to identify the
@@ -590,16 +590,34 @@ from its site-bound mailbox wait and submits it, or opens the link; browser neve
 sees the code. A code the site sends the principal, by text, email or an
 authenticator app, reaches browser in main's message, and browser types it as
 ordinary text, into a masked field too; only a password-like value is refused
-there. Push approvals and security keys need the principal. There is no automatic CAPTCHA solver,
-and sign-in walls or payment card fields never open remote takeover. When the host detects an
-interactive CAPTCHA or human security check widget, `browser` can call `request_takeover` with the
-host-recorded `stop_id` to send the principal a direct, authenticated `/browser/<id>` live view
-card (with a 10-minute pause-on-disconnect hold and single-tab scope) so they can clear the check
-and tap Hand back without leaving the errand's tab. Static access-denied pages and installs where
-the web surface is unavailable fall back to reporting the safe redacted URL to main. Completing a
-challenge in another browser does not sign this browser in.
+there. Push approvals and security keys need the principal. There is no automatic CAPTCHA solver.
+Completing a challenge in another browser does not sign this browser in.
 
-During ordinary actions and live security checks, the browser gate recognizes
+### Watching and taking control
+
+Open the assistant’s **Browser** page or follow its authenticated `/browser/<id>`
+link. **Needs you** includes decisions and paused sessions. **Live tabs** shows
+open pages. **Pending** and **Watches** can contain work without a live page.
+**History** groups inactive and finished errands without deleting them. A
+stored address alone cannot restore a tab.
+
+Choose **Take control** on a live errand whenever you need to step in. The host
+stops the agent’s input, checks sensitive fields and waits for this viewer to
+display a fresh image before enabling input. Other windows stay private while
+you control the page. **Fit** keeps the full page viewport on screen. Zoom in
+for small text and use Pan to move the enlarged image. The viewer shares the
+errand’s Chrome tabs. It cannot operate the Mac desktop, a system file picker,
+Apple Pay or a local passkey.
+
+Use **Hand back** to let the assistant continue. If asked about a submission,
+report any uncertainty so the assistant checks the outcome before retrying.
+**I finished** ends the errand. If the connection drops, open the same errand
+and choose **Resume control** before the hold expires. The default hold
+deadline is two hours from the original grant. If Chrome loses the tab or the
+host restarts, **Ask assistant to check** requests verification without
+replaying the last action. The host retries an undelivered handback.
+
+During ordinary agent actions, the browser gate recognizes
 payment and card-saving requests by route. Fraud telemetry, bot checks and
 3-D Secure verification can run on the same processor. A blocked payment,
 order or booking submission (`pay_request`) or card save (`card_save_request`)
@@ -625,9 +643,8 @@ A receipt, a different button or a replacement dialog cannot use that permission
 Changing a field while consent is pending also blocks submissions to outside
 services, except recognized telemetry and verification requests. Account
 changes and posting as the principal remain restricted. A blocked request
-cannot start a handoff. During a handoff the principal sees a warning and
-cannot override the restriction. A challenge token on a payment route grants
-no permission to pay.
+does not grant the agent permission to retry. A challenge token on a payment
+route grants no permission to pay.
 
 ### Browser diagnosis and release acceptance
 
@@ -681,7 +698,8 @@ Ordinary browsing remains available.
 
 Watches keep their schedules in the database and open temporary pages for each
 check; waiting for the next check keeps no browser process alive. Chrome closes
-30 seconds after its last page and operation are released, preserving the profile
+30 seconds after its last page and operation are released. A connected viewer
+keeps its live tab available after the worker exits. Closing Chrome preserves the profile
 and saved sign-ins. A disconnect interrupts affected operations; the next request
 can launch Chrome again without replaying an interrupted action.
 
