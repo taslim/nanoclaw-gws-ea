@@ -500,6 +500,14 @@ function logPolicyRefusal(sessionId: string, err: unknown): void {
 async function spawnContainer(session: Session): Promise<void> {
   const abortVersion = currentWakeAbortVersion(session.id);
   const requireDue = consumeNextWakeRequiresDue(session.id);
+  if (pendingAdoptions.has(session.id)) {
+    // A running container is waiting to be re-fenced after a failed adoption
+    // claim. Reclaim it rather than spawning a duplicate; its poll loop picks
+    // up any pending mail the moment it is ours again.
+    if (await retryPendingAdoption(session.id)) return;
+    // The retry stops a closed session's survivor; never respawn it from a stale snapshot.
+    if ((await getSession(session.id))?.status !== 'active') return;
+  }
   const currentSession = await getSession(session.id);
   if (currentWakeAbortVersion(session.id) !== abortVersion) {
     throw new WakeSuppressedError('wake cancelled before spawn');
@@ -517,14 +525,6 @@ async function spawnContainer(session: Session): Promise<void> {
     if (dueCount !== undefined && dueCount <= 0) {
       throw new WakeSuppressedError('detached inbound wake has no due messages');
     }
-  }
-  if (pendingAdoptions.has(session.id)) {
-    // A running container is waiting to be re-fenced after a failed adoption
-    // claim. Reclaim it rather than spawning a duplicate; its poll loop picks
-    // up any pending mail the moment it is ours again.
-    if (await retryPendingAdoption(session.id)) return;
-    // The retry stops a closed session's survivor; never respawn it from a stale snapshot.
-    if ((await getSession(session.id))?.status !== 'active') return;
   }
   const agentGroup = await getAgentGroup(session.agent_group_id);
   if (!agentGroup) {
