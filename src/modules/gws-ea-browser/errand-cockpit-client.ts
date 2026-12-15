@@ -419,6 +419,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     overlayMessage.textContent = msg;
     overlayAction.textContent = actionLabel || '';
     overlayAction.hidden = !actionLabel;
+    overlayAction.disabled = actionInFlight || ((kind === 'resume' || kind === 'claim-device') && !viewerId);
     overlayActionKind = kind;
     overlay.hidden = false;
   }
@@ -501,6 +502,13 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
         'Reload page',
         'reload',
       );
+    } else if (noLiveTab) {
+      setOverlay(
+        'No live browser tab right now',
+        'This errand does not have an open tab yet. Waiting for the browser to open…',
+        'Check now',
+        'check-status',
+      );
     } else if (attaching) {
       setOverlay('Connecting control', 'Waiting for the first private view of this tab.', '', 'none');
     } else if (controller === 'principal_frozen' || controller === 'principal_paused') {
@@ -519,13 +527,6 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
         'Live video is temporarily shielded while a sensitive field is filled.',
         '',
         'none',
-      );
-    } else if (noLiveTab) {
-      setOverlay(
-        'No live browser tab right now',
-        'This errand does not have an open tab yet. Waiting for the browser to open…',
-        'Check now',
-        'check-status',
       );
     } else if (overlay) {
       overlay.hidden = true;
@@ -1308,6 +1309,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   });
 
   on(overlayAction, 'click', () => {
+    if (overlayAction.disabled) return;
     if (overlayActionKind === 'claim-device') void requestControlPost('/claim-device', 'Could not move control to this device.', overlayAction);
     else if (overlayActionKind === 'resume') void requestControlPost('/resume', 'Could not resume control.', overlayAction);
     else if (overlayActionKind === 'reload') location.reload();
@@ -1472,6 +1474,16 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   });
   on(selectCancelBtn, 'click', () => closeModal(selectModal));
 
+  function startPinch() {
+    const [[first, a], [second, b]] = activePointers;
+    pinch = {
+      first, second,
+      // Keep this pair and its source point until one of these two fingers lifts.
+      anchor: pinchAnchor(a, b),
+      distance: Math.hypot(b.x - a.x, b.y - a.y),
+    };
+  }
+
   on(canvas, 'pointerdown', (event) => {
     canvas.setPointerCapture(event.pointerId);
     activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
@@ -1486,12 +1498,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
         primaryPointerId = undefined;
       }
       pinchSuppressUntilZero = true;
-      const [a, b] = activePointers.values();
-      pinch = {
-        // Map once against the painted frame. Pointer moves can outpace the next paint.
-        anchor: pinchAnchor(a, b),
-        distance: Math.hypot(b.x - a.x, b.y - a.y),
-      };
+      if (!pinch) startPinch();
       return;
     }
     if (pinchSuppressUntilZero) return;
@@ -1534,20 +1541,19 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   });
 
   on(canvas, 'pointermove', (event) => {
-    // If both fingers landed before paint, map their previous midpoint
-    // before applying this move. Keep it fixed for the rest of the pinch.
-    if (pinch && !pinch.anchor && activePointers.size >= 2) {
-      const [a, b] = activePointers.values();
-      pinch.anchor = pinchAnchor(a, b);
+    // If both fingers landed before paint, map their previous midpoint first.
+    if (pinch && !pinch.anchor) {
+      pinch.anchor = pinchAnchor(activePointers.get(pinch.first), activePointers.get(pinch.second));
     }
     if (activePointers.has(event.pointerId)) {
       activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
     }
-    if (pinch && activePointers.size >= 2) {
-      const pts = [...activePointers.values()];
-      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-      const midX = (pts[0].x + pts[1].x) / 2, midY = (pts[0].y + pts[1].y) / 2;
-      const { anchor, distance } = pinch;
+    if (pinch) {
+      const { first, second, anchor, distance } = pinch;
+      if (event.pointerId !== first && event.pointerId !== second) return;
+      const a = activePointers.get(first), b = activePointers.get(second);
+      const dist = Math.hypot(b.x - a.x, b.y - a.y);
+      const midX = (a.x + b.x) / 2, midY = (a.y + b.y) / 2;
       pinch.distance = dist;
       if (!anchor) return;
       if (distance > 10 && dist > 10) {
@@ -1597,7 +1603,11 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
 
   function finishPointer(event) {
     activePointers.delete(event.pointerId);
-    if (activePointers.size < 2) {
+    if (activePointers.size >= 2 && pinch && (event.pointerId === pinch.first || event.pointerId === pinch.second)) {
+      // Finish any queued zoom before mapping a different pair to Chrome.
+      if (renderRafId !== undefined) renderFrameNow();
+      startPinch();
+    } else if (activePointers.size < 2) {
       pinch = null;
       if (activePointers.size === 1) {
         const [remId, remPt] = [...activePointers.entries()][0];

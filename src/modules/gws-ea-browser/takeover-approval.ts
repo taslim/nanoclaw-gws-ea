@@ -947,12 +947,18 @@ async function deliverHandback(errand: BrowserErrandRow): Promise<BrowserErrandR
       return errand;
     }
   }
-  const ack = await getDb().run(
-    'UPDATE gws_ea_browser_errands SET pending_handback_epoch = NULL WHERE id = ? AND pending_handback_epoch = ?',
-    errand.id,
-    epoch,
-  );
-  return ack.changes ? { ...errand, pending_handback_epoch: null } : errand;
+  try {
+    const ack = await getDb().run(
+      'UPDATE gws_ea_browser_errands SET pending_handback_epoch = NULL WHERE id = ? AND pending_handback_epoch = ?',
+      errand.id,
+      epoch,
+    );
+    return ack.changes ? { ...errand, pending_handback_epoch: null } : errand;
+    // eslint-disable-next-line no-catch-all/no-catch-all -- the handback committed and the sweep can retry the same notification ID
+  } catch {
+    log.warn('Browser handback acknowledgement queued for retry', { errandId: errand.id, epoch });
+    return errand;
+  }
 }
 
 async function recoverHandbacks(coordinator: ErrandControlCoordinator): Promise<void> {
