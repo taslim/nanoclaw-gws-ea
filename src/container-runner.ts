@@ -362,12 +362,7 @@ async function retryPendingAdoption(sessionId: string): Promise<boolean> {
   }
   const abortVersion = currentWakeAbortVersion(sessionId);
   const session = await getSession(sessionId);
-  if (
-    currentWakeAbortVersion(sessionId) !== abortVersion ||
-    !session ||
-    session.status !== 'active' ||
-    (await isWakeVetoed(session))
-  ) {
+  if (!session || session.status !== 'active') {
     await stopUnadopted('orphan-at-startup');
     return false;
   }
@@ -377,6 +372,11 @@ async function retryPendingAdoption(sessionId: string): Promise<boolean> {
     throw new Error(
       `session ${session.id} is claimed by another live host process — not adopting or spawning a duplicate`,
     );
+  }
+  if (currentWakeAbortVersion(session.id) !== abortVersion || (await isWakeVetoed(session))) {
+    await stopUnadopted('session-closed-during-adoption');
+    await releaseClaimQuietly(session.id, claimIncarnation);
+    return false;
   }
   let gatewaySession: GatewaySessionControl;
   try {
@@ -406,10 +406,10 @@ async function retryPendingAdoption(sessionId: string): Promise<boolean> {
     (await isWakeVetoed(fresh)) ||
     currentWakeAbortVersion(session.id) !== abortVersion
   ) {
+    await stopUnadopted('session-closed-during-adoption');
     try {
-      await stopUnadopted('session-closed-during-adoption');
-    } finally {
       await releaseGatewaySession(gatewaySession, { kind: 'session-ended', reason: 'session-closed-during-adoption' });
+    } finally {
       await releaseClaimQuietly(session.id, claimIncarnation);
     }
     return false;
