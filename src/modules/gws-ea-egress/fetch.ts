@@ -4,8 +4,6 @@
  * on 443 and verifies TLS against the original hostname. Its own dispatcher
  * never consults global or environment proxies.
  */
-import { AsyncLocalStorage } from 'node:async_hooks';
-import diagnosticsChannel from 'node:diagnostics_channel';
 import type { IncomingHttpHeaders } from 'node:http';
 import tls from 'node:tls';
 
@@ -24,32 +22,6 @@ const MAX_POOLS = 64;
 const REDIRECTS = new Set([300, 301, 302, 303, 307, 308]);
 const NULL_BODY = new Set([204, 205, 304]);
 const JSON_TYPE = /^application\/(?:[\w.-]+\+)?json\s*(?:;|$)/iu;
-
-const sentTracker = new AsyncLocalStorage<() => void>();
-const requestSentCallbacks = new WeakMap<object, () => void>();
-
-function extractChannelRequest(message: unknown): object | undefined {
-  if (typeof message !== 'object' || message === null || !('request' in message)) return undefined;
-  const req = (message as { readonly request?: unknown }).request;
-  return typeof req === 'object' && req !== null ? req : undefined;
-}
-
-diagnosticsChannel.subscribe('undici:request:create', (message) => {
-  const markSent = sentTracker.getStore();
-  if (!markSent) return;
-  const req = extractChannelRequest(message);
-  if (req) requestSentCallbacks.set(req, markSent);
-});
-
-diagnosticsChannel.subscribe('undici:client:sendHeaders', (message) => {
-  const req = extractChannelRequest(message);
-  if (!req) return;
-  const markSent = requestSentCallbacks.get(req);
-  if (markSent) {
-    requestSentCallbacks.delete(req);
-    markSent();
-  }
-});
 
 let nextConnectId = 1;
 const connectIds = new WeakMap<EgressDependencies['connect'], number>();
@@ -298,6 +270,170 @@ function pinned(url: URL): void {
   }
 }
 
+function parseRawHeaders(rawHeaders: readonly Buffer[] | null): IncomingHttpHeaders {
+  const headers: IncomingHttpHeaders = {};
+  if (!rawHeaders) return headers;
+  for (let i = 0; i + 1 < rawHeaders.length; i += 2) {
+    const name = rawHeaders[i].toString('latin1').toLowerCase();
+    const value = rawHeaders[i + 1].toString('latin1');
+    const existing = headers[name];
+    if (existing === undefined) {
+      headers[name] = value;
+    } else if (Array.isArray(existing)) {
+      existing.push(value);
+    } else {
+      headers[name] = [existing, value];
+    }
+  }
+  return headers;
+}
+
+function dispatchHop(
+  agent: Agent,
+  url: URL,
+  request: Outgoing,
+  maxBodyBytes: number,
+  signal: AbortSignal,
+  onSent: () => void,
+): Promise<Reply> {
+  return new Promise<Reply>((resolve, reject) => {
+    let settled = false;
+    let dispatched = false;
+    let redirected = false;
+    let status = 0;
+    let statusText = '';
+    let headers: IncomingHttpHeaders = {};
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let abortUpstream: ((err?: Error) => void) | undefined;
+
+    const cleanup = (): void => {
+      signal.removeEventListener('abort', onAbort);
+    };
+    const succeed = (reply: Reply): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(reply);
+    };
+    const fail = (error: unknown): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (error instanceof EgressError) {
+        reject(error);
+        return;
+      }
+      if (signal.aborted && signal.reason instanceof EgressError) {
+        reject(new EgressError(signal.reason.code, { sent: dispatched }));
+        return;
+      }
+      reject(new EgressError('failed', { sent: dispatched }));
+    };
+    const onAbort = (): void => {
+      const reason: unknown = signal.reason;
+      const err =
+        reason instanceof EgressError
+          ? new EgressError(reason.code, { ...reason.detail, sent: reason.detail?.sent ?? dispatched })
+          : new EgressError('failed', { sent: dispatched });
+      abortUpstream?.(err);
+      fail(err);
+    };
+
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    const handler: Dispatcher.DispatchHandler = {
+      onConnect(abort) {
+        abortUpstream = abort;
+        if (settled || signal.aborted) {
+          abort(signal.reason instanceof Error ? signal.reason : new EgressError('failed', { sent: false }));
+          return;
+        }
+        dispatched = true;
+        onSent();
+      },
+      onHeaders(statusCode, rawHeaders, _resume, reasonPhrase) {
+        status = statusCode;
+        statusText = reasonPhrase;
+        headers = parseRawHeaders(rawHeaders);
+        if (REDIRECTS.has(statusCode)) {
+          redirected = true;
+          succeed({ status: statusCode, statusText: '', headers, body: null });
+          // Stop reading any unbounded redirect body; destroying this single socket does not harm the pool.
+          abortUpstream?.(new Error('redirect'));
+          return false;
+        }
+        const encoding = headers['content-encoding'];
+        const declared = Number(headers['content-length']);
+        if (encoding !== undefined && encoding !== 'identity') {
+          const err = new EgressError('refused', { sent: true });
+          fail(err);
+          abortUpstream?.(err);
+          return false;
+        }
+        if (declared > maxBodyBytes) {
+          const err = new EgressError('refused', { sent: true, reason: 'response_too_large' });
+          fail(err);
+          abortUpstream?.(err);
+          return false;
+        }
+        return true;
+      },
+      onData(chunk) {
+        if (settled || redirected) return false;
+        if (!Buffer.isBuffer(chunk)) {
+          const err = new EgressError('failed', { sent: true });
+          fail(err);
+          abortUpstream?.(err);
+          return false;
+        }
+        size += chunk.length;
+        if (size > maxBodyBytes) {
+          const err = new EgressError('refused', { sent: true, reason: 'response_too_large' });
+          fail(err);
+          abortUpstream?.(err);
+          return false;
+        }
+        chunks.push(chunk);
+        return true;
+      },
+      onComplete() {
+        if (settled || redirected) return;
+        succeed({
+          status,
+          statusText,
+          headers,
+          body: Buffer.concat(chunks, size),
+        });
+      },
+      onError(error) {
+        if (settled || redirected) return;
+        fail(error);
+      },
+    };
+
+    try {
+      agent.dispatch(
+        {
+          origin: url.origin,
+          path: `${url.pathname}${url.search}`,
+          method: request.method,
+          headers: request.headers,
+          body: request.body,
+        },
+        handler,
+      );
+      /* eslint-disable-next-line no-catch-all/no-catch-all -- synchronous dispatch failures map to an unsent egress error */
+    } catch (error) {
+      fail(error);
+    }
+  });
+}
+
 async function hopOnce(
   url: URL,
   request: Outgoing,
@@ -310,40 +446,8 @@ async function hopOnce(
   const destination = await dependencies.resolve(url);
   if (destination.port !== 443) throw new EgressError('refused', { sent: false });
   if (signal.aborted) throw signal.reason;
-  let dispatched = false;
-  const markSent = (): void => {
-    dispatched = true;
-    onConnect();
-  };
   const agent = getPooledAgent(url.hostname, destination, dependencies);
-  try {
-    const response = await sentTracker.run(markSent, () =>
-      agent.request({
-        origin: url.origin,
-        path: `${url.pathname}${url.search}`,
-        method: request.method,
-        headers: request.headers,
-        body: request.body,
-        signal,
-      }),
-    );
-    if (REDIRECTS.has(response.statusCode)) {
-      discard(response.body);
-      return { status: response.statusCode, statusText: '', headers: response.headers, body: null };
-    }
-    return {
-      status: response.statusCode,
-      statusText: response.statusText,
-      headers: response.headers,
-      body: await capped(response, maxBodyBytes),
-    };
-  } catch (error) {
-    if (error instanceof EgressError) throw error;
-    if (signal.aborted && signal.reason instanceof EgressError) {
-      throw new EgressError(signal.reason.code, { sent: dispatched });
-    }
-    throw new EgressError('failed', { sent: dispatched });
-  }
+  return dispatchHop(agent, url, request, maxBodyBytes, signal, onConnect);
 }
 
 function pooledConnector(
@@ -380,38 +484,6 @@ function pooledConnector(
     socket.once('error', fail);
     socket.once('close', closedBeforeConnect);
   };
-}
-
-/** Undici reports a destroyed body as an error event; this body is unwanted, so that is expected. */
-function discard(body: Dispatcher.ResponseData['body']): void {
-  body.on('error', () => undefined);
-  body.destroy();
-}
-
-async function capped(response: Dispatcher.ResponseData, maxBodyBytes: number): Promise<Buffer> {
-  const encoding = response.headers['content-encoding'];
-  const declared = Number(response.headers['content-length']);
-  if (encoding !== undefined && encoding !== 'identity') {
-    discard(response.body);
-    throw new EgressError('refused', { sent: true });
-  }
-  if (declared > maxBodyBytes) {
-    discard(response.body);
-    throw new EgressError('refused', { sent: true, reason: 'response_too_large' });
-  }
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const value of response.body) {
-    const chunk: unknown = value;
-    if (!Buffer.isBuffer(chunk)) throw new EgressError('failed', { sent: true });
-    size += chunk.length;
-    if (size > maxBodyBytes) {
-      discard(response.body);
-      throw new EgressError('refused', { sent: true, reason: 'response_too_large' });
-    }
-    chunks.push(chunk);
-  }
-  return Buffer.concat(chunks, size);
 }
 
 function parsesAsJson(text: string): boolean {

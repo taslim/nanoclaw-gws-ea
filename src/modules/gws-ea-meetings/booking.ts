@@ -1201,19 +1201,8 @@ export function createBookingTools(deps: BookingToolsDeps) {
     }
   }
 
-  /* eslint-disable no-catch-all/no-catch-all -- writeFailure and checkFailure settle what they know and rethrow the rest */
-  async function write(
-    row: BookingRequest,
-    view: BookingView,
-    next: Write,
-    recovering: boolean,
-  ): ReturnType<DeferredActionAnswer> {
-    let sent: 'sent' | 'read-back';
-    try {
-      sent = await send(row, next);
-    } catch (error) {
-      return writeFailure(row, view, error, recovering);
-    }
+  /** Drops cached history that a write may have changed, whether or not Google's reply arrived. */
+  function invalidateHistoryFor(row: BookingRequest, next: Write): void {
     if (next.action === 'book') {
       invalidatePeopleStatsCache(Date.parse(next.fields.start));
     } else if (next.action === 'change') {
@@ -1230,6 +1219,23 @@ export function createBookingTools(deps: BookingToolsDeps) {
       const priorStart = preparedOf(row).previous.start;
       invalidatePeopleStatsCache(Number.isFinite(priorStart) ? priorStart : undefined);
     }
+  }
+
+  /* eslint-disable no-catch-all/no-catch-all -- writeFailure and checkFailure settle what they know and rethrow the rest */
+  async function write(
+    row: BookingRequest,
+    view: BookingView,
+    next: Write,
+    recovering: boolean,
+  ): ReturnType<DeferredActionAnswer> {
+    let sent: 'sent' | 'read-back';
+    try {
+      sent = await send(row, next);
+    } catch (error) {
+      invalidateHistoryFor(row, next);
+      return writeFailure(row, view, error, recovering);
+    }
+    invalidateHistoryFor(row, next);
     if (sent === 'read-back') return settleRequest(row, view, false, recovering);
     if (row.action === 'cancel') return finishRequest(row, view, successOutcome(row, view));
     const observed = await calendar().getEvent(row.calendarId, row.eventId);

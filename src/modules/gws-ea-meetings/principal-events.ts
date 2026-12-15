@@ -710,6 +710,11 @@ export function createPrincipalEventTools(deps: PrincipalEventToolsDeps) {
       affectedStart: allDay ? `${start}T00:00:00Z` : start,
       affectedEnd: allDay ? `${end}T00:00:00Z` : end,
     });
+    const startInstant = recurrence?.length
+      ? undefined
+      : allDay
+        ? boundary(start, zoneForDay(timeline, start) ?? 'UTC', 'start')
+        : Date.parse(start);
     let inserted: 'created' | 'exists';
     try {
       inserted = await calendar().insertEvent(entry.id, eventId, preparedEvent, tellsGuests ? 'all' : 'none');
@@ -720,7 +725,13 @@ export function createPrincipalEventTools(deps: PrincipalEventToolsDeps) {
       }
       log.warn('Calendar insert returned no result; checking its live event', { requestId, error });
       // The id is this request's own, so the event existing is the insert having landed.
-      const made = await calendar().getEvent(entry.id, eventId);
+      let made: Awaited<ReturnType<MeetingsCalendarApi['getEvent']>>;
+      try {
+        made = await calendar().getEvent(entry.id, eventId);
+      } catch (readError) {
+        invalidatePeopleStatsCache(startInstant);
+        throw readError;
+      }
       if (!made || made.status === 'cancelled') {
         await markCalendarWriteApplied(requestId, errorText(error));
         throw error;
@@ -737,7 +748,7 @@ export function createPrincipalEventTools(deps: PrincipalEventToolsDeps) {
       }
     }
     recordOwnChange(owner, entry.id, eventId);
-    invalidatePeopleStatsCache(recurrence?.length ? undefined : Date.parse(allDay ? `${start}T00:00:00Z` : start));
+    invalidatePeopleStatsCache(startInstant);
     await markCalendarWriteApplied(
       requestId,
       `Added "${title}" to ${owner === 'assistant' ? 'your own calendar' : "the principal's calendar"}: ${when}.`,
@@ -859,11 +870,12 @@ export function createPrincipalEventTools(deps: PrincipalEventToolsDeps) {
             ? 'Google refused permission to change who this event invites.'
             : `Google refused the change: ${current.organizer ? calendarText(current.organizer) : 'someone else'} organizes that event.`,
         );
+      } finally {
+        invalidatePeopleStatsCache();
       }
       if (written === 'gone') throw forbidden(`No event ${eventId} on that calendar.`);
       if (written === 'set') {
         recordOwnChange(owner, entry.id, eventId);
-        invalidatePeopleStatsCache();
         return answered(
           invited,
           `Its guests now: ${words.guestsNow(invited, answer)}. ${tellsGuests ? 'Google sent the guests the update.' : 'Google emailed no one.'}`,
@@ -930,18 +942,22 @@ export function createPrincipalEventTools(deps: PrincipalEventToolsDeps) {
       const organizes = own.organizer === true;
       if (organizes && current.attendeesOmitted === true) throw forbidden(INCOMPLETE_LIST);
       const sendUpdates: SendUpdates = organizes || principal.has(current.organizer) ? 'none' : 'all';
-      const written = organizes
-        ? await calendar().setGuests(
-            entry.id,
-            eventId,
-            current.guests.map((guest) => (guest === own ? next : guest)),
-            sendUpdates,
-            current.etag,
-          )
-        : await calendar().setOwnEntry(entry.id, eventId, next, sendUpdates, current.etag);
+      let written: GuestWriteResult;
+      try {
+        written = organizes
+          ? await calendar().setGuests(
+              entry.id,
+              eventId,
+              current.guests.map((guest) => (guest === own ? next : guest)),
+              sendUpdates,
+              current.etag,
+            )
+          : await calendar().setOwnEntry(entry.id, eventId, next, sendUpdates, current.etag);
+      } finally {
+        invalidatePeopleStatsCache();
+      }
       if (written === 'gone') throw forbidden(noEvent);
       if (written === 'changed') continue;
-      invalidatePeopleStatsCache();
 
       const notice = sendUpdates === 'all' ? 'Google was asked to tell the organizer.' : 'Google emailed no one.';
       let after: EventGuests | undefined;
@@ -1393,6 +1409,19 @@ export function createPrincipalEventTools(deps: PrincipalEventToolsDeps) {
         if (split) return isDeepStrictEqual(now?.recurrence, split.trim);
         return cancel ? now === undefined || now.status === 'cancelled' : now !== undefined && appliedPatch(now, patch);
       };
+      const invalidateChangeHistory = (): void => {
+        const beforeStart = before.start?.date
+          ? boundary(before.start.date, zoneForDay(timeline, before.start.date) ?? 'UTC', 'start')
+          : Date.parse(before.start?.dateTime ?? '');
+        const afterStart = patch.start
+          ? patch.allDay
+            ? boundary(patch.start, zoneForDay(timeline, patch.start) ?? 'UTC', 'start')
+            : Date.parse(patch.start)
+          : Infinity;
+        if (split || !Number.isFinite(beforeStart) || beforeStart < Date.now() || afterStart < Date.now()) {
+          invalidatePeopleStatsCache();
+        }
+      };
       let wrote = false;
       try {
         if (split) {
@@ -1413,7 +1442,14 @@ export function createPrincipalEventTools(deps: PrincipalEventToolsDeps) {
           wrote = true;
         }
       } catch (error) {
-        if (!(await landed())) {
+        let didLand: boolean;
+        try {
+          didLand = await landed();
+        } catch (readError) {
+          invalidateChangeHistory();
+          throw readError;
+        }
+        if (!didLand) {
           if (error instanceof GoogleApiError && (error.status === 403 || error.status === 412)) {
             const message = boundedCalendarMessage(affected, [
               error.status === 412
@@ -1432,13 +1468,7 @@ export function createPrincipalEventTools(deps: PrincipalEventToolsDeps) {
       }
       if (wrote) {
         recordOwnChange(owner, calendarId, firstId);
-        const beforeStart = Date.parse(
-          before.start?.dateTime ?? (before.start?.date ? `${before.start.date}T00:00:00Z` : ''),
-        );
-        const afterStart = patch.start ? Date.parse(patch.allDay ? `${patch.start}T00:00:00Z` : patch.start) : Infinity;
-        if (split || !Number.isFinite(beforeStart) || beforeStart < Date.now() || afterStart < Date.now()) {
-          invalidatePeopleStatsCache();
-        }
+        invalidateChangeHistory();
         if (split) recordOwnChange(owner, calendarId, eventId);
       }
       if (split?.following) {

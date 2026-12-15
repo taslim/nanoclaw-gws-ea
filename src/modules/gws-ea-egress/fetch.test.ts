@@ -446,4 +446,47 @@ describe('public fetch', () => {
     expect(error.detail?.sent).toBe(true);
     expect(dialed).toEqual([`${HOST}@127.0.0.1:443`]);
   });
+
+  it('tracks sent state accurately per queued request when the pool is saturated', async () => {
+    const releaseSlow: Array<() => void> = [];
+    handler = (request, response) => {
+      if (request.url?.startsWith('/slow')) {
+        releaseSlow.push(() => {
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end('{"done":true}');
+        });
+        return;
+      }
+      // /queued-hang never answers once dispatched.
+    };
+    const fetch = client({ redirect: 'none' }, { timeoutMs: 250 });
+
+    // Saturate all 4 connections in the pool.
+    const inflight = [1, 2, 3, 4].map((n) => fetch(`https://${HOST}/slow-${n}`, { method: 'POST', body: '{}' }));
+    await vi.waitFor(() => {
+      expect(releaseSlow).toHaveLength(4);
+    });
+
+    // 5th request queues behind the 4 busy sockets, then gets dispatched and times out -> sent: true.
+    const queuedTimeout = failure(fetch(`https://${HOST}/queued-hang`, { method: 'POST', body: '{}' }));
+
+    // 6th request queues behind them and is aborted before ever being dispatched -> sent: false.
+    const cancelQueued = new AbortController();
+    const queuedAborted = failure(
+      fetch(`https://${HOST}/queued-aborted`, { method: 'POST', body: '{}', signal: cancelQueued.signal }),
+    );
+    cancelQueued.abort();
+    const abortedErr = await queuedAborted;
+    expect(abortedErr.code).toBe('failed');
+    expect(abortedErr.detail?.sent).toBe(false);
+
+    // Release the 4 initial requests so the 5th drains onto a warm socket and hangs until timeout.
+    for (const release of releaseSlow) release();
+    const responses = await Promise.all(inflight);
+    expect(responses.every((res) => res.status === 200)).toBe(true);
+
+    const timeoutErr = await queuedTimeout;
+    expect(timeoutErr.code).toBe('timeout');
+    expect(timeoutErr.detail?.sent).toBe(true);
+  });
 });
