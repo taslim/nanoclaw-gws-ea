@@ -32,7 +32,12 @@ import * as judgeModule from './judge.js';
 
 import { bindBrowserSecretFields, executeFillSecret, fillBoundBrowserSecrets, readVaultSiteInfo } from './fill.js';
 import { SiteLeaseStore } from './leases.js';
-import { browserErrandsMigration, browserSiteLeasesMigration, browserSiteLeasesProfileMigration } from './migration.js';
+import {
+  browserErrandsMigration,
+  browserHandbackMigration,
+  browserSiteLeasesMigration,
+  browserSiteLeasesProfileMigration,
+} from './migration.js';
 import { browserSignInAssistantOnlyMigration, browserSignInMigration } from './sign-in-migration.js';
 import { answerSignInReply, executeSignInCode, recoverBrowserSignInMail } from './sign-in-mail.js';
 import { createAgentGroup, initTestDb, runMigrations } from '../../db/index.js';
@@ -351,6 +356,7 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
     await browserSiteLeasesMigration.up(initDb);
     await browserSiteLeasesProfileMigration.up(initDb);
     await browserErrandsMigration.up(initDb);
+    await browserHandbackMigration.up(initDb);
     await browserSignInMigration.up(getDb());
     await browserSignInAssistantOnlyMigration.up(getDb());
     const seededAt = new Date().toISOString();

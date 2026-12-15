@@ -66,6 +66,9 @@ export function buildChromeLaunch(input: ChromeLaunchInput & { debuggerPort: num
       '--disable-quic',
       '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
       '--deny-permission-prompts',
+      // A local picker can open outside CDP chooser interception, including on unowned tabs.
+      // Keep ordinary upload inputs and origin-private storage available.
+      '--disable-blink-features=FileSystemAccessLocal',
       '--noerrdialogs',
       '--disable-session-crashed-bubble',
       '--disable-sync',
@@ -114,7 +117,7 @@ export async function prepareChromeProfile(paths: BrowserPaths): Promise<void> {
       media_stream_mic: 2,
       media_stream_camera: 2,
       // File System Access pickers open a native panel that chooser interception never sees.
-      // Verified on Chrome 155: blocked, both pickers reject with NotAllowedError before any panel.
+      // Defense in depth only. Recent Chrome builds can reset these guards on startup.
       file_system_read_guard: 2,
       file_system_write_guard: 2,
     },

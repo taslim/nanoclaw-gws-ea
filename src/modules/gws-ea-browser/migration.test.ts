@@ -9,6 +9,7 @@ import { SqliteDriver } from '../../db/drivers/sqlite.js';
 import {
   browserErrandFkRepointMigration,
   browserErrandsMigration,
+  browserHandbackMigration,
   browserLegacyCleanupMigration,
   browserPaymentIntentsMigration,
   browserPurchaseMigration,
@@ -26,6 +27,65 @@ beforeEach(async () => {
 afterEach(async () => {
   await db.close();
   await rm(root, { recursive: true, force: true });
+});
+
+describe('browserHandbackMigration', () => {
+  it('preserves unresolved pre-upgrade actions without inventing delivery ids for ambiguous or completed handbacks', async () => {
+    await db.exec(`
+      CREATE TABLE agent_groups (id TEXT PRIMARY KEY);
+      CREATE TABLE sessions (id TEXT PRIMARY KEY);
+      INSERT INTO agent_groups (id) VALUES ('main');
+    `);
+    await browserErrandsMigration.up(db);
+    const at = '2026-12-14T00:00:00.000Z';
+    // The old handback event predates the wake. Its presence cannot establish delivery.
+    for (const state of ['reconciling', 'agent']) {
+      const unresolved = state === 'reconciling';
+      await db.run(
+        `INSERT INTO gws_ea_browser_errands
+        (id,thread_id,source_agent_group_id,title,goal,identity_context,mandate_json,controller,control_epoch,effect_state,effect_attempt_id,reconciliation_required,created_at,updated_at)
+        VALUES(?,?,'main','Book','Check status','principal','{}',?,5,?,'attempt',?,?,?)`,
+        state,
+        state,
+        state,
+        unresolved ? 'unknown' : 'confirmed',
+        unresolved ? 1 : 0,
+        at,
+        at,
+      );
+      await db.run(
+        `INSERT INTO gws_ea_browser_errand_events
+        (id,errand_id,control_epoch,kind,actor,payload_json,created_at)
+        VALUES(?,?,5,'takeover_handed_back','principal','{"next_controller":"reconciling"}',?)`,
+        state,
+        state,
+        at,
+      );
+    }
+    await browserHandbackMigration.up(db);
+    expect(
+      await db.all(
+        'SELECT controller,effect_state,effect_attempt_id,reconciliation_required,pending_handback_epoch,principal_touch_id FROM gws_ea_browser_errands ORDER BY id',
+      ),
+    ).toEqual([
+      {
+        controller: 'agent',
+        effect_state: 'confirmed',
+        effect_attempt_id: 'attempt',
+        reconciliation_required: 0,
+        pending_handback_epoch: null,
+        principal_touch_id: null,
+      },
+      {
+        controller: 'reconciling',
+        effect_state: 'unknown',
+        effect_attempt_id: 'attempt',
+        reconciliation_required: 1,
+        pending_handback_epoch: null,
+        principal_touch_id: null,
+      },
+    ]);
+  });
 });
 
 describe('browserLegacyCleanupMigration', () => {

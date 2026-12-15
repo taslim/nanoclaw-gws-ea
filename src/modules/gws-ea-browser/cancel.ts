@@ -14,12 +14,13 @@ import { errandSource, hasBrowserAccess } from './access.js';
 import { browserAvailability } from './availability.js';
 import { credentialAttempts } from './credential-attempts.js';
 import { BrowserStore, type BrowserJob } from './db.js';
+import { isContainerRunning } from '../../container-runner.js';
+import { CAN_RETIRE_ERRAND_SQL } from './errand-activity.js';
 import { errandCockpit } from './errand-cockpit-session.js';
 import { ErrandControlCoordinator, hasCancelRequested, type BrowserErrandRow } from './errands.js';
 import { registrableSite } from './navigation-guard.js';
 import { heldCredentialSites, SiteLeaseStore } from './leases.js';
 import {
-  ACTIVE_PAYMENT_INTENT_STATES_SQL,
   IN_FLIGHT_PAYMENT_INTENT_STATES_SQL,
   PaymentIntentStore,
   type PaymentIntentRow,
@@ -744,7 +745,7 @@ export async function sweepBrowserJobSessions(
   const candidates = await store.db.all<BrowserErrandRow>(
     `SELECT e.* FROM gws_ea_browser_errands e
      JOIN sessions s ON s.id = e.browser_session_id
-     WHERE s.status = 'active' AND s.container_status <> 'running'
+     WHERE s.status = 'active' AND s.container_status <> 'running' AND ${CAN_RETIRE_ERRAND_SQL}
      ORDER BY e.id`,
   );
   for (const candidate of candidates) {
@@ -764,16 +765,7 @@ export async function sweepBrowserJobSessions(
       )
     )
       continue;
-    if (
-      candidate.controller === 'awaiting_decision' ||
-      candidate.controller === 'principal' ||
-      candidate.controller === 'principal_claiming' ||
-      candidate.controller === 'principal_frozen' ||
-      candidate.controller === 'principal_paused' ||
-      candidate.controller === 'principal_interrupted'
-    )
-      continue;
-    if ((await store.pending(job.id)).length > 0) continue;
+    if (errandCockpit.hasLiveErrand(job.id) || isContainerRunning(session.id)) continue;
     const mailbox = await withExistingMailboxSession(session.agent_group_id, session.id, (messages) => ({
       latest: Math.max(
         ...messages.getInboundHistory(1).map((message) => Date.parse(message.timestamp)),
@@ -805,31 +797,13 @@ export async function sweepBrowserJobSessions(
         currentJob.cancelled !== job.cancelled
       )
         return;
-      const pending = await store.pending(job.id);
-      const lease = await store.db.get('SELECT 1 FROM gws_ea_browser_site_leases WHERE job_id = ? LIMIT 1', job.id);
-      const payment =
-        (await store.db.hasTable('gws_ea_browser_payment_intents')) &&
-        (await store.db.get(
-          `SELECT 1 FROM gws_ea_browser_payment_intents WHERE job_id = ? AND state IN (${ACTIVE_PAYMENT_INTENT_STATES_SQL}) LIMIT 1`,
-          job.id,
-        ));
-      const watch =
-        (await store.db.hasTable('gws_ea_browser_watches')) &&
-        (await store.db.get(
-          "SELECT 1 FROM gws_ea_browser_watches WHERE job_id = ? AND status IN ('awaiting_principal','armed','checking','preparing','booking') LIMIT 1",
-          job.id,
-        ));
-      const credential = (await heldCredentialSites(job.id)).size > 0;
-      const errand = await new ErrandControlCoordinator(store.db).getErrand(job.id);
-      const errandHeld =
-        errand !== undefined &&
-        (errand.controller === 'principal' ||
-          errand.controller === 'principal_claiming' ||
-          errand.controller === 'principal_frozen' ||
-          errand.controller === 'principal_paused' ||
-          errand.controller === 'principal_interrupted' ||
-          errand.controller === 'awaiting_decision');
-      if (pending.length > 0 || lease || payment || watch || credential || errandHeld) return;
+      if ((await heldCredentialSites(job.id)).size > 0) return;
+      const idle = await store.db.get(
+        `SELECT 1 FROM gws_ea_browser_errands e WHERE e.id = ? AND e.browser_session_id = ? AND ${CAN_RETIRE_ERRAND_SQL}`,
+        job.id,
+        session.id,
+      );
+      if (!idle || errandCockpit.hasLiveErrand(job.id) || isContainerRunning(session.id)) return;
       await updateSession(session.id, { status: 'closed' });
     });
   }

@@ -72,6 +72,8 @@ export interface BrowserErrandRow {
   readonly control_epoch: number;
   readonly private_mode: number;
   readonly principal_touched: number;
+  readonly principal_touch_id: string | null;
+  readonly pending_handback_epoch: number | null;
   readonly reconciliation_required: number;
   readonly judge_in_flight: number;
   readonly input_draining: number;
@@ -87,6 +89,13 @@ export interface BrowserErrandRow {
   readonly latest_facts_json: string | null;
   readonly created_at: string;
   readonly updated_at: string;
+}
+
+/** Only a possible submission from this grant can be disclaimed during handback. */
+export function currentPrincipalTouch(errand: BrowserErrandRow): string | null {
+  return errand.effect_state === 'unknown' && errand.principal_touch_id === errand.effect_attempt_id
+    ? errand.effect_attempt_id
+    : null;
 }
 
 export interface BrowserErrandEventRow {
@@ -745,20 +754,6 @@ export class ErrandControlCoordinator {
     );
   }
 
-  listActiveErrands(limit = 50): Promise<BrowserErrandRow[]> {
-    return this.db.all<BrowserErrandRow>(
-      "SELECT * FROM gws_ea_browser_errands WHERE controller NOT IN ('completed', 'cancelled') ORDER BY updated_at DESC, id DESC LIMIT ?",
-      limit,
-    );
-  }
-
-  listRecentCompletedErrands(limit = 20): Promise<BrowserErrandRow[]> {
-    return this.db.all<BrowserErrandRow>(
-      "SELECT * FROM gws_ea_browser_errands WHERE controller IN ('completed', 'cancelled') ORDER BY updated_at DESC, id DESC LIMIT ?",
-      limit,
-    );
-  }
-
   listExpiredPrincipalHolds(now: Date = new Date()): Promise<BrowserErrandRow[]> {
     return this.db.all<BrowserErrandRow>(
       `SELECT * FROM gws_ea_browser_errands
@@ -1042,7 +1037,6 @@ export class ErrandControlCoordinator {
     to: BrowserErrandController,
     eventKind: string,
     actor: string,
-    bumpEpoch: boolean,
     now: Date,
     requireUnexpiredHold = false,
   ): Promise<TransitionResult> {
@@ -1056,8 +1050,8 @@ export class ErrandControlCoordinator {
       if (requireUnexpiredHold && errand.hold_expires_at !== null && !(Date.parse(errand.hold_expires_at) > nowMs)) {
         return { ok: false, reason: 'invalid_state' };
       }
-      const nextEpoch = bumpEpoch ? errand.control_epoch + 1 : expectedEpoch;
-      await this.db.run(
+      const nextEpoch = expectedEpoch + 1;
+      const changed = await this.db.run(
         'UPDATE gws_ea_browser_errands SET controller = ?, control_epoch = ?, updated_at = ? WHERE id = ? AND control_epoch = ? AND controller = ?',
         to,
         nextEpoch,
@@ -1066,6 +1060,7 @@ export class ErrandControlCoordinator {
         expectedEpoch,
         from,
       );
+      if (changed.changes !== 1) return { ok: false, reason: 'stale_epoch' };
       await appendEvent(this.db, errand.id, nextEpoch, eventKind, actor, {}, at);
       return { ok: true, errand: await this.mustGetErrand(errand.id, eventKind) };
     });
@@ -1159,6 +1154,14 @@ export class ErrandControlCoordinator {
           }
           return { admitted: false, reason: 'waiting_for_profile', leaseHolderErrandId: leaseHolder.id };
         }
+      }
+      if (
+        errand.effect_state === 'unknown' &&
+        request.actor === 'agent' &&
+        request.effect !== 'observe' &&
+        request.effect !== 'wake'
+      ) {
+        return { admitted: false, reason: 'effect_outcome_unknown' };
       }
       if (
         (request.actor === 'payment_commit' || UNKNOWN_BLOCKED_EFFECTS.has(request.effect)) &&
@@ -1522,7 +1525,7 @@ export class ErrandControlCoordinator {
       }
       try {
         await this.db.run(
-          "UPDATE gws_ea_browser_errands SET controller = 'principal', claim_return_to = NULL, private_mode = 1, principal_profile_lease = ?, hold_expires_at = ?, updated_at = ? WHERE id = ? AND control_epoch = ? AND controller = 'principal_claiming'",
+          "UPDATE gws_ea_browser_errands SET controller = 'principal', claim_return_to = NULL, principal_touch_id = NULL, private_mode = 1, principal_profile_lease = ?, hold_expires_at = ?, updated_at = ? WHERE id = ? AND control_epoch = ? AND controller = 'principal_claiming'",
           lease,
           holdExpiresAt,
           at,
@@ -1564,16 +1567,18 @@ export class ErrandControlCoordinator {
       if (!errand) return { ok: false, reason: 'not_found' };
       if (errand.control_epoch !== expectedEpoch) return { ok: false, reason: 'stale_epoch' };
       if (errand.controller !== 'principal') return { ok: false, reason: 'invalid_state' };
-      if (options.possibleSubmission) {
+      if (options.possibleSubmission && (errand.effect_state !== 'unknown' || currentPrincipalTouch(errand) !== null)) {
         const nextAttemptId = `eff-${randomUUID()}`;
         const update = await this.db.run(
           `UPDATE gws_ea_browser_errands
            SET principal_touched = 1,
+               principal_touch_id = ?,
                effect_state = 'unknown',
                effect_attempt_id = ?,
                effect_proof_json = NULL,
                updated_at = ?
            WHERE id = ? AND control_epoch = ? AND controller = 'principal'`,
+          nextAttemptId,
           nextAttemptId,
           at,
           errand.id,
@@ -1613,7 +1618,6 @@ export class ErrandControlCoordinator {
       'principal_paused',
       'takeover_paused',
       'principal',
-      false,
       now,
     );
   }
@@ -1626,7 +1630,6 @@ export class ErrandControlCoordinator {
       'principal',
       'takeover_resumed_from_pause',
       'principal',
-      false,
       now,
       true,
     );
@@ -1640,7 +1643,6 @@ export class ErrandControlCoordinator {
       'principal_frozen',
       'takeover_frozen_disconnect',
       'host',
-      true,
       now,
     );
   }
@@ -1653,7 +1655,6 @@ export class ErrandControlCoordinator {
       'principal',
       'takeover_resumed_from_freeze',
       'principal',
-      false,
       now,
       true,
     );
@@ -1672,9 +1673,39 @@ export class ErrandControlCoordinator {
       'principal',
       'takeover_device_claimed',
       'principal',
-      true,
       now,
     );
+  }
+
+  /** The host has verified the last target is gone. Never replay the last command or URL. */
+  async interruptLostTab(errandId: string, expectedEpoch: number, now: Date): Promise<HandbackResult> {
+    return this.db.transaction(async () => {
+      const errand = await this.getErrand(errandId);
+      if (!errand) return { ok: false, reason: 'not_found' };
+      if (errand.control_epoch !== expectedEpoch) return { ok: false, reason: 'stale_epoch' };
+      const at = now.toISOString();
+      const updated = await this.db.run(
+        `UPDATE gws_ea_browser_errands
+         SET controller = 'principal_interrupted', private_mode = 0, control_epoch = control_epoch + 1,
+             hold_expires_at = NULL, principal_profile_lease = NULL, input_draining = 0, updated_at = ?
+         WHERE id = ? AND control_epoch = ? AND controller IN ('principal', 'principal_paused', 'principal_frozen')`,
+        at,
+        errand.id,
+        expectedEpoch,
+      );
+      if (!updated.changes) return { ok: false, reason: 'invalid_state' };
+      await appendEvent(
+        this.db,
+        errand.id,
+        expectedEpoch + 1,
+        'takeover_interrupted',
+        'host',
+        { reason: 'target_closed' },
+        at,
+      );
+      const releasedWaitingErrandIds = await findWaitingErrandsForProfile(this.db, errand.principal_profile_lease, at);
+      return { ok: true, errand: await this.mustGetErrand(errand.id, 'interruptLostTab'), releasedWaitingErrandIds };
+    });
   }
 
   /** Crash/startup recovery: transitions live principal sessions to principal_interrupted without waking agent. */
@@ -1684,13 +1715,31 @@ export class ErrandControlCoordinator {
       const affected = await this.db.all<Pick<BrowserErrandRow, 'id' | 'control_epoch' | 'principal_profile_lease'>>(
         "SELECT id, control_epoch, principal_profile_lease FROM gws_ea_browser_errands WHERE controller IN ('principal_claiming','principal','principal_frozen','principal_paused')",
       );
+      // A takeover begun from awaiting_decision no longer owns that decision after
+      // a crash. Also repair already interrupted holds left by an earlier restart.
+      await this.db.run(
+        `UPDATE gws_ea_browser_decisions SET status = 'superseded', decided_at = ?
+         WHERE status = 'open' AND errand_id IN (
+           SELECT id FROM gws_ea_browser_errands
+           WHERE controller IN ('principal_claiming','principal','principal_frozen','principal_paused','principal_interrupted')
+         )`,
+        at,
+      );
       if (affected.length === 0) return [];
       await this.db.run(
-        "UPDATE gws_ea_browser_errands SET controller = 'principal_interrupted', claim_return_to = NULL, private_mode = 0, judge_in_flight = 0, input_draining = 0, principal_profile_lease = NULL, updated_at = ? WHERE controller IN ('principal_claiming','principal','principal_frozen','principal_paused')",
+        "UPDATE gws_ea_browser_errands SET controller = 'principal_interrupted', control_epoch = control_epoch + 1, claim_return_to = NULL, private_mode = 0, judge_in_flight = 0, input_draining = 0, principal_profile_lease = NULL, hold_expires_at = NULL, updated_at = ? WHERE controller IN ('principal_claiming','principal','principal_frozen','principal_paused')",
         at,
       );
       for (const row of affected) {
-        await appendEvent(this.db, row.id, row.control_epoch, 'takeover_interrupted', 'host', {}, at);
+        await appendEvent(
+          this.db,
+          row.id,
+          row.control_epoch + 1,
+          'takeover_interrupted',
+          'host',
+          { reason: 'host_restart' },
+          at,
+        );
         await findWaitingErrandsForProfile(this.db, row.principal_profile_lease, at);
       }
       return affected.map((row) => row.id);
@@ -1701,50 +1750,42 @@ export class ErrandControlCoordinator {
     errandId: string,
     expectedEpoch: number,
     now: Date = new Date(),
-    options?: { readonly possibleSubmission?: boolean; readonly clearPrincipalTouchUnknown?: boolean },
+    options?: { readonly possibleSubmission?: boolean; readonly touchId?: string },
   ): Promise<HandbackResult> {
     const at = now.toISOString();
     return this.db.transaction(async () => {
       const errand = await this.getErrand(errandId);
       if (!errand) return { ok: false, reason: 'not_found' };
       if (errand.control_epoch !== expectedEpoch) return { ok: false, reason: 'stale_epoch' };
-      if (errand.controller !== 'principal') return { ok: false, reason: 'invalid_state' };
+      if (!PRINCIPAL_HOLD_CONTROLLERS.has(errand.controller)) return { ok: false, reason: 'invalid_state' };
       const possibleSubmission = options?.possibleSubmission === true;
-      let clearPrincipalTouchUnknown = false;
-      if (
-        !possibleSubmission &&
-        options?.clearPrincipalTouchUnknown === true &&
-        errand.effect_state === 'unknown' &&
-        errand.effect_attempt_id?.startsWith('eff-') === true
-      ) {
-        let hasUnsettledPaymentIntent = false;
-        if (await this.db.hasTable('gws_ea_browser_payment_intents')) {
-          const jobIds = await resolveErrandJobIds(this.db, errand);
-          const jobPlaceholders = jobIds.map(() => '?').join(', ');
-          const unsettledIntent = await this.db.get<{ id: string }>(
-            `SELECT id FROM gws_ea_browser_payment_intents
-             WHERE job_id IN (${jobPlaceholders}) AND state IN ('committing', 'unconfirmed') LIMIT 1`,
-            ...jobIds,
-          );
-          hasUnsettledPaymentIntent = unsettledIntent !== undefined;
-        }
-        clearPrincipalTouchUnknown = !hasUnsettledPaymentIntent;
+      if (options?.touchId !== undefined && currentPrincipalTouch(errand) !== options.touchId) {
+        return { ok: false, reason: 'stale_epoch' };
       }
+      const clearPrincipalTouchUnknown =
+        options?.possibleSubmission === false &&
+        options.touchId !== undefined &&
+        !(await hasUnknownOutcomePaymentIntent(this.db, errand)) &&
+        !(await hasUnresolvedWatchClaim(this.db, errand));
 
       const nextEpoch = errand.control_epoch + 1;
       const nextPrincipalTouched = possibleSubmission ? 1 : errand.principal_touched;
-      const needsReconcile = nextPrincipalTouched === 1;
+      const needsReconcile =
+        nextPrincipalTouched === 1 ||
+        errand.controller === 'principal_interrupted' ||
+        errand.effect_state === 'unknown';
       const nextController: BrowserErrandController = needsReconcile ? 'reconciling' : 'agent';
       const nextEffectState: BrowserEffectState = possibleSubmission
         ? 'unknown'
         : clearPrincipalTouchUnknown
           ? 'none'
           : errand.effect_state;
-      const nextEffectAttemptId: string | null = possibleSubmission
-        ? `eff-${randomUUID()}`
-        : clearPrincipalTouchUnknown
-          ? null
-          : errand.effect_attempt_id;
+      const nextEffectAttemptId: string | null =
+        possibleSubmission && errand.effect_state !== 'unknown'
+          ? `eff-${randomUUID()}`
+          : clearPrincipalTouchUnknown
+            ? null
+            : errand.effect_attempt_id;
       const nextEffectProofJson: string | null =
         possibleSubmission || clearPrincipalTouchUnknown ? null : errand.effect_proof_json;
 
@@ -1753,6 +1794,8 @@ export class ErrandControlCoordinator {
          SET controller = ?,
              control_epoch = ?,
              private_mode = 0,
+             pending_handback_epoch = ?,
+             principal_touch_id = NULL,
              principal_touched = ?,
              reconciliation_required = ?,
              effect_state = ?,
@@ -1761,8 +1804,9 @@ export class ErrandControlCoordinator {
              principal_profile_lease = NULL,
              hold_expires_at = NULL,
              updated_at = ?
-         WHERE id = ? AND control_epoch = ? AND controller = 'principal'`,
+         WHERE id = ? AND control_epoch = ? AND controller = ?`,
         nextController,
+        nextEpoch,
         nextEpoch,
         nextPrincipalTouched,
         needsReconcile ? 1 : 0,
@@ -1772,6 +1816,7 @@ export class ErrandControlCoordinator {
         at,
         errand.id,
         expectedEpoch,
+        errand.controller,
       );
       if (update.changes === 0) return { ok: false, reason: 'stale_epoch' };
       if (possibleSubmission && nextEffectAttemptId) {
@@ -1786,6 +1831,8 @@ export class ErrandControlCoordinator {
         'principal',
         {
           next_controller: nextController,
+          submission_report: options?.possibleSubmission ?? null,
+          touch_id: options?.touchId ?? null,
           effect_state: nextEffectState,
           ...(possibleSubmission
             ? { prior_effect_state: errand.effect_state, effect_attempt_id: nextEffectAttemptId }

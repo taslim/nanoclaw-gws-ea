@@ -1542,16 +1542,17 @@ async function executeLeanBatch(
     }
   }
 
-  // Update persisted current_url on the errand record.
+  // A batch finishing after a handoff must not publish the principal's private URL.
   if (coordinator && errand && !page.isClosed()) {
     const safeUrl = sanitizeBrowserUrl(page, page.url());
     if (safeUrl) {
       await context.store.db
         .run(
-          'UPDATE gws_ea_browser_errands SET current_url = ?, updated_at = ? WHERE id = ?',
+          'UPDATE gws_ea_browser_errands SET current_url = ?, updated_at = ? WHERE id = ? AND control_epoch = ? AND private_mode = 0',
           safeUrl,
           new Date().toISOString(),
           errand.id,
+          errand.control_epoch,
         )
         .catch(() => undefined);
     }

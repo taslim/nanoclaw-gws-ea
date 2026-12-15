@@ -301,30 +301,31 @@ describe.skipIf(!chromePath)('native Chrome file transfers', { timeout: 30_000 }
 
   it('refuses File System Access pickers before any native panel opens', async () => {
     // These pickers need a secure context; a routed origin provides one without the network.
-    const picker = (name: string, call: string) =>
-      `<button onclick="${call}().then(() => { document.body.dataset.${name} = 'opened'; }, (error) => { document.body.dataset.${name} = error.name; })">${name}</button>`;
-    const verifyPicker = async (target: Page, refusal: 'AbortError' | 'NotAllowedError') => {
+    const verifyPicker = async (target: Page) => {
       await target.route('https://picker.example/**', (route) =>
         route.fulfill({
           contentType: 'text/html',
-          body: `${picker('open', 'showOpenFilePicker')}${picker('save', 'showSaveFilePicker')}`,
+          body: '<input type="file">',
         }),
       );
       await target.goto('https://picker.example/');
-      for (const name of ['open', 'save']) {
-        await target.getByRole('button', { name }).click();
-        await expect.poll(() => target.locator('body').getAttribute(`data-${name}`), { timeout: 2_000 }).toBe(refusal);
-      }
+      expect(
+        await target.evaluate(`[
+        typeof showOpenFilePicker, typeof showSaveFilePicker, typeof showDirectoryPicker,
+        typeof DataTransferItem.prototype.getAsFileSystemHandle, typeof navigator.storage.getDirectory,
+        document.querySelector('input').type,
+      ]`),
+      ).toEqual(['undefined', 'undefined', 'undefined', 'undefined', 'function', 'file']);
     };
-    await verifyPicker(page, 'AbortError');
+    await verifyPicker(page);
     // Close the errand first so ErrandTabManager does not fail-closed an unowned plain window.
     await windows.closeJob(context.job.id);
     const appeared = connection.context.waitForEvent('page');
     await connection.session.send('Target.createTarget', { url: 'about:blank', newWindow: true, background: true });
-    // A page without the job page's chooser interception, so only the profile's guards stand.
+    // A window without chooser interception must have the same boundary.
     const plain = await appeared;
     try {
-      await verifyPicker(plain, 'NotAllowedError');
+      await verifyPicker(plain);
     } finally {
       await plain.close();
     }

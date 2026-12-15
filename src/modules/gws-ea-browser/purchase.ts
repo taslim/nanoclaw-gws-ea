@@ -16,7 +16,7 @@ import { noVerifiedPrincipalMessage } from '../gws-ea-profile/approval-wording.j
 import { isVerifiedPrincipalUser, principalApproverUserId } from '../gws-ea-profile/db.js';
 import type { BrowserExecutionContext, BrowserQueuedAction } from './actions.js';
 import { browserAvailability } from './availability.js';
-import type { BrowserRequest } from './db.js';
+import { BrowserStore, type BrowserRequest } from './db.js';
 import { captureBrowserDiagnosticRefusal } from './diagnostics.js';
 import {
   ErrandControlCoordinator,
@@ -1281,10 +1281,10 @@ export async function sweepBrowserPurchaseState(queue: BrowserQueue): Promise<vo
        FROM gws_ea_browser_payment_intents pi
        INNER JOIN gws_ea_browser_requests r ON r.id = pi.request_id
        WHERE pi.state = 'committing'
-         AND r.status NOT IN ('pending', 'running')
+         AND r.answered_at IS NOT NULL
          AND NOT EXISTS (
            SELECT 1 FROM gws_ea_browser_requests active
-           WHERE active.job_id = pi.job_id AND active.status IN ('pending', 'running')
+           WHERE active.job_id = pi.job_id AND active.answered_at IS NULL
          )`,
     );
     for (const row of staleCommitting) staleRequestIds.add(row.request_id);
@@ -1295,10 +1295,10 @@ export async function sweepBrowserPurchaseState(queue: BrowserQueue): Promise<vo
          INNER JOIN gws_ea_browser_requests r ON r.id = wc.request_id
          WHERE wc.state = 'committing'
            AND wc.request_id IS NOT NULL
-           AND r.status NOT IN ('pending', 'running')
+           AND r.answered_at IS NOT NULL
            AND NOT EXISTS (
              SELECT 1 FROM gws_ea_browser_requests active
-             WHERE active.job_id = wc.errand_id AND active.status IN ('pending', 'running')
+             WHERE active.job_id = wc.errand_id AND active.answered_at IS NULL
            )`,
       );
       for (const row of staleClaims) staleRequestIds.add(row.request_id);
@@ -1345,13 +1345,7 @@ export async function recordUnknownBrowserPurchaseRequest(
   const hasErrandsTable = await db.hasTable('gws_ea_browser_errands');
   const coordinator = hasErrandsTable ? new ErrandControlCoordinator(db) : undefined;
   await db.transaction(async () => {
-    if (options?.onlyWhenIdle) {
-      const active = await db.get<{ id: string }>(
-        "SELECT id FROM gws_ea_browser_requests WHERE job_id = ? AND status IN ('pending', 'running') LIMIT 1",
-        req.job_id,
-      );
-      if (active) return;
-    }
+    if (options?.onlyWhenIdle && (await new BrowserStore(db).hasPending(req.job_id))) return;
     if (intentStore) {
       const committingIds = new Set<string>();
       if (payloadIntentId) {

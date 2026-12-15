@@ -112,6 +112,25 @@ describe('Chrome follows browser work', () => {
     expect(spawn).not.toHaveBeenCalled();
   });
 
+  it('keeps a viewer that arrived during the idle check until the last principal disconnects', async () => {
+    let watching = false;
+    let first = true;
+    await ownedRuntime(async () => {
+      if (first) {
+        first = false;
+        watching = true;
+      }
+      return false;
+    });
+    runtime.setErrandPageHooks({ hasViewer: (id) => id === 'takeover' && watching });
+    const page = await runtime.pageForJob('takeover');
+    await runtime.releaseUnusedPages();
+    expect(page.isClosed()).toBe(false);
+    watching = false;
+    await runtime.releaseUnusedPages();
+    expect(page.isClosed()).toBe(true);
+  });
+
   it('closes an exited worker page, preserves another worker or checkout, then stops after the last release', async () => {
     const held = new Set(['other-worker', 'checkout']);
     const { close } = await ownedRuntime(async (jobId) => held.has(jobId));

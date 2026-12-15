@@ -28,6 +28,7 @@ import {
   handleErrandReport,
   handleManageBrowserErrand,
   handleStartBrowserErrand,
+  wakeErrandAgentSession,
 } from './delegate.js';
 import { errandCockpit } from './errand-cockpit-session.js';
 import { ErrandControlCoordinator, parseErrandMandate } from './errands.js';
@@ -79,6 +80,48 @@ describe('browser errand delegation regressions', () => {
     vi.restoreAllMocks();
     await closeDb();
     fs.rmSync(ROOT, { recursive: true, force: true });
+  });
+
+  it('distinguishes page readiness from private tab details during takeover', async () => {
+    const mainSession = (await resolveSystemSession('main', 'system:test:main-private')).session;
+    configureBrowserDelegateHooks({
+      wakeSession: async () => true,
+      resolveTakeoverUrl: async (id) => ({
+        takeoverAvailable: true,
+        browserUrl: 'https://assistant.example/browser/' + id,
+      }),
+    });
+    const started = await handleStartBrowserErrand(
+      {
+        title: 'Look up tickets',
+        goal: 'Check dates',
+        identity_context: 'principal',
+        mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+      },
+      mainSession,
+    );
+    const id = String(started.errand_id);
+    const read = () => handleManageBrowserErrand({ errand_id: id, operation: 'read' }, mainSession);
+    expect(await read()).toMatchObject({
+      takeover_available: true,
+      browser_url: 'https://assistant.example/browser/' + id,
+    });
+    const coordinator = new ErrandControlCoordinator(getDb());
+    const row = await coordinator.getErrand(id);
+    if (!row) throw new Error('Missing new errand');
+    const claimed = await coordinator.requestTakeControl(id, row.control_epoch);
+    if (!claimed.ok) throw new Error(claimed.reason);
+    await coordinator.markInputDrained(id, undefined, claimed.errand.control_epoch);
+    const grant = await coordinator.confirmPrincipalControl(id, claimed.errand.control_epoch);
+    if (!grant.ok) throw new Error(grant.reason);
+    await getDb().run(
+      'UPDATE gws_ea_browser_errands SET current_url = ? WHERE id = ?',
+      'https://private.example/payments',
+      id,
+    );
+    expect(await read()).toMatchObject({ controller: 'principal', current_url: null, takeover_available: true });
+    await coordinator.freezeOnDisconnect(id, grant.errand.control_epoch);
+    expect(await read()).toMatchObject({ controller: 'principal_frozen', current_url: null, takeover_available: true });
   });
 
   it('preserves a concurrently narrowed mandate when amend updates title only', async () => {
@@ -443,6 +486,49 @@ describe('browser errand delegation regressions', () => {
       errandId,
       expect.objectContaining({ id: opened.decision.id, kind: 'decide', status: 'open' }),
     );
+  });
+
+  it('retries a failed handback wake after the durable write without duplicating the message', async () => {
+    const main = (await resolveSystemSession('main', 'system:test:handback')).session;
+    const started = await handleStartBrowserErrand(
+      {
+        title: 'Review booking',
+        goal: 'Check availability',
+        identity_context: 'assistant',
+        mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+      },
+      main,
+    );
+    const errand = await new ErrandControlCoordinator(getDb()).getErrand(String(started.errand_id));
+    if (!errand?.browser_session_id) throw new Error('Expected a browser worker');
+    const wake = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('worker interrupted'))
+      .mockResolvedValueOnce(false)
+      .mockResolvedValue(true);
+    configureBrowserDelegateHooks({ wakeSession: wake });
+    const messageId = 'errand-handback-' + errand.id + '-3';
+    const notify = () =>
+      wakeErrandAgentSession(errand, 'principal_handback_reconcile', {}, { messageId, retryWake: true });
+    await expect(notify()).rejects.toThrow('worker interrupted');
+    await expect(notify()).rejects.toThrow('Browser worker unavailable');
+    await notify();
+    expect(wake).toHaveBeenCalledTimes(3);
+    const records = await withExistingMailboxSession('browser', errand.browser_session_id, (m) =>
+      m.getInboundRecords(),
+    );
+    expect(records?.filter((record) => record.id === messageId)).toHaveLength(1);
+    await expect(
+      wakeErrandAgentSession(
+        { ...errand, browser_session_id: null },
+        'principal_handback_reconcile',
+        {},
+        {
+          messageId,
+          retryWake: true,
+        },
+      ),
+    ).rejects.toThrow('unavailable');
   });
 
   it('deduplicates the unknown_hold_cleared browser wake when a restartSafe settlement approval replays', async () => {

@@ -171,12 +171,18 @@ const POLICY: Policy = {
     'gws-ea-browser/delegate.ts': {
       effect_state: 'an errand effect-state field name in host-side settlement/refusal text',
     },
+    'gws-ea-browser/errand-activity.ts': {
+      awaiting_decision: 'a controller value in the SQL query for errands that need the principal’s attention',
+    },
     'gws-ea-browser/errand-cockpit-client.ts': {
       principal_frozen: 'a client WebSocket controller state in the principal cockpit page script',
       principal_paused: 'a client WebSocket controller state in the principal cockpit page script',
       principal_claiming: 'a client WebSocket controller state in the principal cockpit page script',
+      principal_interrupted: 'the controller state shown when the principal loses the live tab',
       awaiting_decision: 'a client WebSocket controller state in the principal cockpit page script',
       frame_ack: 'a WebSocket frame-acknowledgment message type in the principal cockpit page script',
+      dialog_preview: 'the WebSocket message showing a website prompt before the first frame',
+      dialog_ack: 'the viewer’s WebSocket acknowledgment of a website prompt',
       watch_alert: 'a WebSocket availability-watch alert event type in the principal cockpit page script',
       switch_tab: 'a WebSocket tab-switch message type in the principal cockpit page script',
       frame_meta: 'a WebSocket frame-metadata message type in the principal cockpit page script',
@@ -191,6 +197,11 @@ const POLICY: Policy = {
       modal_filechooser_cancel: 'a WebSocket filechooser-cancel message type in the principal cockpit page script',
       watch_only: 'a WebSocket toast error code in the principal cockpit page script',
       dialog_record_failed: 'a WebSocket toast error code in the principal cockpit page script',
+      no_live_tab: 'a takeover refusal when the tab has closed',
+      page_changing: 'a retryable control transfer refusal while the page or active tab is changing',
+      viewer_not_ready: 'a takeover refusal when the requesting viewer has no active authenticated connection',
+      input_draining: 'a control transfer refusal while earlier browser input is still in flight',
+      confirm_submission: 'the handback response asking the principal whether they submitted anything',
     },
     'gws-ea-browser/errands.ts': {
       updated_at: 'a SQL column fragment in a host-only UPDATE statement',

@@ -18,6 +18,7 @@ import {
   browserDisclosuresMigration,
   browserErrandFkRepointMigration,
   browserErrandsMigration,
+  browserHandbackMigration,
   browserLegacyCleanupMigration,
   browserPaymentIntentsMigration,
   browserPurchaseMigration,
@@ -30,6 +31,7 @@ import {
   browserWatchReleaseMigration,
   browserWatchesMigration,
 } from './migration.js';
+import { configureErrandControlHooks, resetErrandControlHooks, sweepBrowserErrandHolds } from './takeover-approval.js';
 
 let db: DbDriver;
 let coordinator: ErrandControlCoordinator;
@@ -107,6 +109,7 @@ beforeEach(async () => {
   await browserErrandFkRepointMigration.up(db);
   await browserWatchOverhaulMigration.up(db);
   await browserLegacyCleanupMigration.up(db);
+  await browserHandbackMigration.up(db);
   coordinator = new ErrandControlCoordinator(db);
 });
 
@@ -347,6 +350,54 @@ describe('ErrandControlCoordinator creation, validation, and ownership', () => {
 });
 
 describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect retry lock', () => {
+  it('isolates a failed handback acknowledgement and retries only that wake with its original ID', async () => {
+    const now = new Date('2026-12-14T10:00:00.000Z');
+    async function takeControl(suffix: string): Promise<string> {
+      const created = await coordinator.createErrand(baseCreate(await seedGroupsAndSession(suffix)));
+      if (!created.ok) throw new Error(created.message);
+      const { id } = created.errand;
+      await coordinator.requestTakeControl(id, 1, now);
+      await coordinator.markInputDrained(id, now);
+      expect(await coordinator.confirmPrincipalControl(id, 2, { now })).toMatchObject({ ok: true });
+      return id;
+    }
+    for (const suffix of ['first', 'second']) {
+      const id = await takeControl(suffix);
+      expect(await coordinator.handbackContinue(id, 2, now)).toMatchObject({ ok: true });
+    }
+    const held = await takeControl('held');
+    await coordinator.freezeOnDisconnect(held, 2, now);
+
+    await db.exec(`
+      CREATE TRIGGER fail_handback_ack BEFORE UPDATE OF pending_handback_epoch ON gws_ea_browser_errands
+      WHEN OLD.pending_handback_epoch IS NOT NULL AND NEW.pending_handback_epoch IS NULL
+      BEGIN SELECT RAISE(ABORT, 'interrupted acknowledgement'); END
+    `);
+    const wakes: { id: string; messageId: string | undefined }[] = [];
+    configureErrandControlHooks({
+      onWakeErrandAgent: async ({ id }, _reason, _payload, messageId) => {
+        wakes.push({ id, messageId });
+        // Restore writes for the second wake regardless of SQLite's scan order.
+        if (wakes.length === 2) await db.exec('DROP TRIGGER fail_handback_ack');
+      },
+    });
+    try {
+      const later = new Date('2026-12-14T13:00:00.000Z');
+      expect(await sweepBrowserErrandHolds(later)).toEqual([held]);
+      expect(wakes).toHaveLength(2);
+      const [failed, delivered] = wakes;
+      expect(failed.messageId).toBe(`errand-handback-${failed.id}-3`);
+      expect((await coordinator.getErrand(failed.id))?.pending_handback_epoch).toBe(3);
+      expect((await coordinator.getErrand(delivered.id))?.pending_handback_epoch).toBeNull();
+
+      await sweepBrowserErrandHolds(later);
+      expect(wakes).toEqual([failed, delivered, failed]);
+      expect((await coordinator.getErrand(failed.id))?.pending_handback_epoch).toBeNull();
+    } finally {
+      resetErrandControlHooks();
+    }
+  });
+
   it('enforces epoch fencing, drain gates, exclusive profile leases, and unknown-effect lock across false-negative reconciliation', async () => {
     const main = await seedGroupsAndSession('main-1', { groupId: 'main' });
     const sibling = await seedGroupsAndSession('main-2', { groupId: 'main' });
@@ -642,11 +693,14 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
     // Startup crash recovery transitions principal* -> principal_interrupted and clears profile lease.
     const interruptedIds = await coordinator.markInterruptedOnCrash();
     expect(interruptedIds).toContain(errandId);
+    expect(await coordinator.handbackContinue(errandId, 3)).toMatchObject({ ok: false, reason: 'stale_epoch' });
     expect(await coordinator.getErrand(errandId)).toMatchObject({
       controller: 'principal_interrupted',
+      control_epoch: 4,
+      hold_expires_at: null,
       principal_profile_lease: null,
     });
-    expect(await coordinator.admit({ errandId, expectedEpoch: 3, actor: 'agent', effect: 'navigate' })).toMatchObject({
+    expect(await coordinator.admit({ errandId, expectedEpoch: 4, actor: 'agent', effect: 'navigate' })).toMatchObject({
       admitted: false,
       reason: 'not_agent_controlled',
       controller: 'principal_interrupted',
@@ -1078,7 +1132,7 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
     expect(expiredCancel.ok).toBe(true);
     if (expiredCancel.ok) {
       expect(expiredCancel.errand.controller).toBe('cancelled');
-      expect(expiredCancel.errand.control_epoch).toBe(3);
+      expect(expiredCancel.errand.control_epoch).toBe(paused.errand.control_epoch + 1);
     }
 
     // Resume from freeze also refuses expired holds.

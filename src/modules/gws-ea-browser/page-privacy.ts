@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { CDPSession, ElementHandle, Page } from 'playwright-core';
 
 import { sharesTargetSession } from './page-targets.js';
@@ -35,6 +36,7 @@ export interface SecretScrubResult {
   readonly values: readonly string[];
   readonly clearedCount: number;
   readonly allCleared: boolean;
+  readonly retry?: 'document_changed';
 }
 
 const SECRET_SCAN_TIMEOUT_MS = 4_000;
@@ -428,16 +430,24 @@ async function visitPiercedFields(
           session.send('Page.createIsolatedWorld', { frameId, worldName: objectGroupPrefix }),
         );
         const handed: Array<{ objectId: string }> = [];
-        for (const backendNodeId of backendNodeIds) {
-          const { object } = await boundedSecretScan(
-            session.send('DOM.resolveNode', {
-              backendNodeId,
-              executionContextId: world.executionContextId,
-              objectGroup,
-            }),
+        const batchSize = 64;
+        for (let start = 0; start < backendNodeIds.length; start += batchSize) {
+          const batch = backendNodeIds.slice(start, start + batchSize);
+          const resolved = await boundedSecretScan(
+            Promise.all(
+              batch.map((backendNodeId) =>
+                session.send('DOM.resolveNode', {
+                  backendNodeId,
+                  executionContextId: world.executionContextId,
+                  objectGroup,
+                }),
+              ),
+            ),
           );
-          if (!object.objectId) throw new ControlFactsUnavailableError();
-          handed.push({ objectId: object.objectId });
+          for (const { object } of resolved) {
+            if (!object.objectId) throw new ControlFactsUnavailableError();
+            handed.push({ objectId: object.objectId });
+          }
         }
         await onFrame({
           session,
@@ -590,7 +600,8 @@ export async function scrubPageSecretFields(page: Page): Promise<SecretScrubResu
     },
     { verifyUnchanged: true },
   );
-  if (!unchanged) allCleared = false;
+  if (!unchanged && allCleared)
+    return { values: [...values], clearedCount, allCleared: false, retry: 'document_changed' };
   return { values: [...values], clearedCount, allCleared };
 }
 
@@ -908,12 +919,31 @@ function isProgrammingError(error: unknown): boolean {
  * any loader where a host-filled secret was present or a non-empty secret field was scrubbed
  * (or unreadable).
  */
-export async function scrubTakeoverSecretInputs(page: Page): Promise<{
+export interface TakeoverScrubResult {
   readonly scrubbedCount: number;
   readonly unreadableFrame: boolean;
   readonly permanentlyTainted: boolean;
-}> {
+  readonly retry?: 'document_changed';
+}
+
+export async function scrubTakeoverSecretInputs(page: Page): Promise<TakeoverScrubResult> {
+  const deadline = Date.now() + 700;
+  let scrubbedCount = 0;
+  let permanentlyTainted = false;
+  for (let attempt = 0; ; attempt += 1) {
+    const result = await scrubTakeoverSecretInputsOnce(page);
+    scrubbedCount += result.scrubbedCount;
+    permanentlyTainted ||= result.permanentlyTainted;
+    if (!result.retry || attempt === 3 || Date.now() >= deadline || page.isClosed?.()) {
+      return { ...result, scrubbedCount, permanentlyTainted };
+    }
+    await delay(20 * (attempt + 1));
+  }
+}
+
+async function scrubTakeoverSecretInputsOnce(page: Page): Promise<TakeoverScrubResult> {
   const state = stateFor(page);
+  let retry: TakeoverScrubResult['retry'];
   let scrubbedCount = 0;
   let unreadableFrame = false;
   let foundValues: readonly string[] = [];
@@ -922,6 +952,7 @@ export async function scrubTakeoverSecretInputs(page: Page): Promise<{
     const scrub = await pageSecretHooks.scrubPageSecretFields(page);
     foundValues = scrub.values;
     scrubbedCount = scrub.clearedCount;
+    retry = scrub.retry;
     if (!scrub.allCleared) unreadableFrame = true;
     for (const value of foundValues) {
       registerPageRedaction(page, value);
@@ -941,6 +972,7 @@ export async function scrubTakeoverSecretInputs(page: Page): Promise<{
   } catch (error) {
     if (isProgrammingError(error)) throw error;
     unreadableFrame = true;
+    retry = undefined;
   }
 
   if (foundValues.length > 0 && currentLoaders.size > 0) {
@@ -964,20 +996,16 @@ export async function scrubTakeoverSecretInputs(page: Page): Promise<{
     state.unboundSecretDocuments.size > 0 ||
     [...currentLoaders].some((loader) => state.permanentSecretDocumentLoaders.has(loader));
 
-  return { scrubbedCount, unreadableFrame, permanentlyTainted };
+  return { scrubbedCount, unreadableFrame, permanentlyTainted, ...(retry ? { retry } : {}) };
 }
 
 /**
  * Post-takeover conservative secret scrub across every live tab of an errand so secondary viewer
  * tabs cannot retain unscrubbed secrets across handback.
  */
-export async function scrubTakeoverSecretInputsAcrossPages(pages: readonly Page[]): Promise<{
-  readonly scrubbedCount: number;
-  readonly unreadableFrame: boolean;
-  readonly permanentlyTainted: boolean;
-}> {
+export async function scrubTakeoverSecretInputsAcrossPages(pages: readonly Page[]): Promise<TakeoverScrubResult> {
   let scrubbedCount = 0;
-  let unreadableFrame = false;
+  let failure: 'document_changed' | 'unreadable' | undefined;
   let permanentlyTainted = false;
   const seen = new Set<Page>();
   for (const page of pages) {
@@ -986,10 +1014,15 @@ export async function scrubTakeoverSecretInputsAcrossPages(pages: readonly Page[
     if (typeof page.isClosed === 'function' && page.isClosed()) continue;
     const result = await scrubTakeoverSecretInputs(page);
     scrubbedCount += result.scrubbedCount;
-    if (result.unreadableFrame) unreadableFrame = true;
+    if (result.unreadableFrame && failure !== 'unreadable') failure = result.retry ?? 'unreadable';
     if (result.permanentlyTainted) permanentlyTainted = true;
   }
-  return { scrubbedCount, unreadableFrame, permanentlyTainted };
+  return {
+    scrubbedCount,
+    unreadableFrame: failure !== undefined,
+    permanentlyTainted,
+    ...(failure === 'document_changed' ? { retry: failure } : {}),
+  };
 }
 const SECRET_URL_PARAM_SOURCE =
   '(?:[\\w-]*(?:token|code|key|ticket|auth|secret|credential|signature|reservation)|cf_chl_[\\w-]*|session|sid|jwt|nonce|otp|[\\w-]*captcha[\\w-]*response)';

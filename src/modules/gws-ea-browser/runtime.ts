@@ -263,6 +263,7 @@ export class BrowserRuntime {
   private lastFailure: { reason: 'browser_unavailable'; at: string } | null = null;
   private readonly disconnectListeners = new Set<() => void>();
   private errandPageHooks: {
+    readonly hasViewer?: (errandId: string) => boolean;
     readonly onAttach?: (errandId: string, page: Page, tabManager: ErrandTabManager) => void;
     readonly onDetach?: (errandId: string) => Promise<void> | void;
   } = {};
@@ -275,6 +276,7 @@ export class BrowserRuntime {
   ) {}
 
   setErrandPageHooks(hooks: {
+    readonly hasViewer?: (errandId: string) => boolean;
     readonly onAttach?: (errandId: string, page: Page, tabManager: ErrandTabManager) => void;
     readonly onDetach?: (errandId: string) => Promise<void> | void;
   }): void {
@@ -961,7 +963,7 @@ export class BrowserRuntime {
         }
         continue;
       }
-      if (await this.keepJobPage(errandId)) continue;
+      if ((await this.keepJobPage(errandId)) || this.errandPageHooks.hasViewer?.(errandId)) continue;
       if (this.activities || this.stopped || this.activityVersion !== version) return;
       await this.closeJob(errandId);
     }
@@ -973,7 +975,7 @@ export class BrowserRuntime {
       const slot = this.slots[profile];
       const windows = slot.windows;
       for (const jobId of windows?.jobs() ?? []) {
-        if (await this.keepJobPage(jobId)) continue;
+        if ((await this.keepJobPage(jobId)) || this.errandPageHooks.hasViewer?.(jobId)) continue;
         if (this.activities || this.stopped || slot.windows !== windows || this.activityVersion !== version) return;
         await windows?.closeJob(jobId);
       }

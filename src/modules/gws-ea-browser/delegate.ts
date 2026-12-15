@@ -196,6 +196,7 @@ async function sendAndWake(
     sender: string;
     attachments?: readonly ForwardedAttachment[];
     idempotent?: boolean;
+    retryWake?: boolean;
   },
 ): Promise<void> {
   let alreadyWritten = false;
@@ -226,6 +227,10 @@ async function sendAndWake(
     }
   }
   const wake = delegateHooks.wakeSession ?? ((s: Session) => requestWake(s, 'inbound-message'));
+  if (input.retryWake) {
+    if (!(await wake(target))) throw new Error('Browser worker unavailable');
+    return;
+  }
   await wake(target).catch((error: unknown) => {
     log.warn('Could not wake browser errand session', { sessionId: target.id, error: String(error) });
   });
@@ -377,11 +382,13 @@ export async function wakeErrandAgentSession(
   errand: BrowserErrandRow,
   reason: string,
   payload: Record<string, unknown> = {},
-  options?: { readonly messageId?: string },
+  options?: { readonly messageId?: string; readonly retryWake?: boolean },
 ): Promise<void> {
-  if (!errand.browser_session_id) return;
-  const browserSession = await getSession(errand.browser_session_id);
-  if (!browserSession || browserSession.status !== 'active') return;
+  const browserSession = errand.browser_session_id ? await getSession(errand.browser_session_id) : undefined;
+  if (!browserSession || browserSession.status !== 'active') {
+    if (options?.retryWake) throw new Error('Browser worker unavailable');
+    return;
+  }
   const at = new Date().toISOString();
   const detail = Object.keys(payload).length > 0 ? `\nDetails: ${JSON.stringify(payload)}` : '';
   await sendAndWake(browserSession, {
@@ -392,6 +399,7 @@ export async function wakeErrandAgentSession(
     text: `Host update for browser errand ${errand.id} (${reason}; controller=${errand.controller}, effect_state=${errand.effect_state}).${detail}`,
     sender: 'host',
     idempotent: options?.messageId !== undefined,
+    retryWake: options?.retryWake,
   });
 }
 
@@ -420,7 +428,7 @@ export async function spawnPrincipalErrandWithSession(
     isMainDelegator: true,
     matterId: source.matter_id,
     title: `${source.title} (Principal)`,
-    goal: `Continue in Principal browser at ${startUrl}`,
+    goal: 'Continue in Principal browser',
     identityContext: 'principal',
     mandate,
     now,
@@ -746,7 +754,7 @@ export async function handleManageBrowserErrand(
       controller: errand.controller,
       control_epoch: errand.control_epoch,
       effect_state: errand.effect_state,
-      current_url: errand.current_url,
+      current_url: errand.private_mode === 1 ? null : errand.current_url,
       waiting_for_profile: errand.waiting_for_profile === 1,
       takeover_available: readiness.takeoverAvailable,
       ...(readiness.browserUrl ? { browser_url: readiness.browserUrl } : {}),

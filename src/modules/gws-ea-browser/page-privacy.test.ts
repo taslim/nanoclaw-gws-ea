@@ -1,11 +1,12 @@
 import vm from 'node:vm';
 import type { Page } from 'playwright-core';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   readPageSecretValues,
   scrubPageSecretFields,
   scrubTakeoverSecretInputs,
+  scrubTakeoverSecretInputsAcrossPages,
   TAKEOVER_SECRET_HINT,
 } from './page-privacy.js';
 
@@ -20,6 +21,8 @@ function createIsolatedPageHarness(options: {
   readonly url?: string;
   readonly elementsById?: Readonly<Record<string, { readonly textContent: string }>>;
   readonly initialInputs: readonly MockInputConfig[];
+  readonly repeatMutation?: boolean;
+  readonly frameUnavailable?: boolean;
   readonly onScrubCall?: (helpers: {
     readonly appendInput: (cfg: MockInputConfig) => void;
     readonly emitCdpEvent: (event: string, payload?: Record<string, unknown>) => void;
@@ -107,6 +110,7 @@ function createIsolatedPageHarness(options: {
     once: () => undefined,
     send: async (method: string, params: Record<string, unknown> = {}) => {
       if (method === 'Page.getFrameTree') {
+        if (options.frameUnavailable) throw new Error('Target closed');
         return {
           frameTree: {
             frame: {
@@ -142,7 +146,11 @@ function createIsolatedPageHarness(options: {
           arg.objectId !== undefined ? objectsById.get(arg.objectId) : arg.value,
         );
         const result = fn(...resolvedArgs);
-        if (!scrubTriggered && options.onScrubCall && String(params.functionDeclaration).includes('clearedCount')) {
+        if (
+          (!scrubTriggered || options.repeatMutation) &&
+          options.onScrubCall &&
+          String(params.functionDeclaration).includes('clearedCount')
+        ) {
           scrubTriggered = true;
           options.onScrubCall({
             appendInput: (cfg) => {
@@ -225,7 +233,7 @@ describe('shared takeover secret classification and post-snapshot insertion guar
   });
 
   it('rejects handback cleanliness when a populated secret field is inserted after the scrub snapshot', async () => {
-    const { page } = createIsolatedPageHarness({
+    const { page, valuesByNodeId } = createIsolatedPageHarness({
       initialInputs: [
         {
           backendNodeId: 10,
@@ -243,11 +251,26 @@ describe('shared takeover secret classification and post-snapshot insertion guar
     });
 
     const scrub = await scrubPageSecretFields(page);
-    expect(scrub).toEqual({ values: ['initial-pw'], clearedCount: 1, allCleared: false });
+    expect(scrub).toMatchObject({ values: ['initial-pw'], clearedCount: 1, allCleared: false });
+    expect(valuesByNodeId().get(99)).toBe('late-inserted-secret');
   });
 
-  it('marks scrubTakeoverSecretInputs unreadable when a field-bearing DOM node or shadow root is inserted during scrub', async () => {
+  it('requires a fresh clean scan after a late insertion and retains evidence from both scans', async () => {
+    const { page, valuesByNodeId } = createIsolatedPageHarness({
+      initialInputs: [{ backendNodeId: 10, attrs: { type: 'password' }, value: 'first' }],
+      onScrubCall: ({ appendInput }) => {
+        appendInput({ backendNodeId: 99, attrs: { type: 'password' }, value: 'second' });
+      },
+    });
+    const result = await scrubTakeoverSecretInputs(page);
+    expect(result).toEqual({ scrubbedCount: 2, unreadableFrame: false, permanentlyTainted: true });
+    expect([...valuesByNodeId().values()]).toEqual(['', '']);
+  });
+
+  it('never accepts a document that changes throughout the bounded privacy checks', async () => {
+    let attempts = 0;
     const { page } = createIsolatedPageHarness({
+      repeatMutation: true,
       initialInputs: [
         {
           backendNodeId: 10,
@@ -256,14 +279,36 @@ describe('shared takeover secret classification and post-snapshot insertion guar
         },
       ],
       onScrubCall: ({ emitCdpEvent }) => {
+        attempts += 1;
         emitCdpEvent('DOM.childNodeInserted', {
           node: { nodeType: 1, localName: 'input' },
         });
       },
     });
 
-    const takeoverScrub = await scrubTakeoverSecretInputs(page);
-    expect(takeoverScrub).toEqual({ scrubbedCount: 0, unreadableFrame: true, permanentlyTainted: true });
+    // Exercise the attempt cap independently of the wall-clock deadline on slow runners.
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+    try {
+      const takeoverScrub = await scrubTakeoverSecretInputs(page);
+      expect(takeoverScrub).toMatchObject({
+        scrubbedCount: 0,
+        unreadableFrame: true,
+        permanentlyTainted: true,
+        retry: 'document_changed',
+      });
+      expect(attempts).toBe(4);
+    } finally {
+      now.mockRestore();
+    }
+    const unavailable = createIsolatedPageHarness({ initialInputs: [], frameUnavailable: true }).page;
+    for (const pages of [
+      [unavailable, page],
+      [page, unavailable],
+    ]) {
+      const result = await scrubTakeoverSecretInputsAcrossPages(pages);
+      expect(result.unreadableFrame).toBe(true);
+      expect(result.retry).toBeUndefined();
+    }
   });
 
   it('keeps scrub clean when only a benign text node updates during scrub and no new fields appear', async () => {
