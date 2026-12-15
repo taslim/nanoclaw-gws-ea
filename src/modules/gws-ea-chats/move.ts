@@ -355,6 +355,7 @@ export async function moveChat(chatId: string): Promise<void> {
     return inChatConversation(chatId, () => undoMove(failed, source, state));
   }
   let stopToken: symbol | undefined;
+  let keepVeto = false;
   try {
     await pauseMoveReminders(chatId);
     let job = await getJobAgentForChat(chatId);
@@ -422,12 +423,15 @@ export async function moveChat(chatId: string): Promise<void> {
     if (!(await sameMove(epoch, state))) return;
     const current = await getChat(chatId);
     const job = await getJobAgentForChat(chatId);
-    if (current?.state !== 'moving' || job?.state === 'active') throw error;
+    if (current?.state !== 'moving' || job?.state === 'active') {
+      if (job?.state === 'active') keepVeto = true;
+      throw error;
+    }
     await getDb().run('UPDATE gws_ea_chats SET move_failed=1 WHERE messaging_group_id=?', chatId);
     await inChatConversation(chatId, () => undoMove(current, source, state, stopToken));
     log.warn('Chat move returned to its original conversation', { chatId, error });
   } finally {
-    if (stopToken) releaseStoppedSource(source.id, stopToken);
+    if (stopToken && !keepVeto) releaseStoppedSource(source.id, stopToken);
   }
 }
 const moveTails = new Map<string, Promise<void>>();

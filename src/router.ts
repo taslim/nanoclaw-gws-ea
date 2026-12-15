@@ -50,7 +50,6 @@ import {
 } from './session-manager.js';
 import { requestWake } from './request-wake.js';
 import { clearNextWakeRequiresDue, markNextWakeRequiresDue } from './wake-guard.js';
-import { onHostShutdown } from './host-lifecycle.js';
 import { getSession } from './db/sessions.js';
 import { commandText, slashCommandName } from './slash-command.js';
 import type { AgentGroup, MessagingGroup, MessagingGroupAgent, Session } from './types.js';
@@ -457,8 +456,6 @@ export async function flushPendingWakes(): Promise<void> {
     await Promise.allSettled([...pendingDetachedWakes]);
   }
 }
-
-onHostShutdown(() => flushPendingWakes());
 
 /**
  * Route an inbound message from a channel adapter to the correct session.
