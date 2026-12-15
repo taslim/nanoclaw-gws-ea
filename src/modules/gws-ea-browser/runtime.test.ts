@@ -1420,4 +1420,108 @@ describe('BrowserRuntime page lookup and stop disconnect notifications', () => {
     expect(spawn).toHaveBeenCalledTimes(3);
     expect(page2.isClosed()).toBe(false);
   });
+
+  it('protects in-progress page creation from concurrent probe failure and recovers after disconnected clears a warm-idle slot', async () => {
+    let probeFails = false;
+    let createCount = 0;
+    const browserEvents: EventEmitter[] = [];
+    const spawn = vi.spyOn(chrome, 'spawnChrome').mockImplementation(async () => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 42000 + createCount,
+        exitCode: null as number | null,
+        signalCode: null,
+      });
+      return { child: child as ChildProcess, debuggerPort: 48000 + createCount };
+    });
+    vi.spyOn(chrome, 'prepareChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'retireChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'stopChrome').mockResolvedValue();
+    vi.spyOn(connection, 'connectChrome').mockImplementation(async (owned) => {
+      const events = new EventEmitter();
+      browserEvents.push(events);
+      let connected = true;
+      return {
+        child: owned.child,
+        debuggerPort: owned.debuggerPort,
+        session: {
+          send: async (method: string) => {
+            if (method === 'Browser.getVersion' && probeFails) {
+              throw new Error('CDP probe timed out while busy');
+            }
+            return {};
+          },
+        },
+        browser: Object.assign(events, { isConnected: () => connected, version: () => 'fixture' }),
+        close: async () => {
+          connected = false;
+          events.emit('disconnected');
+        },
+      } as unknown as connection.ChromeConnection;
+    });
+    vi.spyOn(connection, 'verifyChromePolicy').mockResolvedValue();
+
+    let pauseNextPage = false;
+    let enteredPausedPage!: () => void;
+    let releasePausedPage!: () => void;
+    let disconnectBeforeReject = false;
+
+    vi.spyOn(connection, 'createBackgroundPage').mockImplementation(async () => {
+      createCount += 1;
+      if (pauseNextPage) {
+        pauseNextPage = false;
+        enteredPausedPage();
+        await new Promise<void>((resolve) => {
+          releasePausedPage = resolve;
+        });
+      }
+      if (disconnectBeforeReject) {
+        disconnectBeforeReject = false;
+        // Emit disconnected before rejecting, mirroring real transport teardown clearing slot.attached.
+        browserEvents.at(-1)?.emit('disconnected');
+        throw new Error('Target page, context or browser has been closed');
+      }
+      const pageEvents = new EventEmitter();
+      let closed = false;
+      return Object.assign(pageEvents, {
+        isClosed: () => closed,
+        async close() {
+          closed = true;
+          pageEvents.emit('close');
+        },
+      }) as unknown as Page;
+    });
+
+    // Warm up Chrome with job-1, then close it so the profile sits warm-idle.
+    await runtime.pageForErrand('job-1', 'principal');
+    expect(spawn).toHaveBeenCalledTimes(1);
+    await runtime.closeJob('job-1');
+
+    // Start job-2 page creation and pause inside createBackgroundPage (before slot.windows registers job-2).
+    const entered = new Promise<void>((resolve) => {
+      enteredPausedPage = resolve;
+    });
+    pauseNextPage = true;
+    keptJobs.add('job-2');
+    const creatingJob2 = runtime.pageForErrand('job-2', 'principal');
+    await entered;
+
+    // A concurrent connection() call sees pendingPageCreations > 0, skips probe, and never stops Chrome.
+    probeFails = true;
+    const concurrentConn = await runtime.connection('principal');
+    expect(concurrentConn.browser.isConnected()).toBe(true);
+    expect(spawn).toHaveBeenCalledTimes(1);
+    releasePausedPage();
+    const page2 = await creatingJob2;
+    expect(page2.isClosed()).toBe(false);
+    expect(spawn).toHaveBeenCalledTimes(1);
+
+    // Return to warm-idle, then emit 'disconnected' before createBackgroundPage rejects -> recovers cleanly once.
+    probeFails = false;
+    await runtime.closeJob('job-2');
+    disconnectBeforeReject = true;
+    keptJobs.add('job-3');
+    const page3 = await runtime.pageForErrand('job-3', 'principal');
+    expect(page3.isClosed()).toBe(false);
+    expect(spawn).toHaveBeenCalledTimes(2);
+  });
 });

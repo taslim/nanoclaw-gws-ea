@@ -171,6 +171,7 @@ interface ProfileSlot {
   windows: ErrandTabManager | undefined;
   closing: boolean;
   starting: boolean;
+  pendingPageCreations: number;
   startup: AbortController | undefined;
   retiring: Promise<void>;
   generation: number;
@@ -218,6 +219,7 @@ function createProfileSlot(profile: PersistentIdentityContext): ProfileSlot {
     windows: undefined,
     closing: false,
     starting: false,
+    pendingPageCreations: 0,
     startup: undefined,
     retiring: Promise.resolve(),
     generation: 0,
@@ -381,22 +383,52 @@ export class BrowserRuntime {
   }
 
   /** Host internals only. No endpoint/session/browser object is ever serialized to a tool response. */
-  connection(profile: PersistentIdentityContext = 'principal'): Promise<ChromeConnection> {
+  async connection(profile: PersistentIdentityContext = 'principal'): Promise<ChromeConnection> {
+    const { attached } = await this.acquireSlotConnection(profile, false);
+    return attached;
+  }
+
+  private acquireSlotConnection(
+    profile: PersistentIdentityContext,
+    reservePageCreation: boolean,
+  ): Promise<{
+    readonly attached: ChromeConnection;
+    readonly windows: ErrandTabManager;
+    readonly wasWarmIdle: boolean;
+  }> {
     return this.exclusive(async () => {
       await this.reconcileAvailability();
       if (this.stopped || !this.availability.available || !this.proxy) throw new BrowserUnavailableError();
       const slot = this.slots[profile];
       await slot.retiring;
+      let wasWarmIdle = false;
+      let attached: ChromeConnection | undefined;
       if (slot.attached) {
-        if (this.slotWindowCount(slot) > 0) {
-          if (slot.attached.browser.isConnected()) return slot.attached;
-        } else if (await probeCdpAlive(slot.attached)) {
-          return slot.attached;
+        const existing = slot.attached;
+        if (this.slotOccupancy(slot) > 0) {
+          if (existing.browser.isConnected()) attached = existing;
+        } else {
+          wasWarmIdle = true;
+          if (await probeCdpAlive(existing)) {
+            if (slot.attached === existing && existing.browser.isConnected()) attached = existing;
+          } else if (slot.attached === existing && this.slotOccupancy(slot) > 0) {
+            if (existing.browser.isConnected()) attached = existing;
+          }
         }
-        await this.stopSlotChrome(slot);
+        if (!attached && slot.attached === existing) {
+          await this.stopSlotChrome(slot);
+          wasWarmIdle = false;
+        }
       }
       if (this.stopped || !this.availability.available || !this.proxy) throw new BrowserUnavailableError();
-      return this.launchSlot(slot, this.availability, this.proxy);
+      if (!attached) {
+        attached = await this.launchSlot(slot, this.availability, this.proxy);
+        wasWarmIdle = false;
+      }
+      const windows = slot.windows;
+      if (!windows || slot.attached !== attached) throw new BrowserUnavailableError();
+      if (reservePageCreation) slot.pendingPageCreations += 1;
+      return { attached, windows, wasWarmIdle };
     });
   }
 
@@ -898,25 +930,28 @@ export class BrowserRuntime {
       }
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const slot = this.slots[identityContext];
-        const wasWarmIdle = slot.attached !== undefined && this.slotWindowCount(slot) === 0;
-        const attached = await this.connection(identityContext);
-        const windows = slot.windows;
-        if (!windows) throw new BrowserUnavailableError();
+        const { attached, windows, wasWarmIdle } = await this.acquireSlotConnection(identityContext, true);
         let page: Page;
         try {
           page = await windows.pageForJob(errandId);
           await this.assertAvailable();
           if (!slot.windows || slot.windows !== windows || page.isClosed()) throw new BrowserUnavailableError();
         } catch (error) {
+          slot.pendingPageCreations -= 1;
           if (attempt > 0 || !wasWarmIdle || this.stopped || !this.availability.available) throw error;
           const canRecycle = await this.exclusive(async () => {
-            if (slot.attached !== attached || this.slotWindowCount(slot) > 0) return false;
+            if (slot.attached === undefined) {
+              await slot.retiring;
+              return slot.attached === undefined && this.slotOccupancy(slot) === 0;
+            }
+            if (slot.attached !== attached || this.slotOccupancy(slot) > 0) return false;
             await this.stopSlotChrome(slot);
             return true;
           });
           if (!canRecycle) throw error;
           continue;
         }
+        slot.pendingPageCreations -= 1;
         this.errandPageHooks.onAttach?.(errandId, page, windows);
         return page;
       }
@@ -1039,13 +1074,19 @@ export class BrowserRuntime {
     return persistentCount + this.liveGuestContextCount();
   }
 
+  private slotOccupancy(slot: ProfileSlot): number {
+    const base = this.slotWindowCount(slot) + slot.pendingPageCreations;
+    if (slot.profile !== 'assistant') return base;
+    return base + this.activeGuestCreations.size;
+  }
+
   private scheduleIdleStop(slot: ProfileSlot): void {
-    if (this.stopped || this.activities || this.slotWindowCount(slot) || !slot.attached || slot.idleTimer) return;
+    if (this.stopped || this.activities || this.slotOccupancy(slot) || !slot.attached || slot.idleTimer) return;
     const timer = setTimeout(() => {
       void this.exclusive(async () => {
         if (slot.idleTimer !== timer) return;
         slot.idleTimer = undefined;
-        if (!this.activities && !this.slotWindowCount(slot)) await this.stopSlotChrome(slot);
+        if (!this.activities && !this.slotOccupancy(slot)) await this.stopSlotChrome(slot);
       }).catch(() => {
         const failure = { reason: 'browser_unavailable' as const, at: new Date().toISOString() };
         slot.lastFailure = failure;
@@ -1064,7 +1105,7 @@ export class BrowserRuntime {
       await Promise.allSettled(
         PERSISTENT_PROFILES.map(async (profile) => {
           const slot = this.slots[profile];
-          if (slot.attached && !this.slotWindowCount(slot)) {
+          if (slot.attached && !this.slotOccupancy(slot)) {
             await this.stopSlotChrome(slot);
           }
         }),
