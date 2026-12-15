@@ -100,6 +100,8 @@ const GMAIL_TRACE_HEADERS: ReadonlySet<string> = new Set([
   'received-spf',
   'x-forwarded-to',
   'x-forwarded-for',
+  'x-forwarded-encrypted',
+  'x-google-smtp-source',
 ]);
 
 interface AuthResult {
@@ -162,17 +164,31 @@ export function parseAuthenticationResults(
   return { authservId, results };
 }
 
+/** The header that ends Gmail's trace block: its own `Authentication-Results`, when it wrote one. */
+function afterTraceBlock(headers: readonly MailHeader[]): MailHeader | undefined {
+  return headers.find((header) => !GMAIL_TRACE_HEADERS.has(header.name.toLowerCase()));
+}
+
+function isAuthenticationResults(header: MailHeader): boolean {
+  return header.name.toLowerCase() === 'authentication-results';
+}
+
 /** Gmail's own results, or undefined when the topmost results are not Gmail's or sit below a non-Gmail header. */
 function gmailResults(headers: readonly MailHeader[]): readonly AuthResult[] | undefined {
-  for (const header of headers) {
-    const name = header.name.toLowerCase();
-    if (name === 'authentication-results') {
-      const parsed = parseAuthenticationResults(header.value);
-      return parsed?.authservId === GMAIL_AUTHSERV_ID ? parsed.results : undefined;
-    }
-    if (!GMAIL_TRACE_HEADERS.has(name)) return undefined;
-  }
-  return undefined;
+  const header = afterTraceBlock(headers);
+  if (header === undefined || !isAuthenticationResults(header)) return undefined;
+  const parsed = parseAuthenticationResults(header.value);
+  return parsed?.authservId === GMAIL_AUTHSERV_ID ? parsed.results : undefined;
+}
+
+/**
+ * The name of the header that kept Gmail's results from being looked for any
+ * further down. Gmail adds trace headers without notice, and one missing from
+ * the list above refuses genuine mail.
+ */
+export function unrecognizedTraceHeader(headers: readonly MailHeader[]): string | undefined {
+  const header = afterTraceBlock(headers);
+  return header === undefined || isAuthenticationResults(header) ? undefined : header.name;
 }
 
 function singleMailbox(headers: readonly MailHeader[], name: string): Mailbox | 'absent' | 'invalid' {

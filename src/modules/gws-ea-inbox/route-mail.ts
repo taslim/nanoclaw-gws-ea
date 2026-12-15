@@ -73,6 +73,7 @@ import {
   CALENDAR_NOTIFICATION_SENDER,
   refusedPrincipalAddress,
   signedByGoogle,
+  unrecognizedTraceHeader,
   WORKSPACE_NOTIFICATION_SENDERS,
   type AuthContext,
   type PrincipalRefusal,
@@ -1006,6 +1007,12 @@ export async function routeMail(
   if (await routeSignInMail(mail, context.at)) return settled('browser-sign-in');
   await observeInboxMail(mail);
   const verdict = authenticateSender(mail.headers, context.auth);
+  if (verdict.kind === 'unauthenticated' && verdict.reason === 'no-gmail-results') {
+    log.warn("Gmail's own check of an email could not be read", {
+      gmailMessageId: mail.id,
+      stoppedAt: unrecognizedTraceHeader(mail.headers),
+    });
+  }
 
   if (verdict.kind === 'calendar-notification') {
     const notice = parseCalendarNotification(mail);

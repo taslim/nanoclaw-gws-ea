@@ -3131,10 +3131,14 @@ describe("Google Calendar's mail in anyone's name", () => {
       subject: 'Accepted: Planning @ Fri',
       body: calendarBody('evtplan', PRINCIPAL),
     });
+    const warn = vi.spyOn(log, 'warn');
     await inbox.tick();
+    const unread = warn.mock.calls.filter(([message]) => message.startsWith("Gmail's own check"));
+    warn.mockRestore();
 
     expect(notes(/^Google Calendar reports/u)).toEqual([]);
     expect(await outsideMail()).toHaveLength(3);
+    expect(unread).toEqual([[expect.any(String), { gmailMessageId: expect.any(String), stoppedAt: 'X-Relayed' }]]);
     expect(await unsignedRecords()).toEqual([
       { address: PRINCIPAL_HOME, reason: 'no-gmail-results' },
       { address: PRINCIPAL, reason: 'sender-differs' },
