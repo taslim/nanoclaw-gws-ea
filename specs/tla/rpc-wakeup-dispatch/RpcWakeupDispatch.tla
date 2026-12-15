@@ -38,13 +38,14 @@ VARIABLES
   hostState,               \* "running" | "stopping" | "stopped"
   pollRecoveredDropped,    \* BOOLEAN: reachability witness
   redrainRan,              \* BOOLEAN: reachability witness
-  r1ReplayedAfterCrash     \* BOOLEAN: reachability witness (replay branch executed after crash)
+  r1ReplayedAfterCrash,    \* BOOLEAN: reachability witness (replay branch executed after crash)
+  r2PendingAtCrash         \* BOOLEAN: reachability witness (r2 was accepted & unanswered when crash happened)
 
 vars == <<outbox, r1QueuedBeforeB1, doorbell, drainState, pendingRedrain, lateWakeDuringDrain,
           snapshot, r1Exec, r1Effects, r1ConcurrentDup, r1PostAnswerReplay, r1Answered,
           r2Accepted, r2Answered, b1Executed, b1OvertookR1, r1PrematureMark,
           r1StrandedAfterCrash, shutdownStuck, crashes, hostState,
-          pollRecoveredDropped, redrainRan, r1ReplayedAfterCrash>>
+          pollRecoveredDropped, redrainRan, r1ReplayedAfterCrash, r2PendingAtCrash>>
 
 Init ==
   /\ outbox = [i \in Items |-> "absent"]
@@ -71,6 +72,7 @@ Init ==
   /\ pollRecoveredDropped = FALSE
   /\ redrainRan = FALSE
   /\ r1ReplayedAfterCrash = FALSE
+  /\ r2PendingAtCrash = FALSE
 
 \* --- Container writes outbound rows and rings (or OS drops) /workspace/.wake/outbox ---
 
@@ -93,7 +95,7 @@ ContainerWrite(item, ringOk) ==
        /\ UNCHANGED <<pendingRedrain, lateWakeDuringDrain>>
   /\ UNCHANGED <<drainState, snapshot, r1Exec, r1Effects, r1ConcurrentDup, r1PostAnswerReplay, r1Answered, r2Accepted, r2Answered,
                  b1Executed, b1OvertookR1, r1PrematureMark, r1StrandedAfterCrash, shutdownStuck,
-                 crashes, hostState, pollRecoveredDropped, redrainRan, r1ReplayedAfterCrash>>
+                 crashes, hostState, pollRecoveredDropped, redrainRan, r1ReplayedAfterCrash, r2PendingAtCrash>>
 
 \* --- Host drain triggers: doorbell wake or 1s fallback poll floor ---
 
@@ -106,7 +108,7 @@ DoorbellStartDrain ==
   /\ UNCHANGED <<outbox, r1QueuedBeforeB1, pendingRedrain, lateWakeDuringDrain, snapshot,
                  r1Exec, r1Effects, r1ConcurrentDup, r1PostAnswerReplay, r1Answered, r2Accepted, r2Answered, b1Executed,
                  b1OvertookR1, r1PrematureMark, r1StrandedAfterCrash, shutdownStuck, crashes,
-                 hostState, pollRecoveredDropped, redrainRan, r1ReplayedAfterCrash>>
+                 hostState, pollRecoveredDropped, redrainRan, r1ReplayedAfterCrash, r2PendingAtCrash>>
 
 PollTickStartDrain ==
   /\ hostState = "running"
@@ -118,7 +120,7 @@ PollTickStartDrain ==
   /\ UNCHANGED <<outbox, r1QueuedBeforeB1, pendingRedrain, lateWakeDuringDrain, snapshot,
                  r1Exec, r1Effects, r1ConcurrentDup, r1PostAnswerReplay, r1Answered, r2Accepted, r2Answered, b1Executed,
                  b1OvertookR1, r1PrematureMark, r1StrandedAfterCrash, shutdownStuck, crashes,
-                 hostState, redrainRan, r1ReplayedAfterCrash>>
+                 hostState, redrainRan, r1ReplayedAfterCrash, r2PendingAtCrash>>
 
 TakeDrainSnapshot ==
   /\ hostState = "running"
@@ -129,7 +131,7 @@ TakeDrainSnapshot ==
   /\ UNCHANGED <<outbox, r1QueuedBeforeB1, doorbell, pendingRedrain,
                  r1Exec, r1Effects, r1ConcurrentDup, r1PostAnswerReplay, r1Answered, r2Accepted, r2Answered, b1Executed,
                  b1OvertookR1, r1PrematureMark, r1StrandedAfterCrash, shutdownStuck, crashes,
-                 hostState, pollRecoveredDropped, redrainRan, r1ReplayedAfterCrash>>
+                 hostState, pollRecoveredDropped, redrainRan, r1ReplayedAfterCrash, r2PendingAtCrash>>
 
 \* --- Detached concurrent action r1 (deferred markDelivered) ---
 
@@ -161,7 +163,7 @@ LaunchDetachedR1 ==
   /\ UNCHANGED <<r1QueuedBeforeB1, doorbell, drainState, pendingRedrain, lateWakeDuringDrain,
                  r1Answered, r2Accepted, r2Answered, b1Executed, b1OvertookR1,
                  r1StrandedAfterCrash, shutdownStuck, crashes, hostState,
-                 pollRecoveredDropped, redrainRan>>
+                 pollRecoveredDropped, redrainRan, r2PendingAtCrash>>
 
 SkipR1InSnapshot ==
   /\ hostState = "running"
@@ -172,7 +174,7 @@ SkipR1InSnapshot ==
   /\ UNCHANGED <<outbox, r1QueuedBeforeB1, doorbell, drainState, pendingRedrain, lateWakeDuringDrain,
                  r1Exec, r1Effects, r1ConcurrentDup, r1PostAnswerReplay, r1Answered, r2Accepted, r2Answered,
                  b1Executed, b1OvertookR1, r1PrematureMark, r1StrandedAfterCrash, shutdownStuck, crashes,
-                 hostState, pollRecoveredDropped, redrainRan, r1ReplayedAfterCrash>>
+                 hostState, pollRecoveredDropped, redrainRan, r1ReplayedAfterCrash, r2PendingAtCrash>>
 
 CompleteDetachedR1WriteAnswer ==
   /\ hostState \in {"running", "stopping"}
@@ -182,7 +184,7 @@ CompleteDetachedR1WriteAnswer ==
   /\ UNCHANGED <<outbox, r1QueuedBeforeB1, doorbell, drainState, pendingRedrain, lateWakeDuringDrain,
                  snapshot, r1Effects, r1ConcurrentDup, r1PostAnswerReplay, r2Accepted, r2Answered, b1Executed, b1OvertookR1,
                  r1PrematureMark, r1StrandedAfterCrash, shutdownStuck, crashes, hostState,
-                 pollRecoveredDropped, redrainRan, r1ReplayedAfterCrash>>
+                 pollRecoveredDropped, redrainRan, r1ReplayedAfterCrash, r2PendingAtCrash>>
 
 CompleteDetachedR1MarkDelivered ==
   /\ hostState \in {"running", "stopping"}
@@ -192,7 +194,7 @@ CompleteDetachedR1MarkDelivered ==
   /\ UNCHANGED <<r1QueuedBeforeB1, doorbell, drainState, pendingRedrain, lateWakeDuringDrain,
                  snapshot, r1Effects, r1ConcurrentDup, r1PostAnswerReplay, r1Answered, r2Accepted, r2Answered, b1Executed,
                  b1OvertookR1, r1PrematureMark, r1StrandedAfterCrash, shutdownStuck, crashes,
-                 hostState, pollRecoveredDropped, redrainRan, r1ReplayedAfterCrash>>
+                 hostState, pollRecoveredDropped, redrainRan, r1ReplayedAfterCrash, r2PendingAtCrash>>
 
 \* --- Durable ANSWER_LATER action r2 (marks delivered on durable queue acceptance) ---
 
@@ -207,7 +209,7 @@ AcceptDurableR2 ==
   /\ UNCHANGED <<r1QueuedBeforeB1, doorbell, drainState, pendingRedrain, lateWakeDuringDrain,
                  r1Exec, r1Effects, r1ConcurrentDup, r1PostAnswerReplay, r1Answered, r2Answered, b1Executed, b1OvertookR1,
                  r1PrematureMark, r1StrandedAfterCrash, shutdownStuck, crashes, hostState,
-                 pollRecoveredDropped, redrainRan, r1ReplayedAfterCrash>>
+                 pollRecoveredDropped, redrainRan, r1ReplayedAfterCrash, r2PendingAtCrash>>
 
 FinishDurableR2Worker ==
   /\ hostState = "running"
@@ -217,7 +219,7 @@ FinishDurableR2Worker ==
   /\ UNCHANGED <<outbox, r1QueuedBeforeB1, doorbell, drainState, pendingRedrain, lateWakeDuringDrain,
                  snapshot, r1Exec, r1Effects, r1ConcurrentDup, r1PostAnswerReplay, r1Answered, r2Accepted, b1Executed, b1OvertookR1,
                  r1PrematureMark, r1StrandedAfterCrash, shutdownStuck, crashes, hostState,
-                 pollRecoveredDropped, redrainRan, r1ReplayedAfterCrash>>
+                 pollRecoveredDropped, redrainRan, r1ReplayedAfterCrash, r2PendingAtCrash>>
 
 \* --- Serial barrier action b1 (chat / email_send / artifact_share / mutating cli_request) ---
 
@@ -239,7 +241,7 @@ ExecuteBarrierB1 ==
   /\ UNCHANGED <<r1QueuedBeforeB1, doorbell, drainState, pendingRedrain, lateWakeDuringDrain,
                  r1Exec, r1Effects, r1ConcurrentDup, r1PostAnswerReplay, r1Answered, r2Accepted, r2Answered,
                  r1PrematureMark, r1StrandedAfterCrash, shutdownStuck, crashes, hostState,
-                 pollRecoveredDropped, redrainRan, r1ReplayedAfterCrash>>
+                 pollRecoveredDropped, redrainRan, r1ReplayedAfterCrash, r2PendingAtCrash>>
 
 \* --- Drain completion & immediate pendingRedrain ---
 
@@ -257,7 +259,7 @@ FinishDrain ==
   /\ UNCHANGED <<outbox, r1QueuedBeforeB1, doorbell, lateWakeDuringDrain, snapshot,
                  r1Exec, r1Effects, r1ConcurrentDup, r1PostAnswerReplay, r1Answered, r2Accepted, r2Answered, b1Executed,
                  b1OvertookR1, r1PrematureMark, r1StrandedAfterCrash, shutdownStuck, crashes,
-                 hostState, pollRecoveredDropped, r1ReplayedAfterCrash>>
+                 hostState, pollRecoveredDropped, r1ReplayedAfterCrash, r2PendingAtCrash>>
 
 \* --- Host crash & restart (wipes in-memory state; durable outbox/inbound/r2Accepted survive) ---
 
@@ -268,6 +270,7 @@ HostCrashRestart ==
   /\ crashes' = crashes + 1
   /\ r1StrandedAfterCrash' =
        IF r1Exec = "running" /\ outbox["r1"] = "delivered" /\ ~r1Answered THEN TRUE ELSE r1StrandedAfterCrash
+  /\ r2PendingAtCrash' = IF r2Accepted /\ ~r2Answered THEN TRUE ELSE r2PendingAtCrash
   /\ drainState' = "idle"
   /\ pendingRedrain' = FALSE
   /\ lateWakeDuringDrain' = FALSE
@@ -287,7 +290,7 @@ BeginShutdown ==
   /\ UNCHANGED <<outbox, r1QueuedBeforeB1, doorbell, drainState, pendingRedrain, lateWakeDuringDrain,
                  snapshot, r1Exec, r1Effects, r1ConcurrentDup, r1PostAnswerReplay, r1Answered, r2Accepted, r2Answered, b1Executed,
                  b1OvertookR1, r1PrematureMark, r1StrandedAfterCrash, shutdownStuck, crashes,
-                 pollRecoveredDropped, redrainRan, r1ReplayedAfterCrash>>
+                 pollRecoveredDropped, redrainRan, r1ReplayedAfterCrash, r2PendingAtCrash>>
 
 CompleteShutdown ==
   /\ hostState = "stopping"
@@ -305,7 +308,7 @@ CompleteShutdown ==
   /\ UNCHANGED <<outbox, r1QueuedBeforeB1, doorbell, drainState, pendingRedrain, lateWakeDuringDrain,
                  snapshot, r1Exec, r1Effects, r1ConcurrentDup, r1PostAnswerReplay, r1Answered, r2Accepted, r2Answered, b1Executed,
                  b1OvertookR1, r1PrematureMark, r1StrandedAfterCrash, crashes,
-                 pollRecoveredDropped, redrainRan, r1ReplayedAfterCrash>>
+                 pollRecoveredDropped, redrainRan, r1ReplayedAfterCrash, r2PendingAtCrash>>
 
 IdleTerminal ==
   /\ hostState = "stopped"
@@ -363,7 +366,7 @@ NeverReachCrashReplayIdempotent ==
   ~(crashes = 1 /\ r1ReplayedAfterCrash /\ r1Answered /\ outbox["r1"] = "delivered" /\ r1Effects = 1)
 
 NeverReachDurableR2SurvivesCrash ==
-  ~(crashes = 1 /\ r2Accepted /\ r2Answered /\ outbox["r2"] = "delivered")
+  ~(crashes = 1 /\ r2PendingAtCrash /\ r2Accepted /\ r2Answered /\ outbox["r2"] = "delivered")
 
 NeverReachBoundedShutdownWithHungDetached ==
   ~(hostState = "stopped" /\ r1Exec = "running")

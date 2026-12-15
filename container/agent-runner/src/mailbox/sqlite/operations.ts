@@ -125,15 +125,13 @@ export function sqliteFindCliResponse(requestId: string): MessageInRow | undefin
 function touchOutboxWake(outbound: Database): void {
   const filename = outbound.filename;
   if (!filename || filename === ':memory:') return;
-  const wakeDir = path.join(path.dirname(filename), '.wake');
-  const wakeFile = path.join(wakeDir, 'outbox');
+  const wakeFile = path.join(path.dirname(filename), '.outbox-wake');
   try {
-    fs.mkdirSync(wakeDir, { recursive: true });
     const now = new Date();
     try {
       fs.utimesSync(wakeFile, now, now);
     } catch {
-      const fd = fs.openSync(wakeFile, 'a');
+      const fd = fs.openSync(wakeFile, 'wx');
       fs.closeSync(fd);
     }
   } catch {

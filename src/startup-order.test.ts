@@ -59,7 +59,7 @@ vi.mock('./host-lifecycle.js', async () => ({
   startHostModules: vi.fn(),
   stopHostModules: vi.fn(),
 }));
-vi.mock('./router.js', () => ({ routeInbound: state.routeInbound }));
+vi.mock('./router.js', () => ({ routeInbound: state.routeInbound, flushPendingWakes: vi.fn() }));
 vi.mock('./channels/index.js', () => ({}));
 vi.mock('./modules/index.js', () => ({}));
 vi.mock('./cli/commands/index.js', () => ({}));

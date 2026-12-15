@@ -360,8 +360,14 @@ async function retryPendingAdoption(sessionId: string): Promise<boolean> {
     }
     return false;
   }
+  const abortVersion = currentWakeAbortVersion(sessionId);
   const session = await getSession(sessionId);
-  if (!session || session.status !== 'active') {
+  if (
+    currentWakeAbortVersion(sessionId) !== abortVersion ||
+    !session ||
+    session.status !== 'active' ||
+    (await isWakeVetoed(session))
+  ) {
     await stopUnadopted('orphan-at-startup');
     return false;
   }
@@ -391,6 +397,22 @@ async function retryPendingAdoption(sessionId: string): Promise<boolean> {
       await releaseClaimQuietly(session.id, claimIncarnation);
     }
     throw err;
+  }
+  const fresh = await getSession(session.id);
+  if (
+    currentWakeAbortVersion(session.id) !== abortVersion ||
+    !fresh ||
+    fresh.status !== 'active' ||
+    (await isWakeVetoed(fresh)) ||
+    currentWakeAbortVersion(session.id) !== abortVersion
+  ) {
+    try {
+      await stopUnadopted('session-closed-during-adoption');
+    } finally {
+      await releaseGatewaySession(gatewaySession, { kind: 'session-ended', reason: 'session-closed-during-adoption' });
+      await releaseClaimQuietly(session.id, claimIncarnation);
+    }
+    return false;
   }
   const runtime = registerRuntime(
     session.agent_group_id,
@@ -522,7 +544,7 @@ async function spawnContainer(session: Session): Promise<void> {
     const dueCount = await withExistingMailboxSession(currentSession.agent_group_id, currentSession.id, (mailbox) =>
       mailbox.countDueMessages(),
     );
-    if (dueCount !== undefined && dueCount <= 0) {
+    if (dueCount === undefined || dueCount <= 0) {
       throw new WakeSuppressedError('detached inbound wake has no due messages');
     }
   }
@@ -668,7 +690,9 @@ async function spawnContainer(session: Session): Promise<void> {
         !fresh ||
         fresh.status !== 'active' ||
         runtime.stopReason ||
-        (await isWakeVetoed(fresh))
+        (await isWakeVetoed(fresh)) ||
+        currentWakeAbortVersion(session.id) !== abortVersion ||
+        runtime.stopReason
       ) {
         throw new WakeSuppressedError('Session closed, vetoed, or stopped before agent start');
       }
@@ -1196,6 +1220,7 @@ export async function retryPendingAdoptions(): Promise<void> {
       )
       .finally(() => adoptionRetries.delete(sessionId));
     adoptionRetries.set(sessionId, retry);
+    trackInflightWake(sessionId, retry);
     await retry;
   }
 }

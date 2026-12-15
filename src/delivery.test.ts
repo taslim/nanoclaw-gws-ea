@@ -1858,7 +1858,7 @@ describe('deliverSessionMessages — container edit & host-only field boundary',
 });
 
 describe('doorbell wakeups and deferred-delivery concurrent actions', () => {
-  it('wakes delivery via AnchoredDir .wake/outbox without waiting for a poll tick and refuses symlinked .wake', async () => {
+  it('wakes delivery via host-owned sessionDir .outbox-wake without waiting for a poll tick and never follows symlinks', async () => {
     await seedAgentAndChannel();
     const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');
     const seen: string[] = [];
@@ -1878,7 +1878,7 @@ describe('doorbell wakeups and deferred-delivery concurrent actions', () => {
         kind: 'system',
         content: { action: 'test_doorbell_ping', requestId: 'doorbell-1' },
       });
-      const wakeFile = `${sessionDir('ag-1', session.id)}/.wake/outbox`;
+      const wakeFile = `${sessionDir('ag-1', session.id)}/.outbox-wake`;
       const started = performance.now();
       fs.writeFileSync(wakeFile, '');
       await vi.waitFor(() => {
@@ -1890,13 +1890,35 @@ describe('doorbell wakeups and deferred-delivery concurrent actions', () => {
       stopSessionWakeWatcher(session.id);
     }
 
-    // Symlink planted at <sessionDir>/.wake is refused cleanly by AnchoredDir without escaping the session dir.
+    // A symlink planted inside <sessionDir> at .wake is rejected by AnchoredDir, and touching an external target
+    // pointed to by a symlinked .outbox-wake does not wake delivery.
     const { session: symSession } = await resolveSession('ag-1', 'mg-1', 'sym-thread', 'per-thread');
     const externalDir = `${TEST_DIR}/outside-target`;
     fs.mkdirSync(externalDir, { recursive: true });
+    const externalFile = `${externalDir}/target`;
+    fs.writeFileSync(externalFile, '');
+    fs.symlinkSync(externalFile, `${sessionDir('ag-1', symSession.id)}/.outbox-wake`);
     fs.symlinkSync(externalDir, `${sessionDir('ag-1', symSession.id)}/.wake`);
-    expect(() => startSessionWakeWatcher('ag-1', symSession.id)).not.toThrow();
-    stopSessionWakeWatcher(symSession.id);
+    const { AnchoredDir } = await import('./anchored-dir.js');
+    expect(() => AnchoredDir.open(sessionDir('ag-1', symSession.id), ['.wake'])).toThrow();
+
+    startSessionWakeWatcher('ag-1', symSession.id);
+    try {
+      // Let any coalesced FSEvents notification from setup's symlink creation settle before queueing the row.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      insertRow('ag-1', symSession.id, {
+        id: 'doorbell-sym',
+        kind: 'system',
+        content: { action: 'test_doorbell_ping', requestId: 'doorbell-sym' },
+      });
+      // Modify the external symlink target directly — watching sessionDir must not follow the symlink or wake symSession.
+      fs.writeFileSync(externalFile, 'external-touch');
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(seen).toEqual(['doorbell-1']);
+      expect(deliveryStatus('ag-1', symSession.id, 'doorbell-sym')).toBeUndefined();
+    } finally {
+      stopSessionWakeWatcher(symSession.id);
+    }
   });
 
   it('triggers immediate pendingRedrain when a doorbell arrives during an active drain and throttles empty touches', async () => {
@@ -2008,15 +2030,16 @@ describe('doorbell wakeups and deferred-delivery concurrent actions', () => {
       content: { action: 'test_keyed_relay', requestId: 'k-other', app: 'two' },
     });
 
-    // Launching detached actions returns promptly while p-1, p-2, k-1, k-other all run concurrently and k-2 waits on k-1.
+    // Launching detached actions caps concurrency at MAX_PARKED_PER_SESSION (3):
+    // p-1, p-2, k-1 launch concurrently, while k-2 and k-other wait until a slot frees up.
     await deliverSessionMessages(session);
     await vi.waitFor(() => {
       expect(resolvers.has('p-1')).toBe(true);
       expect(resolvers.has('p-2')).toBe(true);
       expect(resolvers.has('k-1')).toBe(true);
-      expect(resolvers.has('k-other')).toBe(true);
     });
     expect(resolvers.has('k-2')).toBe(false);
+    expect(resolvers.has('k-other')).toBe(false);
 
     // Deferred markDelivered: none of the in-flight rows are marked delivered yet, and a second drain does NOT re-launch them.
     expect(deliveryStatus('ag-1', session.id, 'p-1')).toBeUndefined();
@@ -2029,8 +2052,13 @@ describe('doorbell wakeups and deferred-delivery concurrent actions', () => {
     await new Promise((resolve) => setTimeout(resolve, 25));
     expect(chatSent).toEqual([]);
 
+    // Releasing p-1 and p-2 frees slots for k-2 (still serialized behind k-1) and k-other (runs concurrently with k-1).
     resolvers.get('p-1')!();
     resolvers.get('p-2')!();
+    await vi.waitFor(() => expect(resolvers.has('k-other')).toBe(true));
+    expect(resolvers.has('k-2')).toBe(false);
+    expect(chatSent).toEqual([]);
+
     resolvers.get('k-other')!();
     resolvers.get('k-1')!();
     await vi.waitFor(() => expect(resolvers.has('k-2')).toBe(true));
@@ -2038,7 +2066,7 @@ describe('doorbell wakeups and deferred-delivery concurrent actions', () => {
     resolvers.get('k-2')!();
 
     await barrierDrain;
-    expect(chatSent).toEqual(['after-reads']);
+    await vi.waitFor(() => expect(chatSent).toEqual(['after-reads']));
     expect(order.indexOf('end:k-1')).toBeLessThan(order.indexOf('start:k-2'));
     expect(order.indexOf('end:k-2')).toBeLessThan(order.indexOf('chat:after-reads'));
     expect(deliveryStatus('ag-1', session.id, 'p-1')).toBe('delivered');
@@ -2164,6 +2192,8 @@ describe('doorbell wakeups and deferred-delivery concurrent actions', () => {
         }
         return id === session.id ? session : undefined;
       });
+
+      setDeliveryAdapter({ deliver: vi.fn().mockResolvedValue('plat-1') });
 
       await deliverSessionMessages(session);
       await vi.waitFor(() => expect(ran).toEqual(['rk-2']));

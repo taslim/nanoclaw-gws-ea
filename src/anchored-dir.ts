@@ -40,6 +40,7 @@ export class AnchoredDir {
     private readonly fd: number,
     private readonly alias: string,
     private readonly verifiedPath: string | null,
+    private readonly hostOwnedRoot: boolean,
   ) {}
 
   /**
@@ -65,7 +66,7 @@ export class AnchoredDir {
     } catch {
       realRoot = null;
     }
-    let dir: AnchoredDir | null = AnchoredDir.fromFd(fd, realRoot);
+    let dir: AnchoredDir | null = AnchoredDir.fromFd(fd, realRoot, true);
     for (const segment of segments) {
       const parent: AnchoredDir = dir;
       try {
@@ -78,9 +79,9 @@ export class AnchoredDir {
     return dir;
   }
 
-  private static fromFd(fd: number, verifiedPath: string | null = null): AnchoredDir {
+  private static fromFd(fd: number, verifiedPath: string | null = null, hostOwnedRoot = false): AnchoredDir {
     try {
-      return new AnchoredDir(fd, descriptorAlias(fd), verifiedPath);
+      return new AnchoredDir(fd, descriptorAlias(fd), verifiedPath, hostOwnedRoot);
     } catch (err) {
       fs.closeSync(fd);
       throw err;
@@ -299,17 +300,19 @@ export class AnchoredDir {
   }
 
   /**
-   * Watch this pinned directory without following symlinks.
-   * Linux watches `/proc/self/fd/<fd>` directly; macOS FSEvents requires a
-   * realpath (libuv rejects `/.vol/<dev>/<ino>`), so we verify pre- and
-   * post-attach `lstat` `(dev, ino)` equality against the pinned descriptor.
+   * Watch this pinned directory without resolving container-writable paths.
+   * Linux watches `/proc/self/fd/<fd>` directly for any anchored directory.
+   * macOS libuv opens the path string in `uv_fs_event_start` (blocking on a
+   * swapped FIFO), so non-Linux platforms only watch host-owned roots opened
+   * with `segments = []` (never container-writable child segments) and verify
+   * pre-/post-attach `(dev, ino)` equality against the pinned descriptor.
    */
   watch(listener: fs.WatchListener<string>, options?: fs.WatchOptionsWithStringEncoding): fs.FSWatcher {
     if (process.platform === 'linux') {
       return fs.watch(this.alias, { persistent: false, ...options }, listener);
     }
-    if (this.verifiedPath === null) {
-      throw new Error('anchored directory has no verified watch path');
+    if (!this.hostOwnedRoot || this.verifiedPath === null) {
+      throw new Error('watching a container-writable subdirectory requires descriptor-backed watch (Linux)');
     }
     const pinned = fs.fstatSync(this.fd, { bigint: true });
     assertMatchesPinnedDir(this.verifiedPath, pinned);

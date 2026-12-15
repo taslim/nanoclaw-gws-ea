@@ -277,6 +277,9 @@ const pendingRedrains = new Set<string>();
 /** Per-session cooldown after a doorbell-triggered drain observed zero due rows (mitigates empty-touch DoS). */
 const emptyDrainUntil = new Map<string, number>();
 
+/** Sessions that paused launching additional detached actions at MAX_PARKED_PER_SESSION and should redrain on completion. */
+const capDeferredSessions = new Set<string>();
+
 let stoppingPolls = false;
 
 export function _resetDeliveryStateForTesting(): void {
@@ -289,13 +292,16 @@ export function _resetDeliveryStateForTesting(): void {
   backgroundDrains.clear();
   pendingRedrains.clear();
   emptyDrainUntil.clear();
+  capDeferredSessions.clear();
   stoppingPolls = false;
 }
 
 /**
- * Open and watch `<sessionDir>/.wake` strictly through an `AnchoredDir` so a
- * container-planted symlink can never escape the session directory. Any open
- * or watch failure (symlink, non-directory, EMFILE, unsupported FS) degrades
+ * Open and watch the host-owned `<sessionDir>` root strictly through an
+ * `AnchoredDir`, filtering for `.outbox-wake` touches from the container.
+ * Because the container cannot replace its own mount root (`<sessionDir>`),
+ * watching the root avoids opening any container-writable child path on macOS,
+ * while Linux watches `/proc/self/fd/<fd>` directly. Any failure degrades
  * cleanly to the 1s active poll floor.
  */
 export function startSessionWakeWatcher(agentGroupId: string, sessionId: string): void {
@@ -303,10 +309,10 @@ export function startSessionWakeWatcher(agentGroupId: string, sessionId: string)
   let dir: AnchoredDir | null = null;
   /* eslint-disable no-catch-all/no-catch-all -- best-effort doorbell; 1s active poll remains authoritative */
   try {
-    dir = AnchoredDir.open(sessionDir(agentGroupId, sessionId), ['.wake'], true);
+    dir = AnchoredDir.open(sessionDir(agentGroupId, sessionId), []);
     if (!dir) return;
     const watcher = dir.watch((_eventType, filename) => {
-      if (filename !== null && filename !== '' && filename !== 'outbox') return;
+      if (filename !== null && filename !== '' && filename !== '.outbox-wake') return;
       void notifySessionOutbound(sessionId);
     });
     watcher.on('error', (err) => {
@@ -734,6 +740,16 @@ function resolveActionConcurrency(msg: OutboundMessage, session: Session): 'seri
   return entry.concurrency(parsed, session);
 }
 
+function activeSessionSlots(sessionId: string): number {
+  const parked = overdueDeliveries.get(sessionId);
+  const detached = inflightDetachedActions.get(sessionId);
+  if (!parked || parked.size === 0) return detached?.size ?? 0;
+  if (!detached || detached.size === 0) return parked.size;
+  const union = new Set<string>(parked);
+  for (const id of detached.keys()) union.add(id);
+  return union.size;
+}
+
 function launchDetachedAction(
   msg: OutboundMessage,
   session: Session,
@@ -753,10 +769,13 @@ function launchDetachedAction(
     /* eslint-disable no-catch-all/no-catch-all -- detached actions must never leave unhandled rejections or poison key tails */
     try {
       await prior;
-      if ((await getSession(session.id))?.status !== 'active') return;
+      if (stoppingPolls || (await getSession(session.id))?.status !== 'active') return;
       const send = deliverMessage(msg, session);
       if (!(await settlesWithin(send, DELIVERY_DEADLINE_MS))) {
-        parkOverdueDelivery(msg, session, agentGroup, send, firstDelivery);
+        // Keep the in-flight entry and concurrency key tail held until the parked
+        // send settles or is given up, so neither a same-key action nor a serial
+        // barrier can overtake it while it is still running.
+        await parkOverdueDelivery(msg, session, agentGroup, send, firstDelivery);
         return;
       }
       try {
@@ -788,6 +807,9 @@ function launchDetachedAction(
         tails.delete(concurrencyKey);
         if (tails.size === 0) detachedKeyTails.delete(session.id);
       }
+    }
+    if (capDeferredSessions.delete(session.id) && !stoppingPolls) {
+      void notifySessionOutbound(session.id);
     }
   });
 
@@ -853,6 +875,7 @@ async function drainSession(session: Session, respectRetryAfter = false): Promis
   const deferred = respectRetryAfter && pending.length > 0 ? await deferredAttempts(session.id) : new Set<string>();
   const givenUp: OutboundMessage[] = [];
   let actionable = 0;
+  let detachedLaunched = false;
   for (const msg of pending) {
     if ((await getSession(session.id))?.status !== 'active') break;
     if (exhausted.has(msg.id)) {
@@ -861,20 +884,35 @@ async function drainSession(session: Session, respectRetryAfter = false): Promis
       continue;
     }
     if (deferred.has(msg.id)) continue;
-    actionable += 1;
     const mode = resolveActionConcurrency(msg, session);
     if (mode !== 'serial') {
+      if (stoppingPolls) break;
+      if (activeSessionSlots(session.id) >= MAX_PARKED_PER_SESSION) {
+        capDeferredSessions.add(session.id);
+        break;
+      }
+      actionable += 1;
       launchDetachedAction(msg, session, agentGroup, firstDelivery, mode === 'parallel' ? null : mode);
-      firstDelivery = false;
+      detachedLaunched = true;
       continue;
     }
+    actionable += 1;
     // Segment barrier: wait for any preceding detached actions in this session
     // before running a serial system action, chat reply, agent send, or task_log.
     if (!(await waitForDetachedBarrier(session.id))) break;
     if ((await getSession(session.id))?.status !== 'active') break;
+    if (detachedLaunched && firstDelivery) {
+      const refreshed = await withExistingMailboxSession(
+        agentGroup.id,
+        session.id,
+        (mailbox) => mailbox.getPendingDeliveries().firstDelivery,
+      );
+      if (refreshed !== undefined) firstDelivery = refreshed;
+      detachedLaunched = false;
+    }
     const send = deliverMessage(msg, session);
     if (!(await settlesWithin(send, DELIVERY_DEADLINE_MS))) {
-      parkOverdueDelivery(msg, session, agentGroup, send, firstDelivery);
+      void parkOverdueDelivery(msg, session, agentGroup, send, firstDelivery);
       // Later rows wait for the next tick, so a stuck channel costs this
       // session one deadline per tick at most. What this pass gave up on is
       // still reported below.
@@ -1047,14 +1085,23 @@ async function recordGivenUp(
  * stays parked with its claim, because no attempt marks it spent: unparked, the
  * next drain would send it again while its first send may still land.
  */
-function releaseGivenUp(msg: OutboundMessage, session: Session, agentGroup: AgentGroup, recorded: Set<string>): void {
+function releaseGivenUp(
+  msg: OutboundMessage,
+  session: Session,
+  agentGroup: AgentGroup,
+  recorded: Set<string>,
+  onReleased?: () => void,
+): void {
   if (recorded.has(msg.id)) {
     finishChannelDelivery(session.id, deliveryIdFor(session.id, msg.id));
     unparkDelivery(session.id, msg.id);
+    onReleased?.();
     return;
   }
   setTimeout(() => {
-    void recordGivenUp([msg], session, agentGroup).then((again) => releaseGivenUp(msg, session, agentGroup, again));
+    void recordGivenUp([msg], session, agentGroup).then((again) =>
+      releaseGivenUp(msg, session, agentGroup, again, onReleased),
+    );
   }, GIVEN_UP_RECORD_RETRY_MS).unref();
 }
 
@@ -1114,7 +1161,11 @@ function parkOverdueDelivery(
   agentGroup: AgentGroup,
   send: Promise<string | undefined>,
   firstDelivery: boolean,
-): void {
+): Promise<void> {
+  let resolveParked!: () => void;
+  const parkedSettled = new Promise<void>((resolve) => {
+    resolveParked = resolve;
+  });
   overdueDeliveries.set(session.id, (overdueDeliveries.get(session.id) ?? new Set<string>()).add(msg.id));
   const context = {
     messageId: msg.id,
@@ -1140,7 +1191,7 @@ function parkOverdueDelivery(
       giveUpMs: OVERDUE_GIVE_UP_MS,
     });
     void reportGivenUp([msg], session, agentGroup).then((recorded) =>
-      releaseGivenUp(msg, session, agentGroup, recorded),
+      releaseGivenUp(msg, session, agentGroup, recorded, resolveParked),
     );
   }, OVERDUE_GIVE_UP_MS);
   giveUp.unref();
@@ -1169,7 +1220,9 @@ function parkOverdueDelivery(
       if (gaveUp) return;
       finishChannelDelivery(session.id, deliveryIdFor(session.id, msg.id));
       unparkDelivery(session.id, msg.id);
+      resolveParked();
     });
+  return parkedSettled;
 }
 
 async function deliverMessage(
@@ -1676,21 +1729,28 @@ export async function stopDeliveryPolls(maxWaitMs = STOP_WAIT_MS): Promise<void>
   activePolling = false;
   sweepPolling = false;
   stoppingPolls = true;
+  capDeferredSessions.clear();
   for (const sessionId of [...wakeWatchers.keys()]) stopSessionWakeWatcher(sessionId);
   try {
-    const running: Promise<void>[] = [...inflightDeliveries.values()];
-    for (const detached of inflightDetachedActions.values()) {
-      for (const promise of detached.values()) running.push(promise);
+    const deadline = Date.now() + maxWaitMs;
+    for (;;) {
+      const running: Promise<void>[] = [...inflightDeliveries.values()];
+      for (const detached of inflightDetachedActions.values()) {
+        for (const promise of detached.values()) running.push(promise);
+      }
+      if (running.length === 0) return;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return;
+      let bound: NodeJS.Timeout | undefined;
+      const timedOut = await Promise.race([
+        Promise.allSettled(running).then(() => false),
+        new Promise<true>((resolve) => {
+          bound = setTimeout(() => resolve(true), remaining);
+        }),
+      ]);
+      clearTimeout(bound);
+      if (timedOut) return;
     }
-    if (running.length === 0) return;
-    let bound: NodeJS.Timeout | undefined;
-    await Promise.race([
-      Promise.allSettled(running),
-      new Promise<void>((resolve) => {
-        bound = setTimeout(resolve, maxWaitMs);
-      }),
-    ]);
-    clearTimeout(bound);
   } finally {
     stoppingPolls = false;
   }
