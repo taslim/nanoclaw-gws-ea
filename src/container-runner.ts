@@ -721,10 +721,13 @@ async function spawnContainer(session: Session): Promise<void> {
         !fresh ||
         fresh.status !== 'active' ||
         runtime.stopReason ||
-        (await isWakeVetoed(fresh)) ||
-        currentWakeAbortVersion(session.id) !== abortVersion ||
-        runtime.stopReason
+        (await isWakeVetoed(fresh))
       ) {
+        throw new WakeSuppressedError('Session closed, vetoed, or stopped before agent start');
+      }
+    },
+    confirmBeforeStart: () => {
+      if (currentWakeAbortVersion(session.id) !== abortVersion || runtime.stopReason) {
         throw new WakeSuppressedError('Session closed, vetoed, or stopped before agent start');
       }
     },
@@ -757,12 +760,14 @@ export async function armSessionLifecycle(deps: {
   handle: Pick<SupervisedHandle, 'onTerminal' | 'start'>;
   onTerminal: (failure?: SessionFailure) => void;
   beforeStart?: () => void | Promise<void>;
+  confirmBeforeStart?: () => void;
   afterStart?: () => void | Promise<void>;
   onFailure?: () => void | Promise<void>;
 }): Promise<void> {
   deps.handle.onTerminal(deps.onTerminal);
   try {
     await deps.beforeStart?.();
+    deps.confirmBeforeStart?.();
     await deps.handle.start();
     await deps.afterStart?.();
   } catch (err) {

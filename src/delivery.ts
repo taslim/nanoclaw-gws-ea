@@ -875,7 +875,7 @@ async function drainSession(session: Session, respectRetryAfter = false): Promis
   const deferred = respectRetryAfter && pending.length > 0 ? await deferredAttempts(session.id) : new Set<string>();
   const givenUp: OutboundMessage[] = [];
   let actionable = 0;
-  let detachedLaunched = false;
+  let detachedPending = activeDetached.size > 0;
   for (const msg of pending) {
     if ((await getSession(session.id))?.status !== 'active') break;
     if (exhausted.has(msg.id)) {
@@ -893,7 +893,7 @@ async function drainSession(session: Session, respectRetryAfter = false): Promis
       }
       actionable += 1;
       launchDetachedAction(msg, session, agentGroup, firstDelivery, mode === 'parallel' ? null : mode);
-      detachedLaunched = true;
+      detachedPending = true;
       continue;
     }
     actionable += 1;
@@ -901,14 +901,14 @@ async function drainSession(session: Session, respectRetryAfter = false): Promis
     // before running a serial system action, chat reply, agent send, or task_log.
     if (!(await waitForDetachedBarrier(session.id))) break;
     if ((await getSession(session.id))?.status !== 'active') break;
-    if (detachedLaunched && firstDelivery) {
+    if (detachedPending && firstDelivery) {
       const refreshed = await withExistingMailboxSession(
         agentGroup.id,
         session.id,
         (mailbox) => mailbox.getPendingDeliveries().firstDelivery,
       );
       if (refreshed !== undefined) firstDelivery = refreshed;
-      detachedLaunched = false;
+      detachedPending = false;
     }
     const send = deliverMessage(msg, session);
     if (!(await settlesWithin(send, DELIVERY_DEADLINE_MS))) {
