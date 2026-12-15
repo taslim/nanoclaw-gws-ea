@@ -64,6 +64,8 @@ import {
 import { releaseGatewaySession, type GatewaySessionControl } from './gateway-session-lifecycle.js';
 import { initGroupFilesystem } from './group-init.js';
 import { getAgentMailbox } from './mailbox/index.js';
+import { startSessionWakeWatcher, stopSessionWakeWatcher } from './delivery.js';
+import { consumeNextWakeRequiresDue, currentWakeAbortVersion, isWakeVetoed, trackInflightWake } from './wake-guard.js';
 import { stopTypingRefresh } from './modules/typing/index.js';
 import { log } from './log.js';
 import { notifyContainerStopped } from './host-lifecycle.js';
@@ -99,6 +101,7 @@ import {
   markContainerStopped,
   sessionContextPath,
   sessionDir,
+  withExistingMailboxSession,
   writeSessionContext,
   writeSessionRouting,
 } from './session-manager.js';
@@ -389,7 +392,14 @@ async function retryPendingAdoption(sessionId: string): Promise<boolean> {
     }
     throw err;
   }
-  const runtime = registerRuntime(session.id, snapshot.handle, gatewaySession, snapshot.handle.name, true);
+  const runtime = registerRuntime(
+    session.agent_group_id,
+    session.id,
+    snapshot.handle,
+    gatewaySession,
+    snapshot.handle.name,
+    true,
+  );
   runtime.claimIncarnation = claimIncarnation;
   runtime.stopReason = undefined;
   snapshot.handle.onTerminal((failure) => {
@@ -411,6 +421,13 @@ async function retryPendingAdoption(sessionId: string): Promise<boolean> {
   pendingAdoptions.delete(session.id);
   log.info('Adopted surviving container on retry after a failed claim write', { sessionId: session.id });
   return true;
+}
+
+class WakeSuppressedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'WakeSuppressedError';
+  }
 }
 
 /**
@@ -452,6 +469,10 @@ export function wakeContainer(session: Session): Promise<boolean> {
   const promise = spawnContainer(session)
     .then(() => true)
     .catch((err) => {
+      if (err instanceof WakeSuppressedError) {
+        log.debug('Container wake suppressed', { sessionId: session.id, reason: err.message });
+        return false;
+      }
       log.warn('wakeContainer failed — host-sweep will retry', { sessionId: session.id, err });
       logPolicyRefusal(session.id, err);
       return false;
@@ -461,6 +482,7 @@ export function wakeContainer(session: Session): Promise<boolean> {
       wakePromises.delete(session.id);
     });
   wakePromises.set(session.id, promise);
+  trackInflightWake(session.id, promise);
   return promise;
 }
 
@@ -476,6 +498,26 @@ function logPolicyRefusal(sessionId: string, err: unknown): void {
 }
 
 async function spawnContainer(session: Session): Promise<void> {
+  const abortVersion = currentWakeAbortVersion(session.id);
+  const requireDue = consumeNextWakeRequiresDue(session.id);
+  const currentSession = await getSession(session.id);
+  if (currentWakeAbortVersion(session.id) !== abortVersion) {
+    throw new WakeSuppressedError('wake cancelled before spawn');
+  }
+  if (!currentSession || currentSession.status !== 'active') {
+    throw new WakeSuppressedError('session is no longer active');
+  }
+  if (await isWakeVetoed(currentSession)) {
+    throw new WakeSuppressedError('wake vetoed by module lifecycle');
+  }
+  if (requireDue) {
+    const dueCount = await withExistingMailboxSession(currentSession.agent_group_id, currentSession.id, (mailbox) =>
+      mailbox.countDueMessages(),
+    );
+    if (dueCount !== undefined && dueCount <= 0) {
+      throw new WakeSuppressedError('detached inbound wake has no due messages');
+    }
+  }
   if (pendingAdoptions.has(session.id)) {
     // A running container is waiting to be re-fenced after a failed adoption
     // claim. Reclaim it rather than spawning a duplicate; its poll loop picks
@@ -596,7 +638,7 @@ async function spawnContainer(session: Session): Promise<void> {
     await releaseGatewaySession(gatewaySession, { kind: 'session-ended', reason: 'driver-prepare-failed' });
     throw err;
   }
-  const runtime = registerRuntime(session.id, handle, gatewaySession, containerName, false);
+  const runtime = registerRuntime(session.agent_group_id, session.id, handle, gatewaySession, containerName, false);
   runtime.claimIncarnation = claimIncarnation;
   runtime.configReadAtMs = configReadAtMs;
   spawningConfigReads.delete(session.id);
@@ -621,8 +663,14 @@ async function spawnContainer(session: Session): Promise<void> {
         throw new Error('Gateway session became unavailable before agent start');
       }
       const fresh = await getSession(session.id);
-      if (!fresh || fresh.status === 'closed' || runtime.stopReason) {
-        throw new Error('Session closed or stopped before agent start');
+      if (
+        currentWakeAbortVersion(session.id) !== abortVersion ||
+        !fresh ||
+        fresh.status !== 'active' ||
+        runtime.stopReason ||
+        (await isWakeVetoed(fresh))
+      ) {
+        throw new WakeSuppressedError('Session closed, vetoed, or stopped before agent start');
       }
     },
     onFailure: async () => {
@@ -669,6 +717,7 @@ export async function armSessionLifecycle(deps: {
 }
 
 function registerRuntime(
+  agentGroupId: string,
   sessionId: string,
   handle: SupervisedHandle,
   gateway: GatewaySessionControl,
@@ -691,6 +740,7 @@ function registerRuntime(
     resolveFinished,
   };
   activeContainers.set(sessionId, runtime);
+  startSessionWakeWatcher(agentGroupId, sessionId);
   return runtime;
 }
 
@@ -911,6 +961,12 @@ async function finish(sessionId: string, runtime: ActiveSessionRuntime, failure?
     log.error('Failed to record stopped container', { sessionId, containerName, err });
   }
   try {
+    stopSessionWakeWatcher(sessionId);
+    /* eslint-disable-next-line no-catch-all/no-catch-all -- best-effort watcher cleanup during container exit */
+  } catch (err) {
+    log.error('Failed to stop session wake watcher', { sessionId, containerName, err });
+  }
+  try {
     stopTypingRefresh(sessionId);
   } catch (err) {
     log.error('Failed to stop typing refresh', { sessionId, containerName, err });
@@ -1058,7 +1114,7 @@ export async function adoptRunningSessions(): Promise<{ adopted: number; stopped
       stopped += 1;
       continue;
     }
-    const runtime = registerRuntime(session.id, handle, gatewaySession, handle.name, true);
+    const runtime = registerRuntime(session.agent_group_id, session.id, handle, gatewaySession, handle.name, true);
     runtime.claimIncarnation = claimIncarnation;
     runtime.stopReason = undefined;
     handle.onTerminal((failure) => {

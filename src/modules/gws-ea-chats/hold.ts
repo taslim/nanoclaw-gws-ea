@@ -1,6 +1,7 @@
 import { log } from '../../log.js';
 import { getDb } from '../../db/connection.js';
 import { isContainerRunning, killContainer } from '../../container-runner.js';
+import { cancelAndWaitForWake, registerWakeVeto } from '../../wake-guard.js';
 import { getMessagingGroup } from '../../db/messaging-groups.js';
 import { updateSession } from '../../db/sessions.js';
 import { waitForSessionChannelDelivery } from '../../delivery.js';
@@ -162,7 +163,15 @@ export async function settleChatMessages(chatId: string): Promise<void> {
       chat.state,
     );
 }
+registerWakeVeto('gws-ea-chats:closed', async (session) => {
+  if (session.messaging_group_id === null) return false;
+  if (!(await getDb().hasTable('gws_ea_chats'))) return false;
+  const chat = await getChat(session.messaging_group_id);
+  return chat?.state === 'declined' || chat?.state === 'detached';
+});
+
 async function stopChatSession(sessionId: string): Promise<void> {
+  await cancelAndWaitForWake(sessionId);
   if (!isContainerRunning(sessionId)) return;
   await new Promise<void>((resolve, reject) => {
     const timeout = setTimeout(

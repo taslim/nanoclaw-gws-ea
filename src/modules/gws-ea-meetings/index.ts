@@ -96,6 +96,8 @@ registerMigration(bookingsMigration);
 registerMigration(calendarWriteLogMigration);
 registerMigration(pendingCalendarChangesMigration);
 
+const PARALLEL_MEETING_READS = new Set(['free_time', 'days', 'check', 'people_stats']);
+
 for (const [action, answer] of [
   ['free_time', booking.freeTime],
   ['book', booking.book],
@@ -113,6 +115,7 @@ for (const [action, answer] of [
       ),
     ),
     answeredGuard(bookingAction),
+    PARALLEL_MEETING_READS.has(action) ? { concurrency: 'parallel' } : undefined,
   );
 }
 
@@ -134,6 +137,7 @@ for (const [action, answer] of [
     action,
     answeringAction(action, withConnectionStep(action, answer, MAIN_STEP)),
     answeredGuard(principalEventAction),
+    PARALLEL_MEETING_READS.has(action) ? { concurrency: 'parallel' } : undefined,
   );
 }
 

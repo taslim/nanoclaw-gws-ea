@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import type { Database } from 'bun:sqlite';
 
 import { getOutboundDb, readInbound } from './connection.js';
@@ -120,6 +122,25 @@ export function sqliteFindCliResponse(requestId: string): MessageInRow | undefin
   return row?.status === 'pending' ? row : undefined;
 }
 
+function touchOutboxWake(outbound: Database): void {
+  const filename = outbound.filename;
+  if (!filename || filename === ':memory:') return;
+  const wakeDir = path.join(path.dirname(filename), '.wake');
+  const wakeFile = path.join(wakeDir, 'outbox');
+  try {
+    fs.mkdirSync(wakeDir, { recursive: true });
+    const now = new Date();
+    try {
+      fs.utimesSync(wakeFile, now, now);
+    } catch {
+      const fd = fs.openSync(wakeFile, 'a');
+      fs.closeSync(fd);
+    }
+  } catch {
+    // Best-effort doorbell: host 1s active poll floor remains authoritative.
+  }
+}
+
 export function sqliteWriteMessageOut(message: OutboundWrite): number {
   const outbound = getOutboundDb();
   outbound.exec('BEGIN IMMEDIATE');
@@ -157,6 +178,7 @@ export function sqliteWriteMessageOut(message: OutboundWrite): number {
         $content: record.content,
       });
     outbound.exec('COMMIT');
+    touchOutboxWake(outbound);
     return sequence;
   } catch (error) {
     outbound.exec('ROLLBACK');

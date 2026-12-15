@@ -40,7 +40,7 @@ export interface AppRelayDeps {
   readonly initTimeoutMs: number;
   readonly listTimeoutMs: number;
   readonly callTimeoutMs: number;
-  readonly pollMs: number;
+  readonly pollMs?: number;
   readonly manifestsDir: string;
 }
 
@@ -617,7 +617,7 @@ export async function createAppRelayServer(serverKey: string, overrides: Partial
     initTimeoutMs: overrides.initTimeoutMs ?? DEFAULT_INIT_TIMEOUT_MS,
     listTimeoutMs: overrides.listTimeoutMs ?? DEFAULT_LIST_TIMEOUT_MS,
     callTimeoutMs: overrides.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS,
-    pollMs: overrides.pollMs ?? DEFAULT_POLL_MS,
+    ...(overrides.pollMs === undefined ? {} : { pollMs: overrides.pollMs }),
     manifestsDir: overrides.manifestsDir ?? DEFAULT_APP_MANIFESTS_DIR,
   };
 

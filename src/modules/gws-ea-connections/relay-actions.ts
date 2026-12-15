@@ -115,16 +115,11 @@ export async function drainRelayActions(waitMs = RELAY_SHUTDOWN_WAIT_MS): Promis
 }
 
 export function createRelayAction(dependencies: RelayActionDependencies) {
-  const inFlight = new Set<string>();
+  const inFlight = new Map<string, Promise<void>>();
 
-  async function runDeferred(
-    parsed: ParsedRelayRequest,
-    session: Session,
-    requestId: string,
-    key: string,
-  ): Promise<void> {
+  async function runRelay(parsed: ParsedRelayRequest, session: Session, requestId: string, key: string): Promise<void> {
     let frame: ResponseFrame;
-    /* eslint-disable no-catch-all/no-catch-all -- every deferred relay request must produce one response frame */
+    /* eslint-disable no-catch-all/no-catch-all -- every relay request must produce one response frame */
     try {
       try {
         const relay = await dependencies.relay();
@@ -164,18 +159,8 @@ export function createRelayAction(dependencies: RelayActionDependencies) {
         }
         frame = errorFrame(requestId, error);
       }
-      try {
-        await writeActionResponse(session, requestId, frame);
-        clearOutbox(session.agent_group_id, session.id, requestId);
-      } catch (error) {
-        log.warn('Failed to write app relay response', {
-          op: parsed.op,
-          serverKey: parsed.serverKey,
-          requestId,
-          sessionId: session.id,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
+      await writeActionResponse(session, requestId, frame);
+      clearOutbox(session.agent_group_id, session.id, requestId);
     } finally {
       inFlight.delete(key);
     }
@@ -185,14 +170,19 @@ export function createRelayAction(dependencies: RelayActionDependencies) {
   return answeringAction(APP_RELAY_ACTION, async (content, session, requestId) => {
     const parsed = parseRelayRequest(content);
     const key = `${session.id}:${requestId}`;
-    if (inFlight.has(key)) return ANSWER_LATER;
-    inFlight.add(key);
-    const task = runDeferred(parsed, session, requestId, key);
+    const existing = inFlight.get(key);
+    if (existing) {
+      await existing;
+      return ANSWER_LATER;
+    }
+    const task = runRelay(parsed, session, requestId, key);
+    inFlight.set(key, task);
     activeDeferred.add(task);
     const cleanup = (): void => {
       activeDeferred.delete(task);
     };
     task.then(cleanup, cleanup);
+    await task;
     return ANSWER_LATER;
   });
 }
@@ -200,5 +190,10 @@ export function createRelayAction(dependencies: RelayActionDependencies) {
 export function registerRelayAction(
   dependencies: RelayActionDependencies = { relay: async () => getAppRelay() },
 ): void {
-  registerDeliveryAction(APP_RELAY_ACTION, createRelayAction(dependencies), answeredGuard(appRelayGuard));
+  registerDeliveryAction(APP_RELAY_ACTION, createRelayAction(dependencies), answeredGuard(appRelayGuard), {
+    concurrency: (content) =>
+      typeof content.serverKey === 'string' && content.serverKey.startsWith(APP_SERVER_PREFIX)
+        ? `app:${content.serverKey}`
+        : 'serial',
+  });
 }

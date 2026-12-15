@@ -19,6 +19,7 @@
  * Other platforms throw.
  */
 import fs from 'fs';
+import path from 'path';
 
 import { isSafeAttachmentName } from './attachment-safety.js';
 
@@ -38,6 +39,7 @@ export class AnchoredDir {
   private constructor(
     private readonly fd: number,
     private readonly alias: string,
+    private readonly verifiedPath: string | null,
   ) {}
 
   /**
@@ -56,7 +58,14 @@ export class AnchoredDir {
       if (errno(err) === 'ENOENT') return null;
       throw err;
     }
-    let dir: AnchoredDir | null = AnchoredDir.fromFd(fd);
+    let realRoot: string | null = null;
+    try {
+      realRoot = fs.realpathSync(root);
+      /* eslint-disable-next-line no-catch-all/no-catch-all -- best-effort canonical path for macOS FSEvents watch */
+    } catch {
+      realRoot = null;
+    }
+    let dir: AnchoredDir | null = AnchoredDir.fromFd(fd, realRoot);
     for (const segment of segments) {
       const parent: AnchoredDir = dir;
       try {
@@ -69,9 +78,9 @@ export class AnchoredDir {
     return dir;
   }
 
-  private static fromFd(fd: number): AnchoredDir {
+  private static fromFd(fd: number, verifiedPath: string | null = null): AnchoredDir {
     try {
-      return new AnchoredDir(fd, descriptorAlias(fd));
+      return new AnchoredDir(fd, descriptorAlias(fd), verifiedPath);
     } catch (err) {
       fs.closeSync(fd);
       throw err;
@@ -99,7 +108,8 @@ export class AnchoredDir {
       }
       throw err;
     }
-    return AnchoredDir.fromFd(fd);
+    const childPath = this.verifiedPath !== null ? path.join(this.verifiedPath, name) : null;
+    return AnchoredDir.fromFd(fd, childPath);
   }
 
   /** Open the regular file `name` for reading. Throws if missing, a symlink, or not a file. */
@@ -288,6 +298,31 @@ export class AnchoredDir {
     fs.symlinkSync(target, this.entryPath(name));
   }
 
+  /**
+   * Watch this pinned directory without following symlinks.
+   * Linux watches `/proc/self/fd/<fd>` directly; macOS FSEvents requires a
+   * realpath (libuv rejects `/.vol/<dev>/<ino>`), so we verify pre- and
+   * post-attach `lstat` `(dev, ino)` equality against the pinned descriptor.
+   */
+  watch(listener: fs.WatchListener<string>, options?: fs.WatchOptionsWithStringEncoding): fs.FSWatcher {
+    if (process.platform === 'linux') {
+      return fs.watch(this.alias, { persistent: false, ...options }, listener);
+    }
+    if (this.verifiedPath === null) {
+      throw new Error('anchored directory has no verified watch path');
+    }
+    const pinned = fs.fstatSync(this.fd, { bigint: true });
+    assertMatchesPinnedDir(this.verifiedPath, pinned);
+    const watcher = fs.watch(this.verifiedPath, { persistent: false, ...options }, listener);
+    try {
+      assertMatchesPinnedDir(this.verifiedPath, pinned);
+    } catch (err) {
+      watcher.close();
+      throw err;
+    }
+    return watcher;
+  }
+
   close(): void {
     fs.closeSync(this.fd);
   }
@@ -329,6 +364,13 @@ export function copyRegularFile(src: AnchoredDir, srcName: string, dst: Anchored
     }
   } finally {
     fs.closeSync(srcFd);
+  }
+}
+
+function assertMatchesPinnedDir(targetPath: string, pinned: fs.BigIntStats): void {
+  const seen = fs.lstatSync(targetPath, { bigint: true });
+  if (seen.isSymbolicLink() || !seen.isDirectory() || seen.dev !== pinned.dev || seen.ino !== pinned.ino) {
+    throw new Error(`refusing to watch '${targetPath}': directory identity changed`);
   }
 }
 

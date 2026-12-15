@@ -310,4 +310,22 @@ describe('anchors — the message each conversation’s turn works on', () => {
     expect(() => stopTypingRefresh('sess-1')).not.toThrow();
     await vi.advanceTimersByTimeAsync(0);
   });
+
+  it('ignores stale generation stops so an older failed wake never clobbers a newer turn indicator', async () => {
+    const { pulses, ends } = captureAnchoredAdapter();
+    const gen1 = startTypingRefresh('sess-1', 'ag-1', 'gchat', DM, null, 'gchat', JUNO_1);
+    const gen2 = startTypingRefresh('sess-1', 'ag-1', 'gchat', DM, null, 'gchat', JUNO_2);
+    expect(gen2).toBeGreaterThan(gen1);
+
+    // Late failed wake from turn 1 tries to stop typing with gen1 -> ignored; turn 2 keeps pulsing.
+    stopTypingRefresh('sess-1', gen1);
+    const pulsesBefore = pulses.length;
+    await vi.advanceTimersByTimeAsync(4_500);
+    expect(pulses.length).toBeGreaterThan(pulsesBefore);
+    expect(ends.filter((e) => e.anchor === JUNO_2)).toHaveLength(0);
+
+    // Stopping with the active generation stops it cleanly and ends turn 2's anchor.
+    stopTypingRefresh('sess-1', gen2);
+    expect(ends.filter((e) => e.anchor === JUNO_2)).toHaveLength(1);
+  });
 });

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isContainerRunning, killContainer } from '../../container-runner.js';
+import { cancelAndWaitForWake, registerWakeVeto } from '../../wake-guard.js';
 import { getDb } from '../../db/connection.js';
 import { getMessagingGroup } from '../../db/messaging-groups.js';
 import { getSession, updateSession } from '../../db/sessions.js';
@@ -114,7 +115,13 @@ export async function pauseMoveReminders(chatId: string): Promise<void> {
     for (const task of mailbox.listLiveTasks()) mailbox.pauseTask(task.id);
   });
 }
+const stoppedSourceSessions = new Set<string>();
+
+registerWakeVeto('gws-ea-chats:move-stopped-source', (session) => stoppedSourceSessions.has(session.id));
+
 async function stopSource(source: Session): Promise<void> {
+  stoppedSourceSessions.add(source.id);
+  await cancelAndWaitForWake(source.id);
   if (!isContainerRunning(source.id)) return;
   await new Promise<void>((resolve, reject) => {
     const timeout = setTimeout(
@@ -297,12 +304,14 @@ async function undoMove(chat: Chat, source: Session, state: MoveState): Promise<
     "UPDATE gws_ea_chats SET move_source_session_id=NULL,move_request_id=NULL,move_pending_reminder_ids_json='[]',move_failed=0 WHERE messaging_group_id=?",
     chat.messaging_group_id,
   );
+  stoppedSourceSessions.delete(source.id);
   if (await withExistingMailboxSession(source.agent_group_id, source.id, (mailbox) => mailbox.countDueMessages() > 0))
     await requestWake(source, 'due-message');
 }
 async function finishMove(chat: Chat, source: Session, target: Session, state: MoveState): Promise<void> {
   await copyHolds(source, target);
   await updateSession(source.id, { status: 'closed' });
+  stoppedSourceSessions.delete(source.id);
   await withExistingMailboxSession(source.agent_group_id, source.id, (mailbox) => mailbox.cancelTask());
   await withMailboxSession(target.agent_group_id, target.id, (mailbox) => {
     for (const task of pendingReminders(state)) mailbox.resumeTask(movedReminderId(task.session, task.id));
@@ -361,10 +370,14 @@ export async function moveChat(chatId: string): Promise<void> {
       }
       await stopSource(source);
       if (!(await sameMove(epoch, state))) {
+        stoppedSourceSessions.delete(source.id);
         await retireJobAgent(job.agent_group_id);
         return;
       }
-      if (!(await drained(source))) return;
+      if (!(await drained(source))) {
+        stoppedSourceSessions.delete(source.id);
+        return;
+      }
       await seedConversation(chat, source, target);
       await copyReminders(source, target);
     }

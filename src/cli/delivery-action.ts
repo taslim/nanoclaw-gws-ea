@@ -187,6 +187,14 @@ registerDeliveryAction(
       return;
     }
 
+    const alreadyAnswered = await withExistingMailboxSession(session.agent_group_id, session.id, (mailbox) =>
+      mailbox.hasMessage(answerId(requestId)),
+    );
+    if (alreadyAnswered === true) {
+      log.info('CLI request already answered; skipping replay', { requestId, command, sessionId: session.id });
+      return;
+    }
+
     const req: RequestFrame = { id: requestId, command, args };
     const ctx = {
       caller: 'agent' as const,
