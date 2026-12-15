@@ -174,7 +174,7 @@ main[data-view="errand-cockpit"]{display:flex;flex-direction:column;flex:1;min-h
 .takeover-frame[data-fullscreen="true"] .takeover-fs-exit,.takeover-frame:fullscreen .takeover-fs-exit{display:block}
 .takeover-stage{position:relative;width:100%;container-type:size;flex:1;min-height:0;background:var(--fill);overflow:hidden;display:grid;place-items:center}
 .takeover-canvas{display:block;width:min(100cqi,calc(100cqb * var(--tab-ratio,1.6)));height:min(100cqb,calc(100cqi / var(--tab-ratio,1.6)));touch-action:none;-webkit-touch-callout:none;-webkit-user-select:none;user-select:none;background:#141416}
-.takeover-stage[data-zoomed="true"] .takeover-canvas{width:100%;height:100%;box-shadow:none}
+.takeover-stage[data-zoomed="true"] .takeover-canvas{width:100cqi;height:100cqb;box-shadow:none}
 .takeover-canvas[data-pan-mode="true"]{cursor:grab}
 .takeover-canvas[data-pan-mode="true"]:active{cursor:grabbing}
 .takeover-canvas:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}

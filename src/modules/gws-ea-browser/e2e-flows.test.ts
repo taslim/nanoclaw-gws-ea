@@ -1503,7 +1503,14 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
           },
           { timeout: 4_000, interval: 100 },
         );
-        await client.locator('[data-zoom="2"]').click();
+        // Zoom must crop the image inside the visible stage. An oversized canvas instead
+        // clips the bottom of the remote tab and makes it impossible to pan there.
+        for (const zoom of ['1', '2']) {
+          await client.locator(`button[data-zoom="${zoom}"]`).click();
+          const stage = await client.locator('#takeover-stage').boundingBox();
+          if (!stage) throw new Error('Missing zoom stage');
+          expect(await canvas.boundingBox()).toEqual(stage);
+        }
         await client.locator('#takeover-pan-toggle').click();
         for (let i = 0; i < 2; i++) {
           const zoomed = await canvas.boundingBox();
