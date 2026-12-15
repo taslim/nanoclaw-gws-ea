@@ -42,6 +42,7 @@ import {
   browserTakeoverStopKindMigration,
 } from './migration.js';
 import { BrowserStore } from './db.js';
+import { needsErrandPage } from './errand-activity.js';
 import { ErrandControlCoordinator } from './errands.js';
 import { errandCockpit } from './errand-cockpit-session.js';
 import {
@@ -142,21 +143,7 @@ const runtime = new BrowserRuntime(undefined, browserAdmissionReady, undefined, 
   const db = store.db;
   if (await db.hasTable('gws_ea_browser_errands')) {
     const errand = await new ErrandControlCoordinator(db).getErrand(jobId);
-    if (errand) {
-      if (
-        errand.controller === 'principal' ||
-        errand.controller === 'principal_claiming' ||
-        errand.controller === 'awaiting_decision'
-      ) {
-        return true;
-      }
-      if (
-        (errand.controller === 'principal_frozen' || errand.controller === 'principal_paused') &&
-        (!errand.hold_expires_at || Date.parse(errand.hold_expires_at) > Date.now())
-      ) {
-        return true;
-      }
-    }
+    if (errand && needsErrandPage(errand)) return true;
   }
   const job = await store.getJob(jobId);
   if (!job || job.cancelled) return false;
@@ -248,7 +235,7 @@ configureErrandControlHooks({
   onDecisionChange: (errandId, decision) => errandCockpit.broadcastErrandDecision(errandId, decision),
   onControlEvict: (errandId, newEpoch) => errandCockpit.evictPriorController(errandId, newEpoch),
   onClearWatchOverlay: (errandId) => errandCockpit.clearWatchOverlay(errandId),
-  onDrainInput: (errandId) => errandCockpit.beginDrain(errandId),
+  onDrainInput: (errandId, scope) => errandCockpit.beginDrain(errandId, scope),
   onDrainFinished: (errandId) => errandCockpit.finishDrain(errandId),
   onYieldAgent: (errandId) => queue?.yieldJobForTakeover(errandId),
   onCloseErrandTabs: async (errandId) => {

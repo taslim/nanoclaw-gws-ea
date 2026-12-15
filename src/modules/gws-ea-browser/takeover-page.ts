@@ -55,7 +55,7 @@ import {
   type OpenDecisionViewData,
   type TakeoverPageState,
 } from './takeover-page-view.js';
-import { ERRAND_ID_SOURCE, errandCockpit, stripUnsafeChars } from './errand-cockpit-session.js';
+import { ERRAND_ID_SOURCE, errandCockpit, holdDeadlineLabel, stripUnsafeChars } from './errand-cockpit-session.js';
 import { applyPrincipalWatchAction } from './watches.js';
 import { loadPrincipalClock, watchSitePolicy, watchStartAt, type PrincipalClock } from './watch-policy.js';
 import { watchReleases, type WatchRow, type WatchStatus } from './watch-state.js';
@@ -825,6 +825,7 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
               effectState: errand.effect_state,
               live: hasLiveErrand(errand.id),
               holdExpiresAt: errand.hold_expires_at,
+              holdExpiresLabel: holdDeadlineLabel(errand.hold_expires_at),
               ...(pendingPayment ? { pendingPaymentAmount: pendingPayment.amountSummary } : {}),
               openDecision: openDecision
                 ? {
@@ -947,7 +948,7 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
                 kind: 'errand-static',
                 item: {
                   ...common,
-                  holdExpiresLabel: clock ? fmtTime(clock, errand.hold_expires_at) : '',
+                  holdExpiresLabel: holdDeadlineLabel(errand.hold_expires_at),
                   updatedLabel: clock ? fmtTime(clock, errand.updated_at) : '',
                   outcomeSummary: common.goal,
                   statusLabel:

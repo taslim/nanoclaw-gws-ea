@@ -33,11 +33,35 @@ const PENDING_WATCH = `EXISTS (SELECT 1 FROM gws_ea_browser_watches w WHERE w.jo
 
 export const CAN_RETIRE_ERRAND_SQL = `e.controller IN ('agent','completed','cancelled')
   AND e.principal_profile_lease IS NULL AND e.waiting_for_profile = 0 AND e.judge_in_flight = 0
-  AND e.input_draining = 0 AND e.effect_state <> 'unknown' AND e.reconciliation_required = 0
+  AND e.input_draining = 0 AND e.effect_state <> 'unknown'
+  AND (e.reconciliation_required = 0 OR e.controller IN ('completed','cancelled'))
   AND e.pending_handback_epoch IS NULL
   AND NOT EXISTS (SELECT 1 FROM gws_ea_browser_decisions d WHERE d.errand_id = e.id AND d.status = 'open')
   AND NOT EXISTS (SELECT 1 FROM gws_ea_browser_site_leases l WHERE l.job_id = e.id)
   AND NOT ${PENDING_REQUEST} AND NOT ${PENDING_DECISION} AND NOT ${PENDING_PAYMENT} AND NOT ${PENDING_WATCH}`;
+
+/** A worker can exit between the committed transfer and delivery of its wake. */
+export function needsErrandPage(
+  errand: Pick<BrowserErrandRow, 'controller' | 'hold_expires_at' | 'pending_handback_epoch' | 'input_draining'>,
+  now = Date.now(),
+): boolean {
+  if (errand.input_draining || errand.pending_handback_epoch !== null) return true;
+  switch (errand.controller) {
+    case 'principal':
+    case 'principal_claiming':
+    case 'awaiting_decision':
+      return true;
+    case 'principal_frozen':
+    case 'principal_paused':
+      return !errand.hold_expires_at || Date.parse(errand.hold_expires_at) > now;
+    case 'agent':
+    case 'principal_interrupted':
+    case 'reconciling':
+    case 'cancelled':
+    case 'completed':
+      return false;
+  }
+}
 
 type ActivityRow = Pick<
   BrowserErrandRow,
@@ -136,7 +160,8 @@ export async function readErrandActivity(
   const pending = (check: string) =>
     query.kind === 'attention' ? '0' : `CASE WHEN ${NONTERMINAL} THEN ${check} ELSE 0 END`;
   const rows = await db.all<ActivityRow>(
-    `SELECT e.id, e.browser_session_id, e.title, e.identity_context, e.current_url, e.hold_expires_at,
+    `SELECT e.id, e.browser_session_id, e.title, e.identity_context,
+       CASE WHEN e.private_mode = 0 THEN e.current_url END AS current_url, e.hold_expires_at,
        e.controller, e.updated_at, e.pending_handback_epoch, e.effect_state, e.reconciliation_required,
        e.principal_profile_lease, e.waiting_for_profile, e.judge_in_flight, e.input_draining,
        d.id AS decision_id, d.expires_at AS decision_expires_at,

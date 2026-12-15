@@ -21,7 +21,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   const inputDock = $('takeover-input-dock'), keysCloseBtn = $('takeover-keys-close');
   const textForm = $('takeover-text-form'), textInput = $('takeover-text-input');
   const keysToggles = $$('[data-keys-toggle]'), fullscreenToggles = $$('[data-fullscreen-toggle]');
-  const specialButtons = $$('[data-special-key]'), commandButtons = $$('[data-edit-command]'), zoomButtons = $$('[data-zoom]');
+  const specialButtons = $$('[data-special-key]'), commandButtons = $$('[data-edit-command]'), zoomButtons = $$('button[data-zoom]');
 
   const primaryActionBtn = $('cockpit-primary-action');
   const actionsToggleBtns = $$('[data-actions-toggle]');
@@ -169,9 +169,8 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     return typeof data.controlEpoch === 'number' && data.controlEpoch < controlEpoch;
   }
 
-  function showHoldDeadline(iso) {
-    const expiry = Date.parse(iso);
-    holdDeadline = Number.isFinite(expiry) ? new Date(expiry).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '';
+  function showHoldDeadline(label) {
+    holdDeadline = typeof label === 'string' ? label : '';
     if (keepPausedBtn) keepPausedBtn.textContent = holdDeadline ? 'Pause until ' + holdDeadline : 'Keep paused';
   }
 
@@ -231,10 +230,10 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       if (isOlderControlState(data)) {
         return { stale: true, data: null, status: res.status };
       }
-      showHoldDeadline(data.holdExpiresAt);
+      showHoldDeadline(data.holdExpiresLabel);
       if (typeof data.controller === 'string') controller = data.controller;
       if (typeof data.controlEpoch === 'number') controlEpoch = data.controlEpoch;
-      if (controller !== 'principal') role = 'watch';
+      if (controller !== 'principal') setViewerRole('watch');
       pausedForPrivacy = Boolean(data.privateMode) && role !== 'control';
       pendingPaymentAmount = typeof data.pendingPaymentAmount === 'string' ? data.pendingPaymentAmount : '';
       if (data.openDecision === null) {
@@ -320,7 +319,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   }
 
   function pendingWebsiteModal() {
-    if (isTerminalController() || pausedForPrivacy) return null;
+    if (role !== 'control' || isTerminalController() || pausedForPrivacy) return null;
     if (dialogModal && dialogModal.dataset.modalId) return dialogModal;
     if (fileModal && fileModal.dataset.modalId) return fileModal;
     return null;
@@ -371,11 +370,28 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     }
   }
 
-  function closeControlOverlays() {
-    closeModal(selectModal);
-    closeModal(actionsSheet);
-    closeModal(finishConfirmModal);
-    closeModal(handbackModal);
+  function clearViewerContent() {
+    clearImage();
+    handleModalEvent(null);
+    closeModal(selectModal, false);
+    closeModal(actionsSheet, false);
+    closeModal(finishConfirmModal, false);
+    closeModal(handbackModal, false);
+    if (selectList) selectList.textContent = '';
+    if (textInput) textInput.value = '';
+    if (inputDock) inputDock.hidden = true;
+    for (const toggle of keysToggles) toggle.setAttribute('aria-expanded', 'false');
+    currentUrl = '';
+    if (hostEl) hostEl.textContent = '';
+    if (pathEl) pathEl.textContent = '';
+    if (openPrincipalBtn) openPrincipalBtn.disabled = true;
+    renderTabs([]);
+  }
+
+  function setViewerRole(next, reset = false) {
+    const previous = role;
+    role = next;
+    if (reset || (previous !== next && next !== 'control')) clearViewerContent();
   }
 
   document.addEventListener('keydown', (event) => {
@@ -741,6 +757,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   }
 
   function enterSessionUnavailableState(status) {
+    setViewerRole('watch', true);
     unavailableStatus = status;
     noLiveTab = false;
     recoveryStopped = true;
@@ -758,6 +775,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
 
   function enterNoLiveTabState() {
     unavailableStatus = 0;
+    setViewerRole('watch', true);
     noLiveTab = true;
     if (reconnectTimer !== undefined) {
       clearTimeout(reconnectTimer);
@@ -803,7 +821,9 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     }
     const gen = ++wsGeneration;
     viewerId = '';
-    role = 'watch';
+    let socketEpoch = controlEpoch;
+    secretMasked = false;
+    setViewerRole('watch');
     clearImage();
     updateModeChrome();
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -822,6 +842,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       if (event.data instanceof Blob) {
         const meta = incomingFrameMeta;
         incomingFrameMeta = null;
+        if (!meta || socketEpoch < controlEpoch || pausedForPrivacy || secretMasked || isTerminalController()) return;
         pendingFrame = { blob: event.data, meta, wsGen: gen, imageGeneration };
         void decodeLatestBlob();
         return;
@@ -830,6 +851,9 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       let msg;
       try { msg = JSON.parse(event.data); } catch { return; }
       if (!msg || typeof msg.type !== 'string') return;
+      // HTTP can finish handback before the ordered socket reaches the new epoch.
+      if ((socketEpoch < controlEpoch || pausedForPrivacy || secretMasked || isTerminalController()) &&
+          ['frame_meta', 'state', 'modal', 'dialog_preview', 'select_overlay'].includes(msg.type)) return;
       switch (msg.type) {
         case 'frame_meta':
           markLiveSignal();
@@ -843,19 +867,16 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
         case 'errand_state':
           if (isOlderControlState(msg)) break;
           invalidateStatusReads();
-          showHoldDeadline(msg.holdExpiresAt);
+          showHoldDeadline(msg.holdExpiresLabel);
           if (typeof msg.controller === 'string') controller = msg.controller;
-          if (typeof msg.controlEpoch === 'number') controlEpoch = msg.controlEpoch;
+          if (typeof msg.controlEpoch === 'number') socketEpoch = controlEpoch = msg.controlEpoch;
           if (typeof msg.viewerId === 'string') viewerId = msg.viewerId;
           if (typeof msg.role === 'string') {
-            if (msg.role !== role || msg.pausedForPrivacy) {
-              if (msg.role !== 'control') clearImage();
-            }
-            role = msg.role === 'control' || msg.role === 'attaching' ? msg.role : 'watch';
+            setViewerRole(msg.role === 'control' || msg.role === 'attaching' ? msg.role : 'watch',
+              Boolean(msg.pausedForPrivacy) || isTerminalController());
           }
           pausedForPrivacy = Boolean(msg.pausedForPrivacy);
           if (controller !== 'principal_claiming') pendingPaymentAmount = '';
-          if (role !== 'control') closeControlOverlays();
           syncPendingPaymentModal();
           if (isTerminalController()) {
             recoveryStopped = true;
@@ -877,6 +898,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
           if (hostEl && typeof msg.host === 'string') hostEl.textContent = msg.host;
           if (pathEl && typeof msg.path === 'string') pathEl.textContent = msg.path;
           if (typeof msg.url === 'string') currentUrl = msg.url;
+          if (openPrincipalBtn) openPrincipalBtn.disabled = !currentUrl;
           for (const btn of backBtns) {
             if (btn instanceof HTMLButtonElement) btn.disabled = !msg.canGoBack;
           }
@@ -884,7 +906,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
           break;
         case 'mask':
           secretMasked = Boolean(msg.masked);
-          if (secretMasked) clearImage();
+          if (secretMasked) clearViewerContent();
           updateModeChrome();
           break;
         case 'decision':
@@ -893,11 +915,24 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
         case 'decision_cleared':
           renderDecision(null);
           break;
+        case 'dialog_preview': {
+          const modal = msg.modal;
+          if (role !== 'attaching' || controlEpoch !== msg.controlEpoch || modal?.kind !== 'dialog') break;
+          handleModalEvent(modal);
+          setDialogSubmitting(true);
+          requestAnimationFrame(() => {
+            if (currentWs === ws && !disposed && !secretMasked && !pausedForPrivacy && !document.hidden && role === 'attaching' && controlEpoch === msg.controlEpoch &&
+                !dialogModal?.hidden && dialogModal?.dataset.modalId === modal.id) {
+              sendWs({type:'dialog_ack',id:modal.id,controlEpoch});
+            }
+          });
+          break;
+        }
         case 'modal':
-          handleModalEvent(msg.modal);
+          if (role === 'control') handleModalEvent(msg.modal);
           break;
         case 'select_overlay':
-          openSelectOverlay(msg);
+          if (role === 'control') openSelectOverlay(msg);
           break;
         case 'toast':
           if (msg.code === 'watch_only' || msg.code === 'dialog_record_failed') {
@@ -916,12 +951,9 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
           break;
         case 'replaced':
           statusGeneration += 1;
-          clearImage();
-          role = 'watch';
+          setViewerRole('watch', true);
           pausedForPrivacy = true;
           pendingPaymentAmount = '';
-          closeControlOverlays();
-          setDialogSubmitting(false);
           syncPendingPaymentModal();
           updateModeChrome();
           break;
@@ -935,8 +967,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
           }
           controller = msg.status === 'cancelled' ? 'cancelled' : 'completed';
           pendingPaymentAmount = '';
-          closeControlOverlays();
-          setDialogSubmitting(false);
+          setViewerRole('watch', true);
           syncPendingPaymentModal();
           updateModeChrome();
           break;
@@ -947,10 +978,8 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       if (disposed || currentWs !== ws || gen !== wsGeneration) return;
       currentWs = undefined;
       viewerId = '';
-      role = 'watch';
-      clearImage();
+      setViewerRole('watch', true);
       updateModeChrome();
-      setDialogSubmitting(false);
       if (ev.code === 4401) {
         enterSessionUnavailableState(401);
         return;
@@ -1013,6 +1042,9 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     if (!modal) {
       if (dialogModal) dialogModal.dataset.modalId = '';
       if (fileModal) fileModal.dataset.modalId = '';
+      if (dialogMessage) dialogMessage.textContent = '';
+      if (dialogPromptInput) dialogPromptInput.value = '';
+      if (fileInput) fileInput.value = '';
       closeModal(dialogModal);
       closeModal(fileModal);
       return;
@@ -1117,7 +1149,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     }
     if (typeof data.controller === 'string') {
       controller = data.controller;
-      if (controller !== 'principal') role = 'watch';
+      if (controller !== 'principal') setViewerRole('watch');
       changed = true;
     }
     if (changed) {
@@ -1225,7 +1257,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       }
       if (!res.ok || !res.data.ok) {
         syncFromErrorData(res.data);
-        showToast((res.data && res.data.error) || 'Could not update session.');
+        showToast(transferMessage(res.data, 'Could not update session.'));
         return;
       }
       closeModal(actionsSheet);
@@ -1234,7 +1266,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       if (mode === 'continue') {
         if (isOlderControlState(res.data)) return;
         statusGeneration += 1;
-        role = 'watch';
+        setViewerRole('watch');
         controller = res.data.controller || 'reconciling';
         if (typeof res.data.controlEpoch === 'number') controlEpoch = res.data.controlEpoch;
         updateModeChrome();
@@ -1341,7 +1373,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
 
   on(dialogAcceptBtn, 'click', () => {
     const modalId = dialogModal?.dataset.modalId || '';
-    if (!modalId || (dialogAcceptBtn instanceof HTMLButtonElement && dialogAcceptBtn.disabled)) return;
+    if (role !== 'control' || !modalId || (dialogAcceptBtn instanceof HTMLButtonElement && dialogAcceptBtn.disabled)) return;
     const promptText = dialogPromptInput instanceof HTMLInputElement ? dialogPromptInput.value : undefined;
     if (
       sendWs({
@@ -1359,7 +1391,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
 
   on(dialogDismissBtn, 'click', () => {
     const modalId = dialogModal?.dataset.modalId || '';
-    if (!modalId || (dialogDismissBtn instanceof HTMLButtonElement && dialogDismissBtn.disabled)) return;
+    if (role !== 'control' || !modalId || (dialogDismissBtn instanceof HTMLButtonElement && dialogDismissBtn.disabled)) return;
     if (sendWs({ type: 'modal_dialog_reply', id: modalId, accept: false })) {
       setDialogSubmitting(true);
     } else {
@@ -1702,6 +1734,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     if (stageResize) stageResize.disconnect();
     if (window.visualViewport) window.visualViewport.removeEventListener('resize', sizeViewport);
     disposed = true;
+    setViewerRole('watch', true);
     wsGeneration += 1;
     recoveryStopped = true;
     stopStatusPoll();

@@ -6,6 +6,7 @@ import {
   readPageSecretValues,
   scrubPageSecretFields,
   scrubTakeoverSecretInputs,
+  scrubTakeoverSecretInputsAcrossPages,
   TAKEOVER_SECRET_HINT,
 } from './page-privacy.js';
 
@@ -21,6 +22,7 @@ function createIsolatedPageHarness(options: {
   readonly elementsById?: Readonly<Record<string, { readonly textContent: string }>>;
   readonly initialInputs: readonly MockInputConfig[];
   readonly repeatMutation?: boolean;
+  readonly frameUnavailable?: boolean;
   readonly onScrubCall?: (helpers: {
     readonly appendInput: (cfg: MockInputConfig) => void;
     readonly emitCdpEvent: (event: string, payload?: Record<string, unknown>) => void;
@@ -108,6 +110,7 @@ function createIsolatedPageHarness(options: {
     once: () => undefined,
     send: async (method: string, params: Record<string, unknown> = {}) => {
       if (method === 'Page.getFrameTree') {
+        if (options.frameUnavailable) throw new Error('Target closed');
         return {
           frameTree: {
             frame: {
@@ -284,9 +287,23 @@ describe('shared takeover secret classification and post-snapshot insertion guar
     });
 
     const takeoverScrub = await scrubTakeoverSecretInputs(page);
-    expect(takeoverScrub).toMatchObject({ scrubbedCount: 0, unreadableFrame: true, permanentlyTainted: true });
+    expect(takeoverScrub).toMatchObject({
+      scrubbedCount: 0,
+      unreadableFrame: true,
+      permanentlyTainted: true,
+      retry: 'document_changed',
+    });
     expect(attempts).toBeGreaterThan(1);
     expect(attempts).toBeLessThanOrEqual(4);
+    const unavailable = createIsolatedPageHarness({ initialInputs: [], frameUnavailable: true }).page;
+    for (const pages of [
+      [unavailable, page],
+      [page, unavailable],
+    ]) {
+      const result = await scrubTakeoverSecretInputsAcrossPages(pages);
+      expect(result.unreadableFrame).toBe(true);
+      expect(result.retry).toBeUndefined();
+    }
   });
 
   it('keeps scrub clean when only a benign text node updates during scrub and no new fields appear', async () => {

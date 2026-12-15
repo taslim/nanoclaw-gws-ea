@@ -1350,109 +1350,136 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
     }
   });
 
-  it('fits the actual tab into the visible area and hands control back through the rendered viewer', async () => {
-    const id = 'e2e-viewer';
-    const { page } = await newIsolatedPage({ width: 1200, height: 1224 });
-    await page.goto(merchantUrl('mobile.example', '/takeover-checkout'));
-    await page.setContent(`<style>body{height:300vh}button{position:fixed;left:0;width:100%;height:4vh}</style>
+  it.each(['ordinary', 'blocked by a prompt'])(
+    'fits the actual tab into the visible area and hands control back through the rendered viewer (%s)',
+    async (start) => {
+      const id = 'e2e-viewer';
+      const { page } = await newIsolatedPage({ width: 1200, height: 1224 });
+      await page.goto(merchantUrl('mobile.example', '/takeover-checkout'));
+      await page.setContent(`<style>body{height:300vh}button{position:fixed;left:0;width:100%;height:4vh}</style>
       <button style="top:63.4vh" onclick="document.title='wrong'">Adjacent action</button>
       <button style="top:88vh" onclick="document.title='correct'">Select appointment</button>`);
-    const { coordinator } = await createErrandFixture({ id, page, identityContext: 'principal' });
-    errandCockpit.attachErrand(id, page);
-    configureErrandControlHooks({
-      onStateChange: (row) => errandCockpit.broadcastErrandState(row),
-      onDrainInput: (key) => errandCockpit.beginDrain(key),
-      onDrainFinished: (key) => errandCockpit.finishDrain(key),
-      onControlEvict: (key, epoch) => errandCockpit.evictPriorController(key, epoch),
-    });
+      const { coordinator } = await createErrandFixture({ id, page, identityContext: 'principal' });
+      // New runtime pages start with automatic dismissal until the active writer takes over.
+      const modals = attachModalController(page, { autoDismissDialogs: start === 'ordinary' });
+      errandCockpit.attachErrand(id, page);
+      configureErrandControlHooks({
+        onStateChange: (row) => errandCockpit.broadcastErrandState(row),
+        onDrainInput: (key, scope) => errandCockpit.beginDrain(key, scope),
+        onClearWatchOverlay: (key) => errandCockpit.clearWatchOverlay(key),
+        onScrubErrandTabs: () => scrubTakeoverSecretInputs(page),
+        onDrainFinished: (key) => errandCockpit.finishDrain(key),
+        onControlEvict: (key, epoch) => errandCockpit.evictPriorController(key, epoch),
+      });
 
-    // Use a private, disposable TLS origin so the rendered client exercises the production origin checks and upgrade.
-    const keyPath = `${ROOT}/viewer-key.pem`,
-      certPath = `${ROOT}/viewer-cert.pem`;
-    execFileSync(
-      'openssl',
-      [
-        'req',
-        '-new',
-        '-x509',
-        '-nodes',
-        '-days',
-        '1',
-        '-newkey',
-        'rsa:2048',
-        '-keyout',
-        keyPath,
-        '-out',
-        certPath,
-        '-subj',
-        `/CN=${HOST}`,
-      ],
-      { stdio: 'ignore' },
-    );
-    const viewerServer = https.createServer(
-      { key: fs.readFileSync(keyPath), cert: fs.readFileSync(certPath) },
-      createTakeoverPageHandler({
-        hostname: HOST,
-        identity: async () => PRINCIPAL_EMAIL,
-        hasLiveErrand: (key) => errandCockpit.hasLiveErrand(key),
-        stagingDir: `${ROOT}/browser/staging`,
-        readShell: async () => ({
-          assistantFirstName: 'Juno',
-          principalFirstName: 'Morgan',
-          pages: [{ path: '/browser', title: 'Browser' }],
+      // Use a private, disposable TLS origin so the rendered client exercises the production origin checks and upgrade.
+      const keyPath = `${ROOT}/viewer-key.pem`,
+        certPath = `${ROOT}/viewer-cert.pem`;
+      execFileSync(
+        'openssl',
+        [
+          'req',
+          '-new',
+          '-x509',
+          '-nodes',
+          '-days',
+          '1',
+          '-newkey',
+          'rsa:2048',
+          '-keyout',
+          keyPath,
+          '-out',
+          certPath,
+          '-subj',
+          `/CN=${HOST}`,
+        ],
+        { stdio: 'ignore' },
+      );
+      const viewerServer = https.createServer(
+        { key: fs.readFileSync(keyPath), cert: fs.readFileSync(certPath) },
+        createTakeoverPageHandler({
+          hostname: HOST,
+          identity: async () => PRINCIPAL_EMAIL,
+          hasLiveErrand: (key) => errandCockpit.hasLiveErrand(key),
+          stagingDir: `${ROOT}/browser/staging`,
+          readShell: async () => ({
+            assistantFirstName: 'Juno',
+            principalFirstName: 'Morgan',
+            pages: [{ path: '/browser', title: 'Browser' }],
+          }),
         }),
-      }),
-    );
-    await new Promise<void>((resolve) => viewerServer.listen(0, '127.0.0.1', resolve));
-    const address = viewerServer.address();
-    if (!address || typeof address === 'string') throw new Error('No viewer server');
-    const upgrades = errandCockpit.createUpgradeHandler(TEST_POLICY);
-    viewerServer.on('upgrade', (req, socket, head) =>
-      upgrades.handle(req, socket, head, { email: PRINCIPAL_EMAIL, expiresAtMs: Date.now() + 60_000 }),
-    );
-    const viewer = await chromium.launch({
-      executablePath: chromePath,
-      headless: true,
-      args: [`--host-resolver-rules=MAP ${HOST} 127.0.0.1:${address.port}, MAP * ~NOTFOUND`],
-    });
-    try {
-      const client = await viewer.newPage({ ignoreHTTPSErrors: true, deviceScaleFactor: 2, hasTouch: true });
-      const errors: string[] = [];
-      client.on('pageerror', (error) => errors.push(error.message));
-      await client.goto(`https://${HOST}/browser/${id}`);
-      const canvas = client.locator('#takeover-canvas');
-      const action = client.locator('#cockpit-primary-action');
-      await action.click({ timeout: 4000 });
-      await client.locator('#takeover-frame[data-role="control"]').waitFor({ state: 'attached', timeout: 5000 });
-      for (const [width, height] of [
-        [390, 844],
-        [844, 390],
-        [1440, 900],
-        [1366, 768],
-      ] as const) {
-        await client.setViewportSize({ width, height });
-        await vi.waitFor(async () => {
-          const box = await canvas.boundingBox();
-          const stage = await client.locator('#takeover-stage').boundingBox();
-          if (!box || !stage) throw new Error('Missing tab image');
-          expect(box.y + box.height).toBeLessThanOrEqual(height + 1);
-          expect(box.x + box.width).toBeLessThanOrEqual(width + 1);
-          const [sourceWidth, sourceHeight] = await page.evaluate<[number, number]>('[innerWidth,innerHeight]');
-          expect(sourceHeight).toBeGreaterThan(1000);
-          expect(box.height).toBeCloseTo(Math.min((stage.width * sourceHeight) / sourceWidth, stage.height), 0);
-          expect(box.width / box.height).toBeCloseTo(sourceWidth / sourceHeight, 2);
-          expect(await client.evaluate<number>('document.documentElement.scrollHeight')).toBeLessThanOrEqual(
-            height + 1,
+      );
+      await new Promise<void>((resolve) => viewerServer.listen(0, '127.0.0.1', resolve));
+      const address = viewerServer.address();
+      if (!address || typeof address === 'string') throw new Error('No viewer server');
+      const upgrades = errandCockpit.createUpgradeHandler(TEST_POLICY);
+      viewerServer.on('upgrade', (req, socket, head) =>
+        upgrades.handle(req, socket, head, { email: PRINCIPAL_EMAIL, expiresAtMs: Date.now() + 60_000 }),
+      );
+      const viewer = await chromium.launch({
+        executablePath: chromePath,
+        headless: true,
+        args: [`--host-resolver-rules=MAP ${HOST} 127.0.0.1:${address.port}, MAP * ~NOTFOUND`],
+      });
+      try {
+        const client = await viewer.newPage({ ignoreHTTPSErrors: true, deviceScaleFactor: 2, hasTouch: true });
+        const errors: string[] = [];
+        client.on('pageerror', (error) => errors.push(error.message));
+        if (start === 'blocked by a prompt') {
+          await page.evaluate(`document.body.insertAdjacentHTML('beforeend','<input type="password" value="fixture">');
+          setTimeout(()=>{ document.title = prompt('Which day?', 'Tuesday') || 'cancelled' }, 0); void 0`);
+          await vi.waitFor(() => expect(modals.pending()[0]?.kind).toBe('dialog'));
+        }
+        await client.goto(`https://${HOST}/browser/${id}`);
+        const canvas = client.locator('#takeover-canvas');
+        const action = client.locator('#cockpit-primary-action');
+        await action.click({ timeout: 4000 });
+        await client.locator('#takeover-frame[data-role="control"]').waitFor({ state: 'attached', timeout: 5000 });
+        if (start === 'blocked by a prompt') {
+          await client.locator('#cockpit-dialog-accept').click({ timeout: 2000 });
+          await vi.waitFor(async () => expect(await page.title()).toBe('Tuesday'));
+          await vi.waitFor(async () => expect(await page.locator('input').inputValue()).toBe(''));
+          await vi.waitFor(async () => expect(await canvas.getAttribute('width')).toBe('1200'), { timeout: 4000 });
+          await action.click();
+          await client.locator('#cockpit-handback-check').click({ timeout: 3000 });
+          await vi.waitFor(async () =>
+            expect(await coordinator.getErrand(id)).toMatchObject({
+              controller: 'reconciling',
+              principal_profile_lease: null,
+            }),
           );
-        });
-      }
-      // Compare the settled image delivered over the actual socket with Chrome's native text and edges.
-      const source = await page.context().newCDPSession(page);
-      const { data: reference } = await source.send('Page.captureScreenshot', { format: 'png' });
-      await source.detach();
-      await vi.waitFor(
-        async () => {
-          const error = await client.evaluate<number>(`(async () => {
+          expect(errors).toEqual([]);
+          return;
+        }
+        for (const [width, height] of [
+          [390, 844],
+          [844, 390],
+          [1440, 900],
+          [1366, 768],
+        ] as const) {
+          await client.setViewportSize({ width, height });
+          await vi.waitFor(async () => {
+            const box = await canvas.boundingBox();
+            const stage = await client.locator('#takeover-stage').boundingBox();
+            if (!box || !stage) throw new Error('Missing tab image');
+            expect(box.y + box.height).toBeLessThanOrEqual(height + 1);
+            expect(box.x + box.width).toBeLessThanOrEqual(width + 1);
+            const [sourceWidth, sourceHeight] = await page.evaluate<[number, number]>('[innerWidth,innerHeight]');
+            expect(sourceHeight).toBeGreaterThan(1000);
+            expect(box.height).toBeCloseTo(Math.min((stage.width * sourceHeight) / sourceWidth, stage.height), 0);
+            expect(box.width / box.height).toBeCloseTo(sourceWidth / sourceHeight, 2);
+            expect(await client.evaluate<number>('document.documentElement.scrollHeight')).toBeLessThanOrEqual(
+              height + 1,
+            );
+          });
+        }
+        // Compare the settled image delivered over the actual socket with Chrome's native text and edges.
+        const source = await page.context().newCDPSession(page);
+        const { data: reference } = await source.send('Page.captureScreenshot', { format: 'png' });
+        await source.detach();
+        await vi.waitFor(
+          async () => {
+            const error = await client.evaluate<number>(`(async () => {
           const element = document.getElementById('takeover-canvas');
           const png = ${JSON.stringify(reference)};
           if (!(element instanceof HTMLCanvasElement)) throw new Error('No viewer canvas');
@@ -1472,60 +1499,91 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
           for (let i = 0; i < expected.length; i += 1) squared += (expected[i] - received[i]) ** 2;
           return Math.sqrt(squared / expected.length);
         })()`);
-          expect(error).toBeLessThan(1);
-        },
-        { timeout: 4_000, interval: 100 },
-      );
-      await client.locator('[data-zoom="2"]').click();
-      await client.locator('#takeover-pan-toggle').click();
-      await client.locator('button[data-zoom="fit"]').click();
-      expect(await client.locator('#takeover-pan-toggle').getAttribute('aria-pressed')).toBe('false');
-      const box = await canvas.boundingBox();
-      if (!box) throw new Error('No tab image');
-      const touch = await client.context().newCDPSession(client);
-      const x = box.x + box.width / 2,
-        y = box.y + box.height * 0.9;
-      for (const release of ['touchEnd', 'touchCancel', 'pinch'] as const) {
-        await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y, id: 1 }] });
-        await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: y - 22, id: 1 }] });
-        if (release === 'pinch') {
-          await touch.send('Input.dispatchTouchEvent', {
-            type: 'touchStart',
-            touchPoints: [
-              { x, y: y - 22, id: 1 },
-              { x: x + 30, y, id: 2 },
-            ],
-          });
-        }
-        await touch.send('Input.dispatchTouchEvent', {
-          type: release === 'pinch' ? 'touchEnd' : release,
-          touchPoints: [],
-        });
-        // Let Chrome dispatch the complete pointer sequence before starting the next gesture.
-        await client.evaluate(
-          'new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))',
+            expect(error).toBeLessThan(1);
+          },
+          { timeout: 4_000, interval: 100 },
         );
+        await client.locator('[data-zoom="2"]').click();
+        await client.locator('#takeover-pan-toggle').click();
+        for (let i = 0; i < 2; i++) {
+          const zoomed = await canvas.boundingBox();
+          if (!zoomed) throw new Error('Missing zoomed tab');
+          const x = zoomed.x + zoomed.width / 2;
+          const y = zoomed.y + zoomed.height / 2;
+          await client.mouse.move(x, y);
+          await client.mouse.down();
+          await client.mouse.move(x - 48, y - 32, { steps: 3 });
+          await client.mouse.up();
+          expect(await canvas.getAttribute('data-pan-mode')).toBe('true');
+          expect(await client.locator('button[data-zoom="2"]').getAttribute('aria-pressed')).toBe('true');
+        }
+        expect(await page.title()).toBe('');
+        await client.locator('button[data-zoom="fit"]').click();
+        expect(await client.locator('#takeover-pan-toggle').getAttribute('aria-pressed')).toBe('false');
+        const box = await canvas.boundingBox();
+        if (!box) throw new Error('No tab image');
+        const touch = await client.context().newCDPSession(client);
+        const x = box.x + box.width / 2,
+          y = box.y + box.height * 0.9;
+        for (const release of ['touchEnd', 'touchCancel', 'pinch'] as const) {
+          await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y, id: 1 }] });
+          await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: y - 22, id: 1 }] });
+          if (release === 'pinch') {
+            await touch.send('Input.dispatchTouchEvent', {
+              type: 'touchStart',
+              touchPoints: [
+                { x, y: y - 22, id: 1 },
+                { x: x + 30, y, id: 2 },
+              ],
+            });
+          }
+          await touch.send('Input.dispatchTouchEvent', {
+            type: release === 'pinch' ? 'touchEnd' : release,
+            touchPoints: [],
+          });
+          // Let Chrome dispatch the complete pointer sequence before starting the next gesture.
+          await client.evaluate(
+            'new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))',
+          );
+        }
+        await vi.waitFor(async () => expect(await page.evaluate<number>('scrollY')).toBeGreaterThan(0));
+        expect(await page.title()).toBe('');
+        await client.touchscreen.tap(x, y);
+        await vi.waitFor(async () => expect(await page.title()).toBe('correct'), { timeout: 3_000 });
+        // Chrome suspends the triggering input and screenshots while a native prompt is open.
+        await page.evaluate(
+          "document.querySelectorAll('button')[1].onclick = () => { document.title = prompt('Appointment day?', 'Monday') || 'dismissed' }",
+        );
+        await client.touchscreen.tap(x, y);
+        const prompt = client.locator('#cockpit-dialog-prompt-input');
+        await prompt.fill('Private draft', { timeout: 3000 });
+        await client.reload({ waitUntil: 'domcontentloaded' });
+        await client.getByRole('button', { name: 'Resume control' }).first().click({ timeout: 4000 });
+        await client.locator('#takeover-frame[data-role="control"]').waitFor({ state: 'attached', timeout: 5000 });
+        expect(await prompt.inputValue({ timeout: 2000 })).toBe('Monday');
+        await prompt.fill('Friday', { timeout: 2000 });
+        await client.locator('#cockpit-dialog-accept').click({ timeout: 2000 });
+        await vi.waitFor(async () => expect(await page.title()).toBe('Friday'));
+        await action.click();
+        await client.locator('#cockpit-handback-check').click({ timeout: 3000 });
+        await vi.waitFor(async () =>
+          expect(await coordinator.getErrand(id)).toMatchObject({
+            controller: 'reconciling',
+            effect_state: 'unknown',
+            principal_profile_lease: null,
+          }),
+        );
+        expect(errors).toEqual([]);
+      } finally {
+        const pending = modals.publicStates()[0];
+        if (pending?.kind === 'dialog') await modals.resolveDialog(pending.id, { accept: false });
+        await viewer.close();
+        await upgrades.close();
+        await new Promise<void>((resolve) => viewerServer.close(() => resolve()));
       }
-      await vi.waitFor(async () => expect(await page.evaluate<number>('scrollY')).toBeGreaterThan(0));
-      expect(await page.title()).toBe('');
-      await client.touchscreen.tap(x, y);
-      await vi.waitFor(async () => expect(await page.title()).toBe('correct'), { timeout: 3_000 });
-      await action.click();
-      await client.locator('#cockpit-handback-check').click({ timeout: 3000 });
-      await vi.waitFor(async () =>
-        expect(await coordinator.getErrand(id)).toMatchObject({
-          controller: 'reconciling',
-          effect_state: 'unknown',
-          principal_profile_lease: null,
-        }),
-      );
-      expect(errors).toEqual([]);
-    } finally {
-      await viewer.close();
-      await upgrades.close();
-      await new Promise<void>((resolve) => viewerServer.close(() => resolve()));
-    }
-  }, 30_000);
+    },
+    30_000,
+  );
 
   it('9. supports mobile 390x844 cockpit controls (<select> picker, editing commands, and hardened /filechooser)', async () => {
     const { page } = await newIsolatedPage();
@@ -1678,6 +1736,7 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
       await vi.waitFor(() => expect(ctrlMessages.some((m) => m.type === 'select_overlay')).toBe(true));
       const selectOverlay = ctrlMessages.find((m) => m.type === 'select_overlay')!;
       const options = selectOverlay.options as Array<{ index: number; value: string }>;
+      const beforeChoice = await new ErrandControlCoordinator(getDb()).getErrand('e2e-mobile-ux');
       const vipOpt = options.find((opt) => opt.value === 'vip');
       expect(vipOpt).toBeDefined();
       ctrlWs.send(
@@ -1688,6 +1747,9 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
         }),
       );
       await vi.waitFor(async () => expect(await page.locator('#tier-out').textContent()).toBe('vip'));
+      const afterChoice = await new ErrandControlCoordinator(getDb()).getErrand('e2e-mobile-ux');
+      expect(afterChoice?.principal_touch_id).toBeTruthy();
+      expect(afterChoice?.principal_touch_id).not.toBe(beforeChoice?.principal_touch_id);
     } finally {
       ctrlWs.terminate();
       await wsMgr.closeAll();

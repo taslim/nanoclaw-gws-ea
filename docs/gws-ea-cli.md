@@ -599,11 +599,16 @@ Open the assistant’s **Browser** page or follow its authenticated `/browser/<i
 link. **Needs you** includes decisions and paused sessions. **Live tabs** shows
 open pages. **Pending** and **Watches** can contain work without a live page.
 **History** groups inactive and finished errands without deleting them. A
-stored address alone cannot restore a tab.
+stored address alone cannot restore a tab. In the assistant’s tools,
+`takeover_available` means the web page can be opened. Check **Live tabs**
+or the individual errand for a live connection.
 
 Choose **Take control** on a live errand whenever you need to step in. The host
 stops the agent’s input, checks sensitive fields and waits for this viewer to
-display a fresh image before enabling input. Other windows stay private while
+display a fresh image before enabling page input. A website may pause Chrome
+for a question. Only the device taking control can answer it. If the question
+was already open, the host checks sensitive fields after the answer, before
+showing the page. Reloading discards unsent answers. Other windows stay private while
 you control the page. **Fit** keeps the full page viewport on screen. Zoom in
 for small text and use Pan to move the enlarged image. The viewer shares the
 errand’s Chrome tabs. It cannot operate the Mac desktop, a system file picker,
@@ -616,6 +621,13 @@ and choose **Resume control** before the hold expires. The default hold
 deadline is two hours from the original grant. If Chrome loses the tab or the
 host restarts, **Ask assistant to check** requests verification without
 replaying the last action. The host retries an undelivered handback.
+
+Older versions did not record reliable delivery receipts. If an errand handed
+back before the update still says **Checking changes** or **Outcome unconfirmed**,
+ask the assistant to verify the result. For a still-active session, main can send
+that request with `manage_browser_errand` and `operation: message`. Check the
+receipt or account history before attempting the action again. Updating the
+host preserves uncertain results and does not resend old requests.
 
 During ordinary agent actions, the browser gate recognizes
 payment and card-saving requests by route. Fraud telemetry, bot checks and

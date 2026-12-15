@@ -44,6 +44,7 @@ import {
   handleSettleBrowserHold,
   handleStartBrowserErrand,
 } from './delegate.js';
+import { needsErrandPage } from './errand-activity.js';
 import { ErrandControlCoordinator, hasCancelRequested } from './errands.js';
 import { SiteLeaseStore } from './leases.js';
 import { PaymentIntentStore } from './payment-intent-store.js';
@@ -156,6 +157,10 @@ it('closes both idle and cancelled sessions at fourteen days while retaining the
   const cancelledSession = (await resolveSystemSession('browser', 'system:a2a:main:cancel-old')).session;
   const idleJob = (await readBrowserJob(session.thread_id!))!.job;
   const cancelledJob = (await readBrowserJob(cancelledSession.thread_id!))!.job;
+  await getDb().run(
+    "UPDATE gws_ea_browser_errands SET controller='reconciling', reconciliation_required=1 WHERE id=?",
+    cancelledJob.id,
+  );
   await cancelBrowserJob(cancelledJob.thread_id);
   for (const [jobId, sessId] of [
     [idleJob.id, session.id],
@@ -173,6 +178,15 @@ it('closes both idle and cancelled sessions at fourteen days while retaining the
   expect(await new BrowserStore().getJob(idleJob.id)).toBeDefined();
   expect(await new BrowserStore().getJob(cancelledJob.id)).toBeDefined();
 });
+
+it.each(['agent', 'reconciling'] as const)(
+  'keeps the %s tab while delivery is pending after the principal leaves',
+  (controller) => {
+    const errand = { controller, pending_handback_epoch: 3, input_draining: 0, hold_expires_at: null } as const;
+    expect(needsErrandPage(errand)).toBe(true);
+    expect(needsErrandPage({ ...errand, pending_handback_epoch: null })).toBe(false);
+  },
+);
 
 it.each(['triggered', 'blocked', 'outcome_unknown', 'unknown', 'waiting', 'handback', 'decision', 'reconciling'])(
   'retains an idle worker for unresolved %s work',

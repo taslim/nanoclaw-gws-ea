@@ -1715,6 +1715,16 @@ export class ErrandControlCoordinator {
       const affected = await this.db.all<Pick<BrowserErrandRow, 'id' | 'control_epoch' | 'principal_profile_lease'>>(
         "SELECT id, control_epoch, principal_profile_lease FROM gws_ea_browser_errands WHERE controller IN ('principal_claiming','principal','principal_frozen','principal_paused')",
       );
+      // A takeover begun from awaiting_decision no longer owns that decision after
+      // a crash. Also repair already interrupted holds left by an earlier restart.
+      await this.db.run(
+        `UPDATE gws_ea_browser_decisions SET status = 'superseded', decided_at = ?
+         WHERE status = 'open' AND errand_id IN (
+           SELECT id FROM gws_ea_browser_errands
+           WHERE controller IN ('principal_claiming','principal','principal_frozen','principal_paused','principal_interrupted')
+         )`,
+        at,
+      );
       if (affected.length === 0) return [];
       await this.db.run(
         "UPDATE gws_ea_browser_errands SET controller = 'principal_interrupted', control_epoch = control_epoch + 1, claim_return_to = NULL, private_mode = 0, judge_in_flight = 0, input_draining = 0, principal_profile_lease = NULL, hold_expires_at = NULL, updated_at = ? WHERE controller IN ('principal_claiming','principal','principal_frozen','principal_paused')",

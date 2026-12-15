@@ -27,6 +27,7 @@ import {
 } from './payment-intent-store.js';
 import { revokeIntentInProvider } from './payment-orchestrator.js';
 import type { BrowserQueue } from './queue.js';
+import { getModalController } from './vendor/modal-state.js';
 import { closePageBounded } from './windows.js';
 
 export type TakeoverWebHostResolver = () => Promise<string | undefined>;
@@ -74,6 +75,8 @@ export type ViewerFailure = 'no_live_tab' | 'viewer_not_ready' | 'page_changing'
 
 export interface ControlViewer {
   check(): ViewerFailure | undefined;
+  /** When Chrome is suspended in a prompt, fence all page access until the post-answer inspection. */
+  reservePromptOnly(): boolean;
   attach(errand: BrowserErrandRow): Promise<boolean>;
 }
 
@@ -112,7 +115,7 @@ export type BeginErrandClaimResult =
 export type HandbackErrandResult =
   | HandbackResult
   | TransitionResult
-  | { readonly ok: false; readonly reason: 'unreadable_tab_open' }
+  | { readonly ok: false; readonly reason: 'unreadable_tab_open' | 'page_changing' }
   | { readonly ok: false; readonly reason: 'confirm_submission'; readonly touchId: string };
 
 export type ConfirmPaymentCancelClaimResult =
@@ -124,13 +127,15 @@ export type ConfirmPaymentCancelClaimResult =
       readonly leaseHolderErrandId?: string;
     };
 
+export type DrainScope = 'claim' | 'release' | 'keep_private';
+
 export interface ErrandControlHooks {
   readonly onViewerState?: (errandId: string) => 'missing' | 'watch' | 'control';
   readonly onStateChange?: (errand: BrowserErrandRow) => void;
   readonly onDecisionChange?: (errandId: string, decision: BrowserDecisionRow | null) => void;
   readonly onControlEvict?: (errandId: string, newEpoch: number) => Promise<void> | void;
   readonly onClearWatchOverlay?: (errandId: string) => Promise<void> | void;
-  readonly onDrainInput?: (errandId: string) => Promise<void> | void;
+  readonly onDrainInput?: (errandId: string, scope: DrainScope) => Promise<void> | void;
   readonly onDrainFinished?: (errandId: string) => void;
   readonly onYieldAgent?: (errandId: string) => Promise<void> | void;
   readonly onCancelRemotePayment?: (
@@ -328,28 +333,46 @@ async function closeAndVerifyErrandTabs(errandId: string, trackedPages: readonly
   return true;
 }
 
+function hasBlockingPrompt(page: Page): boolean {
+  return (
+    getModalController(page)
+      ?.pending()
+      .some((modal) => modal.kind === 'dialog') === true
+  );
+}
+
+export async function inspectAfterPrompt(errandId: string): Promise<boolean> {
+  return (await scrubLiveErrandTabs(errandId, 'claim')) === 'clean';
+}
+
 async function scrubLiveErrandTabs(
   errandId: string,
-  direction: 'claim' | 'release',
+  direction: 'claim' | 'continue' | 'release',
 ): Promise<'clean' | 'page_changing' | 'no_live_tab' | 'unreadable_tab_open'> {
   const pages = listLiveErrandPages(errandId);
+  // Chrome suspends DOM commands while a synchronous dialog is outstanding.
+  if (pages.some(hasBlockingPrompt)) {
+    if (direction !== 'release') return 'page_changing';
+    return (await closeAndVerifyErrandTabs(errandId, pages)) ? 'clean' : 'unreadable_tab_open';
+  }
   const result = errandControlHooks.onScrubErrandTabs
     ? await errandControlHooks.onScrubErrandTabs(errandId)
     : await scrubTakeoverSecretInputsAcrossPages(pages);
   const openedDuringScan = listLiveErrandPages(errandId).some((page) => !pages.includes(page));
   if (!result.unreadableFrame && !openedDuringScan) return 'clean';
-  if (direction === 'claim' && (result.retry || (!result.unreadableFrame && openedDuringScan))) return 'page_changing';
+  if (direction !== 'release' && (result.retry || (!result.unreadableFrame && openedDuringScan)))
+    return 'page_changing';
   if (!(await closeAndVerifyErrandTabs(errandId, pages))) return 'unreadable_tab_open';
   return direction === 'claim' ? 'no_live_tab' : 'clean';
 }
 
-async function drainBeforeTransfer(errandId: string, yieldAgent = false): Promise<boolean> {
+async function drainBeforeTransfer(errandId: string, scope: DrainScope = 'release'): Promise<boolean> {
   let timer: NodeJS.Timeout | undefined;
   try {
     return await Promise.race([
       Promise.allSettled([
-        Promise.resolve().then(() => (yieldAgent ? errandControlHooks.onYieldAgent?.(errandId) : undefined)),
-        Promise.resolve().then(() => errandControlHooks.onDrainInput?.(errandId)),
+        Promise.resolve().then(() => (scope === 'claim' ? errandControlHooks.onYieldAgent?.(errandId) : undefined)),
+        Promise.resolve().then(() => errandControlHooks.onDrainInput?.(errandId, scope)),
       ]).then((results) => results.every((result) => result.status === 'fulfilled')),
       new Promise<false>((resolve) => {
         timer = setTimeout(() => resolve(false), 6_000);
@@ -415,14 +438,17 @@ export async function beginErrandTakeoverClaim(input: TransferRequest): Promise<
       errandControlHooks.onStateChange?.(claimedErrand);
     }
     if (claimedErrand.input_draining === 1) {
-      if (!(await drainBeforeTransfer(input.errandId, true))) {
+      if (!(await drainBeforeTransfer(input.errandId, 'claim'))) {
         return {
           status: 'rejected',
           reason: 'input_draining',
           errand: await rollBackClaim(coordinator, claimedErrand, 'input_draining', input.now),
         };
       }
-      await errandControlHooks.onClearWatchOverlay?.(input.errandId);
+      // Overlay.hideHighlight can complete only after a blocking website prompt is answered.
+      void Promise.resolve()
+        .then(() => errandControlHooks.onClearWatchOverlay?.(input.errandId))
+        .catch(() => undefined);
       await coordinator.markInputDrained(input.errandId, input.now, claimedErrand.control_epoch);
     }
 
@@ -463,8 +489,9 @@ export async function beginErrandTakeoverClaim(input: TransferRequest): Promise<
 
     const scoped3ds = activeIntents.length > 0;
 
-    const scrub = await scrubLiveErrandTabs(input.errandId, 'claim');
-    if (scrub !== 'clean') {
+    const promptOnly = !scoped3ds && input.viewer?.reservePromptOnly();
+    const scrub = promptOnly ? 'prompt_only' : await scrubLiveErrandTabs(input.errandId, 'claim');
+    if (scrub !== 'clean' && scrub !== 'prompt_only') {
       return {
         status: 'rejected',
         reason: scrub,
@@ -781,7 +808,7 @@ export async function claimErrandControlOnDevice(input: TransferRequest): Promis
     if (current.controller !== 'principal') return { ok: false, reason: 'invalid_state' };
     const unavailable = input.viewer?.check();
     if (unavailable) return { ok: false, reason: unavailable };
-    if (!(await drainBeforeTransfer(input.errandId))) return { ok: false, reason: 'input_draining' };
+    if (!(await drainBeforeTransfer(input.errandId, 'keep_private'))) return { ok: false, reason: 'input_draining' };
     const lost = input.viewer?.check();
     if (lost) return { ok: false, reason: lost };
     const rotated = await coordinator.rotatePrincipalDeviceEpoch(input.errandId, input.expectedEpoch, input.now);
@@ -805,7 +832,7 @@ export async function freezeErrandOnDisconnect(input: {
     if (!current) return { ok: false, reason: 'not_found' };
     if (current.control_epoch !== input.expectedEpoch) return { ok: false, reason: 'stale_epoch' };
     if (current.controller !== 'principal') return { ok: false, reason: 'invalid_state' };
-    if (!(await drainBeforeTransfer(input.errandId))) return { ok: false, reason: 'input_draining' };
+    if (!(await drainBeforeTransfer(input.errandId, 'keep_private'))) return { ok: false, reason: 'input_draining' };
     const frozen = await coordinator.freezeOnDisconnect(input.errandId, input.expectedEpoch, input.now);
     if (frozen.ok) {
       errandControlHooks.onStateChange?.(frozen.errand);
@@ -839,9 +866,16 @@ async function finishTerminalErrandTeardown(
     readonly now?: Date;
     readonly attemptedWaiterIds?: Set<string>;
   },
-): Promise<Extract<HandbackResult, { readonly ok: true }>> {
+): Promise<HandbackErrandResult> {
   if (options.scrubAndReset) {
-    await errandControlHooks.onDrainInput?.(errandId);
+    // A timed-out writer still owns its profile. Leave input_draining set so a later
+    // sweep can finish this tab without holding up every other errand.
+    const open = listLiveErrandPages(errandId);
+    // No writer can take over a terminal errand. Closing a prompt here releases the
+    // suspended click so the drain and verified close can finish before lease release.
+    if (open.some(hasBlockingPrompt) && !(await closeAndVerifyErrandTabs(errandId, open)))
+      return { ok: false, reason: 'unreadable_tab_open' };
+    if (!(await drainBeforeTransfer(errandId))) return { ok: false, reason: 'input_draining' };
     const scrub = await scrubLiveErrandTabs(errandId, 'release');
     if (scrub !== 'clean') {
       throw new Error('Unable to close unreadable browser tab during teardown');
@@ -1052,7 +1086,8 @@ export async function handbackErrand(input: {
     }
     if (input.touchId !== undefined && input.touchId !== touchId) return { ok: false, reason: 'stale_epoch' };
 
-    const scrub = await scrubLiveErrandTabs(input.errandId, 'release');
+    const scrub = await scrubLiveErrandTabs(input.errandId, 'continue');
+    if (scrub === 'page_changing') return { ok: false, reason: scrub };
     if (scrub !== 'clean') return { ok: false, reason: 'unreadable_tab_open' };
 
     const afterScrub = await coordinator.getErrand(input.errandId);
@@ -1323,7 +1358,29 @@ export async function recoverBrowserErrandsOnStartup(now: Date = new Date()): Pr
   const db = getDb();
   if (!(await db.hasTable('gws_ea_browser_errands'))) return [];
   const coordinator = new ErrandControlCoordinator(db);
-  return coordinator.markInterruptedOnCrash(now);
+  const { ids, cards } = await db.transaction(async () => {
+    const ids = await coordinator.markInterruptedOnCrash(now);
+    const cards = [];
+    if (await db.hasTable('pending_approvals')) {
+      const pending = await db.all<{ approval_id: string }>(
+        `SELECT p.approval_id FROM pending_approvals p
+         JOIN gws_ea_browser_decisions d ON d.approval_id=p.approval_id
+         JOIN gws_ea_browser_errands e ON d.errand_id=e.id
+         WHERE p.status='pending' AND d.status='superseded' AND e.controller='principal_interrupted'`,
+      );
+      for (const row of pending) {
+        const card = await detachApproval(row.approval_id);
+        if (card) cards.push(card);
+      }
+    }
+    return { ids, cards };
+  });
+  for (const card of cards) {
+    await finishApprovalWithdrawal(card, 'Browser control interrupted. Check the browser page.').catch(() => {
+      log.warn('Could not update the interrupted browser decision card');
+    });
+  }
+  return ids;
 }
 
 /** A late disconnect can never release a newer grant. Called after teardown and by the missed-event sweep. */
@@ -1343,7 +1400,7 @@ export async function recoverLostViewer(errandId: string, epoch: number, now = n
       return;
     }
     if (!PRINCIPAL_HOLD_CONTROLLERS.has(current.controller) || current.controller === 'principal_interrupted') return;
-    if (!(await drainBeforeTransfer(errandId))) return;
+    if (!(await drainBeforeTransfer(errandId, 'keep_private'))) return;
     if (viewerState(errandId) === 'missing' && listLiveErrandPages(errandId).length === 0) {
       await errandControlHooks.onCloseErrandTabs?.(errandId);
       if (viewerState(errandId) !== 'missing' || listLiveErrandPages(errandId).length) return;
