@@ -1524,4 +1524,106 @@ describe('BrowserRuntime page lookup and stop disconnect notifications', () => {
     expect(page3.isClosed()).toBe(false);
     expect(spawn).toHaveBeenCalledTimes(2);
   });
+
+  it('probes warm-idle assistant Chrome before guest setup and protects in-flight guest setup from concurrent probes', async () => {
+    let failFirstConnectionProbe = false;
+    let pauseNextGuestContext = false;
+    let enteredGuestNewContext!: () => void;
+    let releaseGuestNewContext!: () => void;
+    let launchCount = 0;
+
+    const spawn = vi.spyOn(chrome, 'spawnChrome').mockImplementation(async () => {
+      launchCount += 1;
+      const child = Object.assign(new EventEmitter(), {
+        pid: 43000 + launchCount,
+        exitCode: null as number | null,
+        signalCode: null,
+      });
+      return { child: child as ChildProcess, debuggerPort: 49000 + launchCount };
+    });
+    vi.spyOn(chrome, 'prepareChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'retireChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'stopChrome').mockResolvedValue();
+    vi.spyOn(connection, 'connectChrome').mockImplementation(async (owned) => {
+      const connId = launchCount;
+      const events = new EventEmitter();
+      let connected = true;
+      const contextIds = ['default'];
+      return {
+        child: owned.child,
+        debuggerPort: owned.debuggerPort,
+        session: {
+          send: async (method: string) => {
+            if (method === 'Browser.getVersion') {
+              if ((connId === 1 && failFirstConnectionProbe) || connId === 2) {
+                if (connId === 1) throw new Error('Stale warm-idle assistant CDP');
+                if (pauseNextGuestContext) throw new Error('Concurrent probe during active guest setup');
+              }
+              return {};
+            }
+            if (method === 'Target.getBrowserContexts') return { browserContextIds: [...contextIds] };
+            return {};
+          },
+        },
+        browser: Object.assign(events, {
+          isConnected: () => connected,
+          version: () => 'fixture',
+          newContext: async () => {
+            if (pauseNextGuestContext) {
+              enteredGuestNewContext();
+              await new Promise<void>((resolve) => {
+                releaseGuestNewContext = resolve;
+              });
+            }
+            contextIds.push(`guest-ctx-${contextIds.length}`);
+            return { close: async () => undefined, addInitScript: async () => undefined };
+          },
+        }),
+        close: async () => {
+          connected = false;
+          events.emit('disconnected');
+        },
+      } as unknown as connection.ChromeConnection;
+    });
+    vi.spyOn(connection, 'verifyChromePolicy').mockResolvedValue();
+    vi.spyOn(connection, 'applyChromeContextPolicy').mockResolvedValue();
+    vi.spyOn(connection, 'createBackgroundPage').mockImplementation(async () => {
+      const pageEvents = new EventEmitter();
+      let closed = false;
+      return Object.assign(pageEvents, {
+        isClosed: () => closed,
+        async close() {
+          closed = true;
+          pageEvents.emit('close');
+        },
+      }) as unknown as Page;
+    });
+
+    // Warm up assistant Chrome and return it to warm-idle.
+    await runtime.pageForErrand('assistant-warm', 'assistant');
+    expect(spawn).toHaveBeenCalledTimes(1);
+    await runtime.closeJob('assistant-warm');
+
+    // First guest errand sees a dead warm-idle assistant CDP -> probes, replaces it, and enters newContext.
+    failFirstConnectionProbe = true;
+    pauseNextGuestContext = true;
+    const entered = new Promise<void>((resolve) => {
+      enteredGuestNewContext = resolve;
+    });
+    keptJobs.add('guest-1');
+    const creatingGuest = runtime.pageForErrand('guest-1', 'guest');
+    await entered;
+    expect(spawn).toHaveBeenCalledTimes(2);
+
+    // Concurrent connection('assistant') sees pendingPageCreations > 0 and skips probing -> never kills conn #2.
+    const concurrentAssistant = await runtime.connection('assistant');
+    expect(concurrentAssistant.browser.isConnected()).toBe(true);
+    expect(spawn).toHaveBeenCalledTimes(2);
+
+    pauseNextGuestContext = false;
+    releaseGuestNewContext();
+    const guestPage = await creatingGuest;
+    expect(guestPage.isClosed()).toBe(false);
+    expect(spawn).toHaveBeenCalledTimes(2);
+  });
 });

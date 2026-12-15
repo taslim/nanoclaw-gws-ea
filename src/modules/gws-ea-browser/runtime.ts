@@ -899,10 +899,13 @@ export class BrowserRuntime {
           this.activeGuestCreations.set(errandId, tokens);
         }
         tokens.add(creation);
+        const assistantSlot = this.slots.assistant;
+        let reservedAssistant = false;
         try {
           const existingGuest = this.guestContexts.get(errandId);
           if (existingGuest?.status === 'lost') throw new GuestContextLostError();
-          const conn = await this.connection('assistant');
+          const { attached: conn } = await this.acquireSlotConnection('assistant', true);
+          reservedAssistant = true;
           if (creation.cancelled || this.stopped) throw new GuestContextLostError();
           const currentGuest = this.guestContexts.get(errandId);
           if (currentGuest?.status === 'lost') throw new GuestContextLostError();
@@ -922,6 +925,7 @@ export class BrowserRuntime {
           this.errandPageHooks.onAttach?.(errandId, page, guestSlot.tabs);
           return page;
         } finally {
+          if (reservedAssistant) assistantSlot.pendingPageCreations -= 1;
           tokens.delete(creation);
           if (tokens.size === 0 && this.activeGuestCreations.get(errandId) === tokens) {
             this.activeGuestCreations.delete(errandId);
@@ -1075,9 +1079,7 @@ export class BrowserRuntime {
   }
 
   private slotOccupancy(slot: ProfileSlot): number {
-    const base = this.slotWindowCount(slot) + slot.pendingPageCreations;
-    if (slot.profile !== 'assistant') return base;
-    return base + this.activeGuestCreations.size;
+    return this.slotWindowCount(slot) + slot.pendingPageCreations;
   }
 
   private scheduleIdleStop(slot: ProfileSlot): void {
