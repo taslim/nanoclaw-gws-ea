@@ -26,7 +26,7 @@ import { resolveSystemSession, sessionDir, withExistingMailboxSession } from '..
 import { getBrowserAgentGroupId } from '../gws-ea-profile/db.js';
 import '../gws-ea-profile/index.js';
 import './index.js';
-import { reconcileBrowserGroup } from './reconcile.js';
+import { reconcileBrowserGroup, reconcileBrowserRoutes } from './reconcile.js';
 import { routeAgentMessage } from '../agent-to-agent/agent-route.js';
 import { getSessionsByAgentGroup } from '../../db/sessions.js';
 import './guidance.js';
@@ -349,5 +349,38 @@ describe('the gateway identity and the per-request pass', () => {
     expect(await getDestinationByName('research', 'browser')).toBeUndefined();
     expect(await getDestinationByName('main', 'browser')).toBeUndefined();
     expect(browserAdmissionReady()).toBe(false);
+  });
+
+  it('skips destination writes in steady state and retries interrupted mailbox projection repairs on the next route check', async () => {
+    const main = (await resolveSystemSession('main', 'system:test:steady')).session;
+    await reconcileBrowserGroup();
+    const browser = (await getBrowserAgentGroupId())!;
+
+    const projection = vi.spyOn(destinationProjection, 'writeDestinations');
+    projection.mockClear();
+    await reconcileBrowserRoutes();
+    await reconcileBrowserRoutes();
+    expect(projection).not.toHaveBeenCalled();
+
+    // Seed a stale raw A2A row and fail mailbox projection AFTER central deletion succeeds.
+    await getDb().run(
+      `INSERT INTO agent_destinations (agent_group_id, local_name, target_type, target_id, session_mode, inbound_untrusted, created_at)
+       VALUES ('main', 'browser', 'agent', ?, 'per-thread', 1, ?)`,
+      browser,
+      new Date().toISOString(),
+    );
+    projection.mockRejectedValueOnce(new Error('transient mailbox busy'));
+    await expect(reconcileBrowserRoutes()).rejects.toThrow('transient mailbox busy');
+    expect(await getDestinationByName('main', 'browser')).toBeUndefined();
+
+    // Even though central rows are now empty, the next reconcileBrowserRoutes retries the interrupted projection.
+    projection.mockClear();
+    await reconcileBrowserRoutes();
+    expect(projection).toHaveBeenCalledWith('main', main.id);
+
+    // Once repaired, subsequent checks skip destination writes again.
+    projection.mockClear();
+    await reconcileBrowserRoutes();
+    expect(projection).not.toHaveBeenCalled();
   });
 });

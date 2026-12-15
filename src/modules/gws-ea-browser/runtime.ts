@@ -28,10 +28,31 @@ import { ensurePrivateDirectory, legacyBrowserPaths, profileBrowserPaths, type B
 import { startPublicBrowserProxy, type PublicBrowserProxy } from './proxy.js';
 import { ErrandTabManager } from './windows.js';
 
-const CHROME_IDLE_GRACE_MS = 30_000;
+export const CHROME_IDLE_GRACE_MS = 15 * 60_000;
+const CDP_PROBE_TIMEOUT_MS = 2_000;
 const GUEST_SHUTDOWN_WAIT_MS = 2_500;
 const GUEST_CONTEXT_LIST_TIMEOUT_MS = 10_000;
 const PERSISTENT_PROFILES: readonly PersistentIdentityContext[] = ['principal', 'assistant'];
+
+async function probeCdpAlive(connection: ChromeConnection, timeoutMs = CDP_PROBE_TIMEOUT_MS): Promise<boolean> {
+  if (!connection.browser.isConnected()) return false;
+  if (typeof connection.session?.send !== 'function') return true;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      connection.session.send('Browser.getVersion').then(
+        () => connection.browser.isConnected(),
+        () => false,
+      ),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), timeoutMs);
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 async function waitBestEffort(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
   let timer: NodeJS.Timeout | undefined;
@@ -273,6 +294,7 @@ export class BrowserRuntime {
     private readonly admissionReady: () => boolean = () => true,
     private readonly chromePath: string = SYSTEM_CHROME,
     private readonly keepJobPage: (jobId: string) => Promise<boolean> = async () => true,
+    private readonly idleGraceMs: number = CHROME_IDLE_GRACE_MS,
   ) {}
 
   setErrandPageHooks(hooks: {
@@ -365,7 +387,15 @@ export class BrowserRuntime {
       if (this.stopped || !this.availability.available || !this.proxy) throw new BrowserUnavailableError();
       const slot = this.slots[profile];
       await slot.retiring;
-      if (slot.attached?.browser.isConnected()) return slot.attached;
+      if (slot.attached) {
+        if (this.slotWindowCount(slot) > 0) {
+          if (slot.attached.browser.isConnected()) return slot.attached;
+        } else if (await probeCdpAlive(slot.attached)) {
+          return slot.attached;
+        }
+        await this.stopSlotChrome(slot);
+      }
+      if (this.stopped || !this.availability.available || !this.proxy) throw new BrowserUnavailableError();
       return this.launchSlot(slot, this.availability, this.proxy);
     });
   }
@@ -866,15 +896,31 @@ export class BrowserRuntime {
           }
         }
       }
-      await this.connection(identityContext);
-      const slot = this.slots[identityContext];
-      const windows = slot.windows;
-      if (!windows) throw new BrowserUnavailableError();
-      const page = await windows.pageForJob(errandId);
-      await this.assertAvailable();
-      if (!slot.windows || slot.windows !== windows || page.isClosed()) throw new BrowserUnavailableError();
-      this.errandPageHooks.onAttach?.(errandId, page, windows);
-      return page;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const slot = this.slots[identityContext];
+        const wasWarmIdle = slot.attached !== undefined && this.slotWindowCount(slot) === 0;
+        const attached = await this.connection(identityContext);
+        const windows = slot.windows;
+        if (!windows) throw new BrowserUnavailableError();
+        let page: Page;
+        try {
+          page = await windows.pageForJob(errandId);
+          await this.assertAvailable();
+          if (!slot.windows || slot.windows !== windows || page.isClosed()) throw new BrowserUnavailableError();
+        } catch (error) {
+          if (attempt > 0 || !wasWarmIdle || this.stopped || !this.availability.available) throw error;
+          const canRecycle = await this.exclusive(async () => {
+            if (slot.attached !== attached || this.slotWindowCount(slot) > 0) return false;
+            await this.stopSlotChrome(slot);
+            return true;
+          });
+          if (!canRecycle) throw error;
+          continue;
+        }
+        this.errandPageHooks.onAttach?.(errandId, page, windows);
+        return page;
+      }
+      throw new BrowserUnavailableError();
     });
   }
 
@@ -1006,9 +1052,24 @@ export class BrowserRuntime {
         this.lastFailure = failure;
         log.warn('Browser cleanup failed', { reason: 'browser_unavailable' });
       });
-    }, CHROME_IDLE_GRACE_MS);
+    }, this.idleGraceMs);
     slot.idleTimer = timer;
     timer.unref();
+  }
+
+  /** Immediately tears down any warm idle Chrome profiles (e.g. after saved-login revocation). */
+  stopIdleChrome(): Promise<void> {
+    return this.exclusive(async () => {
+      if (this.activities) return;
+      await Promise.allSettled(
+        PERSISTENT_PROFILES.map(async (profile) => {
+          const slot = this.slots[profile];
+          if (slot.attached && !this.slotWindowCount(slot)) {
+            await this.stopSlotChrome(slot);
+          }
+        }),
+      );
+    });
   }
 
   onDisconnected(listener: () => void): () => void {

@@ -1,4 +1,5 @@
 import { getDb } from '../../db/connection.js';
+import type { DbDriver } from '../../db/driver.js';
 import { getSessionsByAgentGroup } from '../../db/sessions.js';
 import { writeDestinations } from '../agent-to-agent/write-destinations.js';
 import { deleteDestination } from '../agent-to-agent/db/agent-destinations.js';
@@ -38,16 +39,42 @@ export async function reconcileBrowserGroup(root?: string): Promise<void> {
   });
 }
 
+/**
+ * Owners whose central raw A2A browser edges were deleted but whose active session
+ * mailboxes still need destination projection repaired after an interrupted sweep.
+ */
+const pendingProjectionRepairs = new WeakMap<DbDriver, Set<string>>();
+
+function repairsForDb(): Set<string> {
+  const db = getDb();
+  let repairs = pendingProjectionRepairs.get(db);
+  if (!repairs) {
+    repairs = new Set();
+    pendingProjectionRepairs.set(db, repairs);
+  }
+  return repairs;
+}
+
 async function stripGroupDestinations(groupId: string, extraOwners: ReadonlySet<string> = new Set()): Promise<void> {
   const rows = await getDb().all<{ agent_group_id: string; local_name: string }>(
     "SELECT agent_group_id, local_name FROM agent_destinations WHERE agent_group_id = ? OR (target_type = 'agent' AND target_id = ?)",
     groupId,
     groupId,
   );
-  if (rows.length === 0) return;
-  const owners = new Set([groupId, ...extraOwners, ...rows.map((row) => row.agent_group_id)]);
-  for (const row of rows) await deleteDestination(row.agent_group_id, row.local_name);
-  for (const owner of owners) await project(owner);
+  const repairs = repairsForDb();
+  if (rows.length === 0 && repairs.size === 0) return;
+  const owners = new Set<string>(repairs);
+  if (rows.length > 0) {
+    owners.add(groupId);
+    for (const extra of extraOwners) owners.add(extra);
+    for (const row of rows) owners.add(row.agent_group_id);
+    for (const owner of owners) repairs.add(owner);
+    for (const row of rows) await deleteDestination(row.agent_group_id, row.local_name);
+  }
+  for (const owner of owners) {
+    await project(owner);
+    repairs.delete(owner);
+  }
 }
 
 /**

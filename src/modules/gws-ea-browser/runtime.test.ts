@@ -10,7 +10,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as chrome from './chrome.js';
 import * as connection from './connection.js';
 import { browserPaths, ensureBrowserPaths, legacyBrowserPaths, profileBrowserPaths } from './paths.js';
-import { BrowserRuntime, GuestContextLostError } from './runtime.js';
+import { CHROME_IDLE_GRACE_MS, BrowserRuntime, GuestContextLostError } from './runtime.js';
+import { onLoginRevoked } from './login-store.js';
+import { testLoginStore } from './testing/login-store.js';
 
 let root: string;
 let file: string;
@@ -1277,5 +1279,145 @@ describe('BrowserRuntime page lookup and stop disconnect notifications', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('defaults idle grace to 15 minutes, closes guest contexts immediately while keeping Chrome warm, and tears down idle Chrome on saved-login removal', async () => {
+    expect(CHROME_IDLE_GRACE_MS).toBe(15 * 60_000);
+    const shortRuntime = new BrowserRuntime(
+      file,
+      undefined,
+      process.execPath,
+      async (jobId) => keptJobs.has(jobId),
+      80,
+    );
+    const { spawn } = setupOwnedChrome();
+    const stopSpy = vi.spyOn(chrome, 'stopChrome').mockResolvedValue();
+    try {
+      // Launch principal Chrome for job-1, then close job-1; Chrome stays warm during grace window.
+      await shortRuntime.pageForErrand('job-1', 'principal');
+      expect(spawn).toHaveBeenCalledTimes(1);
+      await shortRuntime.closeJob('job-1');
+      expect(shortRuntime.state().profiles.principal.state).toBe('running');
+
+      // A second errand within the grace window reuses warm Chrome with zero cold launches.
+      keptJobs.add('job-2');
+      await shortRuntime.pageForErrand('job-2', 'principal');
+      expect(spawn).toHaveBeenCalledTimes(1);
+      await shortRuntime.closeJob('job-2');
+      expect(shortRuntime.state().profiles.principal.state).toBe('running');
+
+      // Removing a saved login notifies onLoginRevoked and tears down idle Chrome immediately without waiting.
+      const detach = onLoginRevoked(() => shortRuntime.stopIdleChrome());
+      try {
+        const { store } = testLoginStore(path.join(root, 'vault'));
+        const created = await store.create({
+          title: 'Example',
+          site: 'https://example.test',
+          username: 'pat@example.test',
+          password: 'example-secret-password',
+        });
+        await store.remove(created.id, created.version);
+        expect(shortRuntime.state().profiles.principal.state).toBe('stopped');
+        expect(stopSpy).not.toHaveBeenCalled();
+      } finally {
+        detach();
+      }
+
+      // After a fresh launch and close without revocation, the injected idleGraceMs timer stops Chrome cleanly.
+      keptJobs.add('job-3');
+      await shortRuntime.pageForErrand('job-3', 'principal');
+      expect(spawn).toHaveBeenCalledTimes(2);
+      await shortRuntime.closeJob('job-3');
+      expect(shortRuntime.state().profiles.principal.state).toBe('running');
+      await vi.waitFor(() => {
+        expect(shortRuntime.state().profiles.principal.state).toBe('stopped');
+      });
+    } finally {
+      await shortRuntime.stop();
+    }
+  });
+
+  it('relaunches cleanly once when a warm CDP connection fails its liveness probe or dies mid-page creation', async () => {
+    let probeFails = false;
+    let createCount = 0;
+    const spawn = vi.spyOn(chrome, 'spawnChrome').mockImplementation(async () => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 41000 + createCount,
+        exitCode: null as number | null,
+        signalCode: null,
+      });
+      return { child: child as ChildProcess, debuggerPort: 47000 + createCount };
+    });
+    vi.spyOn(chrome, 'prepareChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'retireChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'stopChrome').mockResolvedValue();
+    vi.spyOn(connection, 'connectChrome').mockImplementation(async (owned) => {
+      const events = new EventEmitter();
+      let connected = true;
+      return {
+        child: owned.child,
+        debuggerPort: owned.debuggerPort,
+        session: {
+          send: async (method: string) => {
+            if (method === 'Browser.getVersion' && probeFails) {
+              throw new Error('Target closed after sleep');
+            }
+            return {};
+          },
+        },
+        browser: Object.assign(events, { isConnected: () => connected, version: () => 'fixture' }),
+        close: async () => {
+          connected = false;
+          events.emit('disconnected');
+        },
+      } as unknown as connection.ChromeConnection;
+    });
+    vi.spyOn(connection, 'verifyChromePolicy').mockResolvedValue();
+    let failNextJobPage = false;
+    vi.spyOn(connection, 'createBackgroundPage').mockImplementation(async () => {
+      createCount += 1;
+      if (failNextJobPage) {
+        failNextJobPage = false;
+        throw new Error('WebSocket is not open');
+      }
+      const pageEvents = new EventEmitter();
+      let closed = false;
+      return Object.assign(pageEvents, {
+        isClosed: () => closed,
+        async close() {
+          closed = true;
+          pageEvents.emit('close');
+        },
+      }) as unknown as Page;
+    });
+
+    // Warm up Chrome with job-1, then close it so the profile sits warm-idle.
+    await runtime.pageForErrand('job-1', 'principal');
+    expect(spawn).toHaveBeenCalledTimes(1);
+    await runtime.closeJob('job-1');
+
+    // Simulate dead CDP after host sleep while idle: Browser.getVersion rejects -> connection() stops stale Chrome and relaunches.
+    probeFails = true;
+    const recovered = await runtime.connection('principal');
+    expect(recovered.browser.isConnected()).toBe(true);
+    expect(spawn).toHaveBeenCalledTimes(2);
+    probeFails = false;
+
+    // Simulate WebSocket dying mid-pageForJob on a warm idle connection -> pageForErrand retries once with a fresh Chrome.
+    keptJobs.add('job-2');
+    failNextJobPage = true;
+    const page2 = await runtime.pageForErrand('job-2', 'principal');
+    expect(page2.isClosed()).toBe(false);
+    expect(spawn).toHaveBeenCalledTimes(3);
+
+    // While job-2 is active (slot has an open window), a slow/failing probe or secondary page failure must NOT kill live Chrome.
+    probeFails = true;
+    const liveConn = await runtime.connection('principal');
+    expect(liveConn.browser.isConnected()).toBe(true);
+    expect(spawn).toHaveBeenCalledTimes(3);
+    failNextJobPage = true;
+    await expect(runtime.pageForErrand('job-3', 'principal')).rejects.toThrow('WebSocket is not open');
+    expect(spawn).toHaveBeenCalledTimes(3);
+    expect(page2.isClosed()).toBe(false);
   });
 });

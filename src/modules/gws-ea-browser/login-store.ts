@@ -114,6 +114,16 @@ function versionValid(version: number): void {
   if (!Number.isSafeInteger(version) || version < 1) throw new LoginDetailsError('login_changed');
 }
 /** A direct, host-only file: only passwords are encrypted; every metadata read is independent of Keychain. */
+const loginRevokedListeners = new Set<() => void | Promise<void>>();
+
+/** Register a host hook notified immediately after a saved login is removed (e.g., to tear down idle Chrome). */
+export function onLoginRevoked(listener: () => void | Promise<void>): () => void {
+  loginRevokedListeners.add(listener);
+  return () => {
+    loginRevokedListeners.delete(listener);
+  };
+}
+
 export class LoginStore {
   private readonly file: string;
   private readonly sealing: StoreSeal;
@@ -341,6 +351,7 @@ export class LoginStore {
         })
         .immediate(),
     );
+    await Promise.allSettled([...loginRevokedListeners].map((listener) => Promise.resolve().then(() => listener())));
   }
 
   private attempt(db: Database.Database, id: string): CredentialAttempt {
