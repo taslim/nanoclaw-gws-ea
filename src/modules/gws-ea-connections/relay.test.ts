@@ -24,6 +24,7 @@ import { EgressError } from '../gws-ea-egress/fetch.js';
 import { mainSession, seedMain } from '../gws-ea-matters/testing/main-conversation.js';
 import '../gws-ea-profile/index.js';
 import { canonicalJson, normalizeToolDefinition, toolDefinitionHash } from './canonical.js';
+import { appManifestsDir, syncAppManifests, type AppRelayManifest } from './manifests.js';
 import { ConnectionOperations } from './operations.js';
 import { createConnectionsRefresher } from './refresher.js';
 import { APP_RELAY_ACTION, registerRelayAction } from './relay-actions.js';
@@ -2141,6 +2142,198 @@ describe('catalog rules at the relay', () => {
 
       expect(await store.listTools(app.id)).toEqual([]);
       expect((await relay.listToolsForSession(app.serverKey)).tools).toEqual([]);
+    });
+  });
+
+  describe('bearer token caching, coalesced initialize, and pre-materialized manifests', () => {
+    it('caches decrypted bearer tokens across warm calls and evicts on rotation, 401 retry, close, and expiry', async () => {
+      const fake = new FakeMcpApp({
+        appUrl: FOOD_URL,
+        issuer: 'https://mcp.bistro.example.test',
+        instructions: 'Use search_menu.',
+        tools: [SEARCH_TOOL],
+      });
+      endpoints.use(fake.handle);
+      const app = await connectOAuthApp(fake);
+      await relay.pinApp(app.id);
+      await store.applyToolLabels(app.id, [
+        {
+          name: 'search_menu',
+          definitionHash: toolDefinitionHash(SEARCH_TOOL),
+          label: 'just_do',
+          source: 'sorter',
+          reason: 'Read-only search',
+        },
+      ]);
+
+      const readTokenSpy = vi.spyOn(store, 'readAccessToken');
+      // First call after pin already populated the token cache during pinApp; evict once to measure cold -> warm cleanly.
+      relay.evictToken(app.id);
+      readTokenSpy.mockClear();
+
+      const first = await relay.callTool({
+        serverKey: app.serverKey,
+        toolName: 'search_menu',
+        args: { query: 'ramen' },
+        session,
+        requestId: 'tok-cache-1',
+      });
+      expect(first.status).toBe('completed');
+      expect(readTokenSpy).toHaveBeenCalledTimes(1);
+
+      // Second warm call skips Keychain completely.
+      const second = await relay.callTool({
+        serverKey: app.serverKey,
+        toolName: 'search_menu',
+        args: { query: 'udon' },
+        session,
+        requestId: 'tok-cache-2',
+      });
+      expect(second.status).toBe('completed');
+      expect(readTokenSpy).toHaveBeenCalledTimes(1);
+
+      // Rotating the grant in the store changes accessIssuedAt/accessExpiresAt, invalidating the cache immediately.
+      const rotatedToken = 'sentinel-rotated-access-token-Z8m1';
+      fake.accessTokens.add(rotatedToken);
+      const rotatedAt = new Date(clock + 60_000).toISOString();
+      const rotatedExpires = new Date(clock + 7_200_000).toISOString();
+      await store.rotateGrant(app.id, 1, {
+        accessToken: rotatedToken,
+        accessIssuedAt: rotatedAt,
+        accessExpiresAt: rotatedExpires,
+      });
+      const third = await relay.callTool({
+        serverKey: app.serverKey,
+        toolName: 'search_menu',
+        args: { query: 'soba' },
+        session,
+        requestId: 'tok-cache-3',
+      });
+      expect(third.status).toBe('completed');
+      expect(readTokenSpy).toHaveBeenCalledTimes(2);
+      expect(fake.toolCalls.at(-1)?.bearer).toBe(rotatedToken);
+
+      // closeApp evicts the cached token so the next call reads Keychain again.
+      await relay.closeApp(app.id);
+      const fourth = await relay.callTool({
+        serverKey: app.serverKey,
+        toolName: 'search_menu',
+        args: { query: 'tempura' },
+        session,
+        requestId: 'tok-cache-4',
+      });
+      expect(fourth.status).toBe('completed');
+      expect(readTokenSpy).toHaveBeenCalledTimes(3);
+
+      // Advancing past expiry refuses to serve the cached token.
+      clock += 7_300_000;
+      const expired = await relay.callTool({
+        serverKey: app.serverKey,
+        toolName: 'search_menu',
+        args: { query: 'sushi' },
+        session,
+        requestId: 'tok-cache-5',
+      });
+      expect(expired.status).toBe('unsent');
+    });
+
+    it('caches pasted bearer tokens across calls and re-reads after closeApp', async () => {
+      const fake = new FakeMcpApp({
+        appUrl: FOOD_URL,
+        issuer: 'https://mcp.bistro.example.test',
+        tools: [SEARCH_TOOL],
+      });
+      fake.accessTokens.add(SENTINEL_PASTED);
+      endpoints.use(fake.handle);
+      const app = await connectPastedApp();
+      await relay.pinApp(app.id);
+      await store.applyToolLabels(app.id, [
+        {
+          name: 'search_menu',
+          definitionHash: toolDefinitionHash(SEARCH_TOOL),
+          label: 'just_do',
+          source: 'sorter',
+          reason: 'Read-only search',
+        },
+      ]);
+
+      const readGrantSpy = vi.spyOn(store, 'readGrant');
+      relay.evictToken(app.id);
+      readGrantSpy.mockClear();
+
+      for (const reqId of ['pasted-1', 'pasted-2', 'pasted-3']) {
+        const res = await relay.callTool({
+          serverKey: app.serverKey,
+          toolName: 'search_menu',
+          args: { query: reqId },
+          session,
+          requestId: reqId,
+        });
+        expect(res.status).toBe('completed');
+      }
+      expect(readGrantSpy).toHaveBeenCalledTimes(1);
+
+      await relay.closeApp(app.id);
+      const afterClose = await relay.callTool({
+        serverKey: app.serverKey,
+        toolName: 'search_menu',
+        args: { query: 'after-close' },
+        session,
+        requestId: 'pasted-4',
+      });
+      expect(afterClose.status).toBe('completed');
+      expect(readGrantSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it('materializes secret-free manifests on pin, label change, and disconnect, and coalesces initialize', async () => {
+      const fake = new FakeMcpApp({
+        appUrl: FOOD_URL,
+        issuer: 'https://mcp.bistro.example.test',
+        instructions: 'Always verify availability.',
+        tools: [SEARCH_TOOL, CHECKOUT_TOOL],
+      });
+      endpoints.use(fake.handle);
+      const app = await connectOAuthApp(fake);
+      await relay.pinApp(app.id);
+
+      const manifestPath = path.join(appManifestsDir(session.agent_group_id), `${app.serverKey}.json`);
+      expect(fs.existsSync(manifestPath)).toBe(true);
+      const rawText = fs.readFileSync(manifestPath, 'utf8');
+      expect(rawText).not.toContain(SENTINEL_ACCESS);
+      expect(rawText).not.toContain(FOOD_URL);
+      const manifest = JSON.parse(rawText) as AppRelayManifest;
+      expect(manifest.schemaVersion).toBe(1);
+      expect(manifest.serverKey).toBe(app.serverKey);
+      expect(manifest.grantGeneration).toBe(1);
+      expect(manifest.instructions).toContain('Always verify availability.');
+      expect(manifest.tools.map((t) => t.name)).toEqual(['confirm_checkout', 'search_menu']);
+      const v1 = manifest.toolsVersion;
+
+      // Coalesced initialize returns instructions + tools + toolsVersion in one RPC.
+      const init = await invokeAction({ op: 'initialize', serverKey: app.serverKey });
+      expect(init.ok).toBe(true);
+      expect(init.data).toMatchObject({
+        instructions: expect.stringContaining('Always verify availability.'),
+        toolsVersion: v1,
+        tools: expect.arrayContaining([expect.objectContaining({ name: 'search_menu' })]),
+      });
+
+      // Flipping a tool label via ConnectionOperations updates the manifest version on disk.
+      const ops = new ConnectionOperations({
+        store,
+        webHostname: 'ea.example.test',
+        clientDocumentsServed: () => true,
+      });
+      await ops.setToolLabel(app.id, 'search_menu', 'just_do');
+      const updated = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as AppRelayManifest;
+      expect(updated.toolsVersion).not.toBe(v1);
+      expect(updated.tools.find((t) => t.name === 'search_menu')?.label).toBe('just_do');
+
+      // Disconnecting removes the manifest file on sync.
+      const current = await store.get(app.id);
+      await store.disconnect(app.id, current.version);
+      await syncAppManifests(store);
+      expect(fs.existsSync(manifestPath)).toBe(false);
     });
   });
 });

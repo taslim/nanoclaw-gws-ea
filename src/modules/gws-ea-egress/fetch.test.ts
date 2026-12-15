@@ -11,7 +11,13 @@ import tls from 'node:tls';
 
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import { EgressError, publicFetch, type EgressDependencies, type PublicFetchOptions } from './fetch.js';
+import {
+  closeEgressPools,
+  EgressError,
+  publicFetch,
+  type EgressDependencies,
+  type PublicFetchOptions,
+} from './fetch.js';
 
 const dnsBoundary = vi.hoisted(() => ({
   lookup:
@@ -96,7 +102,8 @@ afterAll(async () => {
   await new Promise<void>((resolve) => server.close(() => resolve()));
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await closeEgressPools();
   server.closeAllConnections();
   seen.length = 0;
   resolved.length = 0;
@@ -380,5 +387,106 @@ describe('public fetch', () => {
     const pending = client({ redirect: 'none' })(`https://${HOST}/token`, { signal: controller.signal });
     controller.abort();
     expect((await failure(pending)).code).toBe('failed');
+  });
+
+  it('reuses a pooled keep-alive connection for the same hostname and pinned IP', async () => {
+    handler = reply(200, { 'content-type': 'application/json' }, '{"ok":true}');
+    const fetch = client({ redirect: 'none' });
+    for (let i = 0; i < 3; i += 1) {
+      const response = await fetch(`https://${HOST}/mcp?n=${i}`, { method: 'POST', body: '{}' });
+      expect(response.status).toBe(200);
+      await expect(response.json()).resolves.toEqual({ ok: true });
+      // Allow Undici's one-turn keep-alive release (setImmediate) before the next in-memory loopback call.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    expect(resolved).toEqual([HOST, HOST, HOST]);
+    expect(dialed).toEqual([`${HOST}@127.0.0.1:443`]);
+
+    await closeEgressPools();
+    const afterClose = await fetch(`https://${HOST}/mcp?n=after-close`, { method: 'POST', body: '{}' });
+    expect(afterClose.status).toBe(200);
+    expect(dialed).toEqual([`${HOST}@127.0.0.1:443`, `${HOST}@127.0.0.1:443`]);
+  });
+
+  it('dials a fresh connection when DNS resolves to a different IP and still refuses private IPs', async () => {
+    handler = reply(200, { 'content-type': 'application/json' }, '{"ok":true}');
+    dnsBoundary.lookup
+      .mockResolvedValueOnce([{ address: '93.184.216.34', family: 4 }])
+      .mockResolvedValueOnce([{ address: '93.184.216.35', family: 4 }])
+      .mockResolvedValueOnce([{ address: '10.0.0.5', family: 4 }]);
+    const fetch = publicFetch({ redirect: 'none' }, { connect: connectLoopback });
+
+    expect((await fetch(`https://${HOST}/mcp`, { method: 'POST', body: '{}' })).status).toBe(200);
+    expect((await fetch(`https://${HOST}/mcp`, { method: 'POST', body: '{}' })).status).toBe(200);
+    expect(dialed).toEqual([`${HOST}@93.184.216.34:443`, `${HOST}@93.184.216.35:443`]);
+
+    const refused = await failure(fetch(`https://${HOST}/mcp`, { method: 'POST', body: '{}' }));
+    expect(refused.code).toBe('refused');
+    expect(refused.detail).toEqual({ sent: false });
+    expect(seen).toHaveLength(2);
+  });
+
+  it('marks sent: true when a request times out on a reused warm keep-alive socket', async () => {
+    let calls = 0;
+    handler = (_request, response) => {
+      calls += 1;
+      if (calls === 1) {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end('{"warmed":true}');
+      }
+      // Second call never answers, forcing a timeout over the reused warm socket.
+    };
+    const fetch = client({ redirect: 'none' }, { timeoutMs: 150 });
+    expect((await fetch(`https://${HOST}/mcp`, { method: 'POST', body: '{"n":1}' })).status).toBe(200);
+    expect(dialed).toEqual([`${HOST}@127.0.0.1:443`]);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    const error = await failure(fetch(`https://${HOST}/mcp`, { method: 'POST', body: '{"n":2}' }));
+    expect(error.code).toBe('timeout');
+    expect(error.detail?.sent).toBe(true);
+    expect(dialed).toEqual([`${HOST}@127.0.0.1:443`]);
+  });
+
+  it('tracks sent state accurately per queued request when the pool is saturated', async () => {
+    const releaseSlow: Array<() => void> = [];
+    handler = (request, response) => {
+      if (request.url?.startsWith('/slow')) {
+        releaseSlow.push(() => {
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end('{"done":true}');
+        });
+        return;
+      }
+      // /queued-hang never answers once dispatched.
+    };
+    const fetch = client({ redirect: 'none' }, { timeoutMs: 250 });
+
+    // Saturate all 4 connections in the pool.
+    const inflight = [1, 2, 3, 4].map((n) => fetch(`https://${HOST}/slow-${n}`, { method: 'POST', body: '{}' }));
+    await vi.waitFor(() => {
+      expect(releaseSlow).toHaveLength(4);
+    });
+
+    // 5th request queues behind the 4 busy sockets, then gets dispatched and times out -> sent: true.
+    const queuedTimeout = failure(fetch(`https://${HOST}/queued-hang`, { method: 'POST', body: '{}' }));
+
+    // 6th request queues behind them and is aborted before ever being dispatched -> sent: false.
+    const cancelQueued = new AbortController();
+    const queuedAborted = failure(
+      fetch(`https://${HOST}/queued-aborted`, { method: 'POST', body: '{}', signal: cancelQueued.signal }),
+    );
+    cancelQueued.abort();
+    const abortedErr = await queuedAborted;
+    expect(abortedErr.code).toBe('failed');
+    expect(abortedErr.detail?.sent).toBe(false);
+
+    // Release the 4 initial requests so the 5th drains onto a warm socket and hangs until timeout.
+    for (const release of releaseSlow) release();
+    const responses = await Promise.all(inflight);
+    expect(responses.every((res) => res.status === 200)).toBe(true);
+
+    const timeoutErr = await queuedTimeout;
+    expect(timeoutErr.code).toBe('timeout');
+    expect(timeoutErr.detail?.sent).toBe(true);
   });
 });

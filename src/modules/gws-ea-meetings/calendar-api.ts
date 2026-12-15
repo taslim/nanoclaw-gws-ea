@@ -225,6 +225,8 @@ export interface MeetingsCalendarApi {
   listLocatedEvents(calendarId: string, timeMin: string, timeMax: string): Promise<LocatedEvent[]>;
   /** Host-only titles, names and series; outward answers project only permitted facts. */
   listEventDetails(calendarId: string, timeMin: string, timeMax: string): Promise<DetailedEvent[]>;
+  /** Minimal host-only projection for 6-month relationship history counts. */
+  listHistoryEvents?(calendarId: string, timeMin: string, timeMax: string): Promise<DetailedEvent[]>;
   /** `exists` when Google already holds that id, deleted or not. */
   insertEvent(
     calendarId: string,
@@ -277,6 +279,9 @@ const LOCATED_FIELDS = `${EVENT_FIELDS},location`;
 /** Includes titles and names, so nothing read with it may reach external-email. */
 const DETAIL_FIELDS =
   'id,etag,iCalUID,status,transparency,visibility,reminders(useDefault,overrides(method,minutes)),guestsCanModify,guestsCanInviteOthers,guestsCanSeeOtherGuests,attachments,privateCopy,endTimeUnspecified,anyoneCanAddSelf,colorId,source,summary,description,location,creator(email,displayName,self),organizer(email,self),attendees(email,displayName,responseStatus,resource,organizer,self),attendeesOmitted,recurringEventId,recurrence,originalStartTime(dateTime,date,timeZone),start(dateTime,date,timeZone),end(dateTime,date,timeZone),eventType,extendedProperties(private,shared),conferenceData';
+/** Minimal fields read by 6-month people_stats history tallies (no descriptions, locations, attachments, or conference payloads). */
+const HISTORY_FIELDS =
+  'id,iCalUID,status,organizer(email,self),attendees(email,displayName,responseStatus,resource,organizer,self),attendeesOmitted,recurringEventId,originalStartTime(dateTime,date,timeZone),start(dateTime,date,timeZone),end(dateTime,date,timeZone)';
 /** Google Meet's conference type, in a calendar's allowed types and in a create request. */
 const GOOGLE_MEET = 'hangoutsMeet';
 const MAX_PAGES = 10;
@@ -731,6 +736,9 @@ export function createMeetingsCalendarApi(options: GoogleClientOptions): Meeting
 
     listEventDetails: (calendarId, timeMin, timeMax) =>
       listPages(calendarId, timeMin, timeMax, DETAIL_FIELDS, toDetailedEvent),
+
+    listHistoryEvents: (calendarId, timeMin, timeMax) =>
+      listPages(calendarId, timeMin, timeMax, HISTORY_FIELDS, toDetailedEvent),
 
     async insertEvent(calendarId, eventId, event, sendUpdates) {
       const params = writeParams(event, sendUpdates);

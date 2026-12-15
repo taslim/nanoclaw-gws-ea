@@ -2,12 +2,14 @@
  * The principal's own remote MCP apps. The host owns them in an encrypted store; no agent sees a credential.
  */
 import { register } from '../../cli/registry.js';
+import { registerContainerEnv } from '../../container-env.js';
 import { onHostShutdown, onHostStart, runHostCleanup } from '../../host-lifecycle.js';
 import { log } from '../../log.js';
 import {
   notifyPaymentProviderDisconnected,
   registerBrowserPaymentProvider,
 } from '../gws-ea-browser/payment-provider.js';
+import { knownMainAgentGroupId } from '../gws-ea-profile/db.js';
 import { clientDocumentsServed } from '../gws-ea-web/index.js';
 import { registerWebMount } from '../gws-ea-web/mounts.js';
 import { registerAppActions } from './actions.js';
@@ -261,6 +263,7 @@ function ensureConnectionsRuntime(
             );
           }
         },
+        onTokenRotated: (appId) => getAppRelay()?.evictToken(appId),
         onTick: () => sorter.enqueuePending(),
         clientDocumentsServed,
       });
@@ -316,6 +319,12 @@ registerWebMount(connectionsWebMount);
 registerWebMount(clientDocumentsWebMount);
 registerAppActions();
 registerRelayAction({ relay: ensureAppRelayStarted });
+registerContainerEnv('gws-ea-connections:spawn-refresh', ({ agentGroupId }) => {
+  if (agentGroupId === knownMainAgentGroupId()) {
+    void getAppRelay()?.refreshPinnedApps();
+  }
+  return {};
+});
 registerSortToolsAction();
 registerHeldAppCallHandlers({ relay: ensureAppRelayStarted, store: () => activeStore });
 registerBrowserPaymentProvider(

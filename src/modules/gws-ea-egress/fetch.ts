@@ -9,14 +9,70 @@ import tls from 'node:tls';
 
 import { Agent, type buildConnector, type Dispatcher } from 'undici';
 
+import { onHostShutdown } from '../../host-lifecycle.js';
 import { RefusedDestination, resolveDestination, type Destination } from './resolve.js';
 
 const MAX_BODY_BYTES = 1024 * 1024;
 const TIMEOUT_MS = 10_000;
 const MAX_REDIRECTS = 3;
+const KEEP_ALIVE_TIMEOUT_MS = 15_000;
+const KEEP_ALIVE_MAX_TIMEOUT_MS = 30_000;
+const POOL_CONNECTIONS = 4;
+const MAX_POOLS = 64;
 const REDIRECTS = new Set([300, 301, 302, 303, 307, 308]);
 const NULL_BODY = new Set([204, 205, 304]);
 const JSON_TYPE = /^application\/(?:[\w.-]+\+)?json\s*(?:;|$)/iu;
+
+let nextConnectId = 1;
+const connectIds = new WeakMap<EgressDependencies['connect'], number>();
+const egressPools = new Map<string, Agent>();
+
+function connectId(connect: EgressDependencies['connect']): number {
+  let id = connectIds.get(connect);
+  if (id === undefined) {
+    id = nextConnectId;
+    nextConnectId += 1;
+    connectIds.set(connect, id);
+  }
+  return id;
+}
+
+function getPooledAgent(hostname: string, destination: Destination, dependencies: EgressDependencies): Agent {
+  const key = `${connectId(dependencies.connect)}\0${hostname}\0${destination.address}\0${destination.port}\0${dependencies.timeoutMs}`;
+  const existing = egressPools.get(key);
+  if (existing) {
+    egressPools.delete(key);
+    egressPools.set(key, existing);
+    return existing;
+  }
+  const agent = new Agent({
+    connect: pooledConnector(hostname, destination, dependencies),
+    connections: POOL_CONNECTIONS,
+    keepAliveTimeout: KEEP_ALIVE_TIMEOUT_MS,
+    keepAliveMaxTimeout: KEEP_ALIVE_MAX_TIMEOUT_MS,
+    headersTimeout: dependencies.timeoutMs,
+    bodyTimeout: dependencies.timeoutMs,
+  });
+  egressPools.set(key, agent);
+  while (egressPools.size > MAX_POOLS) {
+    const oldestKey = egressPools.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = egressPools.get(oldestKey);
+    egressPools.delete(oldestKey);
+    if (oldest) void oldest.close().catch(() => undefined);
+  }
+  return agent;
+}
+
+/** Destroys all pooled pinned-IP egress keep-alive agents. Called on host shutdown and test teardown. */
+export async function closeEgressPools(): Promise<void> {
+  if (egressPools.size === 0) return;
+  const agents = [...egressPools.values()];
+  egressPools.clear();
+  await Promise.allSettled(agents.map((agent) => agent.destroy(null)));
+}
+
+onHostShutdown(() => closeEgressPools());
 
 /** `refused`: the policy said no. `timeout`: the time cap ran out. `failed`: anything else on the way. */
 export type EgressFailure = 'refused' | 'timeout' | 'failed';
@@ -214,6 +270,170 @@ function pinned(url: URL): void {
   }
 }
 
+function parseRawHeaders(rawHeaders: readonly Buffer[] | null): IncomingHttpHeaders {
+  const headers: IncomingHttpHeaders = {};
+  if (!rawHeaders) return headers;
+  for (let i = 0; i + 1 < rawHeaders.length; i += 2) {
+    const name = rawHeaders[i].toString('latin1').toLowerCase();
+    const value = rawHeaders[i + 1].toString('latin1');
+    const existing = headers[name];
+    if (existing === undefined) {
+      headers[name] = value;
+    } else if (Array.isArray(existing)) {
+      existing.push(value);
+    } else {
+      headers[name] = [existing, value];
+    }
+  }
+  return headers;
+}
+
+function dispatchHop(
+  agent: Agent,
+  url: URL,
+  request: Outgoing,
+  maxBodyBytes: number,
+  signal: AbortSignal,
+  onSent: () => void,
+): Promise<Reply> {
+  return new Promise<Reply>((resolve, reject) => {
+    let settled = false;
+    let dispatched = false;
+    let redirected = false;
+    let status = 0;
+    let statusText = '';
+    let headers: IncomingHttpHeaders = {};
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let abortUpstream: ((err?: Error) => void) | undefined;
+
+    const cleanup = (): void => {
+      signal.removeEventListener('abort', onAbort);
+    };
+    const succeed = (reply: Reply): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(reply);
+    };
+    const fail = (error: unknown): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (error instanceof EgressError) {
+        reject(error);
+        return;
+      }
+      if (signal.aborted && signal.reason instanceof EgressError) {
+        reject(new EgressError(signal.reason.code, { sent: dispatched }));
+        return;
+      }
+      reject(new EgressError('failed', { sent: dispatched }));
+    };
+    const onAbort = (): void => {
+      const reason: unknown = signal.reason;
+      const err =
+        reason instanceof EgressError
+          ? new EgressError(reason.code, { ...reason.detail, sent: reason.detail?.sent ?? dispatched })
+          : new EgressError('failed', { sent: dispatched });
+      abortUpstream?.(err);
+      fail(err);
+    };
+
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    const handler: Dispatcher.DispatchHandler = {
+      onConnect(abort) {
+        abortUpstream = abort;
+        if (settled || signal.aborted) {
+          abort(signal.reason instanceof Error ? signal.reason : new EgressError('failed', { sent: false }));
+          return;
+        }
+        dispatched = true;
+        onSent();
+      },
+      onHeaders(statusCode, rawHeaders, _resume, reasonPhrase) {
+        status = statusCode;
+        statusText = reasonPhrase;
+        headers = parseRawHeaders(rawHeaders);
+        if (REDIRECTS.has(statusCode)) {
+          redirected = true;
+          succeed({ status: statusCode, statusText: '', headers, body: null });
+          // Stop reading any unbounded redirect body; destroying this single socket does not harm the pool.
+          abortUpstream?.(new Error('redirect'));
+          return false;
+        }
+        const encoding = headers['content-encoding'];
+        const declared = Number(headers['content-length']);
+        if (encoding !== undefined && encoding !== 'identity') {
+          const err = new EgressError('refused', { sent: true });
+          fail(err);
+          abortUpstream?.(err);
+          return false;
+        }
+        if (declared > maxBodyBytes) {
+          const err = new EgressError('refused', { sent: true, reason: 'response_too_large' });
+          fail(err);
+          abortUpstream?.(err);
+          return false;
+        }
+        return true;
+      },
+      onData(chunk) {
+        if (settled || redirected) return false;
+        if (!Buffer.isBuffer(chunk)) {
+          const err = new EgressError('failed', { sent: true });
+          fail(err);
+          abortUpstream?.(err);
+          return false;
+        }
+        size += chunk.length;
+        if (size > maxBodyBytes) {
+          const err = new EgressError('refused', { sent: true, reason: 'response_too_large' });
+          fail(err);
+          abortUpstream?.(err);
+          return false;
+        }
+        chunks.push(chunk);
+        return true;
+      },
+      onComplete() {
+        if (settled || redirected) return;
+        succeed({
+          status,
+          statusText,
+          headers,
+          body: Buffer.concat(chunks, size),
+        });
+      },
+      onError(error) {
+        if (settled || redirected) return;
+        fail(error);
+      },
+    };
+
+    try {
+      agent.dispatch(
+        {
+          origin: url.origin,
+          path: `${url.pathname}${url.search}`,
+          method: request.method,
+          headers: request.headers,
+          body: request.body,
+        },
+        handler,
+      );
+      /* eslint-disable-next-line no-catch-all/no-catch-all -- synchronous dispatch failures map to an unsent egress error */
+    } catch (error) {
+      fail(error);
+    }
+  });
+}
+
 async function hopOnce(
   url: URL,
   request: Outgoing,
@@ -226,52 +446,14 @@ async function hopOnce(
   const destination = await dependencies.resolve(url);
   if (destination.port !== 443) throw new EgressError('refused', { sent: false });
   if (signal.aborted) throw signal.reason;
-  let connected = false;
-  const agent = new Agent({
-    connect: connector(url.hostname, destination, dependencies, signal, () => {
-      connected = true;
-      onConnect();
-    }),
-    connections: 1,
-    headersTimeout: dependencies.timeoutMs,
-    bodyTimeout: dependencies.timeoutMs,
-  });
-  try {
-    const response = await agent.request({
-      origin: url.origin,
-      path: `${url.pathname}${url.search}`,
-      method: request.method,
-      headers: request.headers,
-      body: request.body,
-      signal,
-    });
-    if (REDIRECTS.has(response.statusCode)) {
-      discard(response.body);
-      return { status: response.statusCode, statusText: '', headers: response.headers, body: null };
-    }
-    return {
-      status: response.statusCode,
-      statusText: response.statusText,
-      headers: response.headers,
-      body: await capped(response, maxBodyBytes),
-    };
-  } catch (error) {
-    if (error instanceof EgressError) throw error;
-    if (signal.aborted && signal.reason instanceof EgressError) {
-      throw new EgressError(signal.reason.code, { sent: connected });
-    }
-    throw new EgressError('failed', { sent: connected });
-  } finally {
-    await agent.destroy(null);
-  }
+  const agent = getPooledAgent(url.hostname, destination, dependencies);
+  return dispatchHop(agent, url, request, maxBodyBytes, signal, onConnect);
 }
 
-function connector(
+function pooledConnector(
   hostname: string,
   destination: Destination,
   dependencies: EgressDependencies,
-  signal: AbortSignal,
-  onConnect: () => void,
 ): buildConnector.connector {
   return (_options, callback) => {
     const socket = dependencies.connect({
@@ -283,8 +465,9 @@ function connector(
     const settle = (): boolean => {
       if (settled) return false;
       settled = true;
+      clearTimeout(timer);
       socket.removeListener('error', fail);
-      signal.removeEventListener('abort', aborted);
+      socket.removeListener('close', closedBeforeConnect);
       return true;
     };
     const fail = (error: Error): void => {
@@ -292,49 +475,15 @@ function connector(
       socket.destroy();
       callback(error, null);
     };
-    const aborted = (): void => fail(new EgressError('failed', { sent: false }));
+    const closedBeforeConnect = (): void => fail(new EgressError('failed', { sent: false }));
+    const timer = setTimeout(() => fail(new EgressError('timeout', { sent: false })), dependencies.timeoutMs);
+    timer.unref();
     socket.once('secureConnect', () => {
-      if (settle()) {
-        onConnect();
-        callback(null, socket);
-      }
+      if (settle()) callback(null, socket);
     });
     socket.once('error', fail);
-    signal.addEventListener('abort', aborted, { once: true });
-    if (signal.aborted) aborted();
+    socket.once('close', closedBeforeConnect);
   };
-}
-
-/** Undici reports a destroyed body as an error event; this body is unwanted, so that is expected. */
-function discard(body: Dispatcher.ResponseData['body']): void {
-  body.on('error', () => undefined);
-  body.destroy();
-}
-
-async function capped(response: Dispatcher.ResponseData, maxBodyBytes: number): Promise<Buffer> {
-  const encoding = response.headers['content-encoding'];
-  const declared = Number(response.headers['content-length']);
-  if (encoding !== undefined && encoding !== 'identity') {
-    discard(response.body);
-    throw new EgressError('refused', { sent: true });
-  }
-  if (declared > maxBodyBytes) {
-    discard(response.body);
-    throw new EgressError('refused', { sent: true, reason: 'response_too_large' });
-  }
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const value of response.body) {
-    const chunk: unknown = value;
-    if (!Buffer.isBuffer(chunk)) throw new EgressError('failed', { sent: true });
-    size += chunk.length;
-    if (size > maxBodyBytes) {
-      discard(response.body);
-      throw new EgressError('refused', { sent: true, reason: 'response_too_large' });
-    }
-    chunks.push(chunk);
-  }
-  return Buffer.concat(chunks, size);
 }
 
 function parsesAsJson(text: string): boolean {

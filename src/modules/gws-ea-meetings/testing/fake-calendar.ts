@@ -336,6 +336,10 @@ export class FakeCalendar implements MeetingsCalendarApi {
     );
   }
 
+  listHistoryEvents(calendarId: string, timeMin: string, timeMax: string): Promise<DetailedEvent[]> {
+    return this.listEventDetails(calendarId, timeMin, timeMax);
+  }
+
   async insertEvent(calendarId: string, eventId: string, event: NewEvent, sendUpdates: SendUpdates) {
     this.call();
     const failure = this.injectedFor('insert');
@@ -475,6 +479,12 @@ export function delegatingCalendarApi(current: () => MeetingsCalendarApi): Meeti
     listEvents: (calendarId, timeMin, timeMax) => current().listEvents(calendarId, timeMin, timeMax),
     listLocatedEvents: (calendarId, timeMin, timeMax) => current().listLocatedEvents(calendarId, timeMin, timeMax),
     listEventDetails: (calendarId, timeMin, timeMax) => current().listEventDetails(calendarId, timeMin, timeMax),
+    listHistoryEvents: (calendarId, timeMin, timeMax) => {
+      const api = current();
+      return api.listHistoryEvents
+        ? api.listHistoryEvents(calendarId, timeMin, timeMax)
+        : api.listEventDetails(calendarId, timeMin, timeMax);
+    },
     insertEvent: (calendarId, eventId, event, sendUpdates) =>
       current().insertEvent(calendarId, eventId, event, sendUpdates),
     patchEvent: (calendarId, eventId, event, sendUpdates, etag) =>

@@ -307,6 +307,17 @@ describe('the Calendar client', () => {
     expect(requests[0].url.searchParams.get('singleEvents')).toBe('true');
     expect(requests[0].url.searchParams.get('fields')).toContain('summary');
 
+    const historyEvents = await api.listHistoryEvents!(
+      'pat@principal.example',
+      '2026-04-01T00:00:00Z',
+      '2026-10-01T00:00:00Z',
+    );
+    expect(historyEvents.map((event) => event.id)).toEqual(['e1', 'e2']);
+    const historyFields = requests[2].url.searchParams.get('fields') ?? '';
+    expect(historyFields).toContain('attendeesOmitted');
+    expect(historyFields).toContain('recurringEventId');
+    expect(historyFields).not.toMatch(/description|location|attachments|conferenceData|summary/u);
+
     const endless = stubGoogle(() => ({ status: 200, body: page('more', 'e') }));
     await expect(
       endless.api.listEventDetails('pat@principal.example', '2026-01-01T00:00:00Z', '2026-12-31T00:00:00Z'),

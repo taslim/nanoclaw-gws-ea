@@ -322,7 +322,7 @@ describe('outward availability in the principal’s days', () => {
         .map(([id]) => id)
         .sort();
     const booked = answerData(await reads.book({ ...BOOK, title: 'Morgan and Juno' }, emailSession, 'facts-book'));
-    expect(historyCalendars()).toEqual([PRINCIPAL, TEAM].sort());
+    expect(historyCalendars()).toEqual([]);
     history.mockClear();
     expect(booked.people).toEqual(answer.people);
     expect(booked.meeting_lengths).toEqual(answer.meeting_lengths);
@@ -330,7 +330,7 @@ describe('outward availability in the principal’s days', () => {
       await reads.changeBooking({ booking: booked.booking, start: LATER }, emailSession, 'facts-move'),
     );
     expect(moved.people).toEqual(answer.people);
-    expect(historyCalendars()).toEqual([PRINCIPAL, TEAM].sort());
+    expect(historyCalendars()).toEqual([]);
     expect(moved).toMatchObject({ organizer: 'the principal', move: 'change' });
     expect(JSON.stringify(moved)).not.toMatch(/Private record name|Private invitation|2026-09-01|copied@|body@/u);
     const chatAnswer = await reads.freeTime(RANGE, chatSession, 'chat-facts');

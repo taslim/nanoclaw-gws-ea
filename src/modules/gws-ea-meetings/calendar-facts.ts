@@ -10,10 +10,13 @@
  * people wrote come back capped and wrapped as untrusted text.
  */
 import { forbidden, invalidArgs } from '../../cli/delivery-action.js';
+import { getDb } from '../../db/connection.js';
+import type { DbDriver } from '../../db/driver.js';
 import { EMAIL_PATTERN, identityMatchKey } from '../../gws-ea/validation.js';
 import { isPrincipalCalendar } from '../gws-ea-inbox/calendar-notifications.js';
 import { assistantAddresses } from '../gws-ea-inbox/runtime.js';
 import { untrustedLine } from '../gws-ea-inbox/untrusted.js';
+import { registerPersonForgetHook } from '../gws-ea-people/db.js';
 import { loadTimeline, zoneAt, zoneForDay, type Timeline } from '../gws-ea-whereabouts/timeline.js';
 import { getGwsEaProfile, principalRecognizer, type PrincipalRecognizer } from '../gws-ea-profile/db.js';
 import {
@@ -43,6 +46,58 @@ import {
 const MAX_WINDOW_DAYS = 14;
 const MAX_LISTED_CONFLICTS = 50;
 const HISTORY_DAYS = 183;
+const HISTORY_CACHE_TTL_MS = 15 * 60_000;
+const HISTORY_CACHE_MAX_KEYS = 16;
+
+interface RawPersonTally {
+  readonly meetings: number;
+  readonly byCalendar: ReadonlyMap<string, number>;
+  readonly oneOnOnes: number;
+  readonly seriesCount: number;
+  readonly first: number;
+  readonly last: number;
+  readonly name: string | undefined;
+}
+
+interface HistorySnapshot {
+  readonly historyStart: number;
+  readonly counts: PeopleCounts;
+  readonly tallies: ReadonlyMap<string, RawPersonTally>;
+}
+
+interface HistoryCache {
+  epoch: number;
+  readonly entries: Map<string, { readonly snapshot: HistorySnapshot; readonly fetchedAt: number }>;
+  readonly inFlight: Map<string, Promise<HistorySnapshot>>;
+}
+
+const historyCaches = new WeakMap<DbDriver, HistoryCache>();
+
+function historyCacheForDb(): HistoryCache {
+  const db = getDb();
+  let cache = historyCaches.get(db);
+  if (!cache) {
+    cache = { epoch: 0, entries: new Map(), inFlight: new Map() };
+    historyCaches.set(db, cache);
+  }
+  return cache;
+}
+
+/** Drops cached 6-month history tallies when a past-dated write or person-forget could affect them. */
+export function invalidatePeopleStatsCache(affectedStartMs?: number): void {
+  if (affectedStartMs !== undefined && Number.isFinite(affectedStartMs) && affectedStartMs >= Date.now()) {
+    return;
+  }
+  const cache = historyCaches.get(getDb());
+  if (!cache) return;
+  cache.epoch += 1;
+  cache.entries.clear();
+  cache.inFlight.clear();
+}
+
+registerPersonForgetHook('gws-ea-meetings:people-stats-cache', async () => {
+  invalidatePeopleStatsCache();
+});
 /** A meeting with more people than this says little about any one of them. */
 const MAX_MEETING_SIZE = 8;
 const MAX_LISTED_PEOPLE = 100;
@@ -143,6 +198,7 @@ interface FactsView {
   readonly timeline: Timeline;
   readonly timezone: string;
   readonly addresses: PrincipalRecognizer;
+  readonly principalEmails: readonly string[];
   readonly calendars: readonly string[];
   readonly names: ReadonlyMap<string, CalendarName>;
 }
@@ -260,6 +316,7 @@ export function createCalendarFactTools(deps: CalendarFactsDeps) {
       timeline,
       timezone: zoneAt(timeline, at) ?? 'UTC',
       addresses,
+      principalEmails: [...new Set(profile.principal_emails.map(mailbox))].sort(),
       calendars,
       names: calendarNames(principal, addresses),
     };
@@ -269,15 +326,16 @@ export function createCalendarFactTools(deps: CalendarFactsDeps) {
    * A copy Google gives no readable time fails the call: a count that skipped
    * it would be wrong without anyone knowing.
    */
-  async function copiesIn(view: FactsView, span: Span): Promise<Copy[]> {
+  async function copiesIn(view: FactsView, span: Span, mode: 'detail' | 'history' = 'detail'): Promise<Copy[]> {
+    const api = calendar();
+    const list =
+      mode === 'history' && api.listHistoryEvents
+        ? (calendarId: string, timeMin: string, timeMax: string) => api.listHistoryEvents!(calendarId, timeMin, timeMax)
+        : (calendarId: string, timeMin: string, timeMax: string) => api.listEventDetails(calendarId, timeMin, timeMax);
     const listings = await Promise.all(
       view.calendars.map(async (calendarId) => ({
         calendarId,
-        events: await calendar().listEventDetails(
-          calendarId,
-          iso(span.start - READ_MARGIN_MS),
-          iso(span.end + READ_MARGIN_MS),
-        ),
+        events: await list(calendarId, iso(span.start - READ_MARGIN_MS), iso(span.end + READ_MARGIN_MS)),
       })),
     );
     return listings.flatMap(({ calendarId, events }) =>
@@ -362,12 +420,13 @@ export function createCalendarFactTools(deps: CalendarFactsDeps) {
     };
   };
 
-  const readHistory = async () => {
-    const view = await viewOf();
-    const assistant = new Set([...(await assistantAddresses())].map(mailbox));
-    const now = Date.now();
+  async function computeHistorySnapshot(
+    view: FactsView,
+    assistant: ReadonlySet<string>,
+    now: number,
+  ): Promise<HistorySnapshot> {
     const history = { start: now - HISTORY_DAYS * DAY, end: now };
-    const copies = (await copiesIn(view, history)).filter(
+    const copies = (await copiesIn(view, history, 'history')).filter(
       (copy) => copy.span.start >= history.start && copy.span.start < history.end,
     );
 
@@ -425,7 +484,7 @@ export function createCalendarFactTools(deps: CalendarFactsDeps) {
     }
     counted.sort((a, b) => a.copy.span.start - b.copy.span.start || a.copy.meeting.localeCompare(b.copy.meeting));
 
-    interface Tally {
+    interface MutableTally {
       meetings: number;
       byCalendar: Map<string, number>;
       oneOnOnes: number;
@@ -434,7 +493,7 @@ export function createCalendarFactTools(deps: CalendarFactsDeps) {
       last: number;
       name: string | undefined;
     }
-    const tallies = new Map<string, Tally>();
+    const mutable = new Map<string, MutableTally>();
     for (const {
       copy: { event, span },
       calendars,
@@ -447,7 +506,7 @@ export function createCalendarFactTools(deps: CalendarFactsDeps) {
         others.set(email, attendee);
       }
       for (const [email, attendee] of others) {
-        const tally = tallies.get(email) ?? {
+        const tally = mutable.get(email) ?? {
           meetings: 0,
           byCalendar: new Map<string, number>(),
           oneOnOnes: 0,
@@ -464,10 +523,70 @@ export function createCalendarFactTools(deps: CalendarFactsDeps) {
         tally.last = span.start;
         // Meetings run earliest first, so the latest name given wins.
         if (attendee.displayName !== undefined) tally.name = attendee.displayName;
-        tallies.set(email, tally);
+        mutable.set(email, tally);
       }
     }
 
+    const tallies = new Map<string, RawPersonTally>();
+    for (const [email, tally] of mutable) {
+      tallies.set(email, {
+        meetings: tally.meetings,
+        byCalendar: tally.byCalendar,
+        oneOnOnes: tally.oneOnOnes,
+        seriesCount: tally.series.size,
+        first: tally.first,
+        last: tally.last,
+        name: tally.name,
+      });
+    }
+    return { historyStart: history.start, counts, tallies };
+  }
+
+  const readHistory = async () => {
+    const view = await viewOf();
+    const assistant = new Set([...(await assistantAddresses())].map(mailbox));
+    const now = Date.now();
+    const localDay = dayLabel(now, view.timezone);
+    const cacheKey = JSON.stringify([
+      [...view.calendars].sort(),
+      view.principalEmails,
+      [...assistant].sort(),
+      view.timeline.version,
+      localDay,
+    ]);
+    const cache = historyCacheForDb();
+    const hit = cache.entries.get(cacheKey);
+    let snapshot: HistorySnapshot;
+    if (hit && now - hit.fetchedAt < HISTORY_CACHE_TTL_MS && now >= hit.fetchedAt) {
+      snapshot = hit.snapshot;
+    } else {
+      let pending = cache.inFlight.get(cacheKey);
+      if (!pending) {
+        const startEpoch = cache.epoch;
+        const job = computeHistorySnapshot(view, assistant, now).then((computed) => {
+          if (cache.epoch === startEpoch) {
+            cache.entries.delete(cacheKey);
+            cache.entries.set(cacheKey, { snapshot: computed, fetchedAt: Date.now() });
+            while (cache.entries.size > HISTORY_CACHE_MAX_KEYS) {
+              const oldest = cache.entries.keys().next().value;
+              if (oldest === undefined) break;
+              cache.entries.delete(oldest);
+            }
+          }
+          return computed;
+        });
+        pending = job;
+        cache.inFlight.set(cacheKey, job);
+        void job
+          .finally(() => {
+            if (cache.inFlight.get(cacheKey) === job) cache.inFlight.delete(cacheKey);
+          })
+          .catch(() => undefined);
+      }
+      snapshot = await pending;
+    }
+
+    const { historyStart, counts, tallies } = snapshot;
     return (asked?: readonly string[]) => {
       const people = [...new Set(asked ?? tallies.keys())]
         .map((email): PersonStats => {
@@ -480,7 +599,7 @@ export function createCalendarFactTools(deps: CalendarFactsDeps) {
               [...(tally?.byCalendar ?? [])].sort(([a, inA], [b, inB]) => inB - inA || a.localeCompare(b)),
             ),
             one_on_ones: tally?.oneOnOnes ?? 0,
-            recurring_series: tally?.series.size ?? 0,
+            recurring_series: tally?.seriesCount ?? 0,
             first_meeting:
               tally === undefined ? null : dayLabel(tally.first, zoneAt(view.timeline, tally.first) ?? 'UTC'),
             last_meeting: tally === undefined ? null : dayLabel(tally.last, zoneAt(view.timeline, tally.last) ?? 'UTC'),
@@ -488,12 +607,12 @@ export function createCalendarFactTools(deps: CalendarFactsDeps) {
         })
         .sort((a, b) => b.meetings - a.meetings || a.identity.localeCompare(b.identity));
       const listed = people.slice(0, MAX_LISTED_PEOPLE);
-      const since = dayLabel(history.start, zoneAt(view.timeline, history.start) ?? 'UTC');
+      const since = dayLabel(historyStart, zoneAt(view.timeline, historyStart) ?? 'UTC');
       return {
         since,
         people: listed,
         people_not_listed: people.length - listed.length,
-        events: counts,
+        events: { ...counts },
         message: listMessage(
           `Counted ${counts.counted} meetings the principal organized or accepted since ${since}, with ${tallies.size} people.`,
           listed.map((person) => personLine(person, view)),
