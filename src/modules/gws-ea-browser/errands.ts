@@ -1155,7 +1155,6 @@ export class ErrandControlCoordinator {
           return { admitted: false, reason: 'waiting_for_profile', leaseHolderErrandId: leaseHolder.id };
         }
       }
-      // An unlabelled click or Enter otherwise defaults to navigation and can repeat the submission.
       if (
         errand.effect_state === 'unknown' &&
         request.actor === 'agent' &&
@@ -1568,7 +1567,6 @@ export class ErrandControlCoordinator {
       if (!errand) return { ok: false, reason: 'not_found' };
       if (errand.control_epoch !== expectedEpoch) return { ok: false, reason: 'stale_epoch' };
       if (errand.controller !== 'principal') return { ok: false, reason: 'invalid_state' };
-      // Preserve a pre-existing hold, including its identity and outstanding approvals.
       if (options.possibleSubmission && (errand.effect_state !== 'unknown' || currentPrincipalTouch(errand) !== null)) {
         const nextAttemptId = `eff-${randomUUID()}`;
         const update = await this.db.run(

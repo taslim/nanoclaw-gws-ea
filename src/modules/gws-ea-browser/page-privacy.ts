@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { CDPSession, ElementHandle, Page } from 'playwright-core';
 
 import { sharesTargetSession } from './page-targets.js';
@@ -429,8 +430,6 @@ async function visitPiercedFields(
           session.send('Page.createIsolatedWorld', { frameId, worldName: objectGroupPrefix }),
         );
         const handed: Array<{ objectId: string }> = [];
-        // A round trip per field leaves even a moderately sized form vulnerable to
-        // changing mid-scan. Pipeline bounded batches in the same isolated world.
         const batchSize = 64;
         for (let start = 0; start < backendNodeIds.length; start += batchSize) {
           const batch = backendNodeIds.slice(start, start + batchSize);
@@ -938,7 +937,7 @@ export async function scrubTakeoverSecretInputs(page: Page): Promise<TakeoverScr
     if (!result.retry || attempt === 3 || Date.now() >= deadline || page.isClosed?.()) {
       return { ...result, scrubbedCount, permanentlyTainted };
     }
-    await new Promise<void>((resolve) => setTimeout(resolve, 20 * (attempt + 1)));
+    await delay(20 * (attempt + 1));
   }
 }
 

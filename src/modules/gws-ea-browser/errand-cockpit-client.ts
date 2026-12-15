@@ -507,8 +507,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
 
   function viewMetrics() {
     const zoomed = isZoomed();
-    if (stage) stage.dataset.zoomed = String(zoomed);
-    canvas.style.setProperty('--tab-ratio', String(frameW / frameH));
+    if (stage && stage.dataset.zoomed !== String(zoomed)) stage.dataset.zoomed = String(zoomed);
     const rect = canvas.getBoundingClientRect();
     const cssW = rect.width || frameW, cssH = rect.height || frameH;
     const fit = Math.min(cssW / frameW, cssH / frameH);
@@ -526,8 +525,11 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     panX = clamp(panX, 0, maxPanX);
     panY = clamp(panY, 0, maxPanY);
     if (zoomPill) {
-      zoomPill.hidden = !zoomed;
-      if (zoomed) zoomPill.textContent = (zoomMode === 'custom' ? customScale : scale).toFixed(1) + '× · Reset';
+      if (zoomPill.hidden === zoomed) zoomPill.hidden = !zoomed;
+      if (zoomed) {
+        const label = (zoomMode === 'custom' ? customScale : scale).toFixed(1) + '× · Reset';
+        if (zoomPill.textContent !== label) zoomPill.textContent = label;
+      }
     }
     return { rect, cssW, cssH, viewW, viewH, maxPanX, maxPanY, drawX, drawY, drawW, drawH };
   }
@@ -535,8 +537,11 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   function renderFrame() {
     if (!hasFrame || !frameBufferCtx) return;
     if (bufferedFrameMeta) {
-      if (bufferedFrameMeta.width > 0) frameW = bufferedFrameMeta.width;
-      if (bufferedFrameMeta.height > 0) frameH = bufferedFrameMeta.height;
+      if (bufferedFrameMeta.width !== frameW || bufferedFrameMeta.height !== frameH) {
+        if (bufferedFrameMeta.width > 0) frameW = bufferedFrameMeta.width;
+        if (bufferedFrameMeta.height > 0) frameH = bufferedFrameMeta.height;
+        canvas.style.setProperty('--tab-ratio', String(frameW / frameH));
+      }
     }
     const { cssW, cssH, viewW, viewH, drawX, drawY, drawW, drawH } = viewMetrics();
     const scaleX = cssW > 0 ? canvas.width / cssW : 1, scaleY = cssH > 0 ? canvas.height / cssH : 1;
@@ -797,8 +802,6 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       }
     }
     const gen = ++wsGeneration;
-    incomingFrameMeta = null;
-    pendingFrame = null;
     viewerId = '';
     role = 'watch';
     clearImage();
@@ -947,8 +950,6 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       role = 'watch';
       clearImage();
       updateModeChrome();
-      incomingFrameMeta = null;
-      pendingFrame = null;
       setDialogSubmitting(false);
       if (ev.code === 4401) {
         enterSessionUnavailableState(401);
@@ -1420,7 +1421,6 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   });
   on(selectCancelBtn, 'click', () => closeModal(selectModal));
 
-  // A touch becomes either a tap on release, scrolling, or a local pinch. Never press during a swipe.
   on(canvas, 'pointerdown', (event) => {
     canvas.setPointerCapture(event.pointerId);
     activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });

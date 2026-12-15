@@ -41,6 +41,9 @@ import type { ErrandTabManager, ErrandTabSummary } from './windows.js';
 export const ERRAND_VIEWPORT_WIDTH = 1_280;
 export const ERRAND_VIEWPORT_HEIGHT = 800;
 const SCREENCAST_QUALITY = 78;
+const MOTION_SETTLE_MS = 300;
+const MAX_PNG_PIXELS = 2_500_000;
+const MAX_PNG_BASE64_LENGTH = 1_400_000;
 const MAX_WS_BUFFERED_BYTES = 512 * 1024;
 const DEFAULT_WATCH_MAX_FPS = 15;
 const DEFAULT_CONTROL_MAX_FPS = 24;
@@ -57,10 +60,9 @@ const MAX_DISCRETE_EVENTS_PER_SEC = 40;
 const MAX_CONTINUOUS_EVENTS_PER_SEC = 200;
 const FATAL_UTF8 = new TextDecoder('utf-8', { fatal: true });
 const BIDI_MARKS = /[\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
-// Both the standalone errand id and the canonical encodeURIComponent form of a delegated
-// thread are persisted as errand keys. Match the entire path segment before decoding once.
-export const ERRAND_ID_SOURCE =
-  '(?:[A-Za-z0-9][A-Za-z0-9_-]{0,63}|system%3Aa2a%3A[A-Za-z0-9_-]{1,128}%3A[A-Za-z0-9_-]{1,160})';
+const STANDALONE_ERRAND_ID_SOURCE = '[A-Za-z0-9][A-Za-z0-9_-]{0,63}';
+const ENCODED_THREAD_ID_SOURCE = 'system%3Aa2a%3A[A-Za-z0-9_-]{1,128}%3A[A-Za-z0-9_-]{1,160}';
+export const ERRAND_ID_SOURCE = `(?:${STANDALONE_ERRAND_ID_SOURCE}|${ENCODED_THREAD_ID_SOURCE})`;
 const WS_ROUTE_RE = new RegExp(`^\\/browser\\/(${ERRAND_ID_SOURCE})\\/ws$`, 'u');
 
 export function stripUnsafeChars(value: string): string {
@@ -221,7 +223,6 @@ interface CockpitClient {
   readonly identity: VerifiedWebIdentity;
   readonly policyDigest: string;
   controlEpoch: number;
-  maxFps: number;
   lastSentSeq: number;
   lastSentAtMs: number;
   lastBytes: number;
@@ -839,12 +840,10 @@ export class ErrandCockpitManager {
               sendJson(client.ws, errandStatePayload(errand, 'control', false));
             } else {
               cockpit.control = { phase: 'watch' };
-              client.maxFps = this.watchMaxFps;
             }
             resolve(ready);
           };
           client.controlEpoch = errand.control_epoch;
-          client.maxFps = this.controlMaxFps;
           invalidateFrames(cockpit);
           cockpit.control = { phase: 'attaching', clientId: client.clientId, afterSeq: cockpit.frameSeq, finish };
           this.broadcastErrandState(errand);
@@ -911,7 +910,6 @@ export class ErrandCockpitManager {
     const active = cockpit.control.clientId !== undefined ? cockpit.clients.get(cockpit.control.clientId) : undefined;
     if (active && active.controlEpoch < newEpoch) {
       clearControl(cockpit);
-      active.maxFps = this.watchMaxFps;
       sendJson(active.ws, { type: 'replaced', message: 'Control moved to another device.' });
       closeSocketBounded(active.ws, 4409, 'Replaced by another device');
     }
@@ -939,7 +937,6 @@ export class ErrandCockpitManager {
       void setPageTakeoverNavigation(cockpit.page, false);
       for (const client of cockpit.clients.values()) {
         client.controlEpoch = errand.control_epoch;
-        client.maxFps = this.watchMaxFps;
       }
     } else {
       void setPageTakeoverNavigation(cockpit.page, true);
@@ -947,7 +944,6 @@ export class ErrandCockpitManager {
         const controller = cockpit.clients.get(cockpit.control.clientId);
         if (controller && controller.controlEpoch !== errand.control_epoch) {
           clearControl(cockpit);
-          controller.maxFps = this.watchMaxFps;
         }
       }
     }
@@ -1328,7 +1324,6 @@ export class ErrandCockpitManager {
       identity,
       policyDigest,
       controlEpoch: errand.control_epoch,
-      maxFps: this.watchMaxFps,
       lastSentSeq: 0,
       lastSentAtMs: 0,
       lastBytes: 0,
@@ -1556,15 +1551,14 @@ export class ErrandCockpitManager {
       cockpit.minAcceptedClickSeq = cockpit.frameSeq + 1;
     }
     if (cockpit.refreshTimer) clearTimeout(cockpit.refreshTimer);
-    // A motion frame is cheap to send. Once the tab stops changing, replace it with a native detail frame.
-    // Refresh an idle controller before its last displayed view expires, even on a completely static page.
     if (source === 'motion' || cockpit.control.clientId !== undefined || !cockpit.screencastActive) {
+      const idleRefreshMs = Math.max(500, this.maxClickFrameAgeMs * 0.65);
       cockpit.refreshTimer = setTimeout(
         () => {
           cockpit.refreshTimer = undefined;
           void this.captureBootstrapScreenshot(cockpit);
         },
-        source === 'motion' ? 300 : Math.max(500, this.maxClickFrameAgeMs * 0.65),
+        source === 'motion' ? MOTION_SETTLE_MS : idleRefreshMs,
       );
       cockpit.refreshTimer.unref();
     }
@@ -1608,13 +1602,12 @@ export class ErrandCockpitManager {
       // An OS window can be shorter than its emulated viewport. An implicit capture then
       // clips the content but reports the CSS height, displacing every tap near the bottom.
       const clip = { x: metrics.pageX ?? 0, y: metrics.pageY ?? 0, width, height, scale: metrics.scale || 1 };
-      // Avoid lossless multi-megabyte photos and large displays monopolizing a slow link.
       let data =
-        width * height <= 2_500_000
+        width * height <= MAX_PNG_PIXELS
           ? (await cdp.send('Page.captureScreenshot', { format: 'png', clip, captureBeyondViewport: false })).data
           : undefined;
       if (!current()) return;
-      if (!data || data.length > 1_400_000) {
+      if (!data || data.length > MAX_PNG_BASE64_LENGTH) {
         data = (
           await cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: 94, clip, captureBeyondViewport: false })
         ).data;
@@ -1710,9 +1703,11 @@ export class ErrandCockpitManager {
     ) {
       return;
     }
-    const budget = cockpit.control.clientId === client.clientId ? 2_100_000 : 1_000_000;
+    const controlling = cockpit.control.clientId === client.clientId;
+    const budget = controlling ? 2_100_000 : 1_000_000;
+    const maxFps = controlling ? this.controlMaxFps : this.watchMaxFps;
     const byteInterval = frame.source === 'motion' ? Math.min(200, (client.lastBytes * 1000) / budget) : 0;
-    const minIntervalMs = Math.max(16, byteInterval, Math.floor(1_000 / Math.max(1, client.maxFps)));
+    const minIntervalMs = Math.max(16, byteInterval, Math.floor(1_000 / Math.max(1, maxFps)));
     const delayMs = Math.max(0, minIntervalMs - (Date.now() - client.lastSentAtMs));
     const flush = (): void => {
       client.pushTimer = undefined;
@@ -1913,7 +1908,6 @@ export class ErrandCockpitManager {
       return;
     switch (msg.type) {
       case 'pointerdown': {
-        // A delayed press belongs to the image at pointer-down, never a newer one acknowledged in transit.
         const seq = msg.frameSeq ?? 0;
         const image = client.sentFrames.get(seq);
         if (!image?.rendered || seq < cockpit.minAcceptedClickSeq || msg.x >= image.width || msg.y >= image.height) {
@@ -2640,13 +2634,12 @@ export class ErrandCockpitManager {
   private async teardownCockpit(cockpit: LiveErrandCockpit, closeReason: string): Promise<void> {
     cockpit.switchGeneration += 1;
     cockpit.pageGeneration += 1;
-    cockpit.frameFenceGeneration += 1;
+    invalidateFrames(cockpit);
     cockpit.detachPageListeners();
     cockpit.detachTabListeners();
     clearControl(cockpit);
     if (!cockpit.page.isClosed()) void setPageTakeoverNavigation(cockpit.page, false);
     clearPendingInput(cockpit);
-    invalidateFrames(cockpit);
     const existingClients = [...cockpit.clients.values()];
     for (const client of existingClients) {
       clearInterval(client.heartbeatTimer);

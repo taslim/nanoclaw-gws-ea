@@ -16,7 +16,8 @@ import {
   type Shell,
 } from '../gws-ea-web/kit/index.js';
 import { ERRAND_COCKPIT_SCRIPT } from './errand-cockpit-client.js';
-import type { BrowserErrandController, BrowserIdentityContext } from './errands.js';
+import { PRINCIPAL_HOLD_CONTROLLERS, type BrowserErrandController, type BrowserIdentityContext } from './errands.js';
+import { CANCELLABLE_WATCH_STATES } from './errand-activity.js';
 import type { WatchStatus } from './watch-state.js';
 
 export interface ErrandIndexRow {
@@ -593,11 +594,7 @@ function renderErrandStatic(item: ErrandStaticViewData): string {
   ];
 
   const actions: string[] = [];
-  const disconnected =
-    item.controller === 'principal_interrupted' ||
-    item.controller === 'principal' ||
-    item.controller === 'principal_paused' ||
-    item.controller === 'principal_frozen';
+  const disconnected = PRINCIPAL_HOLD_CONTROLLERS.has(item.controller);
   if (!item.watch && disconnected) {
     actions.push(
       `<form method="post" action="${escapeHtml(baseHref)}/handback" data-json-form="reload" data-browser-action><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><input type="hidden" name="mode" value="continue"><button class="button button-primary" type="submit">Ask assistant to check</button></form>`,
@@ -624,7 +621,7 @@ function renderErrandStatic(item: ErrandStaticViewData): string {
         `<form method="post" action="${escapeHtml(baseHref)}/watch-action" data-json-form="reload" data-browser-action><input type="hidden" name="watchId" value="${watchId}"><input type="hidden" name="op" value="rearm"><button class="button button-primary" type="submit">Rearm watch</button></form>`,
       );
     }
-    if (['awaiting_principal', 'armed', 'checking', 'triggered', 'preparing', 'blocked'].includes(item.watch.status)) {
+    if (CANCELLABLE_WATCH_STATES.has(item.watch.status)) {
       actions.push(
         `<form method="post" action="${escapeHtml(baseHref)}/watch-action" data-json-form="reload" data-browser-action><input type="hidden" name="watchId" value="${watchId}"><input type="hidden" name="op" value="cancel"><button class="button button-quiet" type="submit">Cancel watch</button></form>`,
       );

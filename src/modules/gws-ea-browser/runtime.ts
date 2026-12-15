@@ -963,7 +963,6 @@ export class BrowserRuntime {
         }
         continue;
       }
-      // A principal may have connected while the worker/checkout check was awaiting the database.
       if ((await this.keepJobPage(errandId)) || this.errandPageHooks.hasViewer?.(errandId)) continue;
       if (this.activities || this.stopped || this.activityVersion !== version) return;
       await this.closeJob(errandId);

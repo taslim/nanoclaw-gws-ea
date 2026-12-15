@@ -16,7 +16,7 @@ import { noVerifiedPrincipalMessage } from '../gws-ea-profile/approval-wording.j
 import { isVerifiedPrincipalUser, principalApproverUserId } from '../gws-ea-profile/db.js';
 import type { BrowserExecutionContext, BrowserQueuedAction } from './actions.js';
 import { browserAvailability } from './availability.js';
-import type { BrowserRequest } from './db.js';
+import { BrowserStore, type BrowserRequest } from './db.js';
 import { captureBrowserDiagnosticRefusal } from './diagnostics.js';
 import {
   ErrandControlCoordinator,
@@ -1345,13 +1345,7 @@ export async function recordUnknownBrowserPurchaseRequest(
   const hasErrandsTable = await db.hasTable('gws_ea_browser_errands');
   const coordinator = hasErrandsTable ? new ErrandControlCoordinator(db) : undefined;
   await db.transaction(async () => {
-    if (options?.onlyWhenIdle) {
-      const active = await db.get<{ id: string }>(
-        'SELECT id FROM gws_ea_browser_requests WHERE job_id = ? AND answered_at IS NULL LIMIT 1',
-        req.job_id,
-      );
-      if (active) return;
-    }
+    if (options?.onlyWhenIdle && (await new BrowserStore(db).hasPending(req.job_id))) return;
     if (intentStore) {
       const committingIds = new Set<string>();
       if (payloadIntentId) {

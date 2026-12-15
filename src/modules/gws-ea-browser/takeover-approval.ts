@@ -5,7 +5,6 @@ import { log } from '../../log.js';
 import { detachApproval, finishApprovalWithdrawal } from '../approvals/lifecycle.js';
 import { registerApprovalResolvedHandler } from '../approvals/primitive.js';
 import { readWebPolicy } from '../gws-ea-web/policy.js';
-import type { BrowserExecutionContext } from './actions.js';
 import {
   ErrandControlCoordinator,
   PRINCIPAL_HOLD_CONTROLLERS,
@@ -269,8 +268,8 @@ function pruneClosedOrphanedPages(errandId: string): Page[] {
   return open;
 }
 
-function listLiveErrandPages(errandId: string, runtime?: BrowserExecutionContext['runtime']): Page[] {
-  const activeRuntime = runtime ?? activeTakeoverQueue?.runtime;
+function listLiveErrandPages(errandId: string): Page[] {
+  const activeRuntime = activeTakeoverQueue?.runtime;
   const listed = activeRuntime?.existingPagesForErrand?.(errandId);
   const seen = new Set<Page>();
   const pages: Page[] = [];
@@ -288,14 +287,10 @@ function listLiveErrandPages(errandId: string, runtime?: BrowserExecutionContext
   return pages;
 }
 
-function collectOpenErrandPages(
-  errandId: string,
-  priorPages: readonly Page[],
-  runtime?: BrowserExecutionContext['runtime'],
-): Page[] {
+function collectOpenErrandPages(errandId: string, priorPages: readonly Page[]): Page[] {
   const seen = new Set<Page>();
   const open: Page[] = [];
-  for (const candidate of [...priorPages, ...listLiveErrandPages(errandId, runtime)]) {
+  for (const candidate of [...priorPages, ...listLiveErrandPages(errandId)]) {
     if (seen.has(candidate) || candidate.isClosed()) continue;
     seen.add(candidate);
     open.push(candidate);
@@ -303,12 +298,8 @@ function collectOpenErrandPages(
   return open;
 }
 
-async function closeAndVerifyErrandTabs(
-  errandId: string,
-  trackedPages: readonly Page[],
-  runtime?: BrowserExecutionContext['runtime'],
-): Promise<boolean> {
-  const activeRuntime = runtime ?? activeTakeoverQueue?.runtime;
+async function closeAndVerifyErrandTabs(errandId: string, trackedPages: readonly Page[]): Promise<boolean> {
+  const activeRuntime = activeTakeoverQueue?.runtime;
   /* eslint-disable no-catch-all/no-catch-all -- tab closure failure must fail closed so callers retain the control fence */
   try {
     if (activeRuntime?.closeJob) {
@@ -324,11 +315,11 @@ async function closeAndVerifyErrandTabs(
       errandId,
       error: error instanceof Error ? error.message : String(error),
     });
-    rememberOpenErrandPages(errandId, collectOpenErrandPages(errandId, trackedPages, runtime));
+    rememberOpenErrandPages(errandId, collectOpenErrandPages(errandId, trackedPages));
     return false;
   }
   /* eslint-enable no-catch-all/no-catch-all */
-  const stillOpen = collectOpenErrandPages(errandId, trackedPages, runtime);
+  const stillOpen = collectOpenErrandPages(errandId, trackedPages);
   if (stillOpen.length > 0) {
     rememberOpenErrandPages(errandId, stillOpen);
     return false;
@@ -337,7 +328,6 @@ async function closeAndVerifyErrandTabs(
   return true;
 }
 
-/** An unreadable tab may be safely disposed of on release. It can never be a takeover target. */
 async function scrubLiveErrandTabs(
   errandId: string,
   direction: 'claim' | 'release',
@@ -385,7 +375,6 @@ async function rollBackClaim(
   return (await coordinator.getErrand(errand.id)) ?? errand;
 }
 
-/** Keep the exclusive reservation while this exact viewer paints its first private frame. */
 async function attachController(
   coordinator: ErrandControlCoordinator,
   errand: BrowserErrandRow,
@@ -904,7 +893,6 @@ async function finishTerminalErrandTeardown(
 
 export type ErrandHandbackMode = 'continue' | 'finished' | 'keep_paused' | 'cancel';
 
-/** The mailbox deduplicates this epoch's notification if the host dies before acknowledgement. */
 async function deliverHandback(errand: BrowserErrandRow): Promise<BrowserErrandRow> {
   const epoch = errand.pending_handback_epoch;
   if (epoch === null) return errand;

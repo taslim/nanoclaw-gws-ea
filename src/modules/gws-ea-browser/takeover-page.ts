@@ -26,7 +26,12 @@ import {
   type Shell,
 } from '../gws-ea-web/kit/index.js';
 import { browserRoot } from './availability.js';
-import { CURRENT_WATCH_SQL, readErrandActivity } from './errand-activity.js';
+import {
+  CANCELLABLE_WATCH_STATES,
+  CURRENT_WATCH_SQL,
+  readErrandActivity,
+  readErrandHistory,
+} from './errand-activity.js';
 import { ErrandControlCoordinator, type BrowserDecisionRow, type BrowserErrandRow } from './errands.js';
 import { retainBrowserUpload } from './files.js';
 import { registrableSite } from './navigation-guard.js';
@@ -107,14 +112,20 @@ export function formatRemainingTime(isoInstant: string | null, nowMs: number): s
   return remainingMs < 60_000 ? '< 1m left' : `${Math.ceil(remainingMs / 60_000)}m left`;
 }
 
-function parseUrlParts(rawUrl: string | null): { readonly site: string; readonly host: string; readonly path: string } {
-  if (!rawUrl || !URL.canParse(rawUrl)) return { site: '', host: '', path: '' };
+function parseUrlParts(rawUrl: string | null): {
+  readonly site: string;
+  readonly host: string;
+  readonly path: string;
+  readonly url: string;
+} {
+  if (!rawUrl || !URL.canParse(rawUrl)) return { site: '', host: '', path: '', url: '' };
   const parsed = new URL(rawUrl);
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return { site: '', host: '', path: '' };
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return { site: '', host: '', path: '', url: '' };
   return {
     site: registrableSite(rawUrl) ?? stripUnsafeChars(parsed.hostname),
     host: stripUnsafeChars(parsed.hostname),
     path: stripUnsafeChars(parsed.pathname),
+    url: parsed.hostname ? stripUnsafeChars(parsed.origin + parsed.pathname) : '',
   };
 }
 
@@ -137,29 +148,17 @@ function nextMonotonicIso(previousIso: string, nowMs: number): string {
   return new Date(targetMs).toISOString();
 }
 
-async function isPrincipalPausedWatch(
-  db: DbDriver,
-  errandId: string,
-  watchId: string,
-  watchUpdatedAt: string,
-): Promise<boolean> {
-  if (!(await db.hasTable('gws_ea_browser_errand_events'))) return false;
-  const events = await db.all<{ kind: string; payload_json: string }>(
-    "SELECT kind, payload_json FROM gws_ea_browser_errand_events WHERE errand_id = ? AND kind IN ('watch_paused', 'watch_rearmed') ORDER BY created_at DESC, id DESC",
-    errandId,
-  );
-  for (const event of events) {
-    /* eslint-disable no-catch-all/no-catch-all -- tolerate partial event payloads */
-    try {
-      const payload = JSON.parse(event.payload_json);
-      if (!isRecord(payload) || payload.watchId !== watchId) continue;
-      return event.kind === 'watch_paused' && payload.watchUpdatedAt === watchUpdatedAt;
-    } catch {
-      continue;
-    }
-    /* eslint-enable no-catch-all/no-catch-all */
-  }
-  return false;
+async function watchPauseColumn(db: DbDriver): Promise<string> {
+  if (!(await db.hasTable('gws_ea_browser_errand_events'))) return '0 AS paused';
+  return `CASE WHEN w.status = 'blocked' THEN (
+    SELECT ev.kind = 'watch_paused' AND json_extract(ev.payload_json, '$.watchUpdatedAt') = w.updated_at
+    FROM gws_ea_browser_errand_events ev
+    WHERE ev.errand_id = w.job_id AND ev.kind IN ('watch_paused','watch_rearmed')
+      AND CASE WHEN json_valid(ev.payload_json)
+        THEN json_type(ev.payload_json, '$.watchId') = 'text' AND json_extract(ev.payload_json, '$.watchId') = w.id
+        ELSE 0 END
+    ORDER BY ev.created_at DESC, ev.id DESC LIMIT 1
+  ) ELSE 0 END AS paused`;
 }
 
 function toIndexRow(
@@ -183,7 +182,9 @@ function toIndexRow(
 
 const HISTORY_PAGE_SIZE = 25;
 
-type WatchListRow = Pick<WatchRow, 'id' | 'job_id' | 'site' | 'status' | 'next_check_at' | 'updated_at'>;
+type WatchListRow = Pick<WatchRow, 'id' | 'job_id' | 'site' | 'status' | 'next_check_at' | 'updated_at'> & {
+  paused: number | null;
+};
 
 async function loadErrandSections(
   hasLiveTab: (id: string) => boolean,
@@ -191,17 +192,15 @@ async function loadErrandSections(
 ): Promise<ErrandIndexSections | undefined> {
   const db = getDb();
   if (!(await db.hasTable('gws_ea_browser_errands'))) return undefined;
-  const rows = await readErrandActivity(db, hasLiveTab, { includeTerminal: page > 0 });
   if (page > 0) {
     const start = (page - 1) * HISTORY_PAGE_SIZE;
-    const history = rows.filter(({ activity }) => activity.kind === 'history');
-    const selected = history.slice(start, start + HISTORY_PAGE_SIZE);
+    const { selected, hasOlder } = await readErrandHistory(db, hasLiveTab, start, HISTORY_PAGE_SIZE);
     const clock = await safePrincipalClock();
     return {
       kind: 'history',
       page,
-      hasOlder: start + selected.length < history.length,
-      rows: selected.map(({ errand }) =>
+      hasOlder,
+      rows: selected.map((errand) =>
         toIndexRow(
           errand,
           fmtTime(clock, errand.updated_at),
@@ -217,7 +216,7 @@ async function loadErrandSections(
   const needsYou: ErrandIndexRow[] = [];
   const live: ErrandIndexRow[] = [];
   const pending: ErrandIndexRow[] = [];
-  for (const { errand, activity } of rows) {
+  for (const { errand, activity } of await readErrandActivity(db, hasLiveTab)) {
     switch (activity.kind) {
       case 'attention':
         needsYou.push(toIndexRow(errand, formatRemainingTime(activity.expiresAt, nowMs), true, activity.label));
@@ -234,27 +233,20 @@ async function loadErrandSections(
     }
   }
   const watchRows = await db.all<WatchListRow>(
-    `SELECT id, job_id, site, status, next_check_at, updated_at FROM gws_ea_browser_watches
+    `SELECT id, job_id, site, status, next_check_at, updated_at, ${await watchPauseColumn(db)} FROM gws_ea_browser_watches w
      WHERE status IN (${CURRENT_WATCH_SQL}) ORDER BY next_check_at, id`,
   );
   const clock = watchRows.some((w) => w.next_check_at !== null) ? await safePrincipalClock() : undefined;
-  const watches = await Promise.all(
-    watchRows.map(async (w) => {
-      const pausedByPrincipal =
-        w.status === 'blocked' && (await isPrincipalPausedWatch(db, w.job_id, w.id, w.updated_at));
-      return {
-        id: w.id,
-        title: stripUnsafeChars(w.site) || 'Watch',
-        site: stripUnsafeChars(w.site),
-        status: w.status,
-        statusLabel: pausedByPrincipal ? 'paused' : w.status.replaceAll('_', ' '),
-        nextCheckLabel:
-          w.status === 'armed' && w.next_check_at && clock ? `Next ${fmtTime(clock, w.next_check_at)}` : '',
-        boundsLabel: '',
-        href: `/browser/${encodeURIComponent(w.job_id)}?watch=${encodeURIComponent(w.id)}`,
-      };
-    }),
-  );
+  const watches = watchRows.map((w) => ({
+    id: w.id,
+    title: stripUnsafeChars(w.site) || 'Watch',
+    site: stripUnsafeChars(w.site),
+    status: w.status,
+    statusLabel: w.paused ? 'paused' : w.status.replaceAll('_', ' '),
+    nextCheckLabel: w.status === 'armed' && w.next_check_at && clock ? `Next ${fmtTime(clock, w.next_check_at)}` : '',
+    boundsLabel: '',
+    href: `/browser/${encodeURIComponent(w.job_id)}?watch=${encodeURIComponent(w.id)}`,
+  }));
   return { kind: 'current', needsYou, live, pending, watches };
 }
 
@@ -532,13 +524,14 @@ async function handleErrandAction(
     else
       sendJson(response, 409, { ok: false, error: res.reason, ...('touchId' in res ? { touchId: res.touchId } : {}) });
   };
+  const transferRequest = () => ({
+    errandId,
+    expectedEpoch: parseEpoch(data.epoch),
+    viewer: errandCockpit.controlViewer(errandId, data.viewerId),
+  });
   switch (action) {
     case 'claim': {
-      const r = await beginErrandTakeoverClaim({
-        errandId,
-        expectedEpoch: parseEpoch(data.epoch),
-        viewer: errandCockpit.controlViewer(errandId, data.viewerId),
-      });
+      const r = await beginErrandTakeoverClaim(transferRequest());
       if (r.status === 'claimed') {
         sendJson(response, 200, { status: 'claimed', controlEpoch: r.errand.control_epoch, scoped3ds: r.scoped3ds });
       } else if (r.status === 'confirm_cancel_payment') {
@@ -560,11 +553,7 @@ async function handleErrandAction(
       return;
     }
     case 'claim-confirm': {
-      const r = await confirmErrandClaimWithPaymentCancel({
-        errandId,
-        expectedEpoch: parseEpoch(data.epoch),
-        viewer: errandCockpit.controlViewer(errandId, data.viewerId),
-      });
+      const r = await confirmErrandClaimWithPaymentCancel(transferRequest());
       sendJson(
         response,
         r.status === 'claimed' ? 200 : 409,
@@ -584,21 +573,9 @@ async function handleErrandAction(
         controller: e.controller,
       }));
     case 'claim-device':
-      return replyOk(
-        await claimErrandControlOnDevice({
-          errandId,
-          expectedEpoch: parseEpoch(data.epoch),
-          viewer: errandCockpit.controlViewer(errandId, data.viewerId),
-        }),
-      );
+      return replyOk(await claimErrandControlOnDevice(transferRequest()));
     case 'resume':
-      return replyOk(
-        await resumeErrandControl({
-          errandId,
-          expectedEpoch: parseEpoch(data.epoch),
-          viewer: errandCockpit.controlViewer(errandId, data.viewerId),
-        }),
-      );
+      return replyOk(await resumeErrandControl(transferRequest()));
     case 'handback': {
       const mode = data.mode;
       if (mode !== 'continue' && mode !== 'finished' && mode !== 'keep_paused' && mode !== 'cancel') {
@@ -666,14 +643,7 @@ async function handleErrandAction(
           sendJson(response, 404, { ok: false, error: 'Watch not found.' });
           return;
         }
-        if (
-          existing.status !== 'awaiting_principal' &&
-          existing.status !== 'armed' &&
-          existing.status !== 'checking' &&
-          existing.status !== 'triggered' &&
-          existing.status !== 'preparing' &&
-          existing.status !== 'blocked'
-        ) {
+        if (!CANCELLABLE_WATCH_STATES.has(existing.status)) {
           sendJson(response, 409, {
             ok: false,
             error: `Watch cannot be cancelled from ${existing.status}.`,
@@ -694,8 +664,8 @@ async function handleErrandAction(
       const nowMs = Date.now();
       const clock = op === 'rearm' ? await safePrincipalClock() : undefined;
       const outcome = await db.transaction(async () => {
-        const existing = await db.get<WatchRow>(
-          'SELECT * FROM gws_ea_browser_watches WHERE id = ? AND job_id = ?',
+        const existing = await db.get<WatchRow & { paused: number | null }>(
+          `SELECT w.*, ${await watchPauseColumn(db)} FROM gws_ea_browser_watches w WHERE id = ? AND job_id = ?`,
           watchId,
           errandId,
         );
@@ -708,8 +678,7 @@ async function handleErrandAction(
           if (existing.status !== 'blocked') {
             return { kind: 'conflict' as const, status: existing.status };
           }
-          const pausedByPrincipal = await isPrincipalPausedWatch(db, errandId, watchId, existing.updated_at);
-          if (!pausedByPrincipal) {
+          if (!existing.paused) {
             return { kind: 'host_blocked' as const, status: existing.status };
           }
           if (existing.on_match === 'wake_to_book' && (!existing.approval_id || !existing.approval_finished_at)) {
@@ -927,14 +896,15 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
             isHead ? undefined : loadShell(),
             isHead ? undefined : safePrincipalClock(),
             coordinator.getOpenDecision(id),
-            !liveTab ? readErrandActivity(db, hasLiveErrand, { id }).then((rows) => rows[0]) : undefined,
+            !liveTab
+              ? readErrandActivity(db, hasLiveErrand, { kind: 'detail', id }).then((rows) => rows[0])
+              : undefined,
           ]);
           const activity = row?.activity;
-          // A watch link names the watch even when its worker also owns a live page or a decision.
           const sleepingWatchRow =
             watchId !== null || activity?.kind === 'watch'
               ? await db.get<WatchListRow>(
-                  `SELECT id, job_id, status, next_check_at, site, updated_at FROM gws_ea_browser_watches
+                  `SELECT id, job_id, status, next_check_at, site, updated_at, ${await watchPauseColumn(db)} FROM gws_ea_browser_watches w
                  WHERE job_id = ? AND ${watchId !== null ? 'id = ?' : `status IN (${CURRENT_WATCH_SQL})`}
                  ORDER BY updated_at DESC, id DESC LIMIT 1`,
                   id,
@@ -949,15 +919,11 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
             (!liveTab && !openDecision);
           // The first render is a watcher. Private tab metadata is for the bound socket alone.
           const urlParts = parseUrlParts(errand.private_mode === 1 ? null : errand.current_url);
-          const lastUrl = urlParts.host && errand.current_url ? new URL(errand.current_url) : null;
           const sleepingWatch = sleepingWatchRow
             ? {
                 watchId: sleepingWatchRow.id,
                 status: sleepingWatchRow.status,
-                pausedByPrincipal:
-                  sleepingWatchRow.status === 'blocked'
-                    ? await isPrincipalPausedWatch(db, id, sleepingWatchRow.id, sleepingWatchRow.updated_at)
-                    : false,
+                pausedByPrincipal: Boolean(sleepingWatchRow.paused),
                 boundsLabel: stripUnsafeChars(sleepingWatchRow.site),
                 nextCheckLabel:
                   clock && sleepingWatchRow.status === 'armed' ? fmtTime(clock, sleepingWatchRow.next_check_at) : '',
@@ -968,7 +934,7 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
             title: stripUnsafeChars(errand.title) || urlParts.site || 'Browser errand',
             goal: stripUnsafeChars(errand.goal),
             site: urlParts.site,
-            currentUrl: lastUrl ? stripUnsafeChars(lastUrl.origin + lastUrl.pathname) : '',
+            currentUrl: urlParts.url,
             identityContext: errand.identity_context,
             controller: errand.controller,
             controlEpoch: errand.control_epoch,

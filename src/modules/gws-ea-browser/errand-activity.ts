@@ -12,16 +12,15 @@ export type ErrandActivity =
   | { kind: 'watch' }
   | { kind: 'history' };
 
-const CURRENT_WATCH_STATES = [
+export const CANCELLABLE_WATCH_STATES: ReadonlySet<WatchStatus> = new Set<WatchStatus>([
   'armed',
   'awaiting_principal',
   'checking',
   'triggered',
   'preparing',
-  'booking',
   'blocked',
-  'outcome_unknown',
-] as const satisfies readonly WatchStatus[];
+]);
+const CURRENT_WATCH_STATES = [...CANCELLABLE_WATCH_STATES, 'booking', 'outcome_unknown'] satisfies WatchStatus[];
 export const CURRENT_WATCH_SQL = CURRENT_WATCH_STATES.map((s) => `'${s}'`).join(',');
 const PENDING_REQUEST = `EXISTS (SELECT 1 FROM gws_ea_browser_requests r WHERE r.job_id = e.id
   AND (r.answered_at IS NULL OR (r.answer_json IS NOT NULL AND r.delivered_at IS NULL)))`;
@@ -32,8 +31,6 @@ const PENDING_PAYMENT = `EXISTS (SELECT 1 FROM gws_ea_browser_payment_intents p 
 const PENDING_WATCH = `EXISTS (SELECT 1 FROM gws_ea_browser_watches w WHERE w.job_id = e.id
   AND w.status IN (${CURRENT_WATCH_SQL}))`;
 
-// Used at candidate selection and again under the close transaction. Retain pending deliveries
-// even if a terminal transition has already torn down the last tab.
 export const CAN_RETIRE_ERRAND_SQL = `e.controller IN ('agent','completed','cancelled')
   AND e.principal_profile_lease IS NULL AND e.waiting_for_profile = 0 AND e.judge_in_flight = 0
   AND e.input_draining = 0 AND e.effect_state <> 'unknown' AND e.reconciliation_required = 0
@@ -68,25 +65,27 @@ type ActivityRow = Pick<
   pending_watch: number;
 };
 
-function classify(row: ActivityRow, live: boolean): ErrandActivity {
+const attentionLabels = new Map<BrowserErrandRow['controller'], string>([
+  ['principal_interrupted', 'Interrupted'],
+  ['principal_frozen', 'Control paused'],
+  ['principal_paused', 'Paused'],
+  ['principal', 'In your control'],
+  ['principal_claiming', 'Takeover requested'],
+]);
+
+function classify(row: ActivityRow, hasLiveTab: (id: string) => boolean): ErrandActivity {
   if (row.controller === 'completed' || row.controller === 'cancelled') return { kind: 'history' };
   if (row.decision_id || row.controller === 'awaiting_decision') {
     return { kind: 'attention', label: 'Decision needed', expiresAt: row.decision_expires_at };
   }
-  const expiresAt = row.hold_expires_at;
-  switch (row.controller) {
-    case 'principal_interrupted':
-      return { kind: 'attention', label: 'Interrupted', expiresAt: null };
-    case 'principal_frozen':
-      return { kind: 'attention', label: 'Control paused', expiresAt };
-    case 'principal_paused':
-      return { kind: 'attention', label: 'Paused', expiresAt };
-    case 'principal':
-      return { kind: 'attention', label: 'In your control', expiresAt };
-    case 'principal_claiming':
-      return { kind: 'attention', label: 'Takeover requested', expiresAt };
-  }
-  if (live) return { kind: 'live' };
+  const label = attentionLabels.get(row.controller);
+  if (label)
+    return {
+      kind: 'attention',
+      label,
+      expiresAt: row.controller === 'principal_interrupted' ? null : row.hold_expires_at,
+    };
+  if (hasLiveTab(row.id)) return { kind: 'live' };
   if (row.pending_handback_epoch !== null || row.pending_decision)
     return { kind: 'pending', label: 'Notifying assistant' };
   if (row.effect_state === 'unknown') return { kind: 'pending', label: 'Outcome unconfirmed' };
@@ -104,28 +103,70 @@ function classify(row: ActivityRow, live: boolean): ErrandActivity {
   return { kind: 'history' };
 }
 
+type ActivityQuery =
+  | { kind: 'current' | 'attention' }
+  | { kind: 'detail'; id: string }
+  | { kind: 'history'; before?: Pick<ActivityRow, 'updated_at' | 'id'> };
+
+const HISTORY_BATCH_SIZE = 50;
+const NONTERMINAL = "e.controller NOT IN ('completed','cancelled')";
+
 export async function readErrandActivity(
   db: DbDriver,
   hasLiveTab: (id: string) => boolean,
-  options: { id?: string; includeTerminal?: boolean } = {},
+  query: ActivityQuery = { kind: 'current' },
 ) {
-  // Only project the fields the lists use. Reports, goals, tabs and prompts can be large and private.
-  const where = options.id
-    ? 'WHERE e.id = ?'
-    : options.includeTerminal
-      ? ''
-      : "WHERE e.controller NOT IN ('completed','cancelled')";
+  let where = 'WHERE ' + NONTERMINAL;
+  const parameters: string[] = [];
+  switch (query.kind) {
+    case 'detail':
+      where = 'WHERE e.id = ?';
+      parameters.push(query.id);
+      break;
+    case 'attention':
+      where += ` AND (d.id IS NOT NULL OR e.controller IN ('awaiting_decision',${[...attentionLabels.keys()].map((s) => `'${s}'`).join(',')}))`;
+      break;
+    case 'history':
+      where = query.before ? 'WHERE (e.updated_at, e.id) < (?, ?)' : '';
+      if (query.before) parameters.push(query.before.updated_at, query.before.id);
+      break;
+    case 'current':
+      break;
+  }
+  const pending = (check: string) =>
+    query.kind === 'attention' ? '0' : `CASE WHEN ${NONTERMINAL} THEN ${check} ELSE 0 END`;
   const rows = await db.all<ActivityRow>(
     `SELECT e.id, e.browser_session_id, e.title, e.identity_context, e.current_url, e.hold_expires_at,
        e.controller, e.updated_at, e.pending_handback_epoch, e.effect_state, e.reconciliation_required,
        e.principal_profile_lease, e.waiting_for_profile, e.judge_in_flight, e.input_draining,
        d.id AS decision_id, d.expires_at AS decision_expires_at,
-       ${PENDING_REQUEST} AS pending_request, ${PENDING_DECISION} AS pending_decision,
-       ${PENDING_PAYMENT} AS pending_payment, ${PENDING_WATCH} AS pending_watch
+       ${pending(PENDING_REQUEST)} AS pending_request, ${pending(PENDING_DECISION)} AS pending_decision,
+       ${pending(PENDING_PAYMENT)} AS pending_payment, ${pending(PENDING_WATCH)} AS pending_watch
      FROM gws_ea_browser_errands e
      LEFT JOIN gws_ea_browser_decisions d ON d.errand_id = e.id AND d.status = 'open'
-     ${where} ORDER BY e.updated_at DESC, e.id DESC`,
-    ...(options.id ? [options.id] : []),
+     ${where} ORDER BY e.updated_at DESC, e.id DESC ${query.kind === 'history' ? 'LIMIT ' + HISTORY_BATCH_SIZE : ''}`,
+    ...parameters,
   );
-  return rows.map((row) => ({ errand: row, activity: classify(row, hasLiveTab(row.id)) }));
+  return rows.map((row) => ({ errand: row, activity: classify(row, hasLiveTab) }));
+}
+
+export async function readErrandHistory(
+  db: DbDriver,
+  hasLiveTab: (id: string) => boolean,
+  offset: number,
+  limit: number,
+) {
+  let before: Pick<ActivityRow, 'updated_at' | 'id'> | undefined;
+  const selected: ActivityRow[] = [];
+  for (;;) {
+    const batch = await readErrandActivity(db, hasLiveTab, { kind: 'history', before });
+    for (const { errand, activity } of batch) {
+      if (activity.kind !== 'history') continue;
+      if (offset > 0) offset -= 1;
+      else if (selected.length === limit) return { selected, hasOlder: true };
+      else selected.push(errand);
+    }
+    if (batch.length < HISTORY_BATCH_SIZE) return { selected, hasOlder: false };
+    before = batch[batch.length - 1].errand;
+  }
 }

@@ -69,7 +69,9 @@ async function browserTakeoverAttention(): Promise<readonly AttentionItem[]> {
     if (!(await db.hasTable('gws_ea_browser_errands'))) return [];
     const items: AttentionItem[] = [];
     const nowMs = Date.now();
-    for (const { errand, activity } of await readErrandActivity(db, (id) => errandCockpit.hasLiveErrand(id))) {
+    for (const { errand, activity } of await readErrandActivity(db, (id) => errandCockpit.hasLiveErrand(id), {
+      kind: 'attention',
+    })) {
       if (activity.kind !== 'attention') continue;
       const site = errandDisplaySite(errand);
       const remaining = formatRemainingTime(activity.expiresAt, nowMs);
