@@ -763,6 +763,8 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
     });
     expect(cockpitRes.status).toBe(200);
     expect(cockpitRes.body).toContain('Open in a new Principal errand');
+    expect(cockpitRes.body).toMatch(/id="cockpit-open-principal-btn"[^>]+disabled/);
+    expect(cockpitRes.body).not.toContain('data-current-url=');
     expect(cockpitRes.body).toContain('Choose room rate');
     expect(cockpitRes.body).toContain('role="img"');
     expect(cockpitRes.body).toContain('<textarea id="takeover-text-input"');
@@ -1426,6 +1428,32 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
     expect((await postControl(action, { epoch: row.control_epoch })).status).toBe(400);
   });
 
+  it('only offers Resume on Home while the frozen tab still exists', async () => {
+    const id = 'frozen-offline';
+    await createControlErrand(id);
+    await getDb().run("UPDATE gws_ea_browser_errands SET controller = 'principal_frozen' WHERE id = ?", id);
+    const action = async () =>
+      (await browserTakeoverWebMount.attention!()).find((item) => item.href === '/browser/' + id)?.action;
+    const fake = makeFakePage();
+    errandCockpit.attachErrand(id, fake.page);
+    expect(await action()).toBe('Resume');
+    fake.setClosed(true);
+    expect(await action()).toBe('Open');
+    const detail = await httpCall(port, { path: '/browser/' + id, headers: { 'cf-access-jwt-assertion': PRINCIPAL } });
+    expect(detail.body).toContain('Ask assistant to check');
+    expect(detail.body).not.toContain('/resume"');
+  });
+
+  it('explains an intentional pause without guessing a tab closed or the host restarted', async () => {
+    const id = 'paused-offline';
+    await createControlErrand(id);
+    await getDb().run("UPDATE gws_ea_browser_errands SET controller = 'principal_paused' WHERE id = ?", id);
+    const detail = await httpCall(port, { path: '/browser/' + id, headers: { 'cf-access-jwt-assertion': PRINCIPAL } });
+    expect(detail.body).toContain('You paused this errand.');
+    expect(detail.body).toContain('Ask assistant to check');
+    expect(detail.body).not.toContain('tab closed or the host restarted');
+  });
+
   it('uses the principal clock for hold deadlines on the page, status and viewer', async () => {
     const id = 'hold-zone';
     await createControlErrand(id);
@@ -1458,6 +1486,200 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
         expect(JSON.parse((await get('/status')).body)).toMatchObject({ holdExpiresLabel: '' });
       }
     } finally {
+      viewer.ws.close();
+    }
+  });
+
+  function flushViewer(ws: WebSocket): Promise<void> {
+    return new Promise<void>((resolve) => {
+      ws.once('pong', () => resolve());
+      ws.ping();
+    });
+  }
+
+  it.each(['same device', 'new device'] as const)(
+    'releases dispatched input after a blocking prompt before the first new action on the %s',
+    async (device) => {
+      const id = 'prompt-gesture';
+      const target = await attachTestTab(id);
+      configureErrandControlHooks({
+        onDrainInput: (key, scope) => errandCockpit.beginDrain(key, scope),
+        onDrainFinished: (key) => errandCockpit.finishDrain(key),
+        onControlEvict: (key, epoch) => errandCockpit.evictPriorController(key, epoch),
+      });
+      const first = await openViewer(id);
+      const next = device === 'same device' ? first : await openViewer(id);
+      const send = target.cdp.send.bind(target.cdp);
+      let finishPress!: () => void;
+      const pressed = new Promise<void>((resolve) => {
+        finishPress = resolve;
+      });
+      const dispatched: string[] = [];
+      target.cdp.send = async (method, params) => {
+        if (method.startsWith('Input.')) {
+          const kind = (params as { type?: string }).type ?? method;
+          dispatched.push(kind);
+          if (kind === 'mousePressed') await pressed;
+        }
+        return send(method, params);
+      };
+      try {
+        expect((await postControl('/browser/' + id + '/claim', { epoch: 1, viewerId: first.viewerId })).status).toBe(
+          200,
+        );
+        const seq = renderedFrame(first.ws);
+        first.ws.send(JSON.stringify({ type: 'key', key: 'Shift', action: 'down' }));
+        first.ws.send(JSON.stringify({ type: 'pointerdown', x: 20, y: 30, button: 'left', frameSeq: seq }));
+        await vi.waitFor(() => expect(dispatched).toContain('mousePressed'));
+        first.ws.send(JSON.stringify({ type: 'pointerup', x: 20, y: 30, button: 'left' }));
+        first.ws.send(JSON.stringify({ type: 'text', text: 'queued before prompt' }));
+        await flushViewer(first.ws);
+        target.emitter.emit('dialog', {
+          type: () => 'confirm',
+          message: () => 'Continue?',
+          defaultValue: () => '',
+          accept: vi.fn(),
+          dismiss: vi.fn(),
+        });
+        const modalId = attachModalController(target.page).pending()[0]?.id;
+        if (!modalId) throw new Error('Expected prompt');
+        first.ws.send(JSON.stringify({ type: 'key', key: 'Shift', action: 'up' }));
+        await flushViewer(first.ws);
+        if (next !== first) {
+          const move = postControl('/browser/' + id + '/claim-device', { epoch: 2, viewerId: next.viewerId });
+          await vi.waitFor(() => expect(next.messages.some((m) => m.type === 'dialog_preview')).toBe(true));
+          next.ws.send(JSON.stringify({ type: 'dialog_ack', id: modalId, controlEpoch: 3 }));
+          expect((await move).status).toBe(200);
+        } else {
+          // Chrome can finish the down dispatch before the dialog closes.
+          finishPress();
+          await flushViewer(first.ws);
+        }
+        expect(dispatched).toEqual(['rawKeyDown', 'mouseMoved', 'mousePressed']);
+        const start = next.messages.length;
+        next.ws.send(JSON.stringify({ type: 'modal_dialog_reply', id: modalId, accept: false }));
+        await vi.waitFor(() => expect(next.messages.slice(start).some((m) => m.type === 'frame_meta')).toBe(true));
+        next.ws.send(JSON.stringify({ type: 'text', text: 'after prompt' }));
+        await flushViewer(next.ws);
+        finishPress();
+        await vi.waitFor(() => expect(dispatched.at(-1)).toBe('Input.insertText'));
+        expect(dispatched).toEqual([
+          'rawKeyDown',
+          'mouseMoved',
+          'mousePressed',
+          'mouseReleased',
+          'keyUp',
+          'Input.insertText',
+        ]);
+        expect(target.cdp.calls.filter((c) => c.method === 'Input.insertText').map((c) => c.params)).toEqual([
+          { text: 'after prompt' },
+        ]);
+      } finally {
+        finishPress();
+        first.ws.close();
+        if (next !== first) next.ws.close();
+      }
+    },
+  );
+
+  it('coalesces wheel input only within one rendered frame when Chrome is busy', async () => {
+    const id = 'wheel-resize';
+    const target = await attachTestTab(id);
+    const viewer = await openViewer(id);
+    let finish!: () => void;
+    const busy = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const send = target.cdp.send.bind(target.cdp);
+    const wheel = (deltaY: number) =>
+      viewer.ws.send(JSON.stringify({ type: 'wheel', x: 20, y: 30, deltaX: 0, deltaY }));
+    try {
+      expect((await postControl('/browser/' + id + '/claim', { epoch: 1, viewerId: viewer.viewerId })).status).toBe(
+        200,
+      );
+      const seq = renderedFrame(viewer.ws);
+      target.cdp.send = async (method, params) => {
+        if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 1120, clientHeight: 720 } };
+        const result = await send(method, params);
+        if (method === 'Input.insertText') await busy;
+        return result;
+      };
+      viewer.ws.send(JSON.stringify({ type: 'text', text: 'busy' }));
+      await vi.waitFor(() => expect(target.cdp.calls.some((c) => c.method === 'Input.insertText')).toBe(true));
+      wheel(110);
+      await flushViewer(viewer.ws);
+      target.cdp.emit('Page.screencastFrame', {
+        data: TINY_JPEG_B64,
+        metadata: { deviceWidth: 1120, deviceHeight: 720 },
+        sessionId: 102,
+      });
+      await vi.waitFor(() => {
+        expect(renderedFrame(viewer.ws)).toBeGreaterThan(seq);
+        expect(viewer.messages.filter((m) => m.type === 'frame_meta').at(-1)).toMatchObject({
+          width: 1120,
+          height: 720,
+        });
+      });
+      wheel(15);
+      wheel(10);
+      await flushViewer(viewer.ws);
+      finish();
+      await vi.waitFor(() =>
+        expect(target.cdp.calls.filter((c) => c.method === 'Input.dispatchMouseEvent').map((c) => c.params)).toEqual([
+          expect.objectContaining({ type: 'mouseWheel', deltaY: 25 }),
+        ]),
+      );
+    } finally {
+      finish();
+      viewer.ws.close();
+    }
+  });
+
+  it('reopens a native select when recording fails and applies only the newly recorded choice', async () => {
+    const id = 'retry-native-select';
+    const target = await attachTestTab(id);
+    const viewer = await openViewer(id);
+    const record = vi.spyOn(ErrandControlCoordinator.prototype, 'recordPrincipalInteraction');
+    try {
+      expect((await postControl('/browser/' + id + '/claim', { epoch: 1, viewerId: viewer.viewerId })).status).toBe(
+        200,
+      );
+      const menu = {
+        multiple: false,
+        options: [{ index: 0, label: 'Afternoon', value: 'pm', disabled: false, selected: false }],
+      };
+      const evaluate = vi.mocked(target.page.evaluate);
+      evaluate
+        .mockResolvedValueOnce({ ...menu, selectId: 'sel-first' })
+        .mockResolvedValueOnce({ ...menu, selectId: 'sel-retry' });
+      const choose = (selectId: string) =>
+        viewer.ws.send(JSON.stringify({ type: 'select_choose', selectId, indices: [0] }));
+      viewer.ws.send(
+        JSON.stringify({ type: 'pointerdown', x: 30, y: 50, button: 'left', frameSeq: renderedFrame(viewer.ws) }),
+      );
+      await vi.waitFor(() =>
+        expect(viewer.messages).toContainEqual(
+          expect.objectContaining({ type: 'select_overlay', selectId: 'sel-first' }),
+        ),
+      );
+      record.mockRejectedValueOnce(new Error('temporary interaction write failure'));
+      choose('sel-first');
+      await vi.waitFor(() =>
+        expect(viewer.messages).toContainEqual(expect.objectContaining({ code: 'select_record_failed' })),
+      );
+      expect(viewer.messages).toContainEqual(
+        expect.objectContaining({ type: 'select_overlay', selectId: 'sel-retry' }),
+      );
+      const applications = () =>
+        evaluate.mock.calls.filter(([script]) => String(script).includes('delete s.dataset.gwsSelectOverlayId'));
+      expect(applications()).toHaveLength(0);
+      choose('sel-first');
+      choose('sel-retry');
+      await vi.waitFor(() => expect(applications()).toHaveLength(1));
+      expect(String(applications()[0][0])).toContain('sel-retry');
+      expect(record).toHaveBeenCalledTimes(2);
+    } finally {
+      record.mockRestore();
       viewer.ws.close();
     }
   });
@@ -3506,6 +3728,7 @@ describe('ErrandCockpitClient behavioral regressions', () => {
         this.listeners.set(type, list);
       }
       dispatchEvent(type: string, ev: Record<string, unknown> = {}): void {
+        if (type === 'click' && this.disabled) throw new Error('Tried to click disabled control ' + this.id);
         const event = { preventDefault: () => undefined, target: this, ...ev };
         for (const fn of this.listeners.get(type) ?? []) fn(event);
       }
@@ -3655,6 +3878,10 @@ describe('ErrandCockpitClient behavioral regressions', () => {
       attrs: { 'data-actions-toggle': '' },
     });
     const actionsSheet = makeEl(FakeHTMLElement, 'cockpit-actions-sheet', { hidden: true });
+    const openPrincipalBtn = makeEl(FakeHTMLButtonElement, 'cockpit-open-principal-btn', {
+      disabled: true,
+      parent: actionsSheet,
+    });
     const mobileBackBtn = makeEl(FakeHTMLButtonElement, 'cockpit-mobile-back', {
       attrs: { 'data-mobile-back': '' },
       disabled: true,
@@ -3831,6 +4058,7 @@ describe('ErrandCockpitClient behavioral regressions', () => {
       zoomFitBtn,
       zoom100Btn,
       primaryActionBtn,
+      openPrincipalBtn,
       actionsToggleMobile,
       actionsToggleDesktop,
       actionsSheet,
@@ -3930,7 +4158,13 @@ describe('ErrandCockpitClient behavioral regressions', () => {
     try {
       const socket = client.sockets[0];
       socket.emitMessage(
-        JSON.stringify({ type: 'errand_state', role: 'control', controller: 'principal', controlEpoch: 3 }),
+        JSON.stringify({
+          type: 'errand_state',
+          role: 'control',
+          controller: 'principal',
+          controlEpoch: 3,
+          viewerId: 'handback-viewer',
+        }),
       );
       const bitmap = { width: 1280, height: 800, close: vi.fn() };
       let finishDecode!: (image: typeof bitmap) => void;
@@ -3973,6 +4207,102 @@ describe('ErrandCockpitClient behavioral regressions', () => {
     }
   });
 
+  it('retains the Chrome point under a moving pinch midpoint across two moves before the next paint', async () => {
+    const client = mountCockpitClient({});
+    try {
+      // The CSS box stays fixed when the canvas backing store resizes.
+      client.canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 640, height: 400 });
+      const socket = client.sockets[0];
+      client.createImageBitmapMock.mockResolvedValueOnce({ width: 1280, height: 800, close: vi.fn() });
+      socket.emitMessage(
+        JSON.stringify({ type: 'frame_meta', seq: 1, capturedAtMs: Date.now(), width: 1280, height: 800 }),
+      );
+      socket.emitMessage(new Blob([new Uint8Array([1])]));
+      await new Promise((resolve) => setImmediate(resolve));
+      client.flushRaf();
+      const touch = (kind: string, pointerId: number, clientX: number) =>
+        client.canvas.dispatchEvent(kind, { pointerId, clientX, clientY: 200, pointerType: 'touch', button: 0 });
+      touch('pointerdown', 1, 240);
+      touch('pointerdown', 2, 400);
+      touch('pointermove', 1, 120);
+      touch('pointermove', 2, 440);
+      client.flushRaf();
+      // Fit is 1:2. The source center (640,400) must stay under (280,200) at 1:1.
+      expect(client.canvas.drawCalls.at(-1)?.slice(1, 5)).toEqual([360, 200, 640, 400]);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it('leaves a newer controller’s open actions alone when a handback response arrives late', async () => {
+    const client = mountCockpitClient({ controller: 'principal', controlEpoch: '3' });
+    try {
+      const grant = (controlEpoch: number) =>
+        client.sockets[0].emitMessage(
+          JSON.stringify({
+            type: 'errand_state',
+            controller: 'principal',
+            controlEpoch,
+            role: 'control',
+            viewerId: 'current-viewer',
+          }),
+        );
+      grant(3);
+      const reply = { ok: true, controller: 'reconciling', controlEpoch: 4 };
+      client.fetchMock.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify(reply),
+        json: async () => reply,
+      });
+      expect(client.primaryActionBtn.disabled).toBe(false);
+      client.primaryActionBtn.dispatchEvent('click');
+      expect(client.fetchMock.mock.calls[0]?.[0]).toMatch(/\/handback$/);
+      grant(5);
+      client.actionsToggleDesktop.dispatchEvent('click');
+      expect(client.actionsSheet.hidden).toBe(false);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(client.frame.dataset.role).toBe('control');
+      expect(client.actionsSheet.hidden).toBe(false);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it('opens a Principal errand only from the live address and preserves its allowed query', async () => {
+    const client = mountCockpitClient({});
+    try {
+      const state = (url?: string) => client.sockets[0].emitMessage(JSON.stringify({ type: 'state', url }));
+      expect(client.openPrincipalBtn.disabled).toBe(true);
+      for (const url of ['[redacted]', 'about:blank', 'file:///private']) {
+        state(url);
+        expect(client.openPrincipalBtn.disabled).toBe(true);
+      }
+      const url = 'https://shop.example/search?q=green';
+      state(url);
+      expect(client.openPrincipalBtn.disabled).toBe(false);
+      const error = { ok: false, error: 'unavailable' };
+      client.fetchMock.mockResolvedValueOnce({
+        ok: false,
+        status: 409,
+        text: async () => JSON.stringify(error),
+        json: async () => error,
+      });
+      client.openPrincipalBtn.dispatchEvent('click');
+      const [path, init] = client.fetchMock.mock.calls[0];
+      expect(path).toMatch(/\/open-principal$/);
+      expect(JSON.parse(String(init?.body))).toMatchObject({ url });
+      state();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(client.openPrincipalBtn.disabled).toBe(true);
+      state(url);
+      client.sockets[0].emitClose(1006);
+      expect(client.openPrincipalBtn.disabled).toBe(true);
+    } finally {
+      client.dispose();
+    }
+  });
+
   it('keeps the newer handback action when a prior resume error arrives late', async () => {
     const client = mountCockpitClient({ controller: 'principal_frozen', controlEpoch: '7', initialRole: 'watch' });
     try {
@@ -3983,8 +4313,20 @@ describe('ErrandCockpitClient behavioral regressions', () => {
         text: async () => JSON.stringify(error),
         json: async () => error,
       });
-      client.primaryActionBtn.dispatchEvent('click');
       const sock = client.sockets[0];
+      expect(client.primaryActionBtn.disabled).toBe(true);
+      sock.emitMessage(
+        JSON.stringify({
+          type: 'errand_state',
+          controller: 'principal_frozen',
+          controlEpoch: 7,
+          role: 'watch',
+          viewerId: 'resume-viewer',
+        }),
+      );
+      expect(client.primaryActionBtn.disabled).toBe(false);
+      client.primaryActionBtn.dispatchEvent('click');
+      expect(client.fetchMock.mock.calls[0]?.[0]).toMatch(/\/resume$/);
       sock.emitMessage(
         JSON.stringify({ type: 'errand_state', controller: 'principal', controlEpoch: 8, role: 'control' }),
       );
@@ -4057,7 +4399,13 @@ describe('ErrandCockpitClient behavioral regressions', () => {
         json: () => Promise<unknown>;
       }) => void;
       client.sockets[0].emitMessage(
-        JSON.stringify({ type: 'errand_state', controller: 'principal_frozen', controlEpoch: 7, role: 'watch' }),
+        JSON.stringify({
+          type: 'errand_state',
+          controller: 'principal_frozen',
+          controlEpoch: 7,
+          role: 'watch',
+          viewerId: 'resume-viewer',
+        }),
       );
       expect(client.primaryActionBtn.dataset.action).toBe('resume');
       client.fetchMock.mockReset();
@@ -4218,119 +4566,103 @@ describe('ErrandCockpitClient behavioral regressions', () => {
     }
   });
 
-  it('keeps no-tab polling alive across superseded and older-epoch status reads and reconnects when any read reports live', async () => {
+  function beginClaim(client: ReturnType<typeof mountCockpitClient>): () => void {
+    client.sockets[0].emitMessage(
+      JSON.stringify({
+        type: 'errand_state',
+        controller: 'agent',
+        role: 'watch',
+        controlEpoch: 5,
+        viewerId: 'claim-viewer',
+      }),
+    );
+    let fail!: (reason: Error) => void;
+    client.fetchMock.mockImplementationOnce(
+      () =>
+        new Promise<never>((_, reject) => {
+          fail = reject;
+        }),
+    );
+    client.primaryActionBtn.dispatchEvent('click');
+    expect(client.fetchMock.mock.calls.at(-1)?.[0]).toMatch(/\/claim$/);
+    return () => fail(new Error('network error'));
+  }
+
+  function statusResponse(live: boolean, controlEpoch = 5) {
+    return {
+      ok: true,
+      status: 200,
+      text: async () => '',
+      json: async () => ({ controller: 'agent', controlEpoch, live }),
+    };
+  }
+
+  it.each([false, true])(
+    'recovers while a claim fails after the tab disconnects (live on refresh = %s)',
+    async (live) => {
+      vi.useFakeTimers();
+      const client = mountCockpitClient({ controller: 'agent', controlEpoch: '5' });
+      try {
+        const failClaim = beginClaim(client);
+        client.sockets[0].emitClose(4404);
+        expect(client.primaryActionBtn.disabled).toBe(true);
+        client.fetchMock.mockResolvedValueOnce(statusResponse(live));
+        failClaim();
+        await vi.advanceTimersByTimeAsync(10);
+        expect(client.fetchMock.mock.calls.at(-1)?.[0]).toMatch(/\/status$/);
+        expect(client.sockets).toHaveLength(live ? 2 : 1);
+
+        if (live) {
+          // A fresh socket owns recovery. The scheduled poll must stop.
+          const calls = client.fetchMock.mock.calls.length;
+          await vi.advanceTimersByTimeAsync(20_000);
+          expect(client.fetchMock).toHaveBeenCalledTimes(calls);
+          return;
+        }
+
+        // A stale poll response must neither stop recovery nor open a socket.
+        client.fetchMock.mockResolvedValueOnce(statusResponse(true, 4));
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(client.sockets).toHaveLength(1);
+        client.fetchMock.mockResolvedValueOnce(statusResponse(true));
+        await vi.advanceTimersByTimeAsync(3_600);
+        expect(client.sockets).toHaveLength(2);
+        expect(client.fetchMock.mock.calls.filter(([url]) => url.endsWith('/status'))).toHaveLength(3);
+      } finally {
+        client.dispose();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it('keeps polling when a delayed claim failure supersedes an in-flight no-tab poll', async () => {
     vi.useFakeTimers();
-    const client = mountCockpitClient({
-      controller: 'agent',
-      controlEpoch: '5',
-      initialRole: 'watch',
-    });
-
+    const client = mountCockpitClient({ controller: 'agent', controlEpoch: '5' });
     try {
-      // Enter no-live-tab state via 4404 close: schedules initial 2000ms status poll.
+      const failClaim = beginClaim(client);
       client.sockets[0].emitClose(4404);
-      expect(client.sockets).toHaveLength(1);
-
-      // 1. A failed action triggers /status while the poll timer is pending -> advances statusGeneration,
-      //    returns live: false, and MUST NOT kill the scheduled no-tab poll.
-      client.fetchMock.mockImplementationOnce(async (url: string) => {
-        if (url.endsWith('/claim')) throw new Error('offline');
-        throw new Error(`unexpected url ${url}`);
-      });
-      client.fetchMock.mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        text: async () => '',
-        json: async () => ({ controller: 'agent', controlEpoch: 5, live: false }),
-      });
-      client.primaryActionBtn.dispatchEvent('click');
-      await vi.advanceTimersByTimeAsync(10);
-      expect(client.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(1);
-
-      // 2. Scheduled poll fires and receives an OLDER controlEpoch (4 < 5): discarded for freshness,
-      //    MUST NOT stop the polling recovery loop.
-      client.fetchMock.mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        text: async () => '',
-        json: async () => ({ controller: 'agent', controlEpoch: 4, live: false }),
-      });
-      await vi.advanceTimersByTimeAsync(2000);
-      expect(client.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(2);
-      expect(client.sockets).toHaveLength(1);
-
-      // 3. Next poll starts and hangs while a failed action starts a superseding /status read returning live: false.
-      //    Even though the poll's response is superseded (stale), the recovery loop MUST schedule the next poll.
-      let resolveSupersededPoll!: (val: {
-        ok: boolean;
-        status: number;
-        text: () => Promise<string>;
-        json: () => Promise<unknown>;
-      }) => void;
+      let resolvePoll!: (response: ReturnType<typeof statusResponse>) => void;
       client.fetchMock.mockImplementationOnce(
         () =>
           new Promise((resolve) => {
-            resolveSupersededPoll = resolve;
+            resolvePoll = resolve;
           }),
       );
-      await vi.advanceTimersByTimeAsync(3600);
-      expect(client.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(3);
-
-      client.fetchMock.mockImplementationOnce(async (url: string) => {
-        if (url.endsWith('/claim')) throw new Error('offline');
-        throw new Error(`unexpected url ${url}`);
-      });
-      client.fetchMock.mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        text: async () => '',
-        json: async () => ({ controller: 'agent', controlEpoch: 5, live: false }),
-      });
-      client.primaryActionBtn.dispatchEvent('click');
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(client.fetchMock.mock.calls.at(-1)?.[0]).toMatch(/\/status$/);
+      client.fetchMock.mockResolvedValueOnce(statusResponse(false));
+      failClaim();
       await vi.advanceTimersByTimeAsync(10);
-      expect(client.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(4);
+      expect(client.fetchMock.mock.calls.filter(([url]) => url.endsWith('/status'))).toHaveLength(2);
 
-      resolveSupersededPoll({
-        ok: true,
-        status: 200,
-        text: async () => '',
-        json: async () => ({ controller: 'agent', controlEpoch: 5, live: false }),
-      });
+      // This stale poll must not reconnect. The next scheduled poll can.
+      resolvePoll(statusResponse(true));
       await vi.advanceTimersByTimeAsync(10);
-
-      // Next scheduled poll fires after backoff (3600 * 1.8 = 6480ms), proving the loop stayed alive!
-      client.fetchMock.mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        text: async () => '',
-        json: async () => ({ controller: 'agent', controlEpoch: 5, live: false }),
-      });
-      await vi.advanceTimersByTimeAsync(6500);
-      expect(client.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(5);
       expect(client.sockets).toHaveLength(1);
-
-      // 4. While the next poll timer is pending, a failed action's /status read reports live: true ->
-      //    MUST immediately reconnect the WebSocket and stop polling.
-      client.fetchMock.mockImplementationOnce(async (url: string) => {
-        if (url.endsWith('/claim')) throw new Error('offline');
-        throw new Error(`unexpected url ${url}`);
-      });
-      client.fetchMock.mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        text: async () => '',
-        json: async () => ({ controller: 'agent', controlEpoch: 5, live: true }),
-      });
-      client.primaryActionBtn.dispatchEvent('click');
-      await vi.advanceTimersByTimeAsync(10);
+      client.fetchMock.mockResolvedValueOnce(statusResponse(true));
+      await vi.advanceTimersByTimeAsync(3_600);
       expect(client.sockets).toHaveLength(2);
-
-      // No further status polls fire once socket reconnect started.
-      const statusCallsAfterReconnect = client.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status')).length;
-      await vi.advanceTimersByTimeAsync(20000);
-      expect(client.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(
-        statusCallsAfterReconnect,
-      );
+      expect(client.fetchMock.mock.calls.filter(([url]) => url.endsWith('/status'))).toHaveLength(3);
     } finally {
       client.dispose();
       vi.useRealTimers();
@@ -4495,9 +4827,6 @@ describe('ErrandCockpitClient behavioral regressions', () => {
 
         let statusCallIndex = 0;
         staleClient.fetchMock.mockImplementation(async (url: string) => {
-          if (url.endsWith('/claim')) {
-            throw new Error('network error');
-          }
           if (url.endsWith('/status')) {
             statusCallIndex += 1;
             if (statusCallIndex === 1) return firstStatusPromise;
@@ -4515,12 +4844,13 @@ describe('ErrandCockpitClient behavioral regressions', () => {
           return { ok: true, status: 200, text: async () => '{}', json: async () => ({}) };
         });
 
+        const failClaim = beginClaim(staleClient);
         staleClient.sockets[0].emitClose(4410);
         await vi.advanceTimersByTimeAsync(10);
         expect(statusCallIndex).toBe(1);
 
         // Claim POST fails with network error, firing a superseding /status read that returns 503.
-        staleClient.primaryActionBtn.dispatchEvent('click');
+        failClaim();
         await vi.advanceTimersByTimeAsync(10);
         expect(statusCallIndex).toBe(2);
 

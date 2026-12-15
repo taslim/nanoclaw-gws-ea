@@ -1,6 +1,6 @@
 import vm from 'node:vm';
 import type { Page } from 'playwright-core';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   readPageSecretValues,
@@ -286,15 +286,20 @@ describe('shared takeover secret classification and post-snapshot insertion guar
       },
     });
 
-    const takeoverScrub = await scrubTakeoverSecretInputs(page);
-    expect(takeoverScrub).toMatchObject({
-      scrubbedCount: 0,
-      unreadableFrame: true,
-      permanentlyTainted: true,
-      retry: 'document_changed',
-    });
-    expect(attempts).toBeGreaterThan(1);
-    expect(attempts).toBeLessThanOrEqual(4);
+    // Exercise the attempt cap independently of the wall-clock deadline on slow runners.
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+    try {
+      const takeoverScrub = await scrubTakeoverSecretInputs(page);
+      expect(takeoverScrub).toMatchObject({
+        scrubbedCount: 0,
+        unreadableFrame: true,
+        permanentlyTainted: true,
+        retry: 'document_changed',
+      });
+      expect(attempts).toBe(4);
+    } finally {
+      now.mockRestore();
+    }
     const unavailable = createIsolatedPageHarness({ initialInputs: [], frameUnavailable: true }).page;
     for (const pages of [
       [unavailable, page],

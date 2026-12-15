@@ -10,6 +10,7 @@
  * Playwright-version-aware availability watches, and teardown / web-unavailable fallback.
  */
 import { execFileSync } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import https from 'node:https';
 import http from 'node:http';
@@ -404,7 +405,7 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
   }, 30_000);
 
   const openContexts: BrowserContext[] = [];
-  const openServers: http.Server[] = [];
+  const openServers: (http.Server | https.Server)[] = [];
 
   async function newIsolatedPage(
     viewport: { width: number; height: number } = { width: ERRAND_VIEWPORT_WIDTH, height: ERRAND_VIEWPORT_HEIGHT },
@@ -1409,19 +1410,22 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
           }),
         }),
       );
-      await new Promise<void>((resolve) => viewerServer.listen(0, '127.0.0.1', resolve));
+      openServers.push(viewerServer);
+      viewerServer.listen(0, '127.0.0.1');
+      await once(viewerServer, 'listening');
       const address = viewerServer.address();
       if (!address || typeof address === 'string') throw new Error('No viewer server');
       const upgrades = errandCockpit.createUpgradeHandler(TEST_POLICY);
-      viewerServer.on('upgrade', (req, socket, head) =>
-        upgrades.handle(req, socket, head, { email: PRINCIPAL_EMAIL, expiresAtMs: Date.now() + 60_000 }),
-      );
-      const viewer = await chromium.launch({
-        executablePath: chromePath,
-        headless: true,
-        args: [`--host-resolver-rules=MAP ${HOST} 127.0.0.1:${address.port}, MAP * ~NOTFOUND`],
-      });
+      let viewer: Browser | undefined;
       try {
+        viewerServer.on('upgrade', (req, socket, head) =>
+          upgrades.handle(req, socket, head, { email: PRINCIPAL_EMAIL, expiresAtMs: Date.now() + 60_000 }),
+        );
+        viewer = await chromium.launch({
+          executablePath: chromePath,
+          headless: true,
+          args: [`--host-resolver-rules=MAP ${HOST} 127.0.0.1:${address.port}, MAP * ~NOTFOUND`],
+        });
         const client = await viewer.newPage({ ignoreHTTPSErrors: true, deviceScaleFactor: 2, hasTouch: true });
         const errors: string[] = [];
         client.on('pageerror', (error) => errors.push(error.message));
@@ -1454,10 +1458,14 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
         for (const [width, height] of [
           [390, 844],
           [844, 390],
+          [900, 500],
           [1440, 900],
           [1366, 768],
         ] as const) {
           await client.setViewportSize({ width, height });
+          const back = client.locator('#takeover-frame a[href="/browser"]:visible');
+          expect(await back.count()).toBe(1);
+          expect(await back.getAttribute('data-navigation')).not.toBeNull();
           await vi.waitFor(async () => {
             const box = await canvas.boundingBox();
             const stage = await client.locator('#takeover-stage').boundingBox();
@@ -1558,9 +1566,12 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
         await client.touchscreen.tap(x, y);
         await vi.waitFor(async () => expect(await page.title()).toBe('correct'), { timeout: 3_000 });
         // Chrome suspends the triggering input and screenshots while a native prompt is open.
-        await page.evaluate(
-          "document.querySelectorAll('button')[1].onclick = () => { document.title = prompt('Appointment day?', 'Monday') || 'dismissed' }",
-        );
+        await page.evaluate(`{
+          const appointment = document.querySelectorAll('button')[1];
+          appointment.onclick = null;
+          appointment.onmousedown = () => { document.title = prompt('Appointment day?', 'Monday') || 'dismissed' };
+          document.onmouseup = () => { document.title += ':released' };
+        }`);
         await client.touchscreen.tap(x, y);
         const prompt = client.locator('#cockpit-dialog-prompt-input');
         await prompt.fill('Private draft', { timeout: 3000 });
@@ -1570,7 +1581,7 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
         expect(await prompt.inputValue({ timeout: 2000 })).toBe('Monday');
         await prompt.fill('Friday', { timeout: 2000 });
         await client.locator('#cockpit-dialog-accept').click({ timeout: 2000 });
-        await vi.waitFor(async () => expect(await page.title()).toBe('Friday'));
+        await vi.waitFor(async () => expect(await page.title()).toBe('Friday:released'), { timeout: 3_000 });
         await action.click();
         await client.locator('#cockpit-handback-check').click({ timeout: 3000 });
         await vi.waitFor(async () =>
@@ -1583,10 +1594,17 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
         expect(errors).toEqual([]);
       } finally {
         const pending = modals.publicStates()[0];
-        if (pending?.kind === 'dialog') await modals.resolveDialog(pending.id, { accept: false });
-        await viewer.close();
-        await upgrades.close();
-        await new Promise<void>((resolve) => viewerServer.close(() => resolve()));
+        const cleanup = await Promise.allSettled([
+          pending?.kind === 'dialog' ? modals.resolveDialog(pending.id, { accept: false }) : undefined,
+          viewer?.close(),
+          upgrades.close(),
+        ]);
+        expect
+          .soft(
+            cleanup.filter((result) => result.status === 'rejected'),
+            'Viewer shutdown',
+          )
+          .toEqual([]);
       }
     },
     30_000,

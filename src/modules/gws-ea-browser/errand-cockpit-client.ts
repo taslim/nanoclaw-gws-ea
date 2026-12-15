@@ -69,7 +69,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   let unavailableStatus = 0;
   let pendingPaymentAmount = root.dataset.pendingPaymentAmount || '';
   let activeDecisionId = root.dataset.openDecisionId || '';
-  let currentUrl = root.dataset.currentUrl || '';
+  let currentUrl = '';
   let disposed = false;
   let currentWs;
   let wsGeneration = 0;
@@ -119,10 +119,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   let pinchSuppressUntilZero = false;
   let lastPanClientX = 0;
   let lastPanClientY = 0;
-  let pinchMidX = 0;
-  let pinchMidY = 0;
-  let lastPinchDist = 0;
-  let twoFingerActive = false;
+  let pinch = null;
 
   const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
   const isZoomed = () => zoomMode === '1' || zoomMode === '2' || (zoomMode === 'custom' && customScale > 1.02);
@@ -426,7 +423,12 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     overlay.hidden = false;
   }
 
+  function syncPrincipalButton() {
+    if (openPrincipalBtn) openPrincipalBtn.disabled = !currentUrl || actionInFlight || !!unavailableStatus || noLiveTab;
+  }
+
   function updateModeChrome() {
+    syncPrincipalButton();
     const isControl = role === 'control' && controller === 'principal';
     const attaching = role === 'attaching';
     canvas.setAttribute('role', isControl ? 'application' : 'img');
@@ -621,7 +623,8 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     activePointers.clear();
     primaryPointerId = panningPointerId = undefined;
     pendingTouch = null;
-    pinchSuppressUntilZero = twoFingerActive = false;
+    pinchSuppressUntilZero = false;
+    pinch = null;
   }
 
   async function decodeLatestBlob() {
@@ -824,6 +827,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     let socketEpoch = controlEpoch;
     secretMasked = false;
     setViewerRole('watch');
+    currentUrl = '';
     clearImage();
     updateModeChrome();
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -897,8 +901,8 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
           markLiveSignal();
           if (hostEl && typeof msg.host === 'string') hostEl.textContent = msg.host;
           if (pathEl && typeof msg.path === 'string') pathEl.textContent = msg.path;
-          if (typeof msg.url === 'string') currentUrl = msg.url;
-          if (openPrincipalBtn) openPrincipalBtn.disabled = !currentUrl;
+          currentUrl = typeof msg.url === 'string' && /^https?:\/\//i.test(msg.url) && URL.canParse(msg.url) ? msg.url : '';
+          syncPrincipalButton();
           for (const btn of backBtns) {
             if (btn instanceof HTMLButtonElement) btn.disabled = !msg.canGoBack;
           }
@@ -1243,6 +1247,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
         epoch, mode, askBeforeReturn: mode === 'continue', possibleSubmission,
         touchId: handbackPrompt && handbackPrompt.touchId,
       });
+      if (disposed || isOlderControlState(res.data) || (epoch !== controlEpoch && typeof res.data.controlEpoch !== 'number')) return;
       if (mode === 'continue' && res.data.error === 'confirm_submission' && typeof res.data.touchId === 'string') {
         if (epoch === controlEpoch) {
           handbackPrompt = { epoch, touchId: res.data.touchId };
@@ -1264,7 +1269,6 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       closeModal(finishConfirmModal);
       closeModal(handbackModal);
       if (mode === 'continue') {
-        if (isOlderControlState(res.data)) return;
         statusGeneration += 1;
         setViewerRole('watch');
         controller = res.data.controller || 'reconciling';
@@ -1342,6 +1346,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   on(keepPausedBtn, 'click', () => void requestHandback('keep_paused', keepPausedBtn));
   on(cancelBtn, 'click', () => void requestHandback('cancel', cancelBtn));
   on(openPrincipalBtn, 'click', () => {
+    if (!currentUrl || openPrincipalBtn.disabled) return;
     void withActionLock(openPrincipalBtn, async () => {
       const res = await postJson('/open-principal', { url: currentUrl });
       if (res.networkError) {
@@ -1466,12 +1471,13 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
         }
         primaryPointerId = undefined;
       }
-      twoFingerActive = true;
       pinchSuppressUntilZero = true;
-      const pts = [...activePointers.values()];
-      pinchMidX = (pts[0].x + pts[1].x) / 2;
-      pinchMidY = (pts[0].y + pts[1].y) / 2;
-      lastPinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      const [a, b] = activePointers.values();
+      pinch = {
+        // Map once against the painted frame. Pointer moves can outpace the next paint.
+        anchor: mapClientToChrome((a.x + b.x) / 2, (a.y + b.y) / 2, true),
+        distance: Math.hypot(b.x - a.x, b.y - a.y),
+      };
       return;
     }
     if (pinchSuppressUntilZero) return;
@@ -1517,27 +1523,25 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     if (activePointers.has(event.pointerId)) {
       activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
     }
-    if (twoFingerActive && activePointers.size >= 2) {
+    if (pinch && activePointers.size >= 2) {
       const pts = [...activePointers.values()];
       const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
       const midX = (pts[0].x + pts[1].x) / 2, midY = (pts[0].y + pts[1].y) / 2;
-      const anchor = mapClientToChrome(pinchMidX, pinchMidY, true);
-      if (lastPinchDist > 10 && dist > 10) {
+      const { anchor, distance } = pinch;
+      if (distance > 10 && dist > 10) {
         if (zoomMode !== 'custom' && displayedView) {
           customScale = displayedView.drawW / displayedView.viewW /
             Math.min(displayedView.cssW / frameW, displayedView.cssH / frameH);
         }
         zoomMode = 'custom';
-        customScale = clamp(customScale * (dist / lastPinchDist), 1, 3.5);
-        lastPinchDist = dist;
+        customScale = clamp(customScale * (dist / distance), 1, 3.5);
       }
+      pinch.distance = dist;
       const { rect, drawX, drawY, drawW, drawH, viewW, viewH, maxPanX, maxPanY } = viewMetrics();
       if (anchor && drawW > 0 && drawH > 0) {
         panX = clamp(anchor.x - (midX - rect.left - drawX) * viewW / drawW, 0, maxPanX);
         panY = clamp(anchor.y - (midY - rect.top - drawY) * viewH / drawH, 0, maxPanY);
       }
-      pinchMidX = midX;
-      pinchMidY = midY;
       return scheduleRender();
     }
     if (pinchSuppressUntilZero) return;
@@ -1573,7 +1577,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   function finishPointer(event) {
     activePointers.delete(event.pointerId);
     if (activePointers.size < 2) {
-      twoFingerActive = false;
+      pinch = null;
       if (activePointers.size === 1) {
         const [remId, remPt] = [...activePointers.entries()][0];
         if (panningPointerId === remId) {

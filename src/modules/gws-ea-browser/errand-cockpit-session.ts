@@ -109,6 +109,22 @@ function pageBlocked(cockpit: LiveErrandCockpit): boolean {
   return cockpit.inspection !== 'ready' || pendingDialog(cockpit) !== undefined;
 }
 
+// Only releases of already-dispatched input may wait out a native dialog.
+// Keep the original page and CDP session even if the viewer changes in the meantime.
+async function dispatchRelease(page: Page, send: () => Promise<unknown>): Promise<void> {
+  const controller = getModalController(page);
+  while (!page.isClosed() && controller?.pending().some((modal) => modal.kind === 'dialog')) {
+    await new Promise<void>((resolve) => {
+      const unsubscribe = controller.onChange((modals) => {
+        if (modals.some((modal) => modal.kind === 'dialog')) return;
+        unsubscribe();
+        resolve();
+      });
+    });
+  }
+  if (!page.isClosed()) await send().catch(() => undefined);
+}
+
 function currentModal(cockpit: LiveErrandCockpit) {
   return {
     type: 'modal',
@@ -221,6 +237,7 @@ type ViewerControl =
   | { phase: 'control' | 'draining'; clientId: number };
 
 function clearControl(cockpit: LiveErrandCockpit): void {
+  cockpit.activeSelectId = undefined;
   if (cockpit.control.phase === 'attaching') cockpit.control.finish(false);
   cockpit.control = { phase: 'watch' };
 }
@@ -460,6 +477,7 @@ function validFrameDimensions(width: number, height: number): boolean {
 }
 
 function invalidateFrames(cockpit: LiveErrandCockpit): void {
+  cockpit.activeSelectId = undefined;
   cockpit.frameFenceGeneration += 1;
   cockpit.capture = { phase: 'idle' };
   cockpit.frameFenceAtMs = Date.now();
@@ -1299,7 +1317,6 @@ export class ErrandCockpitManager {
       if (cockpit.page !== page || frame !== page.mainFrame()) return;
       cockpit.targetGeneration += 1;
       invalidateFrames(cockpit);
-      cockpit.activeSelectId = undefined;
       cockpit.pendingMove = undefined;
       cockpit.pendingWheel = undefined;
       void this.broadcastPageMeta(cockpit);
@@ -1318,6 +1335,10 @@ export class ErrandCockpitManager {
         if (blocked || wasBlocked) {
           clearPendingInput(cockpit);
           invalidateFrames(cockpit);
+        }
+        if (blocked && !wasBlocked && cockpit.control.clientId !== undefined) {
+          const owner = cockpit.clients.get(cockpit.control.clientId);
+          if (owner) this.enqueueSyntheticReleases(cockpit, owner);
         }
         broadcast(cockpit, { type: 'modal', modal: modals[0] ?? null });
         if (blocked) presentBlockedDialog(cockpit);
@@ -1361,7 +1382,6 @@ export class ErrandCockpitManager {
       cockpit.cdpPromisePage = undefined;
       cockpit.screencastActive = false;
       cockpit.screencastStarting = false;
-      cockpit.activeSelectId = undefined;
       invalidateFrames(cockpit);
       cockpit.pageGeneration += 1;
       cockpit.targetGeneration += 1;
@@ -1617,15 +1637,7 @@ export class ErrandCockpitManager {
       cockpit.cdp = cdp;
       cockpit.cdpPage = allocatedPage;
       cockpit.cdpPageGeneration = allocatedPageGen;
-      const activeController =
-        cockpit.control.clientId !== undefined ? cockpit.clients.get(cockpit.control.clientId) : undefined;
-      if (
-        activeController &&
-        this.isActiveController(cockpit, activeController) &&
-        (cockpit.inputQueue.length > 0 || cockpit.pendingMove !== undefined || cockpit.pendingWheel !== undefined)
-      ) {
-        this.pumpInput(cockpit, activeController);
-      }
+      this.resumePendingInput(cockpit);
       return cdp;
     })();
     cockpit.cdpPromise = pending;
@@ -2203,7 +2215,7 @@ export class ErrandCockpitManager {
               return true;
             };
             if (!recheckClick()) return;
-            const interceptedSelect = await this.inspectNativeSelectAt(cockpit, msg.x, msg.y);
+            const interceptedSelect = await this.inspectNativeSelect(cockpit, msg);
             if (!recheckClick()) return;
             if (interceptedSelect) {
               client.heldButtons.delete(msg.button);
@@ -2350,7 +2362,9 @@ export class ErrandCockpitManager {
                 void this.recordInteraction(cockpit, fence.controlEpoch, false);
               }
               client.dispatchedKeys.delete(descriptor.code);
-              await cdp.send('Input.dispatchKeyEvent', buildKeyEventParams('keyUp', descriptor, modifiers));
+              await dispatchRelease(dispatched.target.page, () =>
+                cdp.send('Input.dispatchKeyEvent', buildKeyEventParams('keyUp', descriptor, modifiers)),
+              );
             },
             { mode: 'release', fence },
           );
@@ -2377,7 +2391,9 @@ export class ErrandCockpitManager {
                 this.isDispatchedTargetActive(cockpit, dispatched.target, cdp)
               ) {
                 client.dispatchedKeys.delete(descriptor.code);
-                await cdp.send('Input.dispatchKeyEvent', buildKeyEventParams('keyUp', descriptor, modifiers));
+                await dispatchRelease(dispatched.target.page, () =>
+                  cdp.send('Input.dispatchKeyEvent', buildKeyEventParams('keyUp', descriptor, modifiers)),
+                );
               }
             },
             { mode: 'strict', fence },
@@ -2409,7 +2425,7 @@ export class ErrandCockpitManager {
             } else if (!(await this.recordFormInput(cockpit, client, fence, cdp))) return;
             await cdp.send('Input.dispatchKeyEvent', buildEditingCommandParams(msg.name));
             if (this.isReleaseAllowed(cockpit, client, fence, cdp)) {
-              await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp' });
+              await dispatchRelease(fence.page, () => cdp.send('Input.dispatchKeyEvent', { type: 'keyUp' }));
             }
           },
           { mode: 'strict', fence },
@@ -2424,7 +2440,25 @@ export class ErrandCockpitManager {
           cockpit,
           client,
           async (cdp) => {
-            if (!(await this.recordFormInput(cockpit, client, fence, cdp))) return;
+            const recorded = await this.recordInteraction(cockpit, fence.controlEpoch, true);
+            if (!this.isInputFenceValid(cockpit, client, fence, cdp)) return;
+            if (recorded === false) {
+              // The client has closed the picker. Re-read the original element,
+              // issue a fresh choice ID and discard any replay of the failed one.
+              const retry = await this.inspectNativeSelect(cockpit, msg);
+              if (!this.isInputFenceValid(cockpit, client, fence, cdp) || !this.isActiveController(cockpit, client))
+                return;
+              if (retry) {
+                cockpit.activeSelectId = retry.selectId;
+                sendJson(client.ws, { type: 'select_overlay', ...retry });
+              }
+              sendJson(client.ws, {
+                type: 'toast',
+                code: 'select_record_failed',
+                message: 'Your selection was not applied. Please try again.',
+              });
+              return;
+            }
             await this.applyNativeSelectChoice(cockpit, msg.selectId, msg.indices);
             if (this.isInputFenceValid(cockpit, client, fence, cdp)) {
               await this.captureBootstrapScreenshot(cockpit);
@@ -2547,16 +2581,19 @@ export class ErrandCockpitManager {
     }
   }
 
-  private async inspectNativeSelectAt(
+  private async inspectNativeSelect(
     cockpit: LiveErrandCockpit,
-    x: number,
-    y: number,
+    target: { readonly x: number; readonly y: number } | { readonly selectId: string },
   ): Promise<SelectOverlaySnapshot | undefined> {
     /* eslint-disable no-catch-all/no-catch-all -- best-effort select inspection falls back to normal click */
     try {
-      const selectId = `sel-${Date.now()}-${Math.floor(Math.random() * 100_000)}`;
+      const selectId = `sel-${randomUUID()}`;
+      const lookup =
+        'selectId' in target
+          ? `document.querySelector(${JSON.stringify('select[data-gws-select-overlay-id="' + target.selectId + '"]')})`
+          : `document.elementFromPoint(${JSON.stringify(target.x)},${JSON.stringify(target.y)})`;
       const res = await cockpit.page.evaluate<SelectOverlaySnapshot | null>(
-        `(()=>{const h=document.elementFromPoint(${JSON.stringify(x)},${JSON.stringify(y)}),s=h&&h.closest?h.closest('select'):null;if(!s||s.tagName!=='SELECT'||s.disabled)return null;s.dataset.gwsSelectOverlayId=${JSON.stringify(selectId)};const o=[];for(let i=0;i<s.options.length;i++){const p=s.options[i],g=p.parentElement&&p.parentElement.tagName==='OPTGROUP'?p.parentElement.label:undefined;o.push({index:i,label:p.text||p.label||'',value:p.value||'',disabled:Boolean(p.disabled||(p.parentElement&&p.parentElement.disabled)),selected:Boolean(p.selected),...(g?{group:g}:{})});}return{selectId:${JSON.stringify(selectId)},multiple:Boolean(s.multiple),options:o};})()`,
+        `(()=>{const h=${lookup},s=h&&h.closest?h.closest('select'):null;if(!s||s.tagName!=='SELECT'||s.disabled)return null;s.dataset.gwsSelectOverlayId=${JSON.stringify(selectId)};const o=[];for(let i=0;i<s.options.length;i++){const p=s.options[i],g=p.parentElement&&p.parentElement.tagName==='OPTGROUP'?p.parentElement.label:undefined;o.push({index:i,label:p.text||p.label||'',value:p.value||'',disabled:Boolean(p.disabled||(p.parentElement&&p.parentElement.disabled)),selected:Boolean(p.selected),...(g?{group:g}:{})});}return{selectId:${JSON.stringify(selectId)},multiple:Boolean(s.multiple),options:o};})()`,
       );
       return res ?? undefined;
     } catch {
@@ -2608,7 +2645,8 @@ export class ErrandCockpitManager {
       a.controlEpoch === b.controlEpoch &&
       a.page === b.page &&
       a.pageGeneration === b.pageGeneration &&
-      a.targetGeneration === b.targetGeneration
+      a.targetGeneration === b.targetGeneration &&
+      a.renderedSeq === b.renderedSeq
     );
   }
 
@@ -2728,13 +2766,33 @@ export class ErrandCockpitManager {
     this.pumpInput(cockpit, client);
   }
 
+  private resumePendingInput(cockpit: LiveErrandCockpit): void {
+    if (cockpit.control.phase !== 'control' || !cockpit.cdp || cockpit.page.isClosed() || pageBlocked(cockpit)) return;
+    const client = cockpit.clients.get(cockpit.control.clientId);
+    if (
+      client &&
+      this.isActiveController(cockpit, client) &&
+      (cockpit.inputQueue.length > 0 || cockpit.pendingMove || cockpit.pendingWheel)
+    ) {
+      this.pumpInput(cockpit, client);
+    }
+  }
+
   private pumpInput(cockpit: LiveErrandCockpit, client: CockpitClient): void {
     if (cockpit.inputDraining) return;
     cockpit.inputDraining = true;
     cockpit.inputDrainPromise = (async () => {
       try {
-        await cockpit.cleanupQueue;
-        while (this.isActiveController(cockpit, client) && !cockpit.page.isClosed()) {
+        const cleanup = cockpit.cleanupQueue;
+        await cleanup;
+        // A dialog may have interrupted the previous task. End this drain before
+        // servicing fresh input so its queued releases can run first.
+        while (
+          cleanup === cockpit.cleanupQueue &&
+          this.isActiveController(cockpit, client) &&
+          !cockpit.page.isClosed() &&
+          !pageBlocked(cockpit)
+        ) {
           const cdp = cockpit.cdp;
           if (!cdp) break;
           const nextTask = cockpit.inputQueue.shift() ?? this.takeCoalescedTask(cockpit, client);
@@ -2751,14 +2809,7 @@ export class ErrandCockpitManager {
         }
       } finally {
         cockpit.inputDraining = false;
-        if (
-          this.isActiveController(cockpit, client) &&
-          !cockpit.page.isClosed() &&
-          cockpit.cdp &&
-          (cockpit.inputQueue.length > 0 || cockpit.pendingMove !== undefined || cockpit.pendingWheel !== undefined)
-        ) {
-          this.pumpInput(cockpit, client);
-        }
+        this.resumePendingInput(cockpit);
       }
     })();
   }
@@ -2823,9 +2874,8 @@ export class ErrandCockpitManager {
       const remaining = new Set(entries.map(([button]) => button));
       for (const [button, record] of entries) {
         remaining.delete(button);
-        if (record.target.page.isClosed()) continue;
-        await targetCdp
-          .send(
+        await dispatchRelease(record.target.page, () =>
+          targetCdp.send(
             'Input.dispatchMouseEvent',
             buildMouseButtonParams({
               type: 'mouseReleased',
@@ -2835,15 +2885,14 @@ export class ErrandCockpitManager {
               buttons: computeButtonMask(remaining),
               clickCount: 1,
             }),
-          )
-          .catch(() => undefined);
+          ),
+        );
       }
     }
     for (const held of keyEntries) {
-      if (held.target.page.isClosed()) continue;
-      await held.target.cdp
-        .send('Input.dispatchKeyEvent', buildKeyEventParams('keyUp', held.descriptor, held.modifiers))
-        .catch(() => undefined);
+      await dispatchRelease(held.target.page, () =>
+        held.target.cdp.send('Input.dispatchKeyEvent', buildKeyEventParams('keyUp', held.descriptor, held.modifiers)),
+      );
     }
   }
 

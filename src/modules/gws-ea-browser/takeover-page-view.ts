@@ -136,7 +136,7 @@ body:has(main[data-view="errand-cockpit"]) .shell{width:100%;flex:none;max-width
 main[data-view="errand-cockpit"]{display:flex;flex-direction:column;flex:1;min-height:0;width:100%;max-width:none;padding:0 var(--gutter) 12px}
 #cockpit-root{flex:1;min-height:0}
 #cockpit-decision-banner{flex:none;max-height:32%;overflow:auto}
-@media (max-height:520px){body:has(main[data-view="errand-cockpit"]) .shell{display:none}.takeover-head-lead .back-link{display:none}main[data-view="errand-cockpit"]{padding:0}}
+@media (max-height:520px){body:has(main[data-view="errand-cockpit"]) .shell{display:none}.takeover-head-lead .back-link{display:none}.takeover-bar .takeover-mobile-back{display:inline-flex}main[data-view="errand-cockpit"]{padding:0}}
 
 .takeover-frame{display:flex;flex-direction:column;height:100%;gap:10px}
 .takeover-head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px}
@@ -353,10 +353,10 @@ function renderErrandCockpit(item: ErrandCockpitViewData): string {
 
   const openPrincipalAction =
     item.identityContext !== 'principal'
-      ? `<button id="cockpit-open-principal-btn" class="button button-secondary takeover-chip" type="button">Open in a new Principal errand</button>`
+      ? `<button id="cockpit-open-principal-btn" class="button button-secondary takeover-chip" type="button" disabled>Open in a new Principal errand</button>`
       : '';
 
-  return `<section id="cockpit-root" data-errand-id="${escapeHtml(item.errandId)}" data-controller="${escapeHtml(item.controller)}" data-control-epoch="${String(item.controlEpoch)}" data-initial-role="watch" data-private-mode="${item.privateMode ? 'true' : 'false'}" data-ws-path="${escapeHtml(wsPath)}" data-current-url="${escapeHtml(item.currentUrl)}" data-open-decision-id="${escapeHtml(decision?.id ?? '')}" data-pending-payment-amount="${escapeHtml(item.pendingPaymentAmount ?? '')}">
+  return `<section id="cockpit-root" data-errand-id="${escapeHtml(item.errandId)}" data-controller="${escapeHtml(item.controller)}" data-control-epoch="${String(item.controlEpoch)}" data-initial-role="watch" data-private-mode="${item.privateMode ? 'true' : 'false'}" data-ws-path="${escapeHtml(wsPath)}" data-open-decision-id="${escapeHtml(decision?.id ?? '')}" data-pending-payment-amount="${escapeHtml(item.pendingPaymentAmount ?? '')}">
     <div id="takeover-frame" class="takeover-frame" data-connection="connecting" data-fullscreen="false" data-role="watch">
       <div class="takeover-head">
         <div class="takeover-head-lead">
@@ -594,8 +594,8 @@ function renderErrandStatic(item: ErrandStaticViewData): string {
   ];
 
   const actions: string[] = [];
-  const disconnected = PRINCIPAL_HOLD_CONTROLLERS.has(item.controller);
-  if (!item.watch && disconnected) {
+  const held = !item.watch && PRINCIPAL_HOLD_CONTROLLERS.has(item.controller);
+  if (held) {
     actions.push(
       `<form method="post" action="${escapeHtml(baseHref)}/handback" data-json-form="reload" data-browser-action><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><input type="hidden" name="mode" value="continue"><button class="button button-primary" type="submit">Ask assistant to check</button></form>`,
     );
@@ -629,10 +629,16 @@ function renderErrandStatic(item: ErrandStaticViewData): string {
   }
   actions.push(renderButton({ label: 'Back to Browser', variant: 'secondary', href: '/browser' }));
 
-  const notice =
-    disconnected && !item.watch
-      ? '<p class="cockpit-note">The browser tab closed or the host restarted. Your assistant is paused. Ask it to check what happened before continuing.</p>'
-      : '';
+  let notice = '';
+  if (held) {
+    const reason =
+      item.controller === 'principal_paused'
+        ? 'You paused this errand.'
+        : item.controller === 'principal_interrupted'
+          ? 'The browser tab closed or the host restarted. Your assistant is paused.'
+          : 'The live tab is unavailable. Your assistant is paused.';
+    notice = `<p class="cockpit-note">${reason} Ask your assistant to check what happened before continuing.</p>`;
+  }
 
   return `${renderBackLink('/browser', 'Browser')}${renderPageHeader({
     title: item.title,

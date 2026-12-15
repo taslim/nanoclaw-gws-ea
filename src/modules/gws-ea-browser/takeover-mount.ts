@@ -82,7 +82,7 @@ async function browserTakeoverAttention(): Promise<readonly AttentionItem[]> {
         action:
           errand.decision_id || errand.controller === 'awaiting_decision'
             ? 'Review'
-            : errand.controller === 'principal_frozen'
+            : errand.controller === 'principal_frozen' && errandCockpit.hasLiveErrand(errand.id)
               ? 'Resume'
               : 'Open',
         app: { name: site },
