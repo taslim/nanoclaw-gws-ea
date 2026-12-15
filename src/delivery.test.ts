@@ -2074,4 +2074,110 @@ describe('doorbell wakeups and deferred-delivery concurrent actions', () => {
     expect(performance.now() - started).toBeLessThan(500);
     releaseHung();
   });
+
+  it('spaces retries across a burst of doorbell wakes instead of exhausting MAX_DELIVERY_ATTEMPTS immediately', async () => {
+    await seedAgentAndChannel();
+    const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');
+    let attempts = 0;
+    let releaseFirst!: () => void;
+    const firstInFlight = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    setDeliveryAdapter({
+      async deliver() {
+        attempts += 1;
+        if (attempts === 1) await firstInFlight;
+        throw new Error('transient outage');
+      },
+    });
+
+    insertRow('ag-1', session.id, { id: 'flaky-doorbell', kind: 'chat', content: { text: 'retry me' } });
+    const firstDrain = notifySessionOutbound(session.id);
+    await vi.waitFor(() => expect(attempts).toBe(1));
+
+    // Burst of doorbells during and right after the failing send must not burn through attempts 2 and 3.
+    await notifySessionOutbound(session.id);
+    releaseFirst();
+    await firstDrain;
+    await notifySessionOutbound(session.id);
+    await notifySessionOutbound(session.id);
+
+    expect(attempts).toBe(1);
+    const attemptRow = await getDeliveryAttempt('flaky-doorbell');
+    expect(attemptRow?.attempts).toBe(1);
+    expect(attemptRow?.next_attempt_at).toBeTruthy();
+    expect(deliveryStatus('ag-1', session.id, 'flaky-doorbell')).toBeUndefined();
+
+    // Once the backoff window elapses, a subsequent wake retries normally.
+    const { getDb } = await import('./db/connection.js');
+    await getDb().run(
+      'UPDATE delivery_attempts SET next_attempt_at = ? WHERE message_id = ?',
+      new Date(Date.now() - 1_000).toISOString(),
+      'flaky-doorbell',
+    );
+    await deliverSessionMessages(session, { fromDoorbell: true });
+    expect(attempts).toBe(2);
+    expect((await getDeliveryAttempt('flaky-doorbell'))?.attempts).toBe(2);
+  });
+
+  it('catches unexpected errors in a detached keyed action without unhandled rejections or blocking later keyed actions', async () => {
+    await seedAgentAndChannel();
+    const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');
+    const ran: string[] = [];
+    registerDeliveryAction(
+      'test_keyed_resilient',
+      async (content) => {
+        ran.push(String(content.requestId));
+      },
+      unguarded('test keyed resilient'),
+      { concurrency: (content) => `key:${String(content.key)}` },
+    );
+
+    // Fail the first getSession lookup inside the first detached action; the second keyed action must still run.
+    const sessionsMod = await import('./db/sessions.js');
+    const getSessionSpy = vi.spyOn(sessionsMod, 'getSession');
+    const errorLog = vi.spyOn(log, 'error').mockImplementation(() => {});
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      insertRow('ag-1', session.id, {
+        id: 'rk-1',
+        kind: 'system',
+        content: { action: 'test_keyed_resilient', requestId: 'rk-1', key: 'same' },
+      });
+      insertRow('ag-1', session.id, {
+        id: 'rk-2',
+        kind: 'system',
+        content: { action: 'test_keyed_resilient', requestId: 'rk-2', key: 'same' },
+      });
+
+      let callCount = 0;
+      getSessionSpy.mockImplementation(async (id: string) => {
+        callCount += 1;
+        // Calls 1 & 2 are drainSession's per-row active checks; call 3 is rk-1's detached getSession check.
+        if (callCount === 3) {
+          throw new Error('transient central db error');
+        }
+        return id === session.id ? session : undefined;
+      });
+
+      await deliverSessionMessages(session);
+      await vi.waitFor(() => expect(ran).toEqual(['rk-2']));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      expect(unhandled).toEqual([]);
+      expect(errorLog).toHaveBeenCalledWith(
+        'Detached delivery action failed unexpectedly',
+        expect.objectContaining({ messageId: 'rk-1', sessionId: session.id }),
+      );
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      getSessionSpy.mockRestore();
+      errorLog.mockRestore();
+    }
+  });
 });

@@ -98,11 +98,12 @@ const MAX_PARKED_PER_SESSION = 3;
 async function recordAttemptRow(messageId: string, sessionId: string, err: unknown): Promise<number | null> {
   /* eslint-disable no-catch-all/no-catch-all -- attempt bookkeeping must never break delivery */
   try {
+    const nowMs = Date.now();
     return await recordDeliveryAttempt({
       messageId,
       sessionId,
-      now: new Date().toISOString(),
-      nextAttemptAt: null,
+      now: new Date(nowMs).toISOString(),
+      nextAttemptAt: new Date(nowMs + ACTIVE_POLL_MS).toISOString(),
       error: err instanceof Error ? err.message : String(err),
     });
   } catch (recordErr) {
@@ -123,6 +124,27 @@ async function exhaustedAttempts(sessionId: string): Promise<Set<string>> {
     return await listExhaustedDeliveryAttempts(sessionId, MAX_DELIVERY_ATTEMPTS);
   } catch (err) {
     log.error('Failed to read spent delivery attempts — retrying them as usual this poll', { sessionId, err });
+    return new Set();
+  }
+  /* eslint-enable no-catch-all/no-catch-all */
+}
+
+/**
+ * Messages whose failed attempt is still within its retry backoff window.
+ * Gated on doorbell wakes and periodic polls so rapid `.wake/outbox` touches
+ * cannot burn through MAX_DELIVERY_ATTEMPTS in milliseconds.
+ */
+async function deferredAttempts(sessionId: string): Promise<Set<string>> {
+  /* eslint-disable no-catch-all/no-catch-all -- attempt bookkeeping must never break delivery */
+  try {
+    const rows = await getDb().all<{ message_id: string }>(
+      'SELECT message_id FROM delivery_attempts WHERE session_id = ? AND next_attempt_at IS NOT NULL AND next_attempt_at > ?',
+      sessionId,
+      new Date().toISOString(),
+    );
+    return new Set(rows.map((row) => row.message_id));
+  } catch (err) {
+    log.error('Failed to read deferred delivery attempts — retrying them as usual this pass', { sessionId, err });
     return new Set();
   }
   /* eslint-enable no-catch-all/no-catch-all */
@@ -589,7 +611,7 @@ async function pollActive(): Promise<void> {
   const startedAt = Date.now();
 
   try {
-    await deliverToSessions(await getRunningSessions());
+    await deliverToSessions(await getRunningSessions(), { respectRetryAfter: true });
   } catch (err) {
     log.error('Active delivery poll error', { err });
   }
@@ -603,7 +625,7 @@ async function pollSweep(): Promise<void> {
   const startedAt = Date.now();
 
   try {
-    await deliverToSessions(await getActiveSessions());
+    await deliverToSessions(await getActiveSessions(), { respectRetryAfter: true });
   } catch (err) {
     log.error('Sweep delivery poll error', { err });
   }
@@ -628,8 +650,11 @@ function nextTickDelay(startedAt: number, intervalMs: number): number {
  * unavailable) is logged and skipped; it never costs the other sessions
  * their turn this tick.
  */
-export async function deliverToSessions(sessions: readonly Session[]): Promise<void> {
-  const results = await mapConcurrent(sessions, DELIVERY_CONCURRENCY, (session) => drainWithinTick(session));
+export async function deliverToSessions(
+  sessions: readonly Session[],
+  options: { readonly respectRetryAfter?: boolean } = {},
+): Promise<void> {
+  const results = await mapConcurrent(sessions, DELIVERY_CONCURRENCY, (session) => drainWithinTick(session, options));
   results.forEach((result, i) => {
     if (result.status === 'rejected') {
       log.error('Session delivery failed', { sessionId: sessions[i].id, err: result.reason });
@@ -638,8 +663,11 @@ export async function deliverToSessions(sessions: readonly Session[]): Promise<v
 }
 
 /** Drain a session, but hand it to the background past TICK_DRAIN_WAIT_MS. */
-async function drainWithinTick(session: Session): Promise<void> {
-  const drain = deliverSessionMessages(session);
+async function drainWithinTick(
+  session: Session,
+  options: { readonly respectRetryAfter?: boolean } = {},
+): Promise<void> {
+  const drain = deliverSessionMessages(session, options);
   if ((await settlesWithin(drain, TICK_DRAIN_WAIT_MS)) || backgroundDrains.size >= DELIVERY_CONCURRENCY) return drain;
   backgroundDrains.add(drain);
   void drain
@@ -649,7 +677,7 @@ async function drainWithinTick(session: Session): Promise<void> {
 
 export async function deliverSessionMessages(
   session: Session,
-  options: { readonly fromDoorbell?: boolean } = {},
+  options: { readonly fromDoorbell?: boolean; readonly respectRetryAfter?: boolean } = {},
 ): Promise<void> {
   // Reject re-entry from a concurrent poll on the same session — see the
   // comment on inflightDeliveries above.
@@ -668,9 +696,10 @@ export async function deliverSessionMessages(
   try {
     let current: Session = session;
     let fromDoorbell = options.fromDoorbell === true;
+    let respectRetryAfter = fromDoorbell || options.respectRetryAfter === true;
     for (;;) {
       pendingRedrains.delete(current.id);
-      const seen = await drainSession(current);
+      const seen = await drainSession(current, respectRetryAfter);
       if (fromDoorbell && seen === 0 && !pendingRedrains.has(current.id)) {
         emptyDrainUntil.set(current.id, Date.now() + EMPTY_DRAIN_COOLDOWN_MS);
       } else if (seen > 0) {
@@ -681,6 +710,7 @@ export async function deliverSessionMessages(
       if (!fresh || fresh.status !== 'active') break;
       current = fresh;
       fromDoorbell = true;
+      respectRetryAfter = true;
     }
   } finally {
     inflightDeliveries.delete(session.id);
@@ -720,23 +750,32 @@ function launchDetachedAction(
   const prior = concurrencyKey !== null ? (keyTails?.get(concurrencyKey) ?? Promise.resolve()) : Promise.resolve();
 
   const done = (async (): Promise<void> => {
-    await prior;
-    if ((await getSession(session.id))?.status !== 'active') return;
-    const send = deliverMessage(msg, session);
-    if (!(await settlesWithin(send, DELIVERY_DEADLINE_MS))) {
-      parkOverdueDelivery(msg, session, agentGroup, send, firstDelivery);
-      return;
-    }
+    /* eslint-disable no-catch-all/no-catch-all -- detached actions must never leave unhandled rejections or poison key tails */
     try {
-      await completeDelivery(msg, session, agentGroup, await send, firstDelivery);
-      /* eslint-disable-next-line no-catch-all/no-catch-all -- failed detached action enters normal retry / give-up path */
-    } catch (err) {
-      if ((await settleFailedSend(msg, session, agentGroup, err)) === 'given-up') {
-        await reportGivenUp([msg], session, agentGroup);
+      await prior;
+      if ((await getSession(session.id))?.status !== 'active') return;
+      const send = deliverMessage(msg, session);
+      if (!(await settlesWithin(send, DELIVERY_DEADLINE_MS))) {
+        parkOverdueDelivery(msg, session, agentGroup, send, firstDelivery);
+        return;
       }
-    } finally {
-      finishChannelDelivery(session.id, deliveryIdFor(session.id, msg.id));
+      try {
+        await completeDelivery(msg, session, agentGroup, await send, firstDelivery);
+      } catch (err) {
+        if ((await settleFailedSend(msg, session, agentGroup, err)) === 'given-up') {
+          await reportGivenUp([msg], session, agentGroup);
+        }
+      } finally {
+        finishChannelDelivery(session.id, deliveryIdFor(session.id, msg.id));
+      }
+    } catch (err) {
+      log.error('Detached delivery action failed unexpectedly', {
+        messageId: msg.id,
+        sessionId: session.id,
+        err,
+      });
     }
+    /* eslint-enable no-catch-all/no-catch-all */
   })().finally(() => {
     const active = inflightDetachedActions.get(session.id);
     if (active) {
@@ -763,7 +802,7 @@ async function waitForDetachedBarrier(sessionId: string): Promise<boolean> {
   return settlesWithin(Promise.all(barrier), DELIVERY_DEADLINE_MS);
 }
 
-async function drainSession(session: Session): Promise<number> {
+async function drainSession(session: Session, respectRetryAfter = false): Promise<number> {
   const agentGroup = await getAgentGroup(session.agent_group_id);
   if (!agentGroup) return 0;
 
@@ -811,13 +850,18 @@ async function drainSession(session: Session): Promise<number> {
 
   // Rows given up on before a stop cut their report short: reported below, never sent again.
   const exhausted = pending.length > 0 ? await exhaustedAttempts(session.id) : new Set<string>();
+  const deferred = respectRetryAfter && pending.length > 0 ? await deferredAttempts(session.id) : new Set<string>();
   const givenUp: OutboundMessage[] = [];
+  let actionable = 0;
   for (const msg of pending) {
     if ((await getSession(session.id))?.status !== 'active') break;
     if (exhausted.has(msg.id)) {
+      actionable += 1;
       givenUp.push(msg);
       continue;
     }
+    if (deferred.has(msg.id)) continue;
+    actionable += 1;
     const mode = resolveActionConcurrency(msg, session);
     if (mode !== 'serial') {
       launchDetachedAction(msg, session, agentGroup, firstDelivery, mode === 'parallel' ? null : mode);
@@ -848,7 +892,7 @@ async function drainSession(session: Session): Promise<number> {
 
   // Once per pass, after it: one report however many rows gave up together.
   await reportGivenUp(givenUp, session, agentGroup);
-  return pending.length;
+  return actionable;
 }
 
 /** True when `promise` settles, either way, within `ms`. Never rejects. */

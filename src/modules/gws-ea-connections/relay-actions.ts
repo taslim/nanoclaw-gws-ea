@@ -159,8 +159,18 @@ export function createRelayAction(dependencies: RelayActionDependencies) {
         }
         frame = errorFrame(requestId, error);
       }
-      await writeActionResponse(session, requestId, frame);
-      clearOutbox(session.agent_group_id, session.id, requestId);
+      try {
+        await writeActionResponse(session, requestId, frame);
+        clearOutbox(session.agent_group_id, session.id, requestId);
+      } catch (error) {
+        log.warn('Failed to write app relay response', {
+          op: parsed.op,
+          serverKey: parsed.serverKey,
+          requestId,
+          sessionId: session.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
     } finally {
       inFlight.delete(key);
     }

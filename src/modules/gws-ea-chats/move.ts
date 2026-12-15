@@ -115,12 +115,22 @@ export async function pauseMoveReminders(chatId: string): Promise<void> {
     for (const task of mailbox.listLiveTasks()) mailbox.pauseTask(task.id);
   });
 }
-const stoppedSourceSessions = new Set<string>();
+const stoppedSourceSessions = new Map<string, symbol>();
 
 registerWakeVeto('gws-ea-chats:move-stopped-source', (session) => stoppedSourceSessions.has(session.id));
 
-async function stopSource(source: Session): Promise<void> {
-  stoppedSourceSessions.add(source.id);
+function releaseStoppedSource(sourceId: string, token?: symbol): void {
+  if (token === undefined) {
+    stoppedSourceSessions.delete(sourceId);
+    return;
+  }
+  if (stoppedSourceSessions.get(sourceId) === token) {
+    stoppedSourceSessions.delete(sourceId);
+  }
+}
+
+async function stopSource(source: Session, token: symbol): Promise<void> {
+  stoppedSourceSessions.set(source.id, token);
   await cancelAndWaitForWake(source.id);
   if (!isContainerRunning(source.id)) return;
   await new Promise<void>((resolve, reject) => {
@@ -270,7 +280,7 @@ async function copyHolds(source: Session, target: Session): Promise<void> {
     );
   }
 }
-async function undoMove(chat: Chat, source: Session, state: MoveState): Promise<void> {
+async function undoMove(chat: Chat, source: Session, state: MoveState, stopToken?: symbol): Promise<void> {
   if (!(await sameMove(chat, state))) return;
   const job = await getJobAgentForChat(chat.messaging_group_id);
   if (job) {
@@ -304,14 +314,14 @@ async function undoMove(chat: Chat, source: Session, state: MoveState): Promise<
     "UPDATE gws_ea_chats SET move_source_session_id=NULL,move_request_id=NULL,move_pending_reminder_ids_json='[]',move_failed=0 WHERE messaging_group_id=?",
     chat.messaging_group_id,
   );
-  stoppedSourceSessions.delete(source.id);
+  releaseStoppedSource(source.id, stopToken);
   if (await withExistingMailboxSession(source.agent_group_id, source.id, (mailbox) => mailbox.countDueMessages() > 0))
     await requestWake(source, 'due-message');
 }
 async function finishMove(chat: Chat, source: Session, target: Session, state: MoveState): Promise<void> {
   await copyHolds(source, target);
   await updateSession(source.id, { status: 'closed' });
-  stoppedSourceSessions.delete(source.id);
+  releaseStoppedSource(source.id);
   await withExistingMailboxSession(source.agent_group_id, source.id, (mailbox) => mailbox.cancelTask());
   await withMailboxSession(target.agent_group_id, target.id, (mailbox) => {
     for (const task of pendingReminders(state)) mailbox.resumeTask(movedReminderId(task.session, task.id));
@@ -344,6 +354,7 @@ export async function moveChat(chatId: string): Promise<void> {
     const failed = chat;
     return inChatConversation(chatId, () => undoMove(failed, source, state));
   }
+  let stopToken: symbol | undefined;
   try {
     await pauseMoveReminders(chatId);
     let job = await getJobAgentForChat(chatId);
@@ -368,14 +379,13 @@ export async function moveChat(chatId: string): Promise<void> {
         if (await sameMove(epoch, state)) await requestWake(source, 'due-message');
         return;
       }
-      await stopSource(source);
+      stopToken = Symbol('move-stopped-source');
+      await stopSource(source, stopToken);
       if (!(await sameMove(epoch, state))) {
-        stoppedSourceSessions.delete(source.id);
         await retireJobAgent(job.agent_group_id);
         return;
       }
       if (!(await drained(source))) {
-        stoppedSourceSessions.delete(source.id);
         return;
       }
       await seedConversation(chat, source, target);
@@ -414,8 +424,10 @@ export async function moveChat(chatId: string): Promise<void> {
     const job = await getJobAgentForChat(chatId);
     if (current?.state !== 'moving' || job?.state === 'active') throw error;
     await getDb().run('UPDATE gws_ea_chats SET move_failed=1 WHERE messaging_group_id=?', chatId);
-    await inChatConversation(chatId, () => undoMove(current, source, state));
+    await inChatConversation(chatId, () => undoMove(current, source, state, stopToken));
     log.warn('Chat move returned to its original conversation', { chatId, error });
+  } finally {
+    if (stopToken) releaseStoppedSource(source.id, stopToken);
   }
 }
 const moveTails = new Map<string, Promise<void>>();
