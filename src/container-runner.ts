@@ -308,7 +308,14 @@ const pendingAdoptions = new Set<string>();
  * Later retries only re-attempt that stop: the handle keeps its stop intent,
  * so adopting it would leave its exit unobserved.
  */
-const pendingStops = new Map<string, string>();
+const pendingStops = new Map<
+  string,
+  {
+    readonly reason: string;
+    readonly gatewaySession?: GatewaySessionControl;
+    readonly claimIncarnation?: number;
+  }
+>();
 
 export function _resetAdoptionRetryStateForTesting(): void {
   pendingAdoptions.clear();
@@ -329,16 +336,34 @@ async function retryPendingAdoption(sessionId: string): Promise<boolean> {
   const snapshots = await driver.listSessions(INSTALL_SLUG);
   const snapshot = snapshots.find(({ handle, phase }) => handle.key.sessionId === sessionId && phase === 'running');
   if (!snapshot) {
+    const pendingStop = pendingStops.get(sessionId);
     pendingAdoptions.delete(sessionId);
     pendingStops.delete(sessionId);
+    try {
+      if (pendingStop?.gatewaySession) {
+        await releaseGatewaySession(pendingStop.gatewaySession, { kind: 'session-ended', reason: pendingStop.reason });
+      }
+    } finally {
+      if (pendingStop?.claimIncarnation !== undefined) {
+        await releaseClaimQuietly(sessionId, pendingStop.claimIncarnation);
+      }
+    }
     return false;
   }
   // Throws while the stop keeps failing, so neither path spawns beside it.
-  const stopUnadopted = async (reason: string): Promise<void> => {
+  const stopUnadopted = async (
+    reason: string,
+    gatewaySession?: GatewaySessionControl,
+    claimIncarnation?: number,
+  ): Promise<void> => {
     try {
       await snapshot.handle.stop(reason);
     } catch (err) {
-      pendingStops.set(sessionId, reason);
+      pendingStops.set(sessionId, {
+        reason,
+        ...(gatewaySession ? { gatewaySession } : {}),
+        ...(claimIncarnation !== undefined ? { claimIncarnation } : {}),
+      });
       throw new Error(`session ${sessionId}: surviving container could not be stopped (${reason})`, { cause: err });
     }
     pendingStops.delete(sessionId);
@@ -351,10 +376,16 @@ async function retryPendingAdoption(sessionId: string): Promise<boolean> {
     if (incarnation === null) {
       pendingAdoptions.delete(sessionId);
       pendingStops.delete(sessionId);
+      if (pendingStop.gatewaySession) {
+        await releaseGatewaySession(pendingStop.gatewaySession, { kind: 'host-detached', reason: pendingStop.reason });
+      }
       throw new Error(`session ${sessionId} is claimed by another live host process — leaving its container alone`);
     }
+    await stopUnadopted(pendingStop.reason, pendingStop.gatewaySession, incarnation);
     try {
-      await stopUnadopted(pendingStop);
+      if (pendingStop.gatewaySession) {
+        await releaseGatewaySession(pendingStop.gatewaySession, { kind: 'session-ended', reason: pendingStop.reason });
+      }
     } finally {
       await releaseClaimQuietly(sessionId, incarnation);
     }
@@ -374,7 +405,7 @@ async function retryPendingAdoption(sessionId: string): Promise<boolean> {
     );
   }
   if (currentWakeAbortVersion(session.id) !== abortVersion || (await isWakeVetoed(session))) {
-    await stopUnadopted('session-closed-during-adoption');
+    await stopUnadopted('session-closed-during-adoption', undefined, claimIncarnation);
     await releaseClaimQuietly(session.id, claimIncarnation);
     return false;
   }
@@ -406,7 +437,7 @@ async function retryPendingAdoption(sessionId: string): Promise<boolean> {
     (await isWakeVetoed(fresh)) ||
     currentWakeAbortVersion(session.id) !== abortVersion
   ) {
-    await stopUnadopted('session-closed-during-adoption');
+    await stopUnadopted('session-closed-during-adoption', gatewaySession, claimIncarnation);
     try {
       await releaseGatewaySession(gatewaySession, { kind: 'session-ended', reason: 'session-closed-during-adoption' });
     } finally {
