@@ -10,8 +10,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-PAYMENT_SPEC_DIR="$ROOT/specs/tla/browser-payment"
-ERRAND_SPEC_DIR="$ROOT/specs/tla/browser-errand"
+SPECS_ROOT="$ROOT/specs/tla"
 
 # A stable release: TLA+ rebuilds prerelease jars in place, which breaks the pin.
 TLA2TOOLS_VERSION="v1.7.4"
@@ -108,53 +107,84 @@ run_tlc() {
   rm -f "$out"
 }
 
-run_tlc "$PAYMENT_SPEC_DIR" "BrowserPaymentLifecycle.tla" "BrowserPaymentLifecycle.cfg" 0
+resolve_spec_for_cfg() {
+  local spec_dir="$1"
+  local cfg="$2"
+  local stem="${cfg%.cfg}"
+  local tla_files=()
+  local f
+  for f in "$spec_dir"/*.tla; do
+    [ -f "$f" ] && tla_files+=("$(basename "$f")")
+  done
+  if [ "${#tla_files[@]}" -eq 0 ]; then
+    echo "FAIL: no .tla files in $spec_dir" >&2
+    exit 1
+  fi
+  if [ "${#tla_files[@]}" -eq 1 ]; then
+    printf '%s\n' "${tla_files[0]}"
+    return 0
+  fi
+  # Exact match (<Module>.cfg) or prefix match (<Module>_*.cfg).
+  local mod
+  for f in "${tla_files[@]}"; do
+    mod="${f%.tla}"
+    if [ "$stem" = "$mod" ] || [[ "$stem" == "${mod}_"* ]]; then
+      printf '%s\n' "$f"
+      return 0
+    fi
+  done
+  # Fallback for unprefixed configs (safe.cfg, no_*.cfg, reach_*.cfg) when exactly
+  # one module in the directory is not claimed by its own <Module>.cfg file.
+  local unowned=()
+  for f in "${tla_files[@]}"; do
+    mod="${f%.tla}"
+    if [ ! -f "$spec_dir/${mod}.cfg" ]; then
+      unowned+=("$f")
+    fi
+  done
+  if [ "${#unowned[@]}" -eq 1 ]; then
+    printf '%s\n' "${unowned[0]}"
+    return 0
+  fi
+  echo "FAIL: cannot determine .tla module for $spec_dir/$cfg" >&2
+  exit 1
+}
 
-for cfg in \
-  test_no_atomic.cfg \
-  test_no_revoking.cfg \
-  test_no_orphan.cfg \
-  test_no_press_recheck.cfg \
-  BrowserPaymentLifecycle_reach_card.cfg \
-  BrowserPaymentLifecycle_reach_lpt.cfg \
-  BrowserPaymentLifecycle_reach_host_card.cfg \
-  BrowserPaymentLifecycle_reach_abort.cfg \
-  BrowserPaymentLifecycle_reach_unconfirmed.cfg \
-  BrowserPaymentLifecycle_reach_req_action.cfg \
-  BrowserPaymentLifecycle_reach_reconcile_revoke.cfg; do
-  run_tlc "$PAYMENT_SPEC_DIR" "BrowserPaymentLifecycle.tla" "$cfg" 12
+expected_rc_for_cfg() {
+  local cfg="$1"
+  case "$cfg" in
+    test_no_*.cfg | no_*.cfg | *_no_*.cfg | *_no[A-Z]*.cfg | reach_*.cfg | *_reach_*.cfg | *_reach[A-Z]*.cfg)
+      printf '12\n'
+      ;;
+    *)
+      printf '0\n'
+      ;;
+  esac
+}
+
+checked=0
+for spec_dir in "$SPECS_ROOT"/*/; do
+  [ -d "$spec_dir" ] || continue
+  spec_dir="${spec_dir%/}"
+  dir_checked=0
+  for cfg_path in "$spec_dir"/*.cfg; do
+    [ -f "$cfg_path" ] || continue
+    cfg="$(basename "$cfg_path")"
+    spec="$(resolve_spec_for_cfg "$spec_dir" "$cfg")"
+    expected_rc="$(expected_rc_for_cfg "$cfg")"
+    run_tlc "$spec_dir" "$spec" "$cfg" "$expected_rc"
+    dir_checked=$((dir_checked + 1))
+    checked=$((checked + 1))
+  done
+  if [ "$dir_checked" -eq 0 ]; then
+    echo "FAIL: no .cfg files found in $spec_dir" >&2
+    exit 1
+  fi
 done
 
-run_tlc "$ERRAND_SPEC_DIR" "BrowserErrandSafety.tla" "safe.cfg" 0
+if [ "$checked" -eq 0 ]; then
+  echo "FAIL: no TLA+ spec directories found under $SPECS_ROOT" >&2
+  exit 1
+fi
 
-for cfg in \
-  no_GuardJudgeRecheck.cfg \
-  no_GuardJudgeEscalateOnly.cfg \
-  no_GuardRevokeBeforeTakeover.cfg \
-  no_GuardNoAutoReturnOnFreeze.cfg \
-  no_GuardWatchRespectsPrincipal.cfg \
-  no_GuardReconcileAfterTakeover.cfg \
-  no_GuardUnknownBlocksRetry.cfg \
-  reach_NeverReach3DS.cfg \
-  reach_NeverReachReconcile.cfg \
-  reach_NeverReachFrozenReconnect.cfg \
-  reach_NeverReachWatchTrigger.cfg \
-  reach_NeverReachJudgedCommit.cfg \
-  reach_NeverReachDecisionOrPause.cfg \
-  reach_NeverReachUnknownBlocked.cfg; do
-  run_tlc "$ERRAND_SPEC_DIR" "BrowserErrandSafety.tla" "$cfg" 12
-done
-
-run_tlc "$ERRAND_SPEC_DIR" "Mandate.tla" "Mandate.cfg" 0
-
-for cfg in \
-  Mandate_noBound.cfg \
-  Mandate_noLatest.cfg \
-  Mandate_noNarrow.cfg \
-  Mandate_reachApproved.cfg \
-  Mandate_reachRead.cfg \
-  Mandate_reachStopped.cfg; do
-  run_tlc "$ERRAND_SPEC_DIR" "Mandate.tla" "$cfg" 12
-done
-
-echo "All TLA+ model checks passed."
+echo "All TLA+ model checks passed ($checked configs)."
