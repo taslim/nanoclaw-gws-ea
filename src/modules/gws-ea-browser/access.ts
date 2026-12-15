@@ -41,9 +41,42 @@ export async function hasBrowserAccess(agentGroupId: string | null | undefined):
 }
 
 export async function browserAccessGroups(): Promise<readonly string[]> {
-  if (!(await getDb().hasTable('gws_ea_profile'))) return [];
+  const db = getDb();
+  if (!(await db.hasTable('gws_ea_profile'))) return [];
+  const [main, browser, judge, externalEmail, externalChat, groups, hasJobAgents] = await Promise.all([
+    getMainAgentGroupId(),
+    getBrowserAgentGroupId(),
+    getBrowserJudgeAgentGroupId(),
+    getExternalEmailAgentGroupId(),
+    getExternalChatAgentGroupId(),
+    getAllAgentGroups(),
+    db.hasTable('gws_ea_job_agents'),
+  ]);
+  const excluded = new Set(
+    [browser, judge, externalEmail, externalChat].filter((id): id is string => typeof id === 'string'),
+  );
+  const [jobRows, configRows] = await Promise.all([
+    hasJobAgents
+      ? db.all<{ agent_group_id: string; state: string }>('SELECT agent_group_id, state FROM gws_ea_job_agents')
+      : Promise.resolve([]),
+    db.all<{ agent_group_id: string; capabilities: string | null }>(
+      'SELECT agent_group_id, capabilities FROM container_configs',
+    ),
+  ]);
+  const inactiveJobs = new Set(jobRows.filter((row) => row.state !== 'active').map((row) => row.agent_group_id));
+  const capabilitiesByGroup = new Map(configRows.map((row) => [row.agent_group_id, row.capabilities]));
+
   const granted: string[] = [];
-  for (const group of await getAllAgentGroups()) if (await hasBrowserAccess(group.id)) granted.push(group.id);
+  for (const group of groups) {
+    if (excluded.has(group.id)) continue;
+    if (group.id === main) {
+      granted.push(group.id);
+      continue;
+    }
+    if (inactiveJobs.has(group.id)) continue;
+    const selection = parseStoredCapabilities(capabilitiesByGroup.get(group.id) ?? undefined, group.id);
+    if (selection !== 'all' && selection.includes('browser-delegate')) granted.push(group.id);
+  }
   return granted;
 }
 
@@ -57,11 +90,18 @@ export interface BrowserDelegator {
 }
 
 export async function browserDelegators(): Promise<readonly BrowserDelegator[]> {
-  const main = (await getDb().hasTable('gws_ea_profile')) ? await getMainAgentGroupId() : null;
+  const db = getDb();
+  if (!(await db.hasTable('gws_ea_profile'))) return [];
+  const [main, groups, allowed] = await Promise.all([
+    getMainAgentGroupId(),
+    getAllAgentGroups(),
+    browserAccessGroups(),
+  ]);
+  const groupById = new Map(groups.map((group) => [group.id, group]));
   const delegators: BrowserDelegator[] = [];
   const taken = new Set<string>();
-  for (const agentGroupId of await browserAccessGroups()) {
-    const group = await getAgentGroup(agentGroupId);
+  for (const agentGroupId of allowed) {
+    const group = groupById.get(agentGroupId);
     if (!group) continue;
     const base = agentGroupId === main ? 'main' : normalizeName(group.name);
     let name = base;

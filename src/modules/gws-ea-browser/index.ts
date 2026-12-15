@@ -96,6 +96,7 @@ import {
   sweepBrowserErrandHolds,
 } from './takeover-approval.js';
 import { resetPageObservation } from './observe.js';
+import { onLoginRevoked } from './login-store.js';
 import { loginsWebMount } from './web/mount.js';
 import { browserTakeoverWebMount } from './takeover-mount.js';
 import { registerWebMount } from '../gws-ea-web/mounts.js';
@@ -417,6 +418,7 @@ registerPaymentOrchestratorHandlers(getBrowserQueue);
 registerWebMount(loginsWebMount);
 registerWebMount(browserTakeoverWebMount);
 registerCredentialAuthorityDelivery(getBrowserQueue);
+onLoginRevoked(() => runtime.stopIdleChrome());
 
 export {
   BrowserStore,
