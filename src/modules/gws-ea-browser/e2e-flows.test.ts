@@ -71,7 +71,7 @@ import type { JudgeEvaluateFn } from './judge.js';
 import { SiteLeaseStore } from './leases.js';
 import * as loginStoreModule from './login-store.js';
 import { attachReservedViewer, renderedFrame } from './testing/cockpit-viewer.js';
-import { pageMayShowSecret, scrubTakeoverSecretInputs } from './page-privacy.js';
+import { pageMayShowSecret, scrubTakeoverSecretInputs, scrubTakeoverSecretInputsAcrossPages } from './page-privacy.js';
 import { PaymentIntentStore } from './payment-intent-store.js';
 import {
   pollExternalPaymentIntentsOnce,
@@ -1356,6 +1356,13 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
     async (start) => {
       const id = 'e2e-viewer';
       const { page } = await newIsolatedPage({ width: 1200, height: 1224 });
+      const destination = await page.context().newPage();
+      await destination.goto(merchantUrl('mobile.example', '/takeover-checkout'));
+      await destination.setContent(
+        '<style>body{background:#0044ff}</style><script>onclick=()=>document.title="resumed"</script>',
+      );
+      attachModalController(destination, { autoDismissDialogs: false });
+      await page.bringToFront();
       await page.goto(merchantUrl('mobile.example', '/takeover-checkout'));
       await page.setContent(`<style>body{height:300vh}button{position:fixed;left:0;width:100%;height:4vh}</style>
       <button style="top:63.4vh" onclick="document.title='wrong'">Adjacent action</button>
@@ -1368,7 +1375,7 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
         onStateChange: (row) => errandCockpit.broadcastErrandState(row),
         onDrainInput: (key, scope) => errandCockpit.beginDrain(key, scope),
         onClearWatchOverlay: (key) => errandCockpit.clearWatchOverlay(key),
-        onScrubErrandTabs: () => scrubTakeoverSecretInputs(page),
+        onScrubErrandTabs: () => scrubTakeoverSecretInputsAcrossPages(page.context().pages()),
         onDrainFinished: (key) => errandCockpit.finishDrain(key),
         onControlEvict: (key, epoch) => errandCockpit.evictPriorController(key, epoch),
       });
@@ -1575,6 +1582,8 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
         await client.touchscreen.tap(x, y);
         const prompt = client.locator('#cockpit-dialog-prompt-input');
         await prompt.fill('Private draft', { timeout: 3000 });
+        // Ask to switch while the first tab still owns a suspended press.
+        errandCockpit.attachErrand(id, destination, { tabId: 'second' });
         await client.reload({ waitUntil: 'domcontentloaded' });
         await client.getByRole('button', { name: 'Resume control' }).first().click({ timeout: 4000 });
         await client.locator('#takeover-frame[data-role="control"]').waitFor({ state: 'attached', timeout: 5000 });
@@ -1582,6 +1591,22 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
         await prompt.fill('Friday', { timeout: 2000 });
         await client.locator('#cockpit-dialog-accept').click({ timeout: 2000 });
         await vi.waitFor(async () => expect(await page.title()).toBe('Friday:released'), { timeout: 3_000 });
+        await vi.waitFor(
+          async () => {
+            expect(errandCockpit.getActivePage(id) === destination).toBe(true);
+            const [red, green, blue] = await client.evaluate<[number, number, number]>(`(() => {
+              const canvas = document.getElementById('takeover-canvas');
+              return Array.from(canvas.getContext('2d').getImageData(canvas.width / 2, canvas.height / 2, 1, 1).data.slice(0, 3));
+            })()`);
+            expect(red).toBeLessThan(10);
+            expect(green).toBeCloseTo(68, -1);
+            expect(blue).toBeGreaterThan(245);
+          },
+          { timeout: 3000 },
+        );
+        await canvas.tap({ timeout: 3000 });
+        await vi.waitFor(async () => expect(await destination.title()).toBe('resumed'), { timeout: 3000 });
+        expect(await page.title()).toBe('Friday:released');
         await action.click();
         await client.locator('#cockpit-handback-check').click({ timeout: 3000 });
         await vi.waitFor(async () =>

@@ -106,36 +106,50 @@ function visibleToWatcher(cockpit: LiveErrandCockpit): boolean {
 }
 
 function pageBlocked(cockpit: LiveErrandCockpit): boolean {
-  return cockpit.inspection !== 'ready' || pendingDialog(cockpit) !== undefined;
+  return (
+    cockpit.switchState.status !== 'idle' || cockpit.inspection !== 'ready' || pendingDialog(cockpit) !== undefined
+  );
 }
 
-// Only releases of already-dispatched input may wait out a native dialog.
-// Keep the original page and CDP session even if the viewer changes in the meantime.
-async function dispatchRelease(page: Page, send: () => Promise<unknown>): Promise<void> {
+// A native prompt can suspend input, detach and paint. Leave the reply
+// path connected for whoever holds control, including after reconnecting.
+function waitForDialog(page: Page, signal?: AbortSignal): Promise<void> | undefined {
   const controller = getModalController(page);
-  while (!page.isClosed() && controller?.pending().some((modal) => modal.kind === 'dialog')) {
-    await new Promise<void>((resolve) => {
-      const unsubscribe = controller.onChange((modals) => {
-        if (modals.some((modal) => modal.kind === 'dialog')) return;
-        unsubscribe();
-        resolve();
-      });
+  if (page.isClosed() || signal?.aborted || !controller?.pending().some((modal) => modal.kind === 'dialog')) return;
+  return new Promise<void>((resolve) => {
+    const done = () => {
+      unsubscribe();
+      signal?.removeEventListener('abort', done);
+      resolve();
+    };
+    const unsubscribe = controller.onChange((modals) => {
+      if (!modals.some((modal) => modal.kind === 'dialog')) done();
     });
-  }
+    signal?.addEventListener('abort', done, { once: true });
+  });
+}
+
+// Only releases may outlive the input fence, always on the original target.
+async function dispatchRelease(page: Page, send: () => Promise<unknown>): Promise<void> {
+  let blocked: Promise<void> | undefined;
+  while ((blocked = waitForDialog(page))) await blocked;
   if (!page.isClosed()) await send().catch(() => undefined);
 }
 
 function currentModal(cockpit: LiveErrandCockpit) {
+  const modals = getModalController(cockpit.page)?.publicStates();
+  // A native dialog blocks the renderer even if a file chooser came first.
+  const dialog = modals?.find((modal) => modal.kind === 'dialog');
   return {
     type: 'modal',
-    modal: cockpit.switchState.status === 'idle' ? (getModalController(cockpit.page)?.publicStates()[0] ?? null) : null,
+    modal: dialog ?? (cockpit.switchState.status === 'idle' ? modals?.[0] : undefined) ?? null,
   };
 }
 
 function pendingDialog(cockpit: LiveErrandCockpit) {
-  if (cockpit.switchState.status !== 'idle') return undefined;
-  const modal = getModalController(cockpit.page)?.pending()[0];
-  return modal?.kind === 'dialog' ? modal : undefined;
+  return getModalController(cockpit.page)
+    ?.pending()
+    .find((modal) => modal.kind === 'dialog');
 }
 
 /** Chrome cannot paint a new frame while blocked in prompt(). Only the reserved
@@ -263,10 +277,10 @@ interface DispatchedKeyRecord {
 type CockpitSwitchState =
   | { readonly status: 'idle' }
   | {
-      readonly status: 'switching';
-      readonly targetPage: Page;
-      readonly targetTabId: string;
-      readonly generation: number;
+      status: 'releasing' | 'detaching';
+      targetPage: Page;
+      targetTabId: string;
+      readonly cancel: AbortController;
       readonly ready: Promise<void>;
     };
 
@@ -385,7 +399,7 @@ const clientRole = (cockpit: LiveErrandCockpit, clientId: number): CockpitClient
   cockpit.control.clientId !== clientId ? 'watch' : cockpit.control.phase === 'attaching' ? 'attaching' : 'control';
 
 const clearPendingInput = (cockpit: LiveErrandCockpit): void => {
-  cockpit.inputQueue.length = 0;
+  for (const task of cockpit.inputQueue.splice(0)) task.onDrop?.();
   cockpit.pendingMove = undefined;
   cockpit.pendingWheel = undefined;
 };
@@ -731,10 +745,9 @@ export class ErrandCockpitManager {
   ): void {
     const existing = this.cockpits.get(errandId);
     if (existing) {
-      const effectivePage =
-        existing.switchState.status === 'switching' ? existing.switchState.targetPage : existing.page;
+      const effectivePage = existing.switchState.status !== 'idle' ? existing.switchState.targetPage : existing.page;
       const effectiveTabId =
-        existing.switchState.status === 'switching' ? existing.switchState.targetTabId : existing.activeTabId;
+        existing.switchState.status !== 'idle' ? existing.switchState.targetTabId : existing.activeTabId;
       const nextTabId = options?.tabId ?? (effectivePage === page ? effectiveTabId : 'tab-1');
       if (effectivePage === page && effectiveTabId === nextTabId) return;
       void this.switchCockpitPage(existing, page, nextTabId);
@@ -795,10 +808,9 @@ export class ErrandCockpitManager {
         if (changedErrandId !== errandId) return;
         const activeViewer = tabs.find((tab) => tab.activeForViewer);
         const viewerPage = tabManager.activeTabForViewer(errandId);
-        const effectivePage =
-          cockpit.switchState.status === 'switching' ? cockpit.switchState.targetPage : cockpit.page;
+        const effectivePage = cockpit.switchState.status !== 'idle' ? cockpit.switchState.targetPage : cockpit.page;
         const effectiveTabId =
-          cockpit.switchState.status === 'switching' ? cockpit.switchState.targetTabId : cockpit.activeTabId;
+          cockpit.switchState.status !== 'idle' ? cockpit.switchState.targetTabId : cockpit.activeTabId;
         if (activeViewer && viewerPage && (viewerPage !== effectivePage || activeViewer.tabId !== effectiveTabId)) {
           void this.switchCockpitPage(cockpit, viewerPage, activeViewer.tabId);
         } else if (cockpit.switchState.status === 'idle') {
@@ -885,7 +897,11 @@ export class ErrandCockpitManager {
     const page = cockpit?.page;
     const check = (): ViewerFailure | undefined => {
       if (!cockpit || !page || page.isClosed() || this.cockpits.get(errandId) !== cockpit) return 'no_live_tab';
-      if (cockpit.page !== page || cockpit.targetGeneration !== target || cockpit.switchState.status !== 'idle')
+      if (
+        cockpit.page !== page ||
+        cockpit.targetGeneration !== target ||
+        (cockpit.switchState.status !== 'idle' && !pendingDialog(cockpit))
+      )
         return 'page_changing';
       if (
         !client ||
@@ -1184,7 +1200,7 @@ export class ErrandCockpitManager {
     const selection = controller.resolveFileChooser(input.modalId, input.filePaths);
     this.trackInteraction(cockpit, selection);
     if (!(await selection)) return { ok: false, reason: 'modal_not_found' };
-    broadcast(cockpit, { type: 'modal', modal: controller.publicStates()[0] ?? null });
+    broadcast(cockpit, currentModal(cockpit));
     return { ok: true };
   }
 
@@ -1311,10 +1327,12 @@ export class ErrandCockpitManager {
 
   private bindPageListeners(cockpit: LiveErrandCockpit, page: Page): void {
     const onClose = (): void => {
-      if (cockpit.page === page) void this.detachErrand(cockpit.errandId, 'Tab closed');
+      // An in-flight switch owns selection of a surviving target.
+      if (cockpit.page === page && cockpit.switchState.status === 'idle')
+        void this.detachErrand(cockpit.errandId, 'Tab closed');
     };
     const onNav = (frame: Frame): void => {
-      if (cockpit.page !== page || frame !== page.mainFrame()) return;
+      if (cockpit.page !== page || frame !== page.mainFrame() || cockpit.switchState.status !== 'idle') return;
       cockpit.targetGeneration += 1;
       invalidateFrames(cockpit);
       cockpit.pendingMove = undefined;
@@ -1326,12 +1344,12 @@ export class ErrandCockpitManager {
     page.on('framenavigated', onNav);
     const controller = getModalController(page);
     if (cockpit.privateMode) controller?.setAutoDismissDialogs(false);
-    let blocked = controller?.pending()[0]?.kind === 'dialog';
+    let blocked = pendingDialog(cockpit) !== undefined;
     const detachModal =
       controller?.onChange((modals) => {
         if (cockpit.page !== page) return;
         const wasBlocked = blocked;
-        blocked = modals[0]?.kind === 'dialog';
+        blocked = modals.some((modal) => modal.kind === 'dialog');
         if (blocked || wasBlocked) {
           clearPendingInput(cockpit);
           invalidateFrames(cockpit);
@@ -1340,9 +1358,10 @@ export class ErrandCockpitManager {
           const owner = cockpit.clients.get(cockpit.control.clientId);
           if (owner) this.enqueueSyntheticReleases(cockpit, owner);
         }
-        broadcast(cockpit, { type: 'modal', modal: modals[0] ?? null });
+        broadcast(cockpit, currentModal(cockpit));
         if (blocked) presentBlockedDialog(cockpit);
-        if (wasBlocked && !blocked && cockpit.clients.size) this.prepareLiveView(cockpit);
+        if (wasBlocked && !blocked && cockpit.clients.size && cockpit.switchState.status === 'idle')
+          this.prepareLiveView(cockpit);
       }) ?? (() => undefined);
     cockpit.detachPageListeners = () => {
       page.off('close', onClose);
@@ -1359,86 +1378,99 @@ export class ErrandCockpitManager {
       return;
     }
 
+    // While the source is releasing input, coalesce requests. Starting a
+    // second detach could skip the first viewer’s still-pending mouse-up.
+    if (cockpit.switchState.status === 'releasing') {
+      cockpit.switchState.targetPage = nextPage;
+      cockpit.switchState.targetTabId = nextTabId;
+      return;
+    }
+    if (cockpit.switchState.status === 'detaching') cockpit.switchState.cancel.abort();
     const switchGen = ++cockpit.switchGeneration;
     let resolveReady!: () => void;
     const ready = new Promise<void>((resolve) => {
       resolveReady = resolve;
     });
-    cockpit.switchState = {
-      status: 'switching',
+    const change: Exclude<CockpitSwitchState, { status: 'idle' }> = {
+      status: 'releasing',
       targetPage: nextPage,
       targetTabId: nextTabId,
-      generation: switchGen,
       ready,
+      cancel: new AbortController(),
     };
-
+    cockpit.switchState = change;
+    const current = () => this.cockpits.get(cockpit.errandId) === cockpit && cockpit.switchState === change;
+    const oldPage = cockpit.page;
+    const oldCdp = cockpit.cdp;
     try {
-      cockpit.detachPageListeners();
-      const oldPage = cockpit.page;
-      const oldCdp = cockpit.cdp;
+      invalidateFrames(cockpit);
+      clearPendingInput(cockpit);
+      for (const client of cockpit.clients.values()) {
+        client.heldButtons.clear();
+        client.heldKeys.clear();
+      }
+
+      // Keep the old listeners, page and CDP binding intact through the reply.
+      // Chrome may open the prompt after a press was sent but before it resolves.
+      let blocked: Promise<void> | undefined;
+      while ((blocked = waitForDialog(oldPage, change.cancel.signal))) await blocked;
+      if (!current()) return;
+      if (oldCdp) {
+        // Bound a stalled press. After it settles, a queued release can already
+        // own the button or key and must finish on this session before detach.
+        if (cockpit.inputDraining) {
+          let timer: NodeJS.Timeout | undefined;
+          try {
+            await Promise.race([
+              cockpit.inputDrainPromise,
+              new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, INPUT_DRAIN_MS).unref();
+              }),
+            ]);
+          } finally {
+            clearTimeout(timer);
+          }
+        }
+        if (!cockpit.inputDraining) await cockpit.cleanupQueue;
+        if (!current()) return;
+        for (const client of cockpit.clients.values()) {
+          await this.releaseDispatchedInputs(client, oldCdp);
+        }
+        while ((blocked = waitForDialog(oldPage, change.cancel.signal))) await blocked;
+        if (!current()) return;
+      }
+
+      change.status = 'detaching';
       cockpit.cdp = undefined;
       cockpit.cdpPage = undefined;
       cockpit.cdpPromise = undefined;
       cockpit.cdpPromisePage = undefined;
       cockpit.screencastActive = false;
       cockpit.screencastStarting = false;
-      invalidateFrames(cockpit);
       cockpit.pageGeneration += 1;
       cockpit.targetGeneration += 1;
-
-      const droppedTasks = cockpit.inputQueue.splice(0, cockpit.inputQueue.length);
-      for (const task of droppedTasks) task.onDrop?.();
-      cockpit.pendingMove = undefined;
-      cockpit.pendingWheel = undefined;
-      for (const client of cockpit.clients.values()) {
-        client.heldButtons.clear();
-        client.heldKeys.clear();
-      }
-
-      if (oldCdp) {
-        const previousDrain = cockpit.inputDrainPromise;
-        const previousCleanup = cockpit.cleanupQueue;
-        const hasInputToRelease =
-          cockpit.inputDraining ||
-          [...cockpit.clients.values()].some(
-            (client) =>
-              [...client.dispatchedButtons.values()].some((record) => record.target.cdp === oldCdp) ||
-              [...client.dispatchedKeys.values()].some((record) => record.target.cdp === oldCdp),
-          );
-        if (hasInputToRelease) {
-          await Promise.race([
-            Promise.all([previousDrain.catch(() => undefined), previousCleanup.catch(() => undefined)]),
-            new Promise<void>((resolve) => setTimeout(resolve, INPUT_DRAIN_MS).unref()),
-          ]);
-          for (const client of cockpit.clients.values()) {
-            await this.releaseDispatchedInputs(client, oldCdp);
-          }
-        }
-        await oldCdp.detach().catch(() => undefined);
-      }
-
-      if (this.cockpits.get(cockpit.errandId) !== cockpit || cockpit.switchGeneration !== switchGen) {
+      if (oldCdp) await oldCdp.detach().catch(() => undefined);
+      while ((blocked = waitForDialog(oldPage, change.cancel.signal))) await blocked;
+      if (!current()) return;
+      // Re-read the manager at commit, even if the requested tab survived.
+      // The viewer may have moved again while a prompt or detach was pending.
+      const manager = cockpit.tabManager;
+      const tabs = manager?.tabsForErrand(cockpit.errandId);
+      const selected = tabs?.find((tab) => tab.activeForViewer) ?? tabs?.[0];
+      const fallback = change.targetPage.isClosed();
+      const targetPage = manager
+        ? manager.activeTabForViewer(cockpit.errandId)
+        : fallback
+          ? oldPage
+          : change.targetPage;
+      const targetTabId = manager ? selected?.tabId : fallback ? cockpit.activeTabId : change.targetTabId;
+      if (!targetPage || targetPage.isClosed() || !targetTabId) {
+        cockpit.switchState = { status: 'idle' };
+        void this.detachErrand(cockpit.errandId, 'Tab closed');
         return;
       }
 
-      let targetPage = nextPage;
-      let targetTabId = nextTabId;
-      if (targetPage.isClosed()) {
-        const fallbackSummary = cockpit.tabManager?.tabsForErrand(cockpit.errandId).find((tab) => tab.activeForViewer);
-        const fallbackPage = cockpit.tabManager?.activeTabForViewer(cockpit.errandId);
-        if (fallbackPage && !fallbackPage.isClosed()) {
-          targetPage = fallbackPage;
-          targetTabId = fallbackSummary?.tabId ?? cockpit.activeTabId;
-        } else if (!cockpit.tabManager && !oldPage.isClosed()) {
-          targetPage = oldPage;
-          targetTabId = cockpit.activeTabId;
-        } else {
-          cockpit.switchState = { status: 'idle' };
-          void this.detachErrand(cockpit.errandId, 'Tab closed');
-          return;
-        }
-      }
-
+      cockpit.detachPageListeners();
       cockpit.page = targetPage;
       cockpit.activeTabId = targetTabId;
       cockpit.pageGeneration += 1;
@@ -1450,10 +1482,13 @@ export class ErrandCockpitManager {
       this.bindPageListeners(cockpit, targetPage);
       resolveReady();
 
-      const nextModal = getModalController(targetPage)?.publicStates()[0] ?? null;
-      broadcast(cockpit, { type: 'modal', modal: nextModal });
+      broadcast(cockpit, currentModal(cockpit));
 
       if (cockpit.clients.size > 0) {
+        if (pageBlocked(cockpit)) {
+          this.prepareLiveView(cockpit);
+          return;
+        }
         await this.ensureScreencast(cockpit);
         if (
           this.cockpits.get(cockpit.errandId) !== cockpit ||
@@ -1467,7 +1502,7 @@ export class ErrandCockpitManager {
         await this.captureBootstrapScreenshot(cockpit);
       }
     } finally {
-      if (cockpit.switchState.status === 'switching' && cockpit.switchState.generation === switchGen) {
+      if (cockpit.switchState === change) {
         cockpit.switchState = { status: 'idle' };
       }
       resolveReady();
@@ -1602,7 +1637,7 @@ export class ErrandCockpitManager {
   }
 
   private async ensureCdp(cockpit: LiveErrandCockpit): Promise<CDPSession | undefined> {
-    while (cockpit.switchState.status === 'switching') {
+    while (cockpit.switchState.status !== 'idle') {
       await cockpit.switchState.ready;
       if (this.cockpits.get(cockpit.errandId) !== cockpit) return undefined;
     }
@@ -1623,7 +1658,7 @@ export class ErrandCockpitManager {
       const cdp = await allocatedPage.context().newCDPSession(allocatedPage);
       if (
         this.cockpits.get(cockpit.errandId) !== cockpit ||
-        cockpit.switchState.status === 'switching' ||
+        cockpit.switchState.status !== 'idle' ||
         cockpit.page !== allocatedPage ||
         cockpit.pageGeneration !== allocatedPageGen ||
         allocatedPage.isClosed()
@@ -2441,24 +2476,29 @@ export class ErrandCockpitManager {
           client,
           async (cdp) => {
             const recorded = await this.recordInteraction(cockpit, fence.controlEpoch, true);
-            if (!this.isInputFenceValid(cockpit, client, fence, cdp)) return;
             if (recorded === false) {
-              // The client has closed the picker. Re-read the original element,
-              // issue a fresh choice ID and discard any replay of the failed one.
-              const retry = await this.inspectNativeSelect(cockpit, msg);
-              if (!this.isInputFenceValid(cockpit, client, fence, cdp) || !this.isActiveController(cockpit, client))
+              // Only retry the original element while its frame is valid. The same
+              // viewer still needs feedback if it expired during the write or retry.
+              const retry = this.isInputFenceValid(cockpit, client, fence, cdp)
+                ? await this.inspectNativeSelect(cockpit, msg)
+                : undefined;
+              if (!this.isCurrentInputTarget(cockpit, client, fence, cdp) || !this.isActiveController(cockpit, client))
                 return;
-              if (retry) {
+              const reopen = retry && this.isInputFenceValid(cockpit, client, fence, cdp);
+              if (reopen) {
                 cockpit.activeSelectId = retry.selectId;
                 sendJson(client.ws, { type: 'select_overlay', ...retry });
               }
               sendJson(client.ws, {
                 type: 'toast',
                 code: 'select_record_failed',
-                message: 'Your selection was not applied. Please try again.',
+                message: reopen
+                  ? 'Your selection was not applied. Please try again.'
+                  : 'Your selection was not applied. Reopen the list and try again.',
               });
               return;
             }
+            if (!this.isInputFenceValid(cockpit, client, fence, cdp)) return;
             await this.applyNativeSelectChoice(cockpit, msg.selectId, msg.indices);
             if (this.isInputFenceValid(cockpit, client, fence, cdp)) {
               await this.captureBootstrapScreenshot(cockpit);
@@ -2481,7 +2521,7 @@ export class ErrandCockpitManager {
               .publicStates()
               .some((entry) => entry.kind === 'dialog' && entry.id === msg.id);
             if (!hasPendingDialog) {
-              sendJson(client.ws, { type: 'modal', modal: controller.publicStates()[0] ?? null });
+              sendJson(client.ws, currentModal(cockpit));
               return;
             }
             if (msg.accept) {
@@ -2493,14 +2533,14 @@ export class ErrandCockpitManager {
                   code: 'dialog_record_failed',
                   message: 'Could not record dialog response — please try again.',
                 });
-                broadcast(cockpit, { type: 'modal', modal: controller.publicStates()[0] ?? null });
+                broadcast(cockpit, currentModal(cockpit));
                 return;
               }
               const stillPending = controller
                 .publicStates()
                 .some((entry) => entry.kind === 'dialog' && entry.id === msg.id);
               if (!stillPending) {
-                broadcast(cockpit, { type: 'modal', modal: controller.publicStates()[0] ?? null });
+                broadcast(cockpit, currentModal(cockpit));
                 return;
               }
             } else {
@@ -2508,7 +2548,7 @@ export class ErrandCockpitManager {
             }
             await controller.resolveDialog(msg.id, { accept: msg.accept, promptText: msg.promptText });
             if (isStillOwner()) {
-              broadcast(cockpit, { type: 'modal', modal: controller.publicStates()[0] ?? null });
+              broadcast(cockpit, currentModal(cockpit));
             }
           },
           'dialogQueue',
@@ -2522,7 +2562,7 @@ export class ErrandCockpitManager {
           if (!controller || !isStillOwner()) return;
           const handled = await controller.resolveFileChooser(msg.id, []);
           if (handled && isStillOwner()) {
-            broadcast(cockpit, { type: 'modal', modal: controller.publicStates()[0] ?? null });
+            broadcast(cockpit, currentModal(cockpit));
           }
         });
         break;
@@ -2688,7 +2728,7 @@ export class ErrandCockpitManager {
     );
   }
 
-  private isInputFenceValid(
+  private isCurrentInputTarget(
     cockpit: LiveErrandCockpit,
     client: CockpitClient,
     fence: InputFence,
@@ -2697,7 +2737,18 @@ export class ErrandCockpitManager {
     return (
       this.isReleaseAllowed(cockpit, client, fence, cdp) &&
       cockpit.targetGeneration === fence.targetGeneration &&
-      !pageBlocked(cockpit) &&
+      !pageBlocked(cockpit)
+    );
+  }
+
+  private isInputFenceValid(
+    cockpit: LiveErrandCockpit,
+    client: CockpitClient,
+    fence: InputFence,
+    cdp: CDPSession,
+  ): boolean {
+    return (
+      this.isCurrentInputTarget(cockpit, client, fence, cdp) &&
       fence.renderedSeq >= cockpit.minAcceptedClickSeq &&
       Date.now() - fence.capturedAtMs <= this.maxClickFrameAgeMs
     );
@@ -2829,7 +2880,7 @@ export class ErrandCockpitManager {
     const expectedCdp = cockpit.cdp;
     const isStillOwner = (): boolean =>
       this.cockpits.get(cockpit.errandId) === cockpit &&
-      cockpit.switchState.status === 'idle' &&
+      (cockpit.switchState.status === 'idle' || queue === 'dialogQueue') &&
       cockpit.control.clientId === expectedClientId &&
       client.controlEpoch === expectedEpoch &&
       client.controlEpoch >= cockpit.minControlEpoch &&
@@ -2915,11 +2966,12 @@ export class ErrandCockpitManager {
     const modal = ctrl?.publicStates().find((e) => e.kind === 'filechooser');
     if (modal && ctrl) {
       await ctrl.resolveFileChooser(modal.id, []).catch(() => undefined);
-      broadcast(cockpit, { type: 'modal', modal: ctrl.publicStates()[0] ?? null });
+      broadcast(cockpit, currentModal(cockpit));
     }
   }
 
   private async teardownCockpit(cockpit: LiveErrandCockpit, closeReason: string): Promise<void> {
+    if (cockpit.switchState.status !== 'idle') cockpit.switchState.cancel.abort();
     cockpit.switchGeneration += 1;
     cockpit.pageGeneration += 1;
     invalidateFrames(cockpit);

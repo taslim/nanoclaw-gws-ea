@@ -423,6 +423,16 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     overlay.hidden = false;
   }
 
+  function livePageUrl(value) {
+    if (typeof value !== 'string' || !/^https?:\/\//i.test(value)) return '';
+    try {
+      new URL(value);
+      return value;
+    } catch {
+      return '';
+    }
+  }
+
   function syncPrincipalButton() {
     if (openPrincipalBtn) openPrincipalBtn.disabled = !currentUrl || actionInFlight || !!unavailableStatus || noLiveTab;
   }
@@ -611,6 +621,10 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       x: clamp(Math.floor(view.panX + x * view.viewW), 0, view.frameW - 1),
       y: clamp(Math.floor(view.panY + y * view.viewH), 0, view.frameH - 1),
     };
+  }
+
+  function pinchAnchor(a, b) {
+    return mapClientToChrome((a.x + b.x) / 2, (a.y + b.y) / 2, true);
   }
 
   function clearImage() {
@@ -901,7 +915,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
           markLiveSignal();
           if (hostEl && typeof msg.host === 'string') hostEl.textContent = msg.host;
           if (pathEl && typeof msg.path === 'string') pathEl.textContent = msg.path;
-          currentUrl = typeof msg.url === 'string' && /^https?:\/\//i.test(msg.url) && URL.canParse(msg.url) ? msg.url : '';
+          currentUrl = livePageUrl(msg.url);
           syncPrincipalButton();
           for (const btn of backBtns) {
             if (btn instanceof HTMLButtonElement) btn.disabled = !msg.canGoBack;
@@ -1475,7 +1489,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       const [a, b] = activePointers.values();
       pinch = {
         // Map once against the painted frame. Pointer moves can outpace the next paint.
-        anchor: mapClientToChrome((a.x + b.x) / 2, (a.y + b.y) / 2, true),
+        anchor: pinchAnchor(a, b),
         distance: Math.hypot(b.x - a.x, b.y - a.y),
       };
       return;
@@ -1520,6 +1534,12 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   });
 
   on(canvas, 'pointermove', (event) => {
+    // If both fingers landed before paint, map their previous midpoint
+    // before applying this move. Keep it fixed for the rest of the pinch.
+    if (pinch && !pinch.anchor && activePointers.size >= 2) {
+      const [a, b] = activePointers.values();
+      pinch.anchor = pinchAnchor(a, b);
+    }
     if (activePointers.has(event.pointerId)) {
       activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
     }
@@ -1528,6 +1548,8 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
       const midX = (pts[0].x + pts[1].x) / 2, midY = (pts[0].y + pts[1].y) / 2;
       const { anchor, distance } = pinch;
+      pinch.distance = dist;
+      if (!anchor) return;
       if (distance > 10 && dist > 10) {
         if (zoomMode !== 'custom' && displayedView) {
           customScale = displayedView.drawW / displayedView.viewW /
@@ -1536,9 +1558,8 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
         zoomMode = 'custom';
         customScale = clamp(customScale * (dist / distance), 1, 3.5);
       }
-      pinch.distance = dist;
       const { rect, drawX, drawY, drawW, drawH, viewW, viewH, maxPanX, maxPanY } = viewMetrics();
-      if (anchor && drawW > 0 && drawH > 0) {
+      if (drawW > 0 && drawH > 0) {
         panX = clamp(anchor.x - (midX - rect.left - drawX) * viewW / drawW, 0, maxPanX);
         panY = clamp(anchor.y - (midY - rect.top - drawY) * viewH / drawH, 0, maxPanY);
       }

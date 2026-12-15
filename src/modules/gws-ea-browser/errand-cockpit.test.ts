@@ -1556,9 +1556,10 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
           await flushViewer(first.ws);
         }
         expect(dispatched).toEqual(['rawKeyDown', 'mouseMoved', 'mousePressed']);
-        const start = next.messages.length;
+        // The new device may only have a prompt preview until Chrome resumes.
+        const beforeReply = renderedFrame(first.ws);
         next.ws.send(JSON.stringify({ type: 'modal_dialog_reply', id: modalId, accept: false }));
-        await vi.waitFor(() => expect(next.messages.slice(start).some((m) => m.type === 'frame_meta')).toBe(true));
+        await vi.waitFor(() => expect(renderedFrame(next.ws)).toBeGreaterThan(beforeReply));
         next.ws.send(JSON.stringify({ type: 'text', text: 'after prompt' }));
         await flushViewer(next.ws);
         finishPress();
@@ -1578,6 +1579,102 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
         finishPress();
         first.ws.close();
         if (next !== first) next.ws.close();
+      }
+    },
+  );
+
+  it.each(['switch', 'superseded', 'target closed', 'late prompt', 'file chooser', 'slow release'] as const)(
+    'keeps the original tab’s dialog answerable until its input is released during a manager change (%s)',
+    async (scenario) => {
+      const id = 'switch-prompt';
+      const source = await attachTestTab(id);
+      const next = makeFakePage('https://shop.example/next');
+      const last = makeFakePage('https://shop.example/last');
+      const viewer = await openViewer(id);
+      const order: string[] = [];
+      let finishDown!: () => void;
+      const pressed = new Promise<void>((resolve) => {
+        finishDown = resolve;
+      });
+      const send = source.cdp.send.bind(source.cdp);
+      source.cdp.send = async (method, params) => {
+        const type = (params as { type?: string } | undefined)?.type;
+        if (type === 'mousePressed') {
+          order.push('press');
+          await pressed;
+        }
+        if (type === 'mouseReleased') {
+          // A release already claimed by the prompt cleanup can outlive
+          // the ordinary one-second input drain limit.
+          if (scenario === 'slow release') await new Promise((resolve) => setTimeout(resolve, 1100));
+          order.push('release');
+        }
+        return send(method, params);
+      };
+      source.cdp.detach = async () => {
+        order.push('detach');
+      };
+      const change = () => errandCockpit.attachErrand(id, next.page, { tabId: 'tab-2' });
+      const modals = attachModalController(source.page);
+      try {
+        expect((await postControl('/browser/' + id + '/claim', { epoch: 1, viewerId: viewer.viewerId })).status).toBe(
+          200,
+        );
+        const seq = renderedFrame(viewer.ws);
+        viewer.ws.send(JSON.stringify({ type: 'pointerdown', x: 20, y: 30, button: 'left', frameSeq: seq }));
+        await vi.waitFor(() => expect(order).toEqual(['press']));
+        if (scenario === 'late prompt') change();
+        if (scenario === 'file chooser')
+          source.emitter.emit('filechooser', {
+            isMultiple: () => false,
+            setFiles: vi.fn().mockResolvedValue(undefined),
+          });
+        source.emitter.emit('dialog', {
+          type: () => 'confirm',
+          message: () => 'Confirm selection?',
+          defaultValue: () => '',
+          accept: vi.fn(),
+          dismiss: async () => {
+            order.push('answer');
+            finishDown();
+          },
+        });
+        const modalId = modals.pending().find((modal) => modal.kind === 'dialog')?.id;
+        if (!modalId) throw new Error('Expected prompt');
+        if (scenario !== 'late prompt') change();
+        if (scenario === 'superseded') errandCockpit.attachErrand(id, last.page, { tabId: 'tab-3' });
+        if (scenario === 'target closed') await next.page.close();
+        await flushViewer(viewer.ws);
+        expect(errandCockpit.getActivePage(id)).toBe(source.page);
+        expect(order).toEqual(['press']);
+        await vi.waitFor(() =>
+          expect(viewer.messages).toContainEqual(
+            expect.objectContaining({
+              type: 'modal',
+              modal: expect.objectContaining({ id: modalId }),
+            }),
+          ),
+        );
+        viewer.ws.send(JSON.stringify({ type: 'modal_dialog_reply', id: modalId, accept: false }));
+        await vi.waitFor(() => expect(order).toContain('answer'));
+        const expected = scenario === 'superseded' ? last : scenario === 'target closed' ? source : next;
+        await vi.waitFor(
+          () => {
+            expect(errandCockpit.getActivePage(id)).toBe(expected.page);
+            expect(renderedFrame(viewer.ws)).toBeGreaterThan(seq);
+            expect(order).toContain('release');
+          },
+          { timeout: 2500 },
+        );
+        expect(order.slice(0, 3)).toEqual(['press', 'answer', 'release']);
+        if (expected !== source) expect(order).toEqual(['press', 'answer', 'release', 'detach']);
+        viewer.ws.send(JSON.stringify({ type: 'text', text: 'after change' }));
+        await vi.waitFor(() => expect(expected.cdp.calls.some((c) => c.method === 'Input.insertText')).toBe(true));
+        if (expected !== next) expect(next.cdp.calls).toHaveLength(0);
+      } finally {
+        finishDown();
+        await modals.clearAll();
+        viewer.ws.close();
       }
     },
   );
@@ -1635,54 +1732,81 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
     }
   });
 
-  it('reopens a native select when recording fails and applies only the newly recorded choice', async () => {
-    const id = 'retry-native-select';
-    const target = await attachTestTab(id);
-    const viewer = await openViewer(id);
-    const record = vi.spyOn(ErrandControlCoordinator.prototype, 'recordPrincipalInteraction');
-    try {
-      expect((await postControl('/browser/' + id + '/claim', { epoch: 1, viewerId: viewer.viewerId })).status).toBe(
-        200,
-      );
-      const menu = {
-        multiple: false,
-        options: [{ index: 0, label: 'Afternoon', value: 'pm', disabled: false, selected: false }],
-      };
-      const evaluate = vi.mocked(target.page.evaluate);
-      evaluate
-        .mockResolvedValueOnce({ ...menu, selectId: 'sel-first' })
-        .mockResolvedValueOnce({ ...menu, selectId: 'sel-retry' });
-      const choose = (selectId: string) =>
-        viewer.ws.send(JSON.stringify({ type: 'select_choose', selectId, indices: [0] }));
-      viewer.ws.send(
-        JSON.stringify({ type: 'pointerdown', x: 30, y: 50, button: 'left', frameSeq: renderedFrame(viewer.ws) }),
-      );
-      await vi.waitFor(() =>
+  it.each(['current', 'expired', 'expired on retry', 'navigated'] as const)(
+    'handles a failed native select write when the frame is %s',
+    async (frame) => {
+      const id = 'retry-native-select';
+      const target = await attachTestTab(id);
+      const viewer = await openViewer(id);
+      const clock = vi.spyOn(Date, 'now');
+      const record = vi.spyOn(ErrandControlCoordinator.prototype, 'recordPrincipalInteraction');
+      try {
+        expect((await postControl('/browser/' + id + '/claim', { epoch: 1, viewerId: viewer.viewerId })).status).toBe(
+          200,
+        );
+        const menu = {
+          multiple: false,
+          options: [{ index: 0, label: 'Afternoon', value: 'pm', disabled: false, selected: false }],
+        };
+        const expire = () => clock.mockReturnValue(Date.now() + 11_000);
+        const evaluate = vi.mocked(target.page.evaluate);
+        evaluate.mockResolvedValueOnce({ ...menu, selectId: 'sel-first' }).mockImplementationOnce(async () => {
+          if (frame === 'expired on retry') expire();
+          return { ...menu, selectId: 'sel-retry' };
+        });
+        const choose = (selectId: string) =>
+          viewer.ws.send(JSON.stringify({ type: 'select_choose', selectId, indices: [0] }));
+        viewer.ws.send(
+          JSON.stringify({ type: 'pointerdown', x: 30, y: 50, button: 'left', frameSeq: renderedFrame(viewer.ws) }),
+        );
+        await vi.waitFor(() =>
+          expect(viewer.messages).toContainEqual(
+            expect.objectContaining({ type: 'select_overlay', selectId: 'sel-first' }),
+          ),
+        );
+        record.mockImplementationOnce(async () => {
+          if (frame === 'expired') expire();
+          if (frame === 'navigated') target.setUrl('https://shop.example/next');
+          throw new Error('temporary interaction write failure');
+        });
+        const callsBeforeChoice = evaluate.mock.calls.length;
+        choose('sel-first');
+        if (frame === 'navigated') {
+          await vi.waitFor(() => expect(record).toHaveBeenCalledOnce());
+          await flushViewer(viewer.ws);
+          expect(viewer.messages.some((message) => message.code === 'select_record_failed')).toBe(false);
+          expect(evaluate.mock.calls.length).toBe(callsBeforeChoice);
+          return;
+        }
+        await vi.waitFor(() =>
+          expect(viewer.messages).toContainEqual(expect.objectContaining({ code: 'select_record_failed' })),
+        );
+        if (frame !== 'current') {
+          expect(evaluate.mock.calls.length - callsBeforeChoice).toBe(frame === 'expired on retry' ? 1 : 0);
+          expect(viewer.messages.filter((message) => message.type === 'select_overlay')).toHaveLength(1);
+          expect(viewer.messages).toContainEqual(
+            expect.objectContaining({ code: 'select_record_failed', message: expect.stringMatching(/reopen/i) }),
+          );
+          return;
+        }
         expect(viewer.messages).toContainEqual(
-          expect.objectContaining({ type: 'select_overlay', selectId: 'sel-first' }),
-        ),
-      );
-      record.mockRejectedValueOnce(new Error('temporary interaction write failure'));
-      choose('sel-first');
-      await vi.waitFor(() =>
-        expect(viewer.messages).toContainEqual(expect.objectContaining({ code: 'select_record_failed' })),
-      );
-      expect(viewer.messages).toContainEqual(
-        expect.objectContaining({ type: 'select_overlay', selectId: 'sel-retry' }),
-      );
-      const applications = () =>
-        evaluate.mock.calls.filter(([script]) => String(script).includes('delete s.dataset.gwsSelectOverlayId'));
-      expect(applications()).toHaveLength(0);
-      choose('sel-first');
-      choose('sel-retry');
-      await vi.waitFor(() => expect(applications()).toHaveLength(1));
-      expect(String(applications()[0][0])).toContain('sel-retry');
-      expect(record).toHaveBeenCalledTimes(2);
-    } finally {
-      record.mockRestore();
-      viewer.ws.close();
-    }
-  });
+          expect.objectContaining({ type: 'select_overlay', selectId: 'sel-retry' }),
+        );
+        const applications = () =>
+          evaluate.mock.calls.filter(([script]) => String(script).includes('delete s.dataset.gwsSelectOverlayId'));
+        expect(applications()).toHaveLength(0);
+        choose('sel-first');
+        choose('sel-retry');
+        await vi.waitFor(() => expect(applications()).toHaveLength(1));
+        expect(String(applications()[0][0])).toContain('sel-retry');
+        expect(record).toHaveBeenCalledTimes(2);
+      } finally {
+        clock.mockRestore();
+        record.mockRestore();
+        viewer.ws.close();
+      }
+    },
+  );
 
   it('keeps new watchers masked and resyncs the open prompt and address only after unmasking', async () => {
     const id = 'masked-prompt';
@@ -4207,32 +4331,36 @@ describe('ErrandCockpitClient behavioral regressions', () => {
     }
   });
 
-  it('retains the Chrome point under a moving pinch midpoint across two moves before the next paint', async () => {
-    const client = mountCockpitClient({});
-    try {
-      // The CSS box stays fixed when the canvas backing store resizes.
-      client.canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 640, height: 400 });
-      const socket = client.sockets[0];
-      client.createImageBitmapMock.mockResolvedValueOnce({ width: 1280, height: 800, close: vi.fn() });
-      socket.emitMessage(
-        JSON.stringify({ type: 'frame_meta', seq: 1, capturedAtMs: Date.now(), width: 1280, height: 800 }),
-      );
-      socket.emitMessage(new Blob([new Uint8Array([1])]));
-      await new Promise((resolve) => setImmediate(resolve));
-      client.flushRaf();
-      const touch = (kind: string, pointerId: number, clientX: number) =>
-        client.canvas.dispatchEvent(kind, { pointerId, clientX, clientY: 200, pointerType: 'touch', button: 0 });
-      touch('pointerdown', 1, 240);
-      touch('pointerdown', 2, 400);
-      touch('pointermove', 1, 120);
-      touch('pointermove', 2, 440);
-      client.flushRaf();
-      // Fit is 1:2. The source center (640,400) must stay under (280,200) at 1:1.
-      expect(client.canvas.drawCalls.at(-1)?.slice(1, 5)).toEqual([360, 200, 640, 400]);
-    } finally {
-      client.dispose();
-    }
-  });
+  it.each(['before', 'after'] as const)(
+    'retains the Chrome point under a moving pinch midpoint for fingers down %s first paint',
+    async (when) => {
+      const client = mountCockpitClient({});
+      try {
+        // The CSS box stays fixed when the canvas backing store resizes.
+        client.canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 640, height: 400 });
+        const socket = client.sockets[0];
+        client.createImageBitmapMock.mockResolvedValueOnce({ width: 1280, height: 800, close: vi.fn() });
+        socket.emitMessage(
+          JSON.stringify({ type: 'frame_meta', seq: 1, capturedAtMs: Date.now(), width: 1280, height: 800 }),
+        );
+        socket.emitMessage(new Blob([new Uint8Array([1])]));
+        await new Promise((resolve) => setImmediate(resolve));
+        if (when === 'after') client.flushRaf();
+        const touch = (kind: string, pointerId: number, clientX: number) =>
+          client.canvas.dispatchEvent(kind, { pointerId, clientX, clientY: 200, pointerType: 'touch', button: 0 });
+        touch('pointerdown', 1, 240);
+        touch('pointerdown', 2, 400);
+        if (when === 'before') client.flushRaf();
+        touch('pointermove', 1, 120);
+        touch('pointermove', 2, 440);
+        client.flushRaf();
+        // Fit is 1:2. The source center (640,400) must stay under (280,200) at 1:1.
+        expect(client.canvas.drawCalls.at(-1)?.slice(1, 5)).toEqual([360, 200, 640, 400]);
+      } finally {
+        client.dispose();
+      }
+    },
+  );
 
   it('leaves a newer controller’s open actions alone when a handback response arrives late', async () => {
     const client = mountCockpitClient({ controller: 'principal', controlEpoch: '3' });
@@ -4271,10 +4399,12 @@ describe('ErrandCockpitClient behavioral regressions', () => {
 
   it('opens a Principal errand only from the live address and preserves its allowed query', async () => {
     const client = mountCockpitClient({});
+    const canParse = Object.getOwnPropertyDescriptor(URL, 'canParse');
     try {
+      Reflect.deleteProperty(URL, 'canParse');
       const state = (url?: string) => client.sockets[0].emitMessage(JSON.stringify({ type: 'state', url }));
       expect(client.openPrincipalBtn.disabled).toBe(true);
-      for (const url of ['[redacted]', 'about:blank', 'file:///private']) {
+      for (const url of ['[redacted]', 'about:blank', 'file:///private', 'https://', 'https://bad host']) {
         state(url);
         expect(client.openPrincipalBtn.disabled).toBe(true);
       }
@@ -4299,6 +4429,7 @@ describe('ErrandCockpitClient behavioral regressions', () => {
       client.sockets[0].emitClose(1006);
       expect(client.openPrincipalBtn.disabled).toBe(true);
     } finally {
+      if (canParse) Object.defineProperty(URL, 'canParse', canParse);
       client.dispose();
     }
   });
@@ -5500,7 +5631,13 @@ describe('ErrandCockpitManager standalone unit behavior', () => {
       created_at: now,
     });
     const coordinator = new ErrandControlCoordinator(db);
-    for (const id of ['errand-sw-return', 'errand-sw-abandon', 'errand-sw-defer', 'errand-nav-cdp']) {
+    for (const id of [
+      'errand-sw-return',
+      'errand-sw-abandon',
+      'errand-sw-changed',
+      'errand-sw-defer',
+      'errand-nav-cdp',
+    ]) {
       const created = await coordinator.createErrand({
         id,
         threadId: `thread-${id}`,
@@ -5682,8 +5819,8 @@ describe('ErrandCockpitManager standalone unit behavior', () => {
         viewer.ws.close();
       }
 
-      // 2. Abandoned switch (target tab B closes during detachA without a superseding switch) rebinds surviving tab A.
-      {
+      // The manager can move back to A during detach, even without another notification.
+      for (const id of ['errand-sw-abandon', 'errand-sw-changed']) {
         const tabA = makeFakePage('https://a.example/live');
         const tabB = makeFakePage('https://b.example/closing');
         let detachAStarted!: () => void;
@@ -5707,18 +5844,17 @@ describe('ErrandCockpitManager standalone unit behavior', () => {
           ['tab-a', tabA.page],
           ['tab-b', tabB.page],
         ]);
-        mgr.attachErrand('errand-sw-abandon', tabA.page, { tabManager: tabs, tabId: 'tab-a' });
-        const viewer = await connectWatcher('errand-sw-abandon');
+        mgr.attachErrand(id, tabA.page, { tabManager: tabs, tabId: 'tab-a' });
+        const viewer = await connectWatcher(id);
         await waitForMessage(viewer.msgs, (m) => (m as { type?: string }).type === 'frame_meta');
 
         viewer.msgs.length = 0;
         const startCountBefore = tabA.cdp.calls.filter((c) => c.method === 'Page.startScreencast').length;
         pauseDetach = true;
-        tabs.selectViewerTab('errand-sw-abandon', 'tab-b');
+        tabs.selectViewerTab(id, 'tab-b');
         await detachAStartedPromise;
 
-        // Close B while detachA is pending and set surviving tab A as active without emitting a second switch.
-        tabB.setClosed(true);
+        if (id === 'errand-sw-abandon') tabB.setClosed(true);
         tabs.setActiveViewerSilently('tab-a');
         releaseDetachA();
 
@@ -5728,7 +5864,8 @@ describe('ErrandCockpitManager standalone unit behavior', () => {
             (m as { type?: string; activeTabId?: string }).type === 'state' &&
             (m as { activeTabId?: string }).activeTabId === 'tab-a',
         );
-        expect(mgr.getActivePage('errand-sw-abandon')).toBe(tabA.page);
+        expect(mgr.getActivePage(id)).toBe(tabA.page);
+        expect(tabB.cdp.calls).toHaveLength(0);
         expect(tabA.cdp.calls.filter((c) => c.method === 'Page.startScreencast').length).toBeGreaterThan(
           startCountBefore,
         );
