@@ -186,4 +186,18 @@ describe('an answering action', () => {
       { id: 'g-2', ok: false, error: { code: 'forbidden', message: 'This request cannot wait for an approval.' } },
     ]);
   });
+
+  it('skips replaying cli_request when action-resp-<requestId> was already written before a restart', async () => {
+    const cliHandler = getDeliveryAction('cli_request');
+    expect(cliHandler).toBeDefined();
+    await writeActionResponse(session, 'cli-replay-1', { id: 'cli-replay-1', ok: true, data: { cached: true } });
+    const dispatchSpy = vi.spyOn(await import('./dispatch.js'), 'dispatch');
+    try {
+      await cliHandler!({ action: 'cli_request', requestId: 'cli-replay-1', command: 'help', args: {} }, session);
+      expect(dispatchSpy).not.toHaveBeenCalled();
+      expect(frameOf('cli-replay-1')).toEqual([{ id: 'cli-replay-1', ok: true, data: { cached: true } }]);
+    } finally {
+      dispatchSpy.mockRestore();
+    }
+  });
 });

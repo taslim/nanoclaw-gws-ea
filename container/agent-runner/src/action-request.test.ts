@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 
-import { answerResult, requestTool } from './action-request.js';
+import { adaptivePollDelayMs, answerResult, requestAction, requestTool } from './action-request.js';
 import { getUndeliveredMessages } from './db/messages-out.js';
 import { closeSessionDb, getInboundDb, initTestSessionDb } from './mailbox/sqlite/connection.js';
 
@@ -166,5 +166,31 @@ describe('a request tool argument guard', () => {
     expect(text(result)).toBe('ok');
     expect(request).toMatchObject({ action: 'fixture', start: '2026-12-14' });
     expect(Object.prototype.hasOwnProperty.call(request, 'end')).toBe(false);
+  });
+
+  it('uses adaptive PK polling (10 -> 20 -> 40 -> 50 ms, 250 ms after 10 s) and picks up fast answers quickly', async () => {
+    expect(adaptivePollDelayMs(0)).toBe(10);
+    expect(adaptivePollDelayMs(19)).toBe(10);
+    expect(adaptivePollDelayMs(20)).toBe(20);
+    expect(adaptivePollDelayMs(59)).toBe(20);
+    expect(adaptivePollDelayMs(60)).toBe(40);
+    expect(adaptivePollDelayMs(139)).toBe(40);
+    expect(adaptivePollDelayMs(140)).toBe(50);
+    expect(adaptivePollDelayMs(9_999)).toBe(50);
+    expect(adaptivePollDelayMs(10_000)).toBe(250);
+
+    const started = performance.now();
+    const pending = requestAction('fast_ping', {}, { timeoutMs: 1_000 });
+    await Bun.sleep(15);
+    const request = await answerNext();
+    const requestId = String(request.requestId);
+
+    const result = await pending;
+    const elapsed = performance.now() - started;
+    expect(result).toEqual({
+      status: 'answered',
+      frame: { id: requestId, ok: true, data: { message: 'ok' } },
+    });
+    expect(elapsed).toBeLessThan(120);
   });
 });

@@ -41,10 +41,11 @@ import { initTestDb, closeDb, runMigrations, createAgentGroup, createMessagingGr
 import { getDeliveryAttempt, recordDeliveryAttempt } from './db/coordination.js';
 import { getDeliveredIds } from './mailbox/sqlite/session-db.js';
 import { inboundDbPath, outboundDbPath } from './mailbox/sqlite/paths.js';
-import { resolveSession, resolveTaskSession, withMailboxSession } from './session-manager.js';
+import { resolveSession, resolveTaskSession, sessionDir, withMailboxSession } from './session-manager.js';
 import {
   deliverSessionMessages,
   getDeliveryAdapter,
+  notifySessionOutbound,
   OutboundRefusedError,
   registerDeliveryAction,
   registerDeliveryBatchPreview,
@@ -52,7 +53,9 @@ import {
   registerOutboundGuard,
   registerPostDeliveryHook,
   setDeliveryAdapter,
+  startSessionWakeWatcher,
   stopDeliveryPolls,
+  stopSessionWakeWatcher,
   type OutboundGuardDecision,
   type OutboundSend,
 } from './delivery.js';
@@ -1851,5 +1854,360 @@ describe('deliverSessionMessages — container edit & host-only field boundary',
       },
     ]);
     expect(deliveryStatus('ag-1', session.id, 'edit-legit')).toBe('delivered');
+  });
+});
+
+describe('doorbell wakeups and deferred-delivery concurrent actions', () => {
+  it('wakes delivery via host-owned sessionDir .outbox-wake without waiting for a poll tick and never follows symlinks', async () => {
+    await seedAgentAndChannel();
+    const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');
+    const seen: string[] = [];
+    registerDeliveryAction(
+      'test_doorbell_ping',
+      async (content) => {
+        seen.push(String(content.requestId));
+      },
+      unguarded('test doorbell action'),
+    );
+    setDeliveryAdapter({ deliver: vi.fn().mockResolvedValue('plat-1') });
+
+    startSessionWakeWatcher('ag-1', session.id);
+    try {
+      insertRow('ag-1', session.id, {
+        id: 'doorbell-1',
+        kind: 'system',
+        content: { action: 'test_doorbell_ping', requestId: 'doorbell-1' },
+      });
+      const wakeFile = `${sessionDir('ag-1', session.id)}/.outbox-wake`;
+      const started = performance.now();
+      fs.writeFileSync(wakeFile, '');
+      await vi.waitFor(() => {
+        expect(seen).toEqual(['doorbell-1']);
+      });
+      expect(performance.now() - started).toBeLessThan(500);
+      expect(deliveryStatus('ag-1', session.id, 'doorbell-1')).toBe('delivered');
+    } finally {
+      stopSessionWakeWatcher(session.id);
+    }
+
+    // A symlink planted inside <sessionDir> at .wake is rejected by AnchoredDir, and touching an external target
+    // pointed to by a symlinked .outbox-wake does not wake delivery.
+    const { session: symSession } = await resolveSession('ag-1', 'mg-1', 'sym-thread', 'per-thread');
+    const externalDir = `${TEST_DIR}/outside-target`;
+    fs.mkdirSync(externalDir, { recursive: true });
+    const externalFile = `${externalDir}/target`;
+    fs.writeFileSync(externalFile, '');
+    fs.symlinkSync(externalFile, `${sessionDir('ag-1', symSession.id)}/.outbox-wake`);
+    fs.symlinkSync(externalDir, `${sessionDir('ag-1', symSession.id)}/.wake`);
+    const { AnchoredDir } = await import('./anchored-dir.js');
+    expect(() => AnchoredDir.open(sessionDir('ag-1', symSession.id), ['.wake'])).toThrow();
+
+    startSessionWakeWatcher('ag-1', symSession.id);
+    try {
+      // Let any coalesced FSEvents notification from setup's symlink creation settle before queueing the row.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      insertRow('ag-1', symSession.id, {
+        id: 'doorbell-sym',
+        kind: 'system',
+        content: { action: 'test_doorbell_ping', requestId: 'doorbell-sym' },
+      });
+      // Modify the external symlink target directly — watching sessionDir must not follow the symlink or wake symSession.
+      fs.writeFileSync(externalFile, 'external-touch');
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(seen).toEqual(['doorbell-1']);
+      expect(deliveryStatus('ag-1', symSession.id, 'doorbell-sym')).toBeUndefined();
+    } finally {
+      stopSessionWakeWatcher(symSession.id);
+    }
+  });
+
+  it('triggers immediate pendingRedrain when a doorbell arrives during an active drain and throttles empty touches', async () => {
+    await seedAgentAndChannel();
+    const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');
+    let releaseFirst!: () => void;
+    const firstBlocked = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const delivered: string[] = [];
+    setDeliveryAdapter({
+      async deliver(_ct, _pid, _tid, _kind, body) {
+        const parsed = JSON.parse(body) as { text: string };
+        delivered.push(parsed.text);
+        if (parsed.text === 'first') await firstBlocked;
+        return `plat-${delivered.length}`;
+      },
+    });
+
+    insertRow('ag-1', session.id, { id: 'redrain-1', kind: 'chat', content: { text: 'first' } });
+    const draining = deliverSessionMessages(session);
+    await vi.waitFor(() => expect(delivered).toEqual(['first']));
+
+    // Write a second row and ring doorbell while first drain holds inflightDeliveries -> immediate redrain.
+    insertRow('ag-1', session.id, { id: 'redrain-2', kind: 'chat', content: { text: 'second' } });
+    await notifySessionOutbound(session.id);
+    releaseFirst();
+    await draining;
+    expect(delivered).toEqual(['first', 'second']);
+
+    // Rapid empty doorbell touches are throttled by the empty-drain cooldown.
+    let previewCalls = 0;
+    registerDeliveryBatchPreview(() => {
+      previewCalls += 1;
+    });
+    await notifySessionOutbound(session.id);
+    const afterFirstEmpty = previewCalls;
+    await notifySessionOutbound(session.id);
+    await notifySessionOutbound(session.id);
+    expect(previewCalls).toBe(afterFirstEmpty);
+  });
+
+  it('runs opt-in parallel actions concurrently, serializes matching keys, defers markDelivered, and enforces barriers before chat/serial rows', async () => {
+    await seedAgentAndChannel();
+    const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');
+    const order: string[] = [];
+    const resolvers = new Map<string, () => void>();
+
+    registerDeliveryAction(
+      'test_parallel_read',
+      async (content) => {
+        const id = String(content.requestId);
+        order.push(`start:${id}`);
+        await new Promise<void>((resolve) => {
+          resolvers.set(id, resolve);
+        });
+        order.push(`end:${id}`);
+      },
+      unguarded('test parallel read'),
+      { concurrency: 'parallel' },
+    );
+    registerDeliveryAction(
+      'test_keyed_relay',
+      async (content) => {
+        const id = String(content.requestId);
+        order.push(`start:${id}`);
+        await new Promise<void>((resolve) => {
+          resolvers.set(id, resolve);
+        });
+        order.push(`end:${id}`);
+      },
+      unguarded('test keyed relay'),
+      { concurrency: (content) => `app:${String(content.app)}` },
+    );
+
+    const chatSent: string[] = [];
+    setDeliveryAdapter({
+      async deliver(_ct, _pid, _tid, _kind, body) {
+        const text = (JSON.parse(body) as { text: string }).text;
+        order.push(`chat:${text}`);
+        chatSent.push(text);
+        return 'plat-chat';
+      },
+    });
+
+    insertRow('ag-1', session.id, {
+      id: 'p-1',
+      kind: 'system',
+      content: { action: 'test_parallel_read', requestId: 'p-1' },
+    });
+    insertRow('ag-1', session.id, {
+      id: 'p-2',
+      kind: 'system',
+      content: { action: 'test_parallel_read', requestId: 'p-2' },
+    });
+    insertRow('ag-1', session.id, {
+      id: 'k-1',
+      kind: 'system',
+      content: { action: 'test_keyed_relay', requestId: 'k-1', app: 'one' },
+    });
+    insertRow('ag-1', session.id, {
+      id: 'k-2',
+      kind: 'system',
+      content: { action: 'test_keyed_relay', requestId: 'k-2', app: 'one' },
+    });
+    insertRow('ag-1', session.id, {
+      id: 'k-other',
+      kind: 'system',
+      content: { action: 'test_keyed_relay', requestId: 'k-other', app: 'two' },
+    });
+
+    // Launching detached actions caps concurrency at MAX_PARKED_PER_SESSION (3):
+    // p-1, p-2, k-1 launch concurrently, while k-2 and k-other wait until a slot frees up.
+    await deliverSessionMessages(session);
+    await vi.waitFor(() => {
+      expect(resolvers.has('p-1')).toBe(true);
+      expect(resolvers.has('p-2')).toBe(true);
+      expect(resolvers.has('k-1')).toBe(true);
+    });
+    expect(resolvers.has('k-2')).toBe(false);
+    expect(resolvers.has('k-other')).toBe(false);
+
+    // Deferred markDelivered: none of the in-flight rows are marked delivered yet, and a second drain does NOT re-launch them.
+    expect(deliveryStatus('ag-1', session.id, 'p-1')).toBeUndefined();
+    await deliverSessionMessages(session);
+    expect(order.filter((e) => e === 'start:p-1')).toHaveLength(1);
+
+    // A chat barrier row queued while detached actions are still running must wait until all preceding detached actions finish.
+    insertRow('ag-1', session.id, { id: 'barrier-chat', kind: 'chat', content: { text: 'after-reads' } });
+    const barrierDrain = deliverSessionMessages(session);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(chatSent).toEqual([]);
+
+    // Releasing p-1 and p-2 frees slots for k-2 (still serialized behind k-1) and k-other (runs concurrently with k-1).
+    resolvers.get('p-1')!();
+    resolvers.get('p-2')!();
+    await vi.waitFor(() => expect(resolvers.has('k-other')).toBe(true));
+    expect(resolvers.has('k-2')).toBe(false);
+    expect(chatSent).toEqual([]);
+
+    resolvers.get('k-other')!();
+    resolvers.get('k-1')!();
+    await vi.waitFor(() => expect(resolvers.has('k-2')).toBe(true));
+    expect(chatSent).toEqual([]);
+    resolvers.get('k-2')!();
+
+    await barrierDrain;
+    await vi.waitFor(() => expect(chatSent).toEqual(['after-reads']));
+    expect(order.indexOf('end:k-1')).toBeLessThan(order.indexOf('start:k-2'));
+    expect(order.indexOf('end:k-2')).toBeLessThan(order.indexOf('chat:after-reads'));
+    expect(deliveryStatus('ag-1', session.id, 'p-1')).toBe('delivered');
+    expect(deliveryStatus('ag-1', session.id, 'k-2')).toBe('delivered');
+    expect(deliveryStatus('ag-1', session.id, 'barrier-chat')).toBe('delivered');
+  });
+
+  it('bounds stopDeliveryPolls wait when a detached action hangs past maxWaitMs', async () => {
+    await seedAgentAndChannel();
+    const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');
+    let releaseHung!: () => void;
+    registerDeliveryAction(
+      'test_hung_detached',
+      () =>
+        new Promise<void>((resolve) => {
+          releaseHung = resolve;
+        }),
+      unguarded('test hung detached'),
+      { concurrency: 'parallel' },
+    );
+    setDeliveryAdapter({ deliver: vi.fn().mockResolvedValue('plat-1') });
+
+    insertRow('ag-1', session.id, {
+      id: 'hung-1',
+      kind: 'system',
+      content: { action: 'test_hung_detached', requestId: 'hung-1' },
+    });
+    await deliverSessionMessages(session);
+    await vi.waitFor(() => expect(releaseHung).toBeDefined());
+
+    const started = performance.now();
+    await stopDeliveryPolls(60);
+    expect(performance.now() - started).toBeLessThan(500);
+    releaseHung();
+  });
+
+  it('spaces retries across a burst of doorbell wakes instead of exhausting MAX_DELIVERY_ATTEMPTS immediately', async () => {
+    await seedAgentAndChannel();
+    const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');
+    let attempts = 0;
+    let releaseFirst!: () => void;
+    const firstInFlight = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    setDeliveryAdapter({
+      async deliver() {
+        attempts += 1;
+        if (attempts === 1) await firstInFlight;
+        throw new Error('transient outage');
+      },
+    });
+
+    insertRow('ag-1', session.id, { id: 'flaky-doorbell', kind: 'chat', content: { text: 'retry me' } });
+    const firstDrain = notifySessionOutbound(session.id);
+    await vi.waitFor(() => expect(attempts).toBe(1));
+
+    // Burst of doorbells during and right after the failing send must not burn through attempts 2 and 3.
+    await notifySessionOutbound(session.id);
+    releaseFirst();
+    await firstDrain;
+    await notifySessionOutbound(session.id);
+    await notifySessionOutbound(session.id);
+
+    expect(attempts).toBe(1);
+    const attemptRow = await getDeliveryAttempt('flaky-doorbell');
+    expect(attemptRow?.attempts).toBe(1);
+    expect(attemptRow?.next_attempt_at).toBeTruthy();
+    expect(deliveryStatus('ag-1', session.id, 'flaky-doorbell')).toBeUndefined();
+
+    // Once the backoff window elapses, a subsequent wake retries normally.
+    const { getDb } = await import('./db/connection.js');
+    await getDb().run(
+      'UPDATE delivery_attempts SET next_attempt_at = ? WHERE message_id = ?',
+      new Date(Date.now() - 1_000).toISOString(),
+      'flaky-doorbell',
+    );
+    await deliverSessionMessages(session, { fromDoorbell: true });
+    expect(attempts).toBe(2);
+    expect((await getDeliveryAttempt('flaky-doorbell'))?.attempts).toBe(2);
+  });
+
+  it('catches unexpected errors in a detached keyed action without unhandled rejections or blocking later keyed actions', async () => {
+    await seedAgentAndChannel();
+    const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');
+    const ran: string[] = [];
+    registerDeliveryAction(
+      'test_keyed_resilient',
+      async (content) => {
+        ran.push(String(content.requestId));
+      },
+      unguarded('test keyed resilient'),
+      { concurrency: (content) => `key:${String(content.key)}` },
+    );
+
+    // Fail the first getSession lookup inside the first detached action; the second keyed action must still run.
+    const sessionsMod = await import('./db/sessions.js');
+    const getSessionSpy = vi.spyOn(sessionsMod, 'getSession');
+    const errorLog = vi.spyOn(log, 'error').mockImplementation(() => {});
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      insertRow('ag-1', session.id, {
+        id: 'rk-1',
+        kind: 'system',
+        content: { action: 'test_keyed_resilient', requestId: 'rk-1', key: 'same' },
+      });
+      insertRow('ag-1', session.id, {
+        id: 'rk-2',
+        kind: 'system',
+        content: { action: 'test_keyed_resilient', requestId: 'rk-2', key: 'same' },
+      });
+
+      let callCount = 0;
+      getSessionSpy.mockImplementation(async (id: string) => {
+        callCount += 1;
+        // Calls 1 & 2 are drainSession's per-row active checks; call 3 is rk-1's detached getSession check.
+        if (callCount === 3) {
+          throw new Error('transient central db error');
+        }
+        return id === session.id ? session : undefined;
+      });
+
+      setDeliveryAdapter({ deliver: vi.fn().mockResolvedValue('plat-1') });
+
+      await deliverSessionMessages(session);
+      await vi.waitFor(() => expect(ran).toEqual(['rk-2']));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      expect(unhandled).toEqual([]);
+      expect(errorLog).toHaveBeenCalledWith(
+        'Detached delivery action failed unexpectedly',
+        expect.objectContaining({ messageId: 'rk-1', sessionId: session.id }),
+      );
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      getSessionSpy.mockRestore();
+      errorLog.mockRestore();
+    }
   });
 });

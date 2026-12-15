@@ -12,6 +12,7 @@ import '../modules/index.js';
 import { getAgentMailbox, readMailboxContext } from '../mailbox/index.js';
 import type { AgentMailbox } from '../mailbox/types.js';
 
+import { adaptivePollDelayMs } from '../action-request.js';
 import { readStdinJsonArgs, StdinJsonInputError } from './stdin-json.js';
 
 // ---------------------------------------------------------------------------
@@ -59,8 +60,13 @@ async function writeRequest(mailbox: AgentMailbox, req: RequestFrame): Promise<v
 /**
  * Poll the mailbox for the action_response matching our requestId.
  */
-async function pollResponse(mailbox: AgentMailbox, requestId: string, timeoutMs: number): Promise<ResponseFrame | null> {
-  const deadline = Date.now() + timeoutMs;
+async function pollResponse(
+  mailbox: AgentMailbox,
+  requestId: string,
+  timeoutMs: number,
+): Promise<ResponseFrame | null> {
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
 
   while (Date.now() < deadline) {
     const response = await mailbox.run(() => {
@@ -73,7 +79,10 @@ async function pollResponse(mailbox: AgentMailbox, requestId: string, timeoutMs:
     });
     if (response) return response;
 
-    await Bun.sleep(500);
+    const now = Date.now();
+    const remaining = deadline - now;
+    if (remaining <= 0) break;
+    await Bun.sleep(Math.min(adaptivePollDelayMs(now - startedAt), remaining));
   }
 
   return null;
@@ -211,9 +220,7 @@ function formatHuman(resp: ResponseFrame): string {
   const header = keys.map((k, i) => k.padEnd(widths[i])).join('  ');
   const sep = widths.map((w) => '-'.repeat(w)).join('  ');
   const rows = data.map((r) =>
-    keys
-      .map((k, i) => String((r as Record<string, unknown>)[k] ?? '').padEnd(widths[i]))
-      .join('  '),
+    keys.map((k, i) => String((r as Record<string, unknown>)[k] ?? '').padEnd(widths[i])).join('  '),
   );
 
   return [header, sep, ...rows, ''].join('\n');

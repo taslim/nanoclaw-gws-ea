@@ -798,7 +798,7 @@ describe('durable acceptance across Chat dispatch restart', () => {
       priority: 0,
       created_at: now,
     });
-    vi.spyOn(typing, 'startTypingRefresh').mockImplementation(() => undefined);
+    vi.spyOn(typing, 'startTypingRefresh').mockImplementation(() => 1);
     return {
       ...hostSetup(),
       onInbound: async (platformId, threadId, message) =>

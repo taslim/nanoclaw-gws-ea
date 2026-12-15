@@ -83,6 +83,8 @@ interface TypingConversation {
 
 interface TypingTarget {
   agentGroupId: string;
+  /** Monotonic generation bumped on every startTypingRefresh so a stale failed wake cannot clobber a newer turn. */
+  generation: number;
   /** Every conversation the turn was engaged from, by conversationKey. */
   conversations: Map<string, TypingConversation>;
   /** Where the pulse goes: the conversation engaged most recently. */
@@ -93,6 +95,7 @@ interface TypingTarget {
 }
 
 let adapter: TypingAdapter | null = null;
+let nextGeneration = 1;
 const typingRefreshers = new Map<string, TypingTarget>();
 
 /**
@@ -166,8 +169,9 @@ export function startTypingRefresh(
   threadId: string | null,
   instance?: string,
   anchor?: string,
-): void {
+): number {
   const key = conversationKey(channelType, platformId, threadId, instance);
+  const generation = nextGeneration++;
   const existing = typingRefreshers.get(sessionId);
   if (existing) {
     // Already refreshing. Fire an immediate tick for the new inbound
@@ -191,11 +195,12 @@ export function startTypingRefresh(
       endAnchor(conversation);
       conversation.anchor = anchor;
     }
+    existing.generation = generation;
     existing.current = conversation;
     triggerTyping(conversation).catch(() => {});
     existing.startedAt = Date.now();
     existing.pausedUntil = 0;
-    return;
+    return generation;
   }
 
   // Immediate tick + periodic refresh.
@@ -224,12 +229,14 @@ export function startTypingRefresh(
   interval.unref();
   typingRefreshers.set(sessionId, {
     agentGroupId,
+    generation,
     conversations: new Map([[key, conversation]]),
     current: conversation,
     interval,
     startedAt,
     pausedUntil: 0,
   });
+  return generation;
 }
 
 /**
@@ -261,9 +268,10 @@ export function endTypingInConversation(
   }
 }
 
-/** Ends the turn's anchors as well as its pulse. */
-export function stopTypingRefresh(sessionId: string): void {
+/** Ends the turn's anchors as well as its pulse. When `expectedGeneration` is supplied, ignores stale stops. */
+export function stopTypingRefresh(sessionId: string, expectedGeneration?: number): void {
   const entry = typingRefreshers.get(sessionId);
   if (!entry) return;
+  if (expectedGeneration !== undefined && entry.generation !== expectedGeneration) return;
   finishTyping(sessionId, entry);
 }

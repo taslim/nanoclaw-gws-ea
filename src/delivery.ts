@@ -10,6 +10,9 @@
  * slow tick (remote mailbox, many sessions) neither serializes every
  * session's latency nor adds a full interval of dead time after it.
  */
+import type fs from 'fs';
+
+import { AnchoredDir } from './anchored-dir.js';
 import {
   getRunningSessions,
   getActiveSessions,
@@ -36,7 +39,13 @@ import { fanOutboundMessage } from './modules/cross-session-context/index.js';
 import { log } from './log.js';
 import { normalizeOptions } from './channels/ask-question.js';
 import { requestWake } from './request-wake.js';
-import { clearOutbox, readOutboxFiles, withExistingMailboxSession, writeSessionMessage } from './session-manager.js';
+import {
+  clearOutbox,
+  readOutboxFiles,
+  sessionDir,
+  withExistingMailboxSession,
+  writeSessionMessage,
+} from './session-manager.js';
 import { endTypingInConversation, pauseTypingRefreshAfterDelivery, setTypingAdapter } from './modules/typing/index.js';
 import { ChannelNotConnectedError, type OutboundFile } from './channels/adapter.js';
 import type { AgentGroup, PendingApproval, Session } from './types.js';
@@ -44,6 +53,7 @@ import type { OutboundMessage } from './mailbox/index.js';
 
 const ACTIVE_POLL_MS = 1000;
 const SWEEP_POLL_MS = 60_000;
+const EMPTY_DRAIN_COOLDOWN_MS = 150;
 const MAX_DELIVERY_ATTEMPTS = 3;
 /**
  * Sessions drained in parallel per poll tick. A visit is one mailbox round
@@ -88,11 +98,12 @@ const MAX_PARKED_PER_SESSION = 3;
 async function recordAttemptRow(messageId: string, sessionId: string, err: unknown): Promise<number | null> {
   /* eslint-disable no-catch-all/no-catch-all -- attempt bookkeeping must never break delivery */
   try {
+    const nowMs = Date.now();
     return await recordDeliveryAttempt({
       messageId,
       sessionId,
-      now: new Date().toISOString(),
-      nextAttemptAt: null,
+      now: new Date(nowMs).toISOString(),
+      nextAttemptAt: new Date(nowMs + ACTIVE_POLL_MS).toISOString(),
       error: err instanceof Error ? err.message : String(err),
     });
   } catch (recordErr) {
@@ -113,6 +124,27 @@ async function exhaustedAttempts(sessionId: string): Promise<Set<string>> {
     return await listExhaustedDeliveryAttempts(sessionId, MAX_DELIVERY_ATTEMPTS);
   } catch (err) {
     log.error('Failed to read spent delivery attempts — retrying them as usual this poll', { sessionId, err });
+    return new Set();
+  }
+  /* eslint-enable no-catch-all/no-catch-all */
+}
+
+/**
+ * Messages whose failed attempt is still within its retry backoff window.
+ * Gated on doorbell wakes and periodic polls so rapid `.wake/outbox` touches
+ * cannot burn through MAX_DELIVERY_ATTEMPTS in milliseconds.
+ */
+async function deferredAttempts(sessionId: string): Promise<Set<string>> {
+  /* eslint-disable no-catch-all/no-catch-all -- attempt bookkeeping must never break delivery */
+  try {
+    const rows = await getDb().all<{ message_id: string }>(
+      'SELECT message_id FROM delivery_attempts WHERE session_id = ? AND next_attempt_at IS NOT NULL AND next_attempt_at > ?',
+      sessionId,
+      new Date().toISOString(),
+    );
+    return new Set(rows.map((row) => row.message_id));
+  } catch (err) {
+    log.error('Failed to read deferred delivery attempts — retrying them as usual this pass', { sessionId, err });
     return new Set();
   }
   /* eslint-enable no-catch-all/no-catch-all */
@@ -225,11 +257,121 @@ function unparkDelivery(sessionId: string, messageId: string): void {
  */
 const backgroundDrains = new Set<Promise<void>>();
 
+/**
+ * Detached opt-in concurrent system actions currently running per session,
+ * keyed by outbound row id. Active-tick drains skip these ids so an in-flight
+ * detached action is never launched twice, while serial/barrier rows wait on
+ * them before executing.
+ */
+const inflightDetachedActions = new Map<string, Map<string, Promise<void>>>();
+
+/** Per-session tails for detached actions sharing an explicit domain concurrency key (e.g. `app:<serverKey>`). */
+const detachedKeyTails = new Map<string, Map<string, Promise<void>>>();
+
+/** Pinned `.wake` directory watchers for running/adopted sessions (best-effort doorbell over 1s poll floor). */
+const wakeWatchers = new Map<string, { readonly dir: AnchoredDir; readonly watcher: fs.FSWatcher }>();
+
+/** Sessions that received a doorbell event while `inflightDeliveries` was held and must immediately re-drain. */
+const pendingRedrains = new Set<string>();
+
+/** Per-session cooldown after a doorbell-triggered drain observed zero due rows (mitigates empty-touch DoS). */
+const emptyDrainUntil = new Map<string, number>();
+
+/** Sessions that paused launching additional detached actions at MAX_PARKED_PER_SESSION and should redrain on completion. */
+const capDeferredSessions = new Set<string>();
+
+let stoppingPolls = false;
+
 export function _resetDeliveryStateForTesting(): void {
+  for (const sessionId of [...wakeWatchers.keys()]) stopSessionWakeWatcher(sessionId);
   inflightDeliveries.clear();
   inflightChannelDeliveries.clear();
+  inflightDetachedActions.clear();
+  detachedKeyTails.clear();
   overdueDeliveries.clear();
   backgroundDrains.clear();
+  pendingRedrains.clear();
+  emptyDrainUntil.clear();
+  capDeferredSessions.clear();
+  stoppingPolls = false;
+}
+
+/**
+ * Open and watch the host-owned `<sessionDir>` root strictly through an
+ * `AnchoredDir`, filtering for `.outbox-wake` touches from the container.
+ * Because the container cannot replace its own mount root (`<sessionDir>`),
+ * watching the root avoids opening any container-writable child path on macOS,
+ * while Linux watches `/proc/self/fd/<fd>` directly. Any failure degrades
+ * cleanly to the 1s active poll floor.
+ */
+export function startSessionWakeWatcher(agentGroupId: string, sessionId: string): void {
+  stopSessionWakeWatcher(sessionId);
+  let dir: AnchoredDir | null = null;
+  /* eslint-disable no-catch-all/no-catch-all -- best-effort doorbell; 1s active poll remains authoritative */
+  try {
+    dir = AnchoredDir.open(sessionDir(agentGroupId, sessionId), []);
+    if (!dir) return;
+    const watcher = dir.watch((_eventType, filename) => {
+      if (filename !== null && filename !== '' && filename !== '.outbox-wake') return;
+      void notifySessionOutbound(sessionId);
+    });
+    watcher.on('error', (err) => {
+      log.debug('Session wake watcher errored — falling back to active poll', { sessionId, err });
+      stopSessionWakeWatcher(sessionId);
+    });
+    wakeWatchers.set(sessionId, { dir, watcher });
+  } catch (err) {
+    dir?.close();
+    log.debug('Could not start session wake watcher — falling back to active poll', { sessionId, err });
+  }
+  /* eslint-enable no-catch-all/no-catch-all */
+}
+
+/** Close a session's `.wake` watcher and release its pinned directory descriptor. */
+export function stopSessionWakeWatcher(sessionId: string): void {
+  const entry = wakeWatchers.get(sessionId);
+  if (entry) {
+    wakeWatchers.delete(sessionId);
+    /* eslint-disable no-catch-all/no-catch-all -- best-effort close of watcher and pinned descriptor */
+    try {
+      entry.watcher.close();
+    } catch {
+      /* already closed */
+    }
+    try {
+      entry.dir.close();
+    } catch {
+      /* already closed */
+    }
+    /* eslint-enable no-catch-all/no-catch-all */
+  }
+  pendingRedrains.delete(sessionId);
+  emptyDrainUntil.delete(sessionId);
+}
+
+/**
+ * Doorbell wakeup for a session's outbound mailbox. If a drain is already in
+ * flight, marks `pendingRedrains` so the active drain re-reads immediately
+ * before returning to idle. Empty doorbell drains arm a short cooldown so a
+ * container touching `.wake/outbox` in a tight loop cannot spin host SQLite.
+ */
+export async function notifySessionOutbound(sessionId: string): Promise<void> {
+  if (stoppingPolls) return;
+  const cooldownUntil = emptyDrainUntil.get(sessionId);
+  if (cooldownUntil !== undefined && Date.now() < cooldownUntil) return;
+  if (inflightDeliveries.has(sessionId)) {
+    pendingRedrains.add(sessionId);
+    return;
+  }
+  /* eslint-disable no-catch-all/no-catch-all -- doorbell wakeups are best-effort; 1s active poll retries */
+  try {
+    const session = await getSession(sessionId);
+    if (!session || session.status !== 'active') return;
+    await deliverSessionMessages(session, { fromDoorbell: true });
+  } catch (err) {
+    log.debug('Doorbell session delivery failed — active poll will retry', { sessionId, err });
+  }
+  /* eslint-enable no-catch-all/no-catch-all */
 }
 
 export interface ChannelDeliveryAdapter {
@@ -475,7 +617,7 @@ async function pollActive(): Promise<void> {
   const startedAt = Date.now();
 
   try {
-    await deliverToSessions(await getRunningSessions());
+    await deliverToSessions(await getRunningSessions(), { respectRetryAfter: true });
   } catch (err) {
     log.error('Active delivery poll error', { err });
   }
@@ -489,7 +631,7 @@ async function pollSweep(): Promise<void> {
   const startedAt = Date.now();
 
   try {
-    await deliverToSessions(await getActiveSessions());
+    await deliverToSessions(await getActiveSessions(), { respectRetryAfter: true });
   } catch (err) {
     log.error('Sweep delivery poll error', { err });
   }
@@ -514,8 +656,11 @@ function nextTickDelay(startedAt: number, intervalMs: number): number {
  * unavailable) is logged and skipped; it never costs the other sessions
  * their turn this tick.
  */
-export async function deliverToSessions(sessions: readonly Session[]): Promise<void> {
-  const results = await mapConcurrent(sessions, DELIVERY_CONCURRENCY, (session) => drainWithinTick(session));
+export async function deliverToSessions(
+  sessions: readonly Session[],
+  options: { readonly respectRetryAfter?: boolean } = {},
+): Promise<void> {
+  const results = await mapConcurrent(sessions, DELIVERY_CONCURRENCY, (session) => drainWithinTick(session, options));
   results.forEach((result, i) => {
     if (result.status === 'rejected') {
       log.error('Session delivery failed', { sessionId: sessions[i].id, err: result.reason });
@@ -524,8 +669,11 @@ export async function deliverToSessions(sessions: readonly Session[]): Promise<v
 }
 
 /** Drain a session, but hand it to the background past TICK_DRAIN_WAIT_MS. */
-async function drainWithinTick(session: Session): Promise<void> {
-  const drain = deliverSessionMessages(session);
+async function drainWithinTick(
+  session: Session,
+  options: { readonly respectRetryAfter?: boolean } = {},
+): Promise<void> {
+  const drain = deliverSessionMessages(session, options);
   if ((await settlesWithin(drain, TICK_DRAIN_WAIT_MS)) || backgroundDrains.size >= DELIVERY_CONCURRENCY) return drain;
   backgroundDrains.add(drain);
   void drain
@@ -533,10 +681,16 @@ async function drainWithinTick(session: Session): Promise<void> {
     .finally(() => backgroundDrains.delete(drain));
 }
 
-export async function deliverSessionMessages(session: Session): Promise<void> {
+export async function deliverSessionMessages(
+  session: Session,
+  options: { readonly fromDoorbell?: boolean; readonly respectRetryAfter?: boolean } = {},
+): Promise<void> {
   // Reject re-entry from a concurrent poll on the same session — see the
   // comment on inflightDeliveries above.
-  if (inflightDeliveries.has(session.id)) return;
+  if (inflightDeliveries.has(session.id)) {
+    if (options.fromDoorbell) pendingRedrains.add(session.id);
+    return;
+  }
   let finished: () => void = () => undefined;
   inflightDeliveries.set(
     session.id,
@@ -546,22 +700,140 @@ export async function deliverSessionMessages(session: Session): Promise<void> {
   );
 
   try {
-    await drainSession(session);
+    let current: Session = session;
+    let fromDoorbell = options.fromDoorbell === true;
+    let respectRetryAfter = fromDoorbell || options.respectRetryAfter === true;
+    for (;;) {
+      pendingRedrains.delete(current.id);
+      const seen = await drainSession(current, respectRetryAfter);
+      if (fromDoorbell && seen === 0 && !pendingRedrains.has(current.id)) {
+        emptyDrainUntil.set(current.id, Date.now() + EMPTY_DRAIN_COOLDOWN_MS);
+      } else if (seen > 0) {
+        emptyDrainUntil.delete(current.id);
+      }
+      if (!pendingRedrains.has(current.id) || stoppingPolls) break;
+      const fresh = await getSession(current.id);
+      if (!fresh || fresh.status !== 'active') break;
+      current = fresh;
+      fromDoorbell = true;
+      respectRetryAfter = true;
+    }
   } finally {
     inflightDeliveries.delete(session.id);
     finished();
   }
 }
 
-async function drainSession(session: Session): Promise<void> {
-  const agentGroup = await getAgentGroup(session.agent_group_id);
-  if (!agentGroup) return;
+function resolveActionConcurrency(msg: OutboundMessage, session: Session): 'serial' | 'parallel' | string {
+  if (msg.kind !== 'system') return 'serial';
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(msg.content);
+  } catch (err) {
+    if (err instanceof SyntaxError) return 'serial';
+    throw err;
+  }
+  if (!isRecord(parsed) || typeof parsed.action !== 'string') return 'serial';
+  const entry = deliveryActions.get(parsed.action);
+  if (!entry?.concurrency || entry.concurrency === 'serial') return 'serial';
+  if (entry.concurrency === 'parallel') return 'parallel';
+  return entry.concurrency(parsed, session);
+}
 
-  // Snapshot parked rows BEFORE reading the queue: a parked row is recorded
-  // before it leaves overdueDeliveries, so a row whose send may still land
-  // reads as parked or recorded, never as neither.
+function activeSessionSlots(sessionId: string): number {
+  const parked = overdueDeliveries.get(sessionId);
+  const detached = inflightDetachedActions.get(sessionId);
+  if (!parked || parked.size === 0) return detached?.size ?? 0;
+  if (!detached || detached.size === 0) return parked.size;
+  const union = new Set<string>(parked);
+  for (const id of detached.keys()) union.add(id);
+  return union.size;
+}
+
+function launchDetachedAction(
+  msg: OutboundMessage,
+  session: Session,
+  agentGroup: AgentGroup,
+  firstDelivery: boolean,
+  concurrencyKey: string | null,
+): void {
+  const sessionDetached = inflightDetachedActions.get(session.id) ?? new Map<string, Promise<void>>();
+  inflightDetachedActions.set(session.id, sessionDetached);
+
+  const keyTails =
+    concurrencyKey !== null ? (detachedKeyTails.get(session.id) ?? new Map<string, Promise<void>>()) : undefined;
+  if (keyTails && concurrencyKey !== null) detachedKeyTails.set(session.id, keyTails);
+  const prior = concurrencyKey !== null ? (keyTails?.get(concurrencyKey) ?? Promise.resolve()) : Promise.resolve();
+
+  const done = (async (): Promise<void> => {
+    /* eslint-disable no-catch-all/no-catch-all -- detached actions must never leave unhandled rejections or poison key tails */
+    try {
+      await prior;
+      if (stoppingPolls || (await getSession(session.id))?.status !== 'active') return;
+      const send = deliverMessage(msg, session);
+      if (!(await settlesWithin(send, DELIVERY_DEADLINE_MS))) {
+        // Keep the in-flight entry and concurrency key tail held until the parked
+        // send settles or is given up, so neither a same-key action nor a serial
+        // barrier can overtake it while it is still running.
+        await parkOverdueDelivery(msg, session, agentGroup, send, firstDelivery);
+        return;
+      }
+      try {
+        await completeDelivery(msg, session, agentGroup, await send, firstDelivery);
+      } catch (err) {
+        if ((await settleFailedSend(msg, session, agentGroup, err)) === 'given-up') {
+          await reportGivenUp([msg], session, agentGroup);
+        }
+      } finally {
+        finishChannelDelivery(session.id, deliveryIdFor(session.id, msg.id));
+      }
+    } catch (err) {
+      log.error('Detached delivery action failed unexpectedly', {
+        messageId: msg.id,
+        sessionId: session.id,
+        err,
+      });
+    }
+    /* eslint-enable no-catch-all/no-catch-all */
+  })().finally(() => {
+    const active = inflightDetachedActions.get(session.id);
+    if (active) {
+      active.delete(msg.id);
+      if (active.size === 0) inflightDetachedActions.delete(session.id);
+    }
+    if (concurrencyKey !== null) {
+      const tails = detachedKeyTails.get(session.id);
+      if (tails?.get(concurrencyKey) === done) {
+        tails.delete(concurrencyKey);
+        if (tails.size === 0) detachedKeyTails.delete(session.id);
+      }
+    }
+    if (capDeferredSessions.delete(session.id) && !stoppingPolls) {
+      void notifySessionOutbound(session.id);
+    }
+  });
+
+  sessionDetached.set(msg.id, done);
+  if (keyTails && concurrencyKey !== null) keyTails.set(concurrencyKey, done);
+}
+
+async function waitForDetachedBarrier(sessionId: string): Promise<boolean> {
+  const active = inflightDetachedActions.get(sessionId);
+  if (!active || active.size === 0) return true;
+  const barrier = [...active.values()];
+  return settlesWithin(Promise.all(barrier), DELIVERY_DEADLINE_MS);
+}
+
+async function drainSession(session: Session, respectRetryAfter = false): Promise<number> {
+  const agentGroup = await getAgentGroup(session.agent_group_id);
+  if (!agentGroup) return 0;
+
+  // Snapshot parked and active detached rows BEFORE reading the queue: a row
+  // is recorded before leaving either set, so a row in flight reads as
+  // tracked or delivered, never as neither.
   const parked = new Set(overdueDeliveries.get(session.id));
-  if (parked.size >= MAX_PARKED_PER_SESSION) return;
+  if (parked.size >= MAX_PARKED_PER_SESSION) return 0;
+  const activeDetached = new Set(inflightDetachedActions.get(session.id)?.keys() ?? []);
 
   // Read the queue in one short mailbox session, then deliver with NO
   // session held open: delivery handlers (agent-to-agent routing, approval
@@ -575,16 +847,16 @@ async function drainSession(session: Session): Promise<void> {
     const existing = await withExistingMailboxSession(agentGroup.id, session.id, (mailbox) =>
       mailbox.getPendingDeliveries(),
     );
-    if (!existing) return;
+    if (!existing) return 0;
     firstDelivery = existing.firstDelivery;
-    pending = existing.pending.filter((candidate) => !parked.has(candidate.id));
+    pending = existing.pending.filter((candidate) => !parked.has(candidate.id) && !activeDetached.has(candidate.id));
   } catch (err) {
     log.error('Session mailbox delivery failed', {
       agentGroupId: agentGroup.id,
       sessionId: session.id,
       err,
     });
-    return;
+    return 0;
   }
 
   for (const hook of batchPreviewHooks) {
@@ -600,16 +872,47 @@ async function drainSession(session: Session): Promise<void> {
 
   // Rows given up on before a stop cut their report short: reported below, never sent again.
   const exhausted = pending.length > 0 ? await exhaustedAttempts(session.id) : new Set<string>();
+  const deferred = respectRetryAfter && pending.length > 0 ? await deferredAttempts(session.id) : new Set<string>();
   const givenUp: OutboundMessage[] = [];
+  let actionable = 0;
+  let detachedPending = activeDetached.size > 0;
   for (const msg of pending) {
     if ((await getSession(session.id))?.status !== 'active') break;
     if (exhausted.has(msg.id)) {
+      actionable += 1;
       givenUp.push(msg);
       continue;
     }
+    if (deferred.has(msg.id)) continue;
+    const mode = resolveActionConcurrency(msg, session);
+    if (mode !== 'serial') {
+      if (stoppingPolls) break;
+      if (activeSessionSlots(session.id) >= MAX_PARKED_PER_SESSION) {
+        capDeferredSessions.add(session.id);
+        break;
+      }
+      actionable += 1;
+      launchDetachedAction(msg, session, agentGroup, firstDelivery, mode === 'parallel' ? null : mode);
+      detachedPending = true;
+      continue;
+    }
+    actionable += 1;
+    // Segment barrier: wait for any preceding detached actions in this session
+    // before running a serial system action, chat reply, agent send, or task_log.
+    if (!(await waitForDetachedBarrier(session.id))) break;
+    if ((await getSession(session.id))?.status !== 'active') break;
+    if (detachedPending && firstDelivery) {
+      const refreshed = await withExistingMailboxSession(
+        agentGroup.id,
+        session.id,
+        (mailbox) => mailbox.getPendingDeliveries().firstDelivery,
+      );
+      if (refreshed !== undefined) firstDelivery = refreshed;
+      detachedPending = false;
+    }
     const send = deliverMessage(msg, session);
     if (!(await settlesWithin(send, DELIVERY_DEADLINE_MS))) {
-      parkOverdueDelivery(msg, session, agentGroup, send, firstDelivery);
+      void parkOverdueDelivery(msg, session, agentGroup, send, firstDelivery);
       // Later rows wait for the next tick, so a stuck channel costs this
       // session one deadline per tick at most. What this pass gave up on is
       // still reported below.
@@ -627,6 +930,7 @@ async function drainSession(session: Session): Promise<void> {
 
   // Once per pass, after it: one report however many rows gave up together.
   await reportGivenUp(givenUp, session, agentGroup);
+  return actionable;
 }
 
 /** True when `promise` settles, either way, within `ms`. Never rejects. */
@@ -781,14 +1085,23 @@ async function recordGivenUp(
  * stays parked with its claim, because no attempt marks it spent: unparked, the
  * next drain would send it again while its first send may still land.
  */
-function releaseGivenUp(msg: OutboundMessage, session: Session, agentGroup: AgentGroup, recorded: Set<string>): void {
+function releaseGivenUp(
+  msg: OutboundMessage,
+  session: Session,
+  agentGroup: AgentGroup,
+  recorded: Set<string>,
+  onReleased?: () => void,
+): void {
   if (recorded.has(msg.id)) {
     finishChannelDelivery(session.id, deliveryIdFor(session.id, msg.id));
     unparkDelivery(session.id, msg.id);
+    onReleased?.();
     return;
   }
   setTimeout(() => {
-    void recordGivenUp([msg], session, agentGroup).then((again) => releaseGivenUp(msg, session, agentGroup, again));
+    void recordGivenUp([msg], session, agentGroup).then((again) =>
+      releaseGivenUp(msg, session, agentGroup, again, onReleased),
+    );
   }, GIVEN_UP_RECORD_RETRY_MS).unref();
 }
 
@@ -848,7 +1161,11 @@ function parkOverdueDelivery(
   agentGroup: AgentGroup,
   send: Promise<string | undefined>,
   firstDelivery: boolean,
-): void {
+): Promise<void> {
+  let resolveParked!: () => void;
+  const parkedSettled = new Promise<void>((resolve) => {
+    resolveParked = resolve;
+  });
   overdueDeliveries.set(session.id, (overdueDeliveries.get(session.id) ?? new Set<string>()).add(msg.id));
   const context = {
     messageId: msg.id,
@@ -874,7 +1191,7 @@ function parkOverdueDelivery(
       giveUpMs: OVERDUE_GIVE_UP_MS,
     });
     void reportGivenUp([msg], session, agentGroup).then((recorded) =>
-      releaseGivenUp(msg, session, agentGroup, recorded),
+      releaseGivenUp(msg, session, agentGroup, recorded, resolveParked),
     );
   }, OVERDUE_GIVE_UP_MS);
   giveUp.unref();
@@ -903,7 +1220,9 @@ function parkOverdueDelivery(
       if (gaveUp) return;
       finishChannelDelivery(session.id, deliveryIdFor(session.id, msg.id));
       unparkDelivery(session.id, msg.id);
+      resolveParked();
     });
+  return parkedSettled;
 }
 
 async function deliverMessage(
@@ -1283,8 +1602,22 @@ export function registerDeliveryFailedHook(hook: DeliveryFailedHook): void {
  */
 export type DeliveryActionHandler = (content: Record<string, unknown>, session: Session) => Promise<void>;
 
+/**
+ * Opt-in concurrency policy for a system delivery action.
+ * Default (`'serial'`): full segment barrier before and after execution.
+ * `'parallel'`: runs detached in parallel with sibling opt-in actions; `markDelivered` is deferred until completion.
+ * Function returning a domain string key (e.g. `app:<serverKey>`): serializes per key, parallel across distinct keys.
+ */
+export type DeliveryActionConcurrency =
+  'serial' | 'parallel' | ((content: Record<string, unknown>, session: Session) => 'serial' | 'parallel' | string);
+
+export interface DeliveryActionOptions {
+  readonly concurrency?: DeliveryActionConcurrency;
+}
+
 type DeliveryEntry =
-  { guard: Unguarded; handler: DeliveryActionHandler } | { guard: DeliveryGuardSpec; handler: GuardedDeliveryHandler };
+  | { guard: Unguarded; handler: DeliveryActionHandler; concurrency?: DeliveryActionConcurrency }
+  | { guard: DeliveryGuardSpec; handler: GuardedDeliveryHandler; concurrency?: DeliveryActionConcurrency };
 
 const deliveryActions = new Map<string, DeliveryEntry>();
 
@@ -1302,12 +1635,23 @@ export function registerDeliveryBatchPreview(hook: DeliveryBatchPreviewHook): vo
   batchPreviewHooks.push(hook);
 }
 
-export function registerDeliveryAction(action: string, handler: DeliveryActionHandler, unguardedDecl: Unguarded): void;
-export function registerDeliveryAction(action: string, handler: GuardedDeliveryHandler, spec: DeliveryGuardSpec): void;
+export function registerDeliveryAction(
+  action: string,
+  handler: DeliveryActionHandler,
+  unguardedDecl: Unguarded,
+  options?: DeliveryActionOptions,
+): void;
+export function registerDeliveryAction(
+  action: string,
+  handler: GuardedDeliveryHandler,
+  spec: DeliveryGuardSpec,
+  options?: DeliveryActionOptions,
+): void;
 export function registerDeliveryAction(
   action: string,
   handler: DeliveryActionHandler | GuardedDeliveryHandler,
   guardDecl: DeliveryGuardSpec | Unguarded,
+  options?: DeliveryActionOptions,
 ): void {
   const existing = deliveryActions.get(action);
   if (existing) {
@@ -1325,7 +1669,7 @@ export function registerDeliveryAction(
   }
   // The overloads pair each handler shape with its declaration; the merged
   // implementation signature erases that pairing, hence the one cast.
-  deliveryActions.set(action, { guard: guardDecl, handler } as DeliveryEntry);
+  deliveryActions.set(action, { guard: guardDecl, handler, concurrency: options?.concurrency } as DeliveryEntry);
 }
 
 /**
@@ -1384,16 +1728,32 @@ async function handleSystemAction(content: Record<string, unknown>, session: Ses
 export async function stopDeliveryPolls(maxWaitMs = STOP_WAIT_MS): Promise<void> {
   activePolling = false;
   sweepPolling = false;
-  const running = [...inflightDeliveries.values()];
-  if (running.length === 0) return;
-  let bound: NodeJS.Timeout | undefined;
-  await Promise.race([
-    Promise.all(running),
-    new Promise<void>((resolve) => {
-      bound = setTimeout(resolve, maxWaitMs);
-    }),
-  ]);
-  clearTimeout(bound);
+  stoppingPolls = true;
+  capDeferredSessions.clear();
+  for (const sessionId of [...wakeWatchers.keys()]) stopSessionWakeWatcher(sessionId);
+  try {
+    const deadline = Date.now() + maxWaitMs;
+    for (;;) {
+      const running: Promise<void>[] = [...inflightDeliveries.values()];
+      for (const detached of inflightDetachedActions.values()) {
+        for (const promise of detached.values()) running.push(promise);
+      }
+      if (running.length === 0) return;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return;
+      let bound: NodeJS.Timeout | undefined;
+      const timedOut = await Promise.race([
+        Promise.allSettled(running).then(() => false),
+        new Promise<true>((resolve) => {
+          bound = setTimeout(() => resolve(true), remaining);
+        }),
+      ]);
+      clearTimeout(bound);
+      if (timedOut) return;
+    }
+  } finally {
+    stoppingPolls = false;
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

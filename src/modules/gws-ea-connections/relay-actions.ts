@@ -1,20 +1,20 @@
 import { setTimeout as delay } from 'node:timers/promises';
 
 import {
-  ANSWER_LATER,
   ActionRefusal,
   answeredGuard,
-  answeringAction,
   forbidden,
   invalidArgs,
+  requestIdOf,
   writeActionResponse,
 } from '../../cli/delivery-action.js';
 import type { ResponseFrame } from '../../cli/frame.js';
+import type { GuardedDeliveryHandler } from '../../delivery-guard.js';
 import { registerDeliveryAction } from '../../delivery.js';
 import { ALLOW, DENY, defineGuardedAction } from '../../guard/index.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import { log } from '../../log.js';
-import { clearOutbox } from '../../session-manager.js';
+import { clearOutbox, withExistingMailboxSession } from '../../session-manager.js';
 import type { Session } from '../../types.js';
 import { readMainAgentGroupId } from '../gws-ea-profile/db.js';
 import { APP_SERVER_PREFIX } from './apply.js';
@@ -114,18 +114,30 @@ export async function drainRelayActions(waitMs = RELAY_SHUTDOWN_WAIT_MS): Promis
   bound.abort();
 }
 
-export function createRelayAction(dependencies: RelayActionDependencies) {
-  const inFlight = new Set<string>();
+const MAX_SETTLED_FRAMES = 64;
 
-  async function runDeferred(
+export function createRelayAction(dependencies: RelayActionDependencies): GuardedDeliveryHandler {
+  const inFlight = new Map<string, Promise<ResponseFrame>>();
+  const settledFrames = new Map<string, ResponseFrame>();
+
+  function rememberFrame(key: string, frame: ResponseFrame): void {
+    settledFrames.delete(key);
+    settledFrames.set(key, frame);
+    if (settledFrames.size > MAX_SETTLED_FRAMES) {
+      const oldest = settledFrames.keys().next().value;
+      if (oldest !== undefined) settledFrames.delete(oldest);
+    }
+  }
+
+  async function computeFrame(
     parsed: ParsedRelayRequest,
     session: Session,
     requestId: string,
     key: string,
-  ): Promise<void> {
-    let frame: ResponseFrame;
-    /* eslint-disable no-catch-all/no-catch-all -- every deferred relay request must produce one response frame */
+  ): Promise<ResponseFrame> {
+    /* eslint-disable no-catch-all/no-catch-all -- every relay request must produce one authoritative response frame */
     try {
+      let frame: ResponseFrame;
       try {
         const relay = await dependencies.relay();
         if (!relay) {
@@ -164,41 +176,82 @@ export function createRelayAction(dependencies: RelayActionDependencies) {
         }
         frame = errorFrame(requestId, error);
       }
-      try {
-        await writeActionResponse(session, requestId, frame);
-        clearOutbox(session.agent_group_id, session.id, requestId);
-      } catch (error) {
-        log.warn('Failed to write app relay response', {
-          op: parsed.op,
-          serverKey: parsed.serverKey,
-          requestId,
-          sessionId: session.id,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
+      rememberFrame(key, frame);
+      return frame;
     } finally {
       inFlight.delete(key);
     }
     /* eslint-enable no-catch-all/no-catch-all */
   }
 
-  return answeringAction(APP_RELAY_ACTION, async (content, session, requestId) => {
-    const parsed = parseRelayRequest(content);
+  return async (content, session) => {
+    const requestId = requestIdOf(content);
+    if (requestId === undefined) {
+      log.warn('Action request without a request id: nothing to answer', {
+        action: APP_RELAY_ACTION,
+        sessionId: session.id,
+      });
+      return;
+    }
+    const answered = await withExistingMailboxSession(session.agent_group_id, session.id, (mailbox) =>
+      mailbox.hasMessage(`action-resp-${requestId}`),
+    );
     const key = `${session.id}:${requestId}`;
-    if (inFlight.has(key)) return ANSWER_LATER;
-    inFlight.add(key);
-    const task = runDeferred(parsed, session, requestId, key);
-    activeDeferred.add(task);
-    const cleanup = (): void => {
-      activeDeferred.delete(task);
-    };
-    task.then(cleanup, cleanup);
-    return ANSWER_LATER;
-  });
+    if (answered === true) {
+      log.info('Action request already answered; not done again', {
+        action: APP_RELAY_ACTION,
+        requestId,
+        sessionId: session.id,
+      });
+      clearOutbox(session.agent_group_id, session.id, requestId);
+      settledFrames.delete(key);
+      return;
+    }
+    let frame = settledFrames.get(key);
+    if (!frame) {
+      let parsed: ParsedRelayRequest;
+      try {
+        parsed = parseRelayRequest(content);
+      } catch (error) {
+        if (error instanceof ActionRefusal) {
+          log.info('Action request refused', {
+            action: APP_RELAY_ACTION,
+            requestId,
+            sessionId: session.id,
+            reason: error.message,
+          });
+          await writeActionResponse(session, requestId, errorFrame(requestId, error));
+          clearOutbox(session.agent_group_id, session.id, requestId);
+          return;
+        }
+        throw error;
+      }
+      let task = inFlight.get(key);
+      if (!task) {
+        task = computeFrame(parsed, session, requestId, key);
+        inFlight.set(key, task);
+        const tracked: Promise<void> = task.then(
+          () => undefined,
+          () => undefined,
+        );
+        activeDeferred.add(tracked);
+        void tracked.finally(() => activeDeferred.delete(tracked));
+      }
+      frame = await task;
+    }
+    await writeActionResponse(session, requestId, frame);
+    clearOutbox(session.agent_group_id, session.id, requestId);
+    settledFrames.delete(key);
+  };
 }
 
 export function registerRelayAction(
   dependencies: RelayActionDependencies = { relay: async () => getAppRelay() },
 ): void {
-  registerDeliveryAction(APP_RELAY_ACTION, createRelayAction(dependencies), answeredGuard(appRelayGuard));
+  registerDeliveryAction(APP_RELAY_ACTION, createRelayAction(dependencies), answeredGuard(appRelayGuard), {
+    concurrency: (content) =>
+      typeof content.serverKey === 'string' && content.serverKey.startsWith(APP_SERVER_PREFIX)
+        ? `app:${content.serverKey}`
+        : 'serial',
+  });
 }

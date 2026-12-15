@@ -64,6 +64,8 @@ import {
 import { releaseGatewaySession, type GatewaySessionControl } from './gateway-session-lifecycle.js';
 import { initGroupFilesystem } from './group-init.js';
 import { getAgentMailbox } from './mailbox/index.js';
+import { startSessionWakeWatcher, stopSessionWakeWatcher } from './delivery.js';
+import { consumeNextWakeRequiresDue, currentWakeAbortVersion, isWakeVetoed, trackInflightWake } from './wake-guard.js';
 import { stopTypingRefresh } from './modules/typing/index.js';
 import { log } from './log.js';
 import { notifyContainerStopped } from './host-lifecycle.js';
@@ -99,6 +101,7 @@ import {
   markContainerStopped,
   sessionContextPath,
   sessionDir,
+  withExistingMailboxSession,
   writeSessionContext,
   writeSessionRouting,
 } from './session-manager.js';
@@ -305,7 +308,14 @@ const pendingAdoptions = new Set<string>();
  * Later retries only re-attempt that stop: the handle keeps its stop intent,
  * so adopting it would leave its exit unobserved.
  */
-const pendingStops = new Map<string, string>();
+const pendingStops = new Map<
+  string,
+  {
+    readonly reason: string;
+    readonly gatewaySession?: GatewaySessionControl;
+    readonly claimIncarnation?: number;
+  }
+>();
 
 export function _resetAdoptionRetryStateForTesting(): void {
   pendingAdoptions.clear();
@@ -326,16 +336,34 @@ async function retryPendingAdoption(sessionId: string): Promise<boolean> {
   const snapshots = await driver.listSessions(INSTALL_SLUG);
   const snapshot = snapshots.find(({ handle, phase }) => handle.key.sessionId === sessionId && phase === 'running');
   if (!snapshot) {
+    const pendingStop = pendingStops.get(sessionId);
     pendingAdoptions.delete(sessionId);
     pendingStops.delete(sessionId);
+    try {
+      if (pendingStop?.gatewaySession) {
+        await releaseGatewaySession(pendingStop.gatewaySession, { kind: 'session-ended', reason: pendingStop.reason });
+      }
+    } finally {
+      if (pendingStop?.claimIncarnation !== undefined) {
+        await releaseClaimQuietly(sessionId, pendingStop.claimIncarnation);
+      }
+    }
     return false;
   }
   // Throws while the stop keeps failing, so neither path spawns beside it.
-  const stopUnadopted = async (reason: string): Promise<void> => {
+  const stopUnadopted = async (
+    reason: string,
+    gatewaySession?: GatewaySessionControl,
+    claimIncarnation?: number,
+  ): Promise<void> => {
     try {
       await snapshot.handle.stop(reason);
     } catch (err) {
-      pendingStops.set(sessionId, reason);
+      pendingStops.set(sessionId, {
+        reason,
+        ...(gatewaySession ? { gatewaySession } : {}),
+        ...(claimIncarnation !== undefined ? { claimIncarnation } : {}),
+      });
       throw new Error(`session ${sessionId}: surviving container could not be stopped (${reason})`, { cause: err });
     }
     pendingStops.delete(sessionId);
@@ -348,15 +376,22 @@ async function retryPendingAdoption(sessionId: string): Promise<boolean> {
     if (incarnation === null) {
       pendingAdoptions.delete(sessionId);
       pendingStops.delete(sessionId);
+      if (pendingStop.gatewaySession) {
+        await releaseGatewaySession(pendingStop.gatewaySession, { kind: 'host-detached', reason: pendingStop.reason });
+      }
       throw new Error(`session ${sessionId} is claimed by another live host process — leaving its container alone`);
     }
+    await stopUnadopted(pendingStop.reason, pendingStop.gatewaySession, incarnation);
     try {
-      await stopUnadopted(pendingStop);
+      if (pendingStop.gatewaySession) {
+        await releaseGatewaySession(pendingStop.gatewaySession, { kind: 'session-ended', reason: pendingStop.reason });
+      }
     } finally {
       await releaseClaimQuietly(sessionId, incarnation);
     }
     return false;
   }
+  const abortVersion = currentWakeAbortVersion(sessionId);
   const session = await getSession(sessionId);
   if (!session || session.status !== 'active') {
     await stopUnadopted('orphan-at-startup');
@@ -368,6 +403,11 @@ async function retryPendingAdoption(sessionId: string): Promise<boolean> {
     throw new Error(
       `session ${session.id} is claimed by another live host process — not adopting or spawning a duplicate`,
     );
+  }
+  if (currentWakeAbortVersion(session.id) !== abortVersion || (await isWakeVetoed(session))) {
+    await stopUnadopted('session-closed-during-adoption', undefined, claimIncarnation);
+    await releaseClaimQuietly(session.id, claimIncarnation);
+    return false;
   }
   let gatewaySession: GatewaySessionControl;
   try {
@@ -389,7 +429,30 @@ async function retryPendingAdoption(sessionId: string): Promise<boolean> {
     }
     throw err;
   }
-  const runtime = registerRuntime(session.id, snapshot.handle, gatewaySession, snapshot.handle.name, true);
+  const fresh = await getSession(session.id);
+  if (
+    currentWakeAbortVersion(session.id) !== abortVersion ||
+    !fresh ||
+    fresh.status !== 'active' ||
+    (await isWakeVetoed(fresh)) ||
+    currentWakeAbortVersion(session.id) !== abortVersion
+  ) {
+    await stopUnadopted('session-closed-during-adoption', gatewaySession, claimIncarnation);
+    try {
+      await releaseGatewaySession(gatewaySession, { kind: 'session-ended', reason: 'session-closed-during-adoption' });
+    } finally {
+      await releaseClaimQuietly(session.id, claimIncarnation);
+    }
+    return false;
+  }
+  const runtime = registerRuntime(
+    session.agent_group_id,
+    session.id,
+    snapshot.handle,
+    gatewaySession,
+    snapshot.handle.name,
+    true,
+  );
   runtime.claimIncarnation = claimIncarnation;
   runtime.stopReason = undefined;
   snapshot.handle.onTerminal((failure) => {
@@ -411,6 +474,13 @@ async function retryPendingAdoption(sessionId: string): Promise<boolean> {
   pendingAdoptions.delete(session.id);
   log.info('Adopted surviving container on retry after a failed claim write', { sessionId: session.id });
   return true;
+}
+
+class WakeSuppressedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'WakeSuppressedError';
+  }
 }
 
 /**
@@ -452,6 +522,10 @@ export function wakeContainer(session: Session): Promise<boolean> {
   const promise = spawnContainer(session)
     .then(() => true)
     .catch((err) => {
+      if (err instanceof WakeSuppressedError) {
+        log.debug('Container wake suppressed', { sessionId: session.id, reason: err.message });
+        return false;
+      }
       log.warn('wakeContainer failed — host-sweep will retry', { sessionId: session.id, err });
       logPolicyRefusal(session.id, err);
       return false;
@@ -461,6 +535,7 @@ export function wakeContainer(session: Session): Promise<boolean> {
       wakePromises.delete(session.id);
     });
   wakePromises.set(session.id, promise);
+  trackInflightWake(session.id, promise);
   return promise;
 }
 
@@ -476,6 +551,8 @@ function logPolicyRefusal(sessionId: string, err: unknown): void {
 }
 
 async function spawnContainer(session: Session): Promise<void> {
+  const abortVersion = currentWakeAbortVersion(session.id);
+  const requireDue = consumeNextWakeRequiresDue(session.id);
   if (pendingAdoptions.has(session.id)) {
     // A running container is waiting to be re-fenced after a failed adoption
     // claim. Reclaim it rather than spawning a duplicate; its poll loop picks
@@ -483,6 +560,24 @@ async function spawnContainer(session: Session): Promise<void> {
     if (await retryPendingAdoption(session.id)) return;
     // The retry stops a closed session's survivor; never respawn it from a stale snapshot.
     if ((await getSession(session.id))?.status !== 'active') return;
+  }
+  const currentSession = await getSession(session.id);
+  if (currentWakeAbortVersion(session.id) !== abortVersion) {
+    throw new WakeSuppressedError('wake cancelled before spawn');
+  }
+  if (!currentSession || currentSession.status !== 'active') {
+    throw new WakeSuppressedError('session is no longer active');
+  }
+  if (await isWakeVetoed(currentSession)) {
+    throw new WakeSuppressedError('wake vetoed by module lifecycle');
+  }
+  if (requireDue) {
+    const dueCount = await withExistingMailboxSession(currentSession.agent_group_id, currentSession.id, (mailbox) =>
+      mailbox.countDueMessages(),
+    );
+    if (dueCount === undefined || dueCount <= 0) {
+      throw new WakeSuppressedError('detached inbound wake has no due messages');
+    }
   }
   const agentGroup = await getAgentGroup(session.agent_group_id);
   if (!agentGroup) {
@@ -596,7 +691,7 @@ async function spawnContainer(session: Session): Promise<void> {
     await releaseGatewaySession(gatewaySession, { kind: 'session-ended', reason: 'driver-prepare-failed' });
     throw err;
   }
-  const runtime = registerRuntime(session.id, handle, gatewaySession, containerName, false);
+  const runtime = registerRuntime(session.agent_group_id, session.id, handle, gatewaySession, containerName, false);
   runtime.claimIncarnation = claimIncarnation;
   runtime.configReadAtMs = configReadAtMs;
   spawningConfigReads.delete(session.id);
@@ -621,8 +716,19 @@ async function spawnContainer(session: Session): Promise<void> {
         throw new Error('Gateway session became unavailable before agent start');
       }
       const fresh = await getSession(session.id);
-      if (!fresh || fresh.status === 'closed' || runtime.stopReason) {
-        throw new Error('Session closed or stopped before agent start');
+      if (
+        currentWakeAbortVersion(session.id) !== abortVersion ||
+        !fresh ||
+        fresh.status !== 'active' ||
+        runtime.stopReason ||
+        (await isWakeVetoed(fresh))
+      ) {
+        throw new WakeSuppressedError('Session closed, vetoed, or stopped before agent start');
+      }
+    },
+    confirmBeforeStart: () => {
+      if (currentWakeAbortVersion(session.id) !== abortVersion || runtime.stopReason) {
+        throw new WakeSuppressedError('Session closed, vetoed, or stopped before agent start');
       }
     },
     onFailure: async () => {
@@ -654,12 +760,14 @@ export async function armSessionLifecycle(deps: {
   handle: Pick<SupervisedHandle, 'onTerminal' | 'start'>;
   onTerminal: (failure?: SessionFailure) => void;
   beforeStart?: () => void | Promise<void>;
+  confirmBeforeStart?: () => void;
   afterStart?: () => void | Promise<void>;
   onFailure?: () => void | Promise<void>;
 }): Promise<void> {
   deps.handle.onTerminal(deps.onTerminal);
   try {
     await deps.beforeStart?.();
+    deps.confirmBeforeStart?.();
     await deps.handle.start();
     await deps.afterStart?.();
   } catch (err) {
@@ -669,6 +777,7 @@ export async function armSessionLifecycle(deps: {
 }
 
 function registerRuntime(
+  agentGroupId: string,
   sessionId: string,
   handle: SupervisedHandle,
   gateway: GatewaySessionControl,
@@ -691,6 +800,7 @@ function registerRuntime(
     resolveFinished,
   };
   activeContainers.set(sessionId, runtime);
+  startSessionWakeWatcher(agentGroupId, sessionId);
   return runtime;
 }
 
@@ -911,6 +1021,12 @@ async function finish(sessionId: string, runtime: ActiveSessionRuntime, failure?
     log.error('Failed to record stopped container', { sessionId, containerName, err });
   }
   try {
+    stopSessionWakeWatcher(sessionId);
+    /* eslint-disable-next-line no-catch-all/no-catch-all -- best-effort watcher cleanup during container exit */
+  } catch (err) {
+    log.error('Failed to stop session wake watcher', { sessionId, containerName, err });
+  }
+  try {
     stopTypingRefresh(sessionId);
   } catch (err) {
     log.error('Failed to stop typing refresh', { sessionId, containerName, err });
@@ -1058,7 +1174,7 @@ export async function adoptRunningSessions(): Promise<{ adopted: number; stopped
       stopped += 1;
       continue;
     }
-    const runtime = registerRuntime(session.id, handle, gatewaySession, handle.name, true);
+    const runtime = registerRuntime(session.agent_group_id, session.id, handle, gatewaySession, handle.name, true);
     runtime.claimIncarnation = claimIncarnation;
     runtime.stopReason = undefined;
     handle.onTerminal((failure) => {
@@ -1140,6 +1256,7 @@ export async function retryPendingAdoptions(): Promise<void> {
       )
       .finally(() => adoptionRetries.delete(sessionId));
     adoptionRetries.set(sessionId, retry);
+    trackInflightWake(sessionId, retry);
     await retry;
   }
 }

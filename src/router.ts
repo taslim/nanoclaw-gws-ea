@@ -49,6 +49,7 @@ import {
   writeSessionMessage,
 } from './session-manager.js';
 import { requestWake } from './request-wake.js';
+import { clearNextWakeRequiresDue, markNextWakeRequiresDue } from './wake-guard.js';
 import { getSession } from './db/sessions.js';
 import { commandText, slashCommandName } from './slash-command.js';
 import type { AgentGroup, MessagingGroup, MessagingGroupAgent, Session } from './types.js';
@@ -417,15 +418,61 @@ export async function runInConversationTail<T>(
   }
 }
 
+interface PendingDetachedWake {
+  readonly session: Session;
+  readonly typingGeneration: number;
+}
+
+const pendingDetachedWakes = new Set<Promise<void>>();
+
+function dispatchDetachedWake(pending: PendingDetachedWake): void {
+  markNextWakeRequiresDue(pending.session.id);
+  let wakePromise: Promise<boolean>;
+  try {
+    wakePromise = requestWake(pending.session, 'inbound-message');
+  } finally {
+    clearNextWakeRequiresDue(pending.session.id);
+  }
+  const tracked = Promise.resolve(wakePromise)
+    .then((woke) => {
+      // requestWake never throws — it returns false on transient spawn
+      // failure or veto (host-sweep retries). Stop the typing indicator only
+      // if no newer turn has replaced it.
+      if (!woke) stopTypingRefresh(pending.session.id, pending.typingGeneration);
+    })
+    .catch((err) => {
+      log.warn('Detached inbound wake failed', { sessionId: pending.session.id, err });
+      stopTypingRefresh(pending.session.id, pending.typingGeneration);
+    })
+    .finally(() => {
+      pendingDetachedWakes.delete(tracked);
+    });
+  pendingDetachedWakes.add(tracked);
+}
+
+/** Wait for all detached inbound wakes queued by `routeInbound` to settle (used by shutdown and tests). */
+export async function flushPendingWakes(): Promise<void> {
+  while (pendingDetachedWakes.size > 0) {
+    await Promise.allSettled([...pendingDetachedWakes]);
+  }
+}
+
 /**
  * Route an inbound message from a channel adapter to the correct session.
  * Creates messaging group + session if they don't exist yet.
  */
 export async function routeInbound(event: InboundEvent): Promise<void> {
-  await runInConversationTail(event, () => routeInboundOrdered(event));
+  const pendingWakes: PendingDetachedWake[] = [];
+  try {
+    await runInConversationTail(event, () => routeInboundOrdered(event, pendingWakes));
+  } finally {
+    for (const pending of pendingWakes) {
+      dispatchDetachedWake(pending);
+    }
+  }
 }
 
-async function routeInboundOrdered(event: InboundEvent): Promise<void> {
+async function routeInboundOrdered(event: InboundEvent, pendingWakes: PendingDetachedWake[]): Promise<void> {
   // Pre-route interceptors — let modules consume messages before any routing
   // (e.g. free-text DM replies during multi-step approval flows). They run in
   // registration order; the first to claim the message stops routing. The
@@ -444,7 +491,7 @@ async function routeInboundOrdered(event: InboundEvent): Promise<void> {
   }
 
   if (event.message.quiet === true || event.message.reaction === true) {
-    await routeQuietly(event, adapter?.supportsThreads === true);
+    await routeQuietly(event, adapter?.supportsThreads === true, pendingWakes);
     return;
   }
 
@@ -673,6 +720,7 @@ async function routeInboundOrdered(event: InboundEvent): Promise<void> {
         effectiveThreadId,
         engages === undefined ? 'module' : 'wake',
         prepare,
+        pendingWakes,
       );
       if (woke === false) accumulatedCount++;
       else engagedCount++;
@@ -709,6 +757,7 @@ async function routeInboundOrdered(event: InboundEvent): Promise<void> {
         effectiveThreadId,
         'accumulate',
         prepare,
+        pendingWakes,
       );
       accumulatedCount++;
     } else {
@@ -746,7 +795,11 @@ async function routeInboundOrdered(event: InboundEvent): Promise<void> {
  * assistant's own message is addressed to it as a mention is, so it engages
  * the wiring whatever its engage mode and wakes the agent.
  */
-async function routeQuietly(event: InboundEvent, supportsThreads: boolean): Promise<void> {
+async function routeQuietly(
+  event: InboundEvent,
+  supportsThreads: boolean,
+  pendingWakes: PendingDetachedWake[],
+): Promise<void> {
   const found = await getMessagingGroupWithAgentCount(
     event.channelType,
     event.platformId,
@@ -773,7 +826,18 @@ async function routeQuietly(event: InboundEvent, supportsThreads: boolean): Prom
       supportsThreads,
     );
     const effectiveThreadId = threadsEnabled ? event.threadId : null;
-    await deliverToAgent(agent, agentGroup, mg, event, userId, threadsEnabled, effectiveThreadId, delivery);
+    await deliverToAgent(
+      agent,
+      agentGroup,
+      mg,
+      event,
+      userId,
+      threadsEnabled,
+      effectiveThreadId,
+      delivery,
+      undefined,
+      pendingWakes,
+    );
   }
 }
 
@@ -888,6 +952,7 @@ async function deliverToAgent(
   effectiveThreadId: string | null,
   delivery: Delivery,
   prepare?: (session: Session) => Promise<InboundEvent>,
+  pendingWakes?: PendingDetachedWake[],
 ): Promise<boolean | undefined> {
   // Apply the resolved thread policy (wiring override AND channel declaration
   // AND adapter capability — resolveThreadPolicy at fanout) to the wiring's
@@ -1050,7 +1115,7 @@ async function deliverToAgent(
     // Typing fires via the adapter instance that owns this chat's row. Its
     // anchor is the platform's id for the message the turn now works on; a
     // reaction is no one's message, so it leaves the conversation's anchor be.
-    startTypingRefresh(
+    const typingGeneration = startTypingRefresh(
       session.id,
       session.agent_group_id,
       event.channelType,
@@ -1061,11 +1126,11 @@ async function deliverToAgent(
     );
     const freshSession = await getSession(session.id);
     if (freshSession) {
-      const woke = await requestWake(freshSession, 'inbound-message');
-      // requestWake never throws — it returns false on transient spawn
-      // failure (host-sweep retries). Stop the typing indicator we just
-      // started so it doesn't leak; the inbound row stays pending.
-      if (!woke) stopTypingRefresh(freshSession.id);
+      if (pendingWakes) {
+        pendingWakes.push({ session: freshSession, typingGeneration });
+      } else {
+        dispatchDetachedWake({ session: freshSession, typingGeneration });
+      }
     }
   }
 

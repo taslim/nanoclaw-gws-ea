@@ -24,7 +24,7 @@ import { runHostCleanup, startHostModules, stopHostModules } from './host-lifecy
 import { startGatewayApprovalCoordinator, stopGatewayApprovalCoordinator } from './gateway-approval-coordinator.js';
 import { startGatewayAvailabilityMonitor } from './gateway-availability.js';
 import { getGatewayProvider } from './gateway-providers/index.js';
-import { routeInbound } from './router.js';
+import { flushPendingWakes, routeInbound } from './router.js';
 import { log } from './log.js';
 import { enforceUpgradeTripwire } from './upgrade-state.js';
 
@@ -247,6 +247,7 @@ function shutdown(signal: string, exitCode = 0): Promise<void> {
         stopHostSweep,
         stopCliServer,
         teardownChannelAdapters,
+        flushPendingWakes,
         closeDb,
       ]);
       // eslint-disable-next-line no-catch-all/no-catch-all -- every cleanup stage has run; report failure through the exit status

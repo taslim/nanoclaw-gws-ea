@@ -49,7 +49,7 @@ export interface ActionRequestOptions {
   readonly timeoutMs: number;
   /** The request sends a message when the host answers it ok (`deliveredByRequest`). */
   readonly delivers?: boolean;
-  /** 500 by default. */
+  /** Optional fixed poll interval override; omitted uses adaptive backoff (10 -> 20 -> 40 -> 50 ms, 250 ms after 10 s). */
   readonly pollMs?: number;
   readonly signal?: AbortSignal;
   /**
@@ -57,6 +57,15 @@ export interface ActionRequestOptions {
    * as files in the outbox (`newRequestId`); a new one otherwise.
    */
   readonly requestId?: string;
+}
+
+/** Stateless adaptive PK-lookup poll delay for action_response waits. */
+export function adaptivePollDelayMs(elapsedMs: number): number {
+  if (elapsedMs < 20) return 10;
+  if (elapsedMs < 60) return 20;
+  if (elapsedMs < 140) return 40;
+  if (elapsedMs < 10_000) return 50;
+  return 250;
 }
 
 export function newRequestId(): string {
@@ -162,15 +171,18 @@ export async function requestAction(
     };
   }
 
-  const deadline = Date.now() + options.timeoutMs;
+  const startedAt = Date.now();
+  const deadline = startedAt + options.timeoutMs;
   for (;;) {
     if (signal?.aborted) return { status: 'cancelled' };
     const frame = readAnswer(requestId);
     if (frame) return { status: 'answered', frame };
-    const remaining = deadline - Date.now();
+    const now = Date.now();
+    const remaining = deadline - now;
     if (remaining <= 0) return { status: 'timeout', requestId };
+    const delayMs = options.pollMs ?? adaptivePollDelayMs(now - startedAt);
     try {
-      await sleep(Math.min(options.pollMs ?? 500, remaining), undefined, { signal });
+      await sleep(Math.min(delayMs, remaining), undefined, { signal });
     } catch (error) {
       if (signal?.aborted) return { status: 'cancelled' };
       throw error;
