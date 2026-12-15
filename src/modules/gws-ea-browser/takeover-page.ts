@@ -5,11 +5,9 @@ import type { IncomingMessage, RequestListener, ServerResponse } from 'node:http
 import path from 'node:path';
 
 import { isSafeAttachmentName } from '../../attachment-safety.js';
-import { TIMEZONE } from '../../config.js';
 import { getDb } from '../../db/connection.js';
 import type { DbDriver } from '../../db/driver.js';
 import { isRecord } from '../../gws-ea/validation.js';
-import { formatLocalTime } from '../../timezone.js';
 import type { WebIdentity } from '../gws-ea-web/access.js';
 import {
   handle,
@@ -55,9 +53,10 @@ import {
   type OpenDecisionViewData,
   type TakeoverPageState,
 } from './takeover-page-view.js';
-import { ERRAND_ID_SOURCE, errandCockpit, holdDeadlineLabel, stripUnsafeChars } from './errand-cockpit-session.js';
+import { ERRAND_ID_SOURCE, errandCockpit, stripUnsafeChars } from './errand-cockpit-session.js';
 import { applyPrincipalWatchAction } from './watches.js';
-import { loadPrincipalClock, watchSitePolicy, watchStartAt, type PrincipalClock } from './watch-policy.js';
+import { formatPrincipalTime, safePrincipalClock } from './takeover-clock.js';
+import { watchSitePolicy, watchStartAt, type PrincipalClock } from './watch-policy.js';
 import { watchReleases, type WatchRow, type WatchStatus } from './watch-state.js';
 
 const DETAIL_ROUTE = new RegExp(`^\\/browser\\/(${ERRAND_ID_SOURCE})$`, 'u');
@@ -91,17 +90,6 @@ export interface TakeoverPageHandlerOptions {
   readonly readShell?: () => Promise<Shell>;
   readonly stagingDir?: string;
 }
-async function safePrincipalClock(): Promise<PrincipalClock> {
-  /* eslint-disable no-catch-all/no-catch-all -- fall back to install timezone when whereabouts tables are absent */
-  try {
-    return await loadPrincipalClock();
-  } catch {
-    return () => TIMEZONE;
-  }
-  /* eslint-enable no-catch-all/no-catch-all */
-}
-
-const fmtTime = (clock: PrincipalClock, iso: string | null): string => (iso ? formatLocalTime(iso, clock(iso)) : '');
 
 export function formatRemainingTime(isoInstant: string | null, nowMs: number): string {
   if (!isoInstant) return '';
@@ -203,7 +191,7 @@ async function loadErrandSections(
       rows: selected.map((errand) =>
         toIndexRow(
           errand,
-          fmtTime(clock, errand.updated_at),
+          formatPrincipalTime(clock, errand.updated_at),
           false,
           errand.controller === 'cancelled' || errand.controller === 'completed'
             ? CONTROLLER_LABELS[errand.controller]
@@ -243,7 +231,8 @@ async function loadErrandSections(
     site: stripUnsafeChars(w.site),
     status: w.status,
     statusLabel: w.paused ? 'paused' : w.status.replaceAll('_', ' '),
-    nextCheckLabel: w.status === 'armed' && w.next_check_at && clock ? `Next ${fmtTime(clock, w.next_check_at)}` : '',
+    nextCheckLabel:
+      w.status === 'armed' && w.next_check_at && clock ? `Next ${formatPrincipalTime(clock, w.next_check_at)}` : '',
     boundsLabel: '',
     href: `/browser/${encodeURIComponent(w.job_id)}?watch=${encodeURIComponent(w.id)}`,
   }));
@@ -287,7 +276,7 @@ function parseDecisionView(
     title,
     question,
     options,
-    expiresLabel: clock && decision.expires_at ? fmtTime(clock, decision.expires_at) : '',
+    expiresLabel: formatPrincipalTime(clock, decision.expires_at),
   };
 }
 
@@ -616,7 +605,10 @@ async function handleErrandAction(
     case 'open-principal': {
       const spawned = await spawnPrincipalErrandFromCurrent({
         sourceErrandId: errandId,
-        currentUrl: typeof data.url === 'string' ? data.url : '',
+        target:
+          data.epoch === undefined
+            ? { kind: 'current', url: typeof data.url === 'string' ? data.url : '' }
+            : { kind: 'interrupted', epoch: parseEpoch(data.epoch) },
       });
       sendJson(
         response,
@@ -799,8 +791,9 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
           const coordinator = new ErrandControlCoordinator(db);
           const errand = await coordinator.getErrand(decodeURIComponent(statusMatch[1]));
           if (errand) {
-            const [openDecision, pendingPayment] = await Promise.all([
+            const [openDecision, clock, pendingPayment] = await Promise.all([
               coordinator.getOpenDecision(errand.id),
+              errand.hold_expires_at ? safePrincipalClock() : undefined,
               errand.controller === 'principal_claiming'
                 ? getPendingPrePressPayment(errand.id)
                 : Promise.resolve(undefined),
@@ -825,7 +818,7 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
               effectState: errand.effect_state,
               live: hasLiveErrand(errand.id),
               holdExpiresAt: errand.hold_expires_at,
-              holdExpiresLabel: holdDeadlineLabel(errand.hold_expires_at),
+              holdExpiresLabel: formatPrincipalTime(clock, errand.hold_expires_at),
               ...(pendingPayment ? { pendingPaymentAmount: pendingPayment.amountSummary } : {}),
               openDecision: openDecision
                 ? {
@@ -927,7 +920,9 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
                 pausedByPrincipal: Boolean(sleepingWatchRow.paused),
                 boundsLabel: stripUnsafeChars(sleepingWatchRow.site),
                 nextCheckLabel:
-                  clock && sleepingWatchRow.status === 'armed' ? fmtTime(clock, sleepingWatchRow.next_check_at) : '',
+                  clock && sleepingWatchRow.status === 'armed'
+                    ? formatPrincipalTime(clock, sleepingWatchRow.next_check_at)
+                    : '',
               }
             : undefined;
           const common = {
@@ -948,8 +943,8 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
                 kind: 'errand-static',
                 item: {
                   ...common,
-                  holdExpiresLabel: holdDeadlineLabel(errand.hold_expires_at),
-                  updatedLabel: clock ? fmtTime(clock, errand.updated_at) : '',
+                  holdExpiresLabel: formatPrincipalTime(clock, errand.hold_expires_at),
+                  updatedLabel: formatPrincipalTime(clock, errand.updated_at),
                   outcomeSummary: common.goal,
                   statusLabel:
                     activity?.kind === 'pending' || activity?.kind === 'attention' ? activity.label : 'Inactive',

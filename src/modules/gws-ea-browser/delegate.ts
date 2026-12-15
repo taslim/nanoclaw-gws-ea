@@ -428,7 +428,7 @@ export async function spawnPrincipalErrandWithSession(
     isMainDelegator: true,
     matterId: source.matter_id,
     title: `${source.title} (Principal)`,
-    goal: `Continue in Principal browser at ${startUrl}`,
+    goal: 'Continue in Principal browser',
     identityContext: 'principal',
     mandate,
     now,

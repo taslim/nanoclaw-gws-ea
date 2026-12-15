@@ -963,6 +963,8 @@ async function recoverHandbacks(coordinator: ErrandControlCoordinator): Promise<
     await withErrandControlLock(id, async () => {
       const fresh = await coordinator.getErrand(id);
       if (fresh) await deliverHandback(fresh);
+    }).catch(() => {
+      log.warn('Unable to recover pending browser handback', { errandId: id });
     });
   }
 }
@@ -1161,31 +1163,44 @@ export async function openErrandDecision(input: {
 
 async function deliverDecision(
   coordinator: ErrandControlCoordinator,
-  errand: BrowserErrandRow,
-  decision: BrowserDecisionRow,
+  pending: BrowserDecisionRow,
   source: 'web' | 'chat' | 'recovery' | 'expiry',
   now?: Date,
 ): Promise<boolean> {
-  const wake = errandControlHooks.onWakeErrandAgent;
-  if (!wake || errand.controller !== 'agent' || decision.wake_delivered_at !== null) return false;
-  /* eslint-disable no-catch-all/no-catch-all -- the principal's answer is durable, failed delivery is retried by the sweep */
-  try {
-    const id = `errand-decision-${decision.id}`;
-    if (decision.status === 'expired') {
-      await wake(errand, 'decision_expired', { decision_id: decision.id, source: 'expiry' }, id);
-    } else if (decision.status === 'answered') {
-      const answer: unknown = JSON.parse(decision.answer_json ?? '{}');
-      await wake(errand, 'decision_answered', { decision_id: decision.id, source, answer }, id);
-    } else {
+  // Card withdrawal can race a takeover or a retry sweep. Serialize the fresh
+  // read through the mailbox write and acknowledgement with control transfers.
+  return withErrandControlLock(pending.errand_id, async () => {
+    /* eslint-disable no-catch-all/no-catch-all -- the answer is durable, the sweep retries failed deliveries */
+    try {
+      const decision = await coordinator.getDecision(pending.id);
+      if (!decision || decision.errand_id !== pending.errand_id || decision.wake_delivered_at !== null) return false;
+      const errand = await coordinator.getErrand(decision.errand_id);
+      if (!errand || errand.controller === 'completed' || errand.controller === 'cancelled') {
+        await coordinator.markDecisionWakeDelivered(decision.id, now);
+        return false;
+      }
+      const wake = errandControlHooks.onWakeErrandAgent;
+      if (!wake || errand.controller !== 'agent') return false;
+      const id = `errand-decision-${decision.id}`;
+      if (decision.status === 'expired') {
+        await wake(errand, 'decision_expired', { decision_id: decision.id, source: 'expiry' }, id);
+      } else if (decision.status === 'answered') {
+        const answer: unknown = JSON.parse(decision.answer_json ?? '{}');
+        await wake(errand, 'decision_answered', { decision_id: decision.id, source, answer }, id);
+      } else {
+        return false;
+      }
+      await coordinator.markDecisionWakeDelivered(decision.id, now);
+      return true;
+    } catch {
+      log.warn('Browser decision notification queued for retry', {
+        errandId: pending.errand_id,
+        decisionId: pending.id,
+      });
       return false;
     }
-    await coordinator.markDecisionWakeDelivered(decision.id, now);
-    return true;
-  } catch {
-    log.warn('Browser decision notification queued for retry', { errandId: errand.id, decisionId: decision.id });
-    return false;
-  }
-  /* eslint-enable no-catch-all/no-catch-all */
+    /* eslint-enable no-catch-all/no-catch-all */
+  });
 }
 
 async function notifyExpiredDecisionSideEffects(
@@ -1195,15 +1210,15 @@ async function notifyExpiredDecisionSideEffects(
   now: Date,
   options?: { readonly wakeImmediately?: boolean },
 ): Promise<void> {
+  errandControlHooks.onDecisionChange?.(errand.id, null);
+  errandControlHooks.onStateChange?.(errand);
   if (decision.approval_id) {
     const detached = await detachApproval(decision.approval_id).catch(() => undefined);
     if (detached) {
       await finishApprovalWithdrawal(detached, 'Decision expired.', 'expired').catch(() => undefined);
     }
   }
-  errandControlHooks.onDecisionChange?.(errand.id, null);
-  errandControlHooks.onStateChange?.(errand);
-  if (options?.wakeImmediately !== false) await deliverDecision(coordinator, errand, decision, 'expiry', now);
+  if (options?.wakeImmediately !== false) await deliverDecision(coordinator, decision, 'expiry', now);
 }
 
 registerApprovalResolvedHandler(async (event) => {
@@ -1255,6 +1270,8 @@ export async function answerErrandDecision(input: {
     return answered;
   }
 
+  errandControlHooks.onDecisionChange?.(input.errandId, null);
+  errandControlHooks.onStateChange?.(answered.errand);
   if (answered.decision.approval_id) {
     const detached = await detachApproval(answered.decision.approval_id).catch(() => undefined);
     if (detached) {
@@ -1266,9 +1283,7 @@ export async function answerErrandDecision(input: {
     }
   }
 
-  errandControlHooks.onDecisionChange?.(input.errandId, null);
-  errandControlHooks.onStateChange?.(answered.errand);
-  await deliverDecision(coordinator, answered.errand, answered.decision, input.source, input.now);
+  await deliverDecision(coordinator, answered.decision, input.source, input.now);
   return answered;
 }
 
@@ -1292,22 +1307,7 @@ export async function recoverPendingErrandDecisionWakes(now: Date = new Date()):
     const pending = await coordinator.listUndeliveredDecisionWakes(DECISION_WAKE_RECOVERY_PAGE_SIZE, cursor);
     if (pending.length === 0) break;
     for (const decision of pending) {
-      /* eslint-disable no-catch-all/no-catch-all -- isolate per-decision wake failures so remaining wakes still deliver */
-      try {
-        const errand = await coordinator.getErrand(decision.errand_id);
-        if (!errand || errand.controller === 'completed' || errand.controller === 'cancelled') {
-          await coordinator.markDecisionWakeDelivered(decision.id, now);
-          continue;
-        }
-        if (await deliverDecision(coordinator, errand, decision, 'recovery', now)) delivered.push(decision.id);
-      } catch (error) {
-        log.warn('Failed to deliver browser decision wake', {
-          decisionId: decision.id,
-          errandId: decision.errand_id,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-      /* eslint-enable no-catch-all/no-catch-all */
+      if (await deliverDecision(coordinator, decision, 'recovery', now)) delivered.push(decision.id);
     }
     if (pending.length < DECISION_WAKE_RECOVERY_PAGE_SIZE) break;
     const last = pending.at(-1);
@@ -1320,37 +1320,53 @@ export async function recoverPendingErrandDecisionWakes(now: Date = new Date()):
 /** Spawns a separate Principal-context errand starting at the current sanitized URL without cross-Chrome migration. */
 export async function spawnPrincipalErrandFromCurrent(input: {
   readonly sourceErrandId: string;
-  readonly currentUrl: string;
+  readonly target:
+    { readonly kind: 'current'; readonly url: string } | { readonly kind: 'interrupted'; readonly epoch: number };
   readonly now?: Date;
 }): Promise<
   { readonly ok: true; readonly errand: BrowserErrandRow } | { readonly ok: false; readonly reason: string }
 > {
-  const coordinator = new ErrandControlCoordinator(getDb());
-  const source = await coordinator.getErrand(input.sourceErrandId);
-  if (!source) return { ok: false, reason: 'not_found' };
-  const safeUrl = URL.canParse(input.currentUrl) ? new URL(input.currentUrl).href : (source.current_url ?? '');
-  if (!safeUrl || (!safeUrl.startsWith('http://') && !safeUrl.startsWith('https://'))) {
-    return { ok: false, reason: 'invalid_url' };
-  }
-  if (errandControlHooks.onSpawnPrincipalErrand) {
-    const spawned = await errandControlHooks.onSpawnPrincipalErrand(source, safeUrl);
-    return { ok: true, errand: spawned };
-  }
-  const created = await coordinator.createErrand({
-    threadId: `principal-${source.id}-${Date.now()}`,
-    sourceAgentGroupId: source.source_agent_group_id,
-    isMainDelegator: true,
-    matterId: source.matter_id,
-    title: `${source.title} (Principal)`,
-    goal: `Continue in Principal browser at ${safeUrl}`,
-    identityContext: 'principal',
-    mandate: { spend: { mode: 'confirm_all' }, effects: ['navigate', 'fill', 'choose', 'accept_terms'] },
-    now: input.now,
+  return withErrandControlLock(input.sourceErrandId, async () => {
+    const coordinator = new ErrandControlCoordinator(getDb());
+    const source = await coordinator.getErrand(input.sourceErrandId);
+    if (!source) return { ok: false, reason: 'not_found' };
+    // Only the host knows the recovery target. The page displays a query-free
+    // label, and a stale recovery form must never open a newer or private tab.
+    const { target } = input;
+    if (target.kind === 'interrupted') {
+      if (source.control_epoch !== target.epoch) return { ok: false, reason: 'stale_epoch' };
+      if (source.controller !== 'principal_interrupted' || source.private_mode)
+        return { ok: false, reason: 'invalid_state' };
+    } else if (source.controller === 'principal_interrupted') {
+      return { ok: false, reason: 'invalid_state' };
+    }
+    const url = target.kind === 'interrupted' ? source.current_url : target.url;
+    if (!url || !URL.canParse(url)) return { ok: false, reason: 'invalid_url' };
+    const parsed = new URL(url);
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) {
+      return { ok: false, reason: 'invalid_url' };
+    }
+    const safeUrl = parsed.href;
+    if (errandControlHooks.onSpawnPrincipalErrand) {
+      const spawned = await errandControlHooks.onSpawnPrincipalErrand(source, safeUrl);
+      return { ok: true, errand: spawned };
+    }
+    const created = await coordinator.createErrand({
+      threadId: `principal-${source.id}-${Date.now()}`,
+      sourceAgentGroupId: source.source_agent_group_id,
+      isMainDelegator: true,
+      matterId: source.matter_id,
+      title: `${source.title} (Principal)`,
+      goal: 'Continue in Principal browser',
+      identityContext: 'principal',
+      mandate: { spend: { mode: 'confirm_all' }, effects: ['navigate', 'fill', 'choose', 'accept_terms'] },
+      now: input.now,
+    });
+    if (!created.ok) return { ok: false, reason: created.code };
+    await coordinator.updateErrandLocation(created.errand.id, { currentUrl: safeUrl, now: input.now });
+    const fresh = (await coordinator.getErrand(created.errand.id)) ?? created.errand;
+    return { ok: true, errand: fresh };
   });
-  if (!created.ok) return { ok: false, reason: created.code };
-  await coordinator.updateErrandLocation(created.errand.id, { currentUrl: safeUrl, now: input.now });
-  const fresh = (await coordinator.getErrand(created.errand.id)) ?? created.errand;
-  return { ok: true, errand: fresh };
 }
 
 /** Startup recovery: transitions any pre-restart principal-controlled errands to `principal_interrupted` without waking agent. */

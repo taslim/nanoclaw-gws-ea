@@ -8,8 +8,11 @@ import type { CDPSession, Dialog, FileChooser, Page } from 'playwright-core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket, WebSocketServer } from 'ws';
 
+import { TIMEZONE } from '../../config.js';
 import { closeDb, createAgentGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
 import { createPendingApproval, getPendingApproval } from '../../db/sessions.js';
+import { formatLocalTime } from '../../timezone.js';
+import * as approvalLifecycle from '../approvals/lifecycle.js';
 import '../gws-ea-profile/index.js';
 import './index.js';
 import { readShell } from '../gws-ea-web/kit/index.js';
@@ -1332,7 +1335,7 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
   });
 
   async function openViewer(id: string, acknowledge = true) {
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/browser/${id}/ws?mode=control`, { headers: { host: HOST } });
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/browser/${id}/ws`, { headers: { host: HOST } });
     const messages: Array<{ type: string; role?: string; viewerId?: string; seq?: number; code?: string }> = [];
     ws.on('message', (data, binary) => {
       if (!binary) messages.push(JSON.parse(data.toString('utf8')));
@@ -1389,6 +1392,75 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
     configureErrandControlHooks({ onStateChange: (e) => errandCockpit.broadcastErrandState(e) });
     return target;
   }
+
+  it('recovers the saved page without putting its query or fragment in the form or the new errand summary', async () => {
+    const id = 'recovery-page';
+    const saved = 'https://booking.example/reserve?slot=42#confirm';
+    await createControlErrand(id);
+    await coordinator.updateErrandLocation(id, { currentUrl: saved });
+    expect((await coordinator.requestTakeControl(id, 1)).ok).toBe(true);
+    await coordinator.markInterruptedOnCrash();
+    const row = await coordinator.getErrand(id);
+    if (row?.controller !== 'principal_interrupted') throw new Error('Expected interrupted errand');
+    const base = '/browser/' + id;
+    const get = (path: string) => httpCall(port, { path, headers: { 'cf-access-jwt-assertion': PRINCIPAL } });
+    const page = await get(base);
+    expect(page.status).toBe(200);
+    expect(page.body).toContain('https://booking.example/reserve');
+    expect(page.body).not.toMatch(/slot=42|#confirm/);
+    const form = page.body.match(/<form[^>]+open-principal"[^>]*>.*?<\/form>/u)?.[0];
+    expect(form).toContain('name="epoch" value="' + row.control_epoch + '"');
+    expect(form).not.toContain('name="url"');
+    const action = base + '/open-principal';
+    expect((await postControl(action, { epoch: row.control_epoch - 1 })).status).toBe(400);
+    expect((await postControl(action, { url: 'https://booking.example/reserve' })).status).toBe(400);
+    const result = await postControl(action, { epoch: row.control_epoch });
+    expect(result.status).toBe(200);
+    const spawned = JSON.parse(result.body) as { errandId: string; href: string };
+    expect(await coordinator.getErrand(spawned.errandId)).toMatchObject({
+      current_url: saved,
+      identity_context: 'principal',
+    });
+    expect((await get(spawned.href)).body).not.toMatch(/slot=42|#confirm/);
+    await getDb().run("UPDATE gws_ea_browser_errands SET controller = 'completed' WHERE id = ?", id);
+    expect((await postControl(action, { epoch: row.control_epoch })).status).toBe(400);
+  });
+
+  it('uses the principal clock for hold deadlines on the page, status and viewer', async () => {
+    const id = 'hold-zone';
+    await createControlErrand(id);
+    const deadline = '2026-12-15T00:30:00.000Z';
+    const zone =
+      formatLocalTime(deadline, TIMEZONE) === formatLocalTime(deadline, 'Asia/Tokyo')
+        ? 'Pacific/Honolulu'
+        : 'Asia/Tokyo';
+    const expected = formatLocalTime(deadline, zone);
+    const db = getDb();
+    await db.run('UPDATE gws_ea_profile SET principal_timezone = ? WHERE singleton = 1', zone);
+    await db.run(
+      "UPDATE gws_ea_browser_errands SET controller = 'principal_frozen', hold_expires_at = ? WHERE id = ?",
+      deadline,
+      id,
+    );
+    const get = (suffix: string) =>
+      httpCall(port, { path: '/browser/' + id + suffix, headers: { 'cf-access-jwt-assertion': PRINCIPAL } });
+    expect((await get('')).body).toContain('until ' + expected);
+    expect(JSON.parse((await get('/status')).body)).toMatchObject({ holdExpiresLabel: expected });
+    errandCockpit.attachErrand(id, makeFakePage().page);
+    const viewer = await openViewer(id);
+    try {
+      expect(viewer.messages.find((message) => message.viewerId)).toMatchObject({
+        role: 'watch',
+        holdExpiresLabel: expected,
+      });
+      for (const invalid of ['invalid', null]) {
+        await db.run('UPDATE gws_ea_browser_errands SET hold_expires_at = ? WHERE id = ?', invalid, id);
+        expect(JSON.parse((await get('/status')).body)).toMatchObject({ holdExpiresLabel: '' });
+      }
+    } finally {
+      viewer.ws.close();
+    }
+  });
 
   it('keeps new watchers masked and resyncs the open prompt and address only after unmasking', async () => {
     const id = 'masked-prompt';
@@ -1757,6 +1829,61 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
     expect(paused).toMatchObject({ ok: true, errand: { controller: 'principal_paused', effect_state: 'unknown' } });
   });
 
+  it.each(['answered', 'expired'] as const)(
+    'defers an %s decision when takeover starts during card withdrawal',
+    async (outcome) => {
+      const id = 'decision-claim-' + outcome;
+      await createControlErrand(id);
+      const opened = await coordinator.openDecision({
+        errandId: id,
+        expectedEpoch: 1,
+        kind: 'decide',
+        approvalId: id,
+        prompt: { title: 'Which time?' },
+        expiresAt: outcome === 'expired' ? '2026-12-13T11:00:00.000Z' : null,
+        now: new Date('2026-12-13T10:00:00.000Z'),
+      });
+      if (!opened.ok) throw new Error('Expected decision');
+      const wake = vi.fn();
+      const states: string[] = [];
+      configureErrandControlHooks({ onWakeErrandAgent: wake, onStateChange: (e) => states.push(e.controller) });
+      const detach = approvalLifecycle.detachApproval;
+      const withdrawal = vi.spyOn(approvalLifecycle, 'detachApproval').mockImplementationOnce(async (approvalId) => {
+        const claim = await coordinator.requestTakeControl(id, opened.errand.control_epoch);
+        if (claim.ok) states.push(claim.errand.controller);
+        return detach(approvalId);
+      });
+      try {
+        const answer = await answerErrandDecision({
+          errandId: id,
+          decisionId: opened.decision.id,
+          expectedEpoch: opened.errand.control_epoch,
+          answer: { choice: 'afternoon' },
+          source: 'web',
+          now: new Date('2026-12-13T12:00:00.000Z'),
+        });
+        expect(answer.ok).toBe(outcome === 'answered');
+        expect(withdrawal).toHaveBeenCalledWith(id);
+      } finally {
+        withdrawal.mockRestore();
+      }
+      const claimed = await coordinator.getErrand(id);
+      if (claimed?.controller !== 'principal_claiming') throw new Error('Expected a claim in progress');
+      await recoverPendingErrandDecisionWakes();
+      expect(wake).not.toHaveBeenCalled();
+      expect(states.at(-1)).toBe('principal_claiming');
+      expect((await coordinator.getDecision(opened.decision.id))?.wake_delivered_at).toBeNull();
+      await abortErrandTakeoverClaim({ errandId: id, expectedEpoch: claimed.control_epoch });
+      await Promise.all([recoverPendingErrandDecisionWakes(), recoverPendingErrandDecisionWakes()]);
+      expect(wake).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ controller: 'agent', control_epoch: claimed.control_epoch }),
+        'decision_' + outcome,
+        expect.objectContaining({ decision_id: opened.decision.id }),
+        'errand-decision-' + opened.decision.id,
+      );
+    },
+  );
+
   it('accepts a principal decision once even if waking the assistant needs a retry', async () => {
     const id = 'decision-retry';
     await coordinator.createErrand({
@@ -2022,6 +2149,45 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
       expect(reply).toMatchObject({ ok: false, reason: 'confirm_submission', touchId: expect.any(String) });
       expect(await coordinator.getErrand(id)).toMatchObject({ controller: 'principal', effect_state: 'unknown' });
     } finally {
+      viewer.ws.close();
+    }
+  });
+
+  it('retries a failed watch capture after a still cancels the motion refresh', async () => {
+    const id = 'watch-refresh-retry';
+    const target = await attachTestTab(id);
+    const viewer = await openViewer(id);
+    try {
+      const send = target.cdp.send.bind(target.cdp);
+      const requests: unknown[] = [];
+      target.cdp.send = async (method, params) => {
+        if (method === 'Page.captureScreenshot') {
+          const attempt = requests.push(params);
+          if (attempt === 1 || attempt === 4) throw new Error('Viewport temporarily unavailable');
+          if (attempt === 2) await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        return send(method, params);
+      };
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      // The navigation retry queues behind a motion capture. Its still then cancels the settle timer.
+      target.setUrl('https://shop.example/checkout');
+      await vi.advanceTimersByTimeAsync(880);
+      target.emitFrame();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(requests).toMatchObject([{ format: 'png' }, { format: 'jpeg' }, { format: 'png' }]);
+
+      target.cdp.emit('Page.screencastFrame', {
+        data: TINY_JPEG_B64,
+        metadata: { deviceWidth: 1280, deviceHeight: 723 },
+        sessionId: 2,
+      });
+      await vi.advanceTimersByTimeAsync(400);
+      expect(requests).toHaveLength(4);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(requests).toHaveLength(5);
+      expect(requests.at(-1)).toMatchObject({ format: 'png' });
+    } finally {
+      vi.useRealTimers();
       viewer.ws.close();
     }
   });

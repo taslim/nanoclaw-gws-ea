@@ -607,7 +607,7 @@ function renderErrandStatic(item: ErrandStaticViewData): string {
     );
     if (item.controller === 'principal_interrupted' && item.currentUrl) {
       actions.push(
-        `<form method="post" action="${escapeHtml(baseHref)}/open-principal" data-json-form="navigate" data-browser-action><input type="hidden" name="url" value="${escapeHtml(item.currentUrl)}"><button class="button button-secondary" type="submit">Open in a new Principal errand</button></form>`,
+        `<form method="post" action="${escapeHtml(baseHref)}/open-principal" data-json-form="navigate" data-browser-action><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><button class="button button-secondary" type="submit">Open in a new Principal errand</button></form>`,
       );
     }
   } else if (item.watch) {

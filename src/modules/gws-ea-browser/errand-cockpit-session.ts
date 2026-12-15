@@ -4,11 +4,9 @@ import type { Duplex } from 'node:stream';
 import type { CDPSession, Frame, Page } from 'playwright-core';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
 
-import { TIMEZONE } from '../../config.js';
 import { getDb } from '../../db/connection.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import { log } from '../../log.js';
-import { formatLocalTime } from '../../timezone.js';
 import { isPrincipalWebIdentity, type VerifiedWebIdentity } from '../gws-ea-web/access.js';
 import type { WebUpgradeHandler } from '../gws-ea-web/mounts.js';
 import { readWebPolicy, webPolicyDigest, type WebPolicy, type WebPolicyFile } from '../gws-ea-web/policy.js';
@@ -16,6 +14,8 @@ import { refuseUpgrade } from '../gws-ea-web/server.js';
 import { getModalController } from './vendor/modal-state.js';
 import { ErrandControlCoordinator, type BrowserDecisionRow, type BrowserErrandRow } from './errands.js';
 import { registrableSite, setPageTakeoverNavigation } from './navigation-guard.js';
+import { formatPrincipalTime, safePrincipalClock } from './takeover-clock.js';
+import type { PrincipalClock } from './watch-policy.js';
 import { pageHostnameIsPrivate, sanitizeBrowserUrl } from './page-privacy.js';
 import {
   freezeErrandOnDisconnect,
@@ -259,6 +259,7 @@ interface CockpitClient {
   readonly ws: WebSocket;
   readonly identity: VerifiedWebIdentity;
   readonly policyDigest: string;
+  readonly clock: PrincipalClock;
   controlEpoch: number;
   lastSentSeq: number;
   lastSentAtMs: number;
@@ -372,12 +373,9 @@ const clearPendingInput = (cockpit: LiveErrandCockpit): void => {
   cockpit.pendingWheel = undefined;
 };
 
-export function holdDeadlineLabel(iso: string | null): string {
-  return iso && Number.isFinite(Date.parse(iso)) ? formatLocalTime(iso, TIMEZONE) : '';
-}
-
 function errandStatePayload(
   errand: BrowserErrandRow,
+  clock: PrincipalClock,
   role: CockpitClientRole,
   pausedForPrivacy: boolean,
   extra?: Record<string, unknown>,
@@ -393,7 +391,7 @@ function errandStatePayload(
     pausedForPrivacy,
     ...(pausedForPrivacy ? { message: 'Paused for private control' } : {}),
     ...(errand.hold_expires_at
-      ? { holdExpiresAt: errand.hold_expires_at, holdExpiresLabel: holdDeadlineLabel(errand.hold_expires_at) }
+      ? { holdExpiresAt: errand.hold_expires_at, holdExpiresLabel: formatPrincipalTime(clock, errand.hold_expires_at) }
       : {}),
     ...extra,
   };
@@ -913,7 +911,7 @@ export class ErrandCockpitManager {
               client.controlEpoch >= cockpit.minControlEpoch;
             if (ready) {
               cockpit.control = { phase: 'control', clientId: client.clientId };
-              sendJson(client.ws, errandStatePayload(errand, 'control', false));
+              sendJson(client.ws, errandStatePayload(errand, client.clock, 'control', false));
               sendJson(client.ws, currentModal(cockpit));
             } else {
               cockpit.control = { phase: 'watch' };
@@ -1092,7 +1090,10 @@ export class ErrandCockpitManager {
     }
     for (const client of cockpit.clients.values()) {
       const role = clientRole(cockpit, client.clientId);
-      sendJson(client.ws, errandStatePayload(errand, role, errand.private_mode === 1 && role === 'watch'));
+      sendJson(
+        client.ws,
+        errandStatePayload(errand, client.clock, role, errand.private_mode === 1 && role === 'watch'),
+      );
     }
 
     if (wasPrivateMode && !cockpit.privateMode) {
@@ -1218,6 +1219,9 @@ export class ErrandCockpitManager {
       }
       const db = getDb();
       const coordinator = new ErrandControlCoordinator(db);
+      // Snapshot the principal timeline at connection time so broadcasts stay
+      // synchronous and a slow clock read cannot reorder control grants.
+      const clock = await safePrincipalClock();
       const errand = (await db.hasTable('gws_ea_browser_errands')) ? await coordinator.getErrand(errandId) : undefined;
       if (socket.destroyed) return;
       if (!errand) {
@@ -1227,7 +1231,7 @@ export class ErrandCockpitManager {
       }
       const closeNonLiveWs = (ws: WebSocket, currentErrand: BrowserErrandRow): void => {
         ws.on('error', () => undefined);
-        sendJson(ws, errandStatePayload(currentErrand, 'watch', false, { live: false }));
+        sendJson(ws, errandStatePayload(currentErrand, clock, 'watch', false, { live: false }));
         if (currentErrand.controller === 'completed' || currentErrand.controller === 'cancelled') {
           sendJson(ws, { type: 'ended', status: currentErrand.controller });
           closeSocketBounded(ws, 4410, 'Errand ended');
@@ -1272,7 +1276,7 @@ export class ErrandCockpitManager {
             (known.control_epoch === freshErrand.control_epoch && known.updated_at > freshErrand.updated_at))
             ? known
             : freshErrand;
-        this.attachClient(liveCockpit, authoritative, openDecision, ws, identity, policyDigest);
+        this.attachClient(liveCockpit, authoritative, openDecision, ws, identity, policyDigest, clock);
       });
     } catch {
       socket.off('error', ignoreErr);
@@ -1457,6 +1461,7 @@ export class ErrandCockpitManager {
     ws: WebSocket,
     identity: VerifiedWebIdentity,
     policyDigest: string,
+    clock: PrincipalClock,
   ): void {
     const clientId = ++this.nextClientId;
     const heartbeatTimer = setInterval(() => void this.runClientHeartbeat(cockpit, clientId), this.heartbeatIntervalMs);
@@ -1467,6 +1472,7 @@ export class ErrandCockpitManager {
       ws,
       identity,
       policyDigest,
+      clock,
       controlEpoch: errand.control_epoch,
       lastSentSeq: 0,
       lastSentAtMs: 0,
@@ -1495,7 +1501,7 @@ export class ErrandCockpitManager {
       }
     }
     const pausedForPrivacy = cockpit.privateMode || errand.private_mode === 1;
-    sendJson(ws, errandStatePayload(errand, 'watch', pausedForPrivacy, { viewerId: client.viewerId }));
+    sendJson(ws, errandStatePayload(errand, clock, 'watch', pausedForPrivacy, { viewerId: client.viewerId }));
     if (openDecision) sendJson(ws, decisionPayload(openDecision));
     if (cockpit.secretMasked) sendJson(ws, { type: 'mask', masked: true, reason: 'secret_fill' });
     if (!pausedForPrivacy && visibleToWatcher(cockpit)) sendJson(ws, currentModal(cockpit));
@@ -1693,6 +1699,7 @@ export class ErrandCockpitManager {
       cockpit.minAcceptedClickSeq = cockpit.frameSeq + 1;
     }
     if (cockpit.refreshTimer) clearTimeout(cockpit.refreshTimer);
+    cockpit.refreshTimer = undefined;
     if (source === 'motion' || cockpit.control.clientId !== undefined || !cockpit.screencastActive) {
       const idleRefreshMs = Math.max(500, this.maxClickFrameAgeMs * 0.65);
       cockpit.refreshTimer = setTimeout(
