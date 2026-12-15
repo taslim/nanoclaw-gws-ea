@@ -12,6 +12,7 @@ import {
   dkimAlignedToSite,
   refusedPrincipalAddress,
   signedByGoogle,
+  unrecognizedTraceHeader,
   type AuthContext,
   type UnauthenticatedReason,
 } from './authentication.js';
@@ -81,6 +82,8 @@ interface MessageOptions {
   readonly extra?: readonly MailHeader[];
   /** Headers the sender wrote above the From line, under Gmail's block. */
   readonly senderHeaders?: readonly MailHeader[];
+  /** Trace headers Gmail adds to some mail only, above its X-Received. */
+  readonly extraTrace?: readonly string[];
   /** Leave Gmail's own Authentication-Results out. */
   readonly withoutGmailResults?: boolean;
 }
@@ -97,6 +100,7 @@ function message(options: MessageOptions = {}): MailHeader[] {
   const gmail: MailHeader[] = [
     { name: 'Delivered-To', value: 'juno@assistant.example' },
     { name: 'Received', value: 'by 2002:a05:6a10:1234 with SMTP id abc; Wed, 7 Oct 2026 10:00:00 -0700' },
+    ...(options.extraTrace ?? []).map((name): MailHeader => ({ name, value: 'i=2; AJvYcCWxOpaque=' })),
     { name: 'X-Received', value: 'by 2002:a17:90a:1 with SMTP id def; Wed, 7 Oct 2026 10:00:00 -0700' },
     { name: 'ARC-Seal', value: 'i=1; a=rsa-sha256; t=1; cv=none; d=google.com; s=arc-20240605; b=xyz' },
     { name: 'Return-Path', value: '<pat@principal.example>' },
@@ -174,6 +178,24 @@ describe('the principal', () => {
     expect(
       authenticateSender(message({ from: `Pat <${address}>`, results: results(domain, 'google') }), CONTEXT),
     ).toMatchObject({ kind: 'authenticated', address });
+  });
+
+  it.each([
+    [['X-Forwarded-Encrypted']],
+    [['X-Google-Smtp-Source']],
+    [['X-Forwarded-Encrypted', 'X-Google-Smtp-Source']],
+  ])('is recognized when Gmail also writes %j above its results', (extraTrace) => {
+    expect(authenticateSender(message({ extraTrace }), CONTEXT)).toMatchObject({
+      kind: 'principal',
+      address: PRINCIPAL,
+    });
+  });
+
+  it('is refused below a header Gmail is not known to write, which is named', () => {
+    const headers = message({ extraTrace: ['X-Unknown-Trace'] });
+    expect(authenticateSender(headers, CONTEXT)).toMatchObject({ reason: 'no-gmail-results' });
+    expect(unrecognizedTraceHeader(headers)).toBe('X-Unknown-Trace');
+    expect(unrecognizedTraceHeader(message())).toBeUndefined();
   });
 
   it('accepts a Sender equal to From', () => {
