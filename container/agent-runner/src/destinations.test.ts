@@ -14,7 +14,7 @@ afterEach(() => {
 const CHAT: SessionMode = { kind: 'chat' };
 /** A chat agent's grants: `reply` holds `send_message`. */
 const REPLY: ReadonlySet<string> = new Set(['reply']);
-/** An agent that answers only through its own tools and message blocks, as external-email does. */
+/** An agent that answers only through its own tools and message blocks. */
 const NO_REPLY: ReadonlySet<string> = new Set(['files-read', 'time']);
 
 function seedDestination(name: string, displayName: string, channelType: string, platformId: string): void {
@@ -56,7 +56,9 @@ describe('buildSystemPromptAddendum — multi-destination routing guidance', () 
     const chat = buildSystemPromptAddendum('Casa', CHAT, REPLY);
     const task = buildSystemPromptAddendum('Casa', { kind: 'task', taskId: 'daily-briefing-a25c' }, REPLY);
 
-    expect(chat).toContain('Wrap every reply in a `<message to="name">…</message>` block: text outside a block is not delivered');
+    expect(chat).toContain(
+      'Wrap every reply in a `<message to="name">…</message>` block: text outside a block is not delivered',
+    );
     expect(chat).toContain('When `send_message` has already delivered your reply, end the turn without another block');
     expect(chat).not.toContain('finish with the outcome');
     expect(task).not.toContain('already delivered your reply');
@@ -104,9 +106,7 @@ describe('buildSystemPromptAddendum — multi-destination routing guidance', () 
 
     const prompt = buildSystemPromptAddendum('Casa', { kind: 'task', taskId: 'weekly-report' }, REPLY);
 
-    expect(prompt).toContain(
-      'For user-visible escalation output, default to your own channel destination(s): `casa`',
-    );
+    expect(prompt).toContain('For user-visible escalation output, default to your own channel destination(s): `casa`');
     expect(prompt).toContain(
       'Use an agent-type destination like `parent` only when the task explicitly calls for routing through another agent, not as your default escalation path.',
     );
@@ -196,6 +196,19 @@ describe('buildSystemPromptAddendum — delivery worded for the tools the agent 
     expect(prompt).toContain('Wrap every reply in a `<message to="name">…</message>` block');
     expect(prompt).toContain('default to addressing the destination it came `from`');
     expect(prompt).toContain('Do not narrate your work: make each message the outcome, not a play-by-play.');
+  });
+
+  it('tells an agent that sends with email_send nothing of message blocks but that they are refused', () => {
+    seedDestination('inbox', 'Inbox', 'email', 'thread-1');
+
+    const prompt = buildSystemPromptAddendum('Remy Vance', CHAT, new Set([...NO_REPLY, 'gws-ea-email-external']));
+    const sending = prompt.split('## Reading messages')[0] ?? '';
+
+    expect(sending).toContain('Your destination is `inbox`');
+    expect(sending).toContain('Email goes out only with `email_send`.');
+    expect(sending).toContain('a `<message>` block is refused');
+    expect(sending).not.toContain('<message to');
+    expect(sending).not.toMatch(/wrap/iu);
   });
 
   it('tells every chat agent that a turn with nothing to send ends with only <internal>, beside the wrapping rule', () => {

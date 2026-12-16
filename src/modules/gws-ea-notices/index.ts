@@ -43,7 +43,8 @@
  *     the conversation with whom, then the thread's key, never what anyone
  *     wrote. The principal asked for nothing there. A turn that answered
  *     another agent rather than the thread is no one's to hear of, so a
- *     failure never answers a failure.
+ *     failure never answers a failure. An email that did not go out is not
+ *     told here: `email_send` answers the turn that asked for it.
  *   - a browser errand: the agent that delegated it, woken by a fact naming
  *     the job (`tellDelegator`).
  *
@@ -272,12 +273,12 @@ function factId(prefix: string, parts: readonly string[]): string {
   return `${prefix}-${createHash('sha256').update(parts.join('\n')).digest('hex').slice(0, 32)}`;
 }
 
-function whatFailed(cause: Cause, threadKey: string, people: readonly string[]): string {
+type ThreadCause = Exclude<Cause, 'delivery-failed'>;
+
+function whatFailed(cause: ThreadCause, threadKey: string, people: readonly string[]): string {
   const conversation = people.length === 0 ? 'an email conversation' : `the conversation with ${LIST.format(people)}`;
   const thread = `(thread ${threadKey})`;
   switch (cause) {
-    case 'delivery-failed':
-      return `An email external-email wrote in ${conversation} didn't go out, even after retrying. ${thread}`;
     case 'inbound-failed':
       return `external-email hasn't answered something that arrived in ${conversation}: it couldn't be processed, even after retrying. ${thread}`;
     case 'turn-failed':
@@ -290,7 +291,7 @@ function whatFailed(cause: Cause, threadKey: string, people: readonly string[]):
 }
 
 /** Wakes main, and the thread piece brings the thread's open matter with it. */
-async function tellMain(cause: Cause, threadKey: string, failed: readonly string[]): Promise<void> {
+async function tellMain(cause: ThreadCause, threadKey: string, failed: readonly string[]): Promise<void> {
   const result = await writeNoteForMain({
     id: factId(`external-email-${cause}`, [threadKey, ...[...failed].sort()]),
     timestamp: new Date().toISOString(),
@@ -421,17 +422,7 @@ registerDeliveryFailedHook(async (failed, session) => {
     return;
   }
   const posts = failed.filter(isPersonFacingPost);
-  const conversation = posts.length === 0 ? undefined : route;
-  if (conversation === undefined) return;
-  if (conversation !== 'main') {
-    if ('job' in conversation) return;
-    await tellMain(
-      'delivery-failed',
-      conversation.thread,
-      posts.map((post) => post.id),
-    );
-    return;
-  }
+  if (route !== 'main' || posts.length === 0) return;
   const { principal, rest } = await whose(await messagesOf(session, [...new Set(posts.flatMap(answeredBy))]));
   const own = new Set(principal.map((message) => message.id));
   const toPrincipal = posts.find((post) => answeredBy(post).some((id) => own.has(id)));

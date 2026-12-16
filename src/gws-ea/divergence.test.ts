@@ -2131,16 +2131,17 @@ describe('recorded divergence: upstream sync 2026-10-19 re-applied these on upst
 });
 
 describe('recorded divergence: the agent runner words delivery for the tools the agent holds', () => {
-  it('teaches send_message and pacing only with reply, gives every chat agent the quiet ending, and leaves signing to its guidance', async () => {
+  it('teaches send_message and pacing only with reply, asks for no message block where email_send is the way to send, gives every other chat agent the quiet ending, and leaves signing to its guidance', async () => {
     const runner = path.join(originalCwd, 'container/agent-runner/src');
     const destinations = await readFile(path.join(runner, 'destinations.ts'), 'utf8');
     const compaction = await readFile(path.join(runner, 'compact-instructions.ts'), 'utf8');
     const pollLoop = await readFile(path.join(runner, 'poll-loop.ts'), 'utf8');
     const index = await readFile(path.join(runner, 'index.ts'), 'utf8');
 
-    expect(destinations).toContain(
-      'sections.push(buildDestinationsSection(mode, capabilities.has(REPLY_CAPABILITY)));',
-    );
+    expect(destinations).toContain('sections.push(buildDestinationsSection(mode, capabilities));');
+    expect(destinations).toContain('const canReply = capabilities.has(REPLY_CAPABILITY);');
+    expect(destinations).toContain('if (capabilities.has(EMAIL_SEND_CAPABILITY)) {');
+    expect(compaction).toContain('if (capabilities.has(EMAIL_SEND_CAPABILITY)) {');
     expect(destinations).toContain('Sign only where your guidance asks for it.');
     expect(destinations).not.toContain('when signing any message');
     expect(destinations).toContain('When a turn has nothing to send, end it with only `<internal>…</internal>`');

@@ -65,6 +65,13 @@ describe('compaction delivery reminder', () => {
     expect(task).toContain('Available destinations: `inbox`.');
   });
 
+  it('tells an agent that sends with email_send that a message block is refused, never to write one', () => {
+    const sentences = buildDeliverySentences(['inbox'], null, new Set(['gws-ea-email-external'])).join(' ');
+    expect(sentences).toContain('Email goes out only with email_send; a <message> block is refused.');
+    expect(sentences).toContain('closes with only <internal>');
+    expect(sentences).not.toContain('<message to');
+  });
+
   it('falls back to the wording without reply when no config was loaded', () => {
     expect(buildDeliverySentences(['inbox'], null)).toEqual(buildDeliverySentences(['inbox'], null, NO_REPLY));
     expect(buildDeliverySentences(['inbox'], null).join(' ')).not.toContain('send_message');

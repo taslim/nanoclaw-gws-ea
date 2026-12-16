@@ -28,6 +28,9 @@ export type SessionMode = { kind: 'chat' } | { kind: 'task'; taskId: string };
 /** The capability that holds `send_message` (mcp-tools/core.ts). */
 export const REPLY_CAPABILITY = 'reply';
 
+/** The capability that holds `email_send`, its agent's only way to send: the host refuses a `<message>` block from it. */
+export const EMAIL_SEND_CAPABILITY = 'gws-ea-email-external';
+
 /** Every chat agent is told it, whatever its capabilities: bare text is treated as a reply that missed its block. */
 const QUIET_ENDING =
   'When a turn has nothing to send, end it with only `<internal>…</internal>`: text outside every block reads as a reply that was never sent.';
@@ -69,7 +72,8 @@ export function findByRouting(
  * per-agent-group and changes when the operator renames an agent, while
  * the shared base is identical across all agents. The delivery wording
  * follows `capabilities`: only an agent holding `reply` has `send_message`,
- * so only it is taught the tool and the pacing that rests on it.
+ * so only it is taught the tool and the pacing that rests on it, and an agent
+ * that sends with `email_send` is never asked for a `<message>` block.
  */
 export function buildSystemPromptAddendum(
   assistantName: string | undefined,
@@ -88,7 +92,7 @@ export function buildSystemPromptAddendum(
     );
   }
 
-  sections.push(buildDestinationsSection(mode, capabilities.has(REPLY_CAPABILITY)));
+  sections.push(buildDestinationsSection(mode, capabilities));
   if (mode.kind === 'chat') sections.push(buildReadingSection());
 
   return sections.join('\n\n');
@@ -107,12 +111,13 @@ function buildReadingSection(): string {
     '',
     "- `<message>` — the message you are answering. `<dm-history>` and `<channel-history>` are this thread's own earlier timeline.",
     '- Any other tagged block carries an `about` attribute that says what it holds.',
-    "- `<cross-session-context>` — a copy of something from elsewhere in this conversation: another thread, or a message you or a scheduled task posted here. Its `from` says where; `sender=\"you\"` marks your own. If you can't tell whether the current message refers to it or to this thread, ask.",
+    '- `<cross-session-context>` — a copy of something from elsewhere in this conversation: another thread, or a message you or a scheduled task posted here. Its `from` says where; `sender="you"` marks your own. If you can\'t tell whether the current message refers to it or to this thread, ask.',
     '- `<task>` — a scheduled task you set to come back to this conversation, carrying the instructions you wrote then. Answer it as a turn here: address a `<message>` block to whoever should hear, and when there is nothing to say, end the turn without a block.',
   ].join('\n');
 }
 
-function buildDestinationsSection(mode: SessionMode, canReply: boolean): string {
+function buildDestinationsSection(mode: SessionMode, capabilities: ReadonlySet<string>): string {
+  const canReply = capabilities.has(REPLY_CAPABILITY);
   const all = getAllDestinations();
   const lines = ['## Sending messages', ''];
 
@@ -163,6 +168,13 @@ function buildDestinationsSection(mode: SessionMode, canReply: boolean): string 
     lines.push(
       '',
       `Your final output is not sent to the user. End with a concise work-log summary. It is recorded automatically in \`tasks/${mode.taskId}.md\`. Read that file when you need context from earlier runs. Use \`ncl tasks append-log --msg "…"\` only for optional mid-run notes.`,
+    );
+    return lines.join('\n');
+  }
+
+  if (capabilities.has(EMAIL_SEND_CAPABILITY)) {
+    lines.push(
+      'Email goes out only with `email_send`. Your own text reaches no one, and a `<message>` block is refused: work through your tools, and once the last of them has answered, close the turn with only `<internal>…</internal>`.',
     );
     return lines.join('\n');
   }

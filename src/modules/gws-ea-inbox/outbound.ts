@@ -2,10 +2,10 @@ import { TIMEZONE } from '../../config.js';
 /**
  * Email to anyone but the principal, and `email_send` for both agents.
  *
- * Ordinary delivery hands the channel adapter every send on `email:inbox`
- * (`sendToOutside`): `external-email`'s final text, and its `email_send`
- * requests. Each goes out exactly once (send.ts), on the thread's outside
- * side of the send ledger:
+ * `external-email` writes to a thread only with `email_send`, whose answer
+ * says the email went before it tells main so; its plain reply is refused
+ * (`judgeOutsideEmail`). Each email goes out exactly once (send.ts), on the
+ * thread's outside side of the send ledger:
  *
  * - A reply answers the latest message on the thread's outside side that
  *   Gmail still holds, the assistant's own included, and references only
@@ -27,9 +27,8 @@ import { TIMEZONE } from '../../config.js';
  * Then the link check (gws-ea-workspace's `checkLinksOpenable`): every Google
  * link in what the assistant wrote, its subject, words and text files, must
  * open for everyone the email reaches but the principal. The quote is never
- * read: its links are other people's. When Google is briefly unavailable, a
- * reply waits for delivery's own retry, and `email_send` answers that it can
- * be tried again shortly.
+ * read: its links are other people's. When Google is briefly unavailable,
+ * `email_send` answers that it can be tried again shortly.
  *
  * For `main`, `email_send` writes to the principal in the thread it names,
  * by the rules of its replies there (principal-reply.ts). It may carry any
@@ -55,7 +54,12 @@ import {
   type ActionAnswer,
 } from '../../cli/delivery-action.js';
 import { getSession } from '../../db/sessions.js';
-import { getDeliveryAdapter, OutboundRefusedError } from '../../delivery.js';
+import {
+  getDeliveryAdapter,
+  OutboundRefusedError,
+  type OutboundGuardDecision,
+  type OutboundSend,
+} from '../../delivery.js';
 import { hasControlCharacters } from '../../gws-ea/validation.js';
 import { ALLOW, DENY, defineGuardedAction } from '../../guard/index.js';
 import { readOutboxFiles } from '../../session-manager.js';
@@ -99,11 +103,34 @@ import {
   type ThreadMessage,
 } from './thread-map.js';
 
-const REFUSED_BY = 'gws-ea-inbox:outside-email';
+export const OUTSIDE_EMAIL_GUARD_ID = 'gws-ea-inbox:outside-email';
 const SUBJECT_MAX = 200;
 
+/** to: external-email */
+const SENT = 'Your email is sent. Now give main your account of it with tell_main.';
+
 function refused(reason: string): OutboundRefusedError {
-  return new OutboundRefusedError(REFUSED_BY, reason);
+  return new OutboundRefusedError(OUTSIDE_EMAIL_GUARD_ID, reason);
+}
+
+/**
+ * Only a message an agent wrote itself names the session it came from: the
+ * host delivers an `email_send` as its own.
+ * to: external-email
+ */
+export function judgeOutsideEmail(send: OutboundSend): OutboundGuardDecision {
+  if (
+    send.channelType !== EMAIL_CHANNEL_TYPE ||
+    send.platformId !== INBOX_PLATFORM_ID ||
+    send.sourceSessionId === undefined
+  ) {
+    return { effect: 'allow' };
+  }
+  return {
+    effect: 'refuse',
+    reason:
+      'email in this thread goes out only with email_send, which answers once it is sent. Send it with email_send, then correct your account with tell_main.',
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -281,7 +308,7 @@ export async function sendToOutside(
     const { anchor, recipients } = await planSend(runtime, threadKey, email);
     if (anchor === undefined && email.subject === undefined) {
       throw refused(
-        `Thread ${threadKey} has no email yet, so there is nothing to reply to: write its first email with email_send, giving it a subject.`,
+        `Thread ${threadKey} has no email yet, so there is nothing to reply to: give its first email a subject.`,
       );
     }
     if (anchor !== undefined && email.subject !== undefined) {
@@ -432,7 +459,7 @@ async function inThread(
   }
   const files = stagedFiles(session, requestId, content.files);
   await deliverEmail(INBOX_PLATFORM_ID, threadKey, email, files);
-  return { thread_key: threadKey, message: 'Your email is sent.' };
+  return { thread_key: threadKey, message: SENT };
 }
 
 const emailSend: ActionAnswer = async (content, session, requestId) => {
