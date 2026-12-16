@@ -73,6 +73,7 @@ import {
   LinkCheckUnavailableError,
   LINKS_UNCHECKED,
 } from '../gws-ea-workspace/link-access.js';
+import { GoogleApiError } from './gmail-api.js';
 import { buildMime, encodeRaw, normalizeAddress, parseGmailMessage, type ParsedMail } from './mime.js';
 import { replyAll, threadRecipients, type Recipients } from './recipients.js';
 import { quotedBy, renderEmail, type QuotedMessage } from './render.js';
@@ -114,6 +115,10 @@ const SENT = 'Your email is sent. Now give main your account of it with tell_mai
 const UNCONFIRMED =
   'Gmail stopped answering before it confirmed your email, so it may have gone out. Do not send it again; report it as unconfirmed.';
 
+/** to: main, external-email */
+const GMAIL_UNREACHED =
+  'Your email was not sent: Gmail could not be reached. Try again shortly, and report it if it still does not go.';
+
 function refused(reason: string): OutboundRefusedError {
   return new OutboundRefusedError(OUTSIDE_EMAIL_GUARD_ID, reason);
 }
@@ -134,7 +139,7 @@ export function judgeOutsideEmail(send: OutboundSend): OutboundGuardDecision {
   return {
     effect: 'refuse',
     reason:
-      'email in this thread goes out only with email_send, which answers once it is sent. Send it with email_send, then correct your account with tell_main.',
+      'email in this thread goes out only with email_send, which answers once it is sent. If this was an email for them, send it with email_send, then correct your account with tell_main; a note to yourself needs nothing more.',
   };
 }
 
@@ -477,6 +482,7 @@ const emailSend: ActionAnswer = async (content, session, requestId) => {
     if (error instanceof LinkCheckUnavailableError) throw forbidden(`Your email was not sent: ${LINKS_UNCHECKED}`);
     // A new request is a new send, so sending again could reach them twice.
     if (error instanceof SendUnconfirmedError) throw forbidden(UNCONFIRMED);
+    if (error instanceof GoogleApiError && error.retryable) throw forbidden(GMAIL_UNREACHED);
     throw error;
   }
 };

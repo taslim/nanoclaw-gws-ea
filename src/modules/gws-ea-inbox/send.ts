@@ -62,7 +62,7 @@ export function carriesMessageId(headers: readonly { name: string; value: string
   );
 }
 
-async function findSent(
+async function searchSent(
   gmail: GmailApi,
   rfcMessageId: string,
   gmailThreadId: string | null,
@@ -97,6 +97,13 @@ export class SendUnconfirmedError extends Error {
   }
 }
 
+/** The email as Gmail holds it, if it does; throws `SendUnconfirmedError` when Gmail cannot be asked. */
+async function findSent(...search: Parameters<typeof searchSent>): ReturnType<typeof searchSent> {
+  return searchSent(...search).catch((cause: unknown) => {
+    throw new SendUnconfirmedError(cause);
+  });
+}
+
 /**
  * Retries Gmail's own failures briefly, and never sends twice once Gmail
  * holds the email. Only Gmail refusing the email says it was not sent; after
@@ -120,9 +127,7 @@ async function sendWithBackoff(
         attempt,
       });
       if (delay !== undefined) await runtime.sleep(delay);
-      const found = await findSent(runtime.gmail, rfcMessageId, gmailThreadId).catch((cause: unknown) => {
-        throw new SendUnconfirmedError(cause);
-      });
+      const found = await findSent(runtime.gmail, rfcMessageId, gmailThreadId);
       if (found) return found;
       if (!(error instanceof GoogleApiError) || delay === undefined) throw error;
     }

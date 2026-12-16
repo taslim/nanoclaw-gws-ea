@@ -621,7 +621,7 @@ describe("external-email's plain reply", () => {
     expect(deliveryStatus(session, id)).toBe('failed');
     expect(gmail.sent).toEqual([]);
     expect(refusals(session)).toEqual([
-      'Your message was not sent: email in this thread goes out only with email_send, which answers once it is sent. Send it with email_send, then correct your account with tell_main.',
+      'Your message was not sent: email in this thread goes out only with email_send, which answers once it is sent. If this was an email for them, send it with email_send, then correct your account with tell_main; a note to yourself needs nothing more.',
     ]);
     expect(vi.mocked(requestWake).mock.calls.map(([woken]) => woken.id)).toEqual([session.id]);
 
@@ -739,7 +739,7 @@ describe("external-email's reply by email_send", () => {
   });
 
   it('is answered as sent on a replay when Gmail took it before a stop, even when a check would now refuse it (G10)', async () => {
-    const { key } = await arrives({ threadId: 'g-1', from: SAM, body: 'Next week?' });
+    const { key, session } = await arrives({ threadId: 'g-1', from: SAM, body: 'Next week?' });
     const message = {
       kind: 'chat',
       content: { text: 'Tuesday at the Bluebird office works.', request: 'act-stopped' },
@@ -748,6 +748,12 @@ describe("external-email's reply by email_send", () => {
     gmail.sendFailures.push({ accepted: true, status: 503, thenDown: true });
     await expect(inbox.adapter.deliver(INBOX_PLATFORM_ID, key, message)).rejects.toThrow(
       'Gmail could not be asked whether it holds the email',
+    );
+    expect(gmail.sent).toHaveLength(1);
+
+    // While Gmail is still down, the replay cannot tell either.
+    expect(refusalOf(await emailSend(session, { text: message.content.text }, {}, message.content.request))).toMatch(
+      /may have gone out\. Do not send it again/u,
     );
     expect(gmail.sent).toHaveLength(1);
     gmail.down = false;
@@ -783,6 +789,15 @@ describe("external-email's reply by email_send", () => {
       'Gmail stopped answering before it confirmed your email, so it may have gone out. Do not send it again; report it as unconfirmed.',
     );
     expect(gmail.sent).toHaveLength(1);
+  });
+
+  it('says the email was not sent, and to report it, when Gmail took none of the tries', async () => {
+    const { session } = await arrives({ threadId: 'g-1', from: SAM, body: 'Next week?' });
+    gmail.sendFailures.push(...Array.from({ length: 3 }, () => ({ accepted: false, status: 503 })));
+    expect(refusalOf(await emailSend(session, { text: 'Tuesday works.' }))).toBe(
+      'Your email was not sent: Gmail could not be reached. Try again shortly, and report it if it still does not go.',
+    );
+    expect(gmail.sent).toEqual([]);
   });
 
   it.each([
