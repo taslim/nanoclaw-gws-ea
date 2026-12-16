@@ -729,6 +729,32 @@ describe('optional host browser lifecycle', () => {
     },
     30_000,
   );
+  it.skipIf(!process.env.GWS_EA_BROWSER_TEST_CHROME)(
+    'opens a working page for every identity, with guest cookies apart, and stays on a page whose app link is blocked',
+    async () => {
+      await ensureBrowserPaths(browserPaths(file));
+      const assistant = await runtime.pageForErrand('assistant-errand', 'assistant');
+      await assistant.context().addCookies([{ name: 'kept', value: '1', url: 'https://fixture.example' }]);
+      for (const identity of ['assistant', 'principal', 'guest'] as const) {
+        const page = await runtime.pageForErrand(`${identity}-errand`, identity);
+        expect(await page.context().cookies('https://fixture.example')).toHaveLength(identity === 'assistant' ? 1 : 0);
+        await page.context().route('https://events.example/**', (route) =>
+          route.fulfill({
+            contentType: 'text/html',
+            body: `<body><script>location.assign('fixtureapp://events/1'); setTimeout(() => document.body.append('web version'), 300);</script>`,
+          }),
+        );
+        await page.goto('https://events.example/1');
+        await page.getByText('web version').waitFor({ timeout: 5_000 });
+        const [popup] = await Promise.all([
+          page.waitForEvent('popup'),
+          page.evaluate(`window.open('https://events.example/2')`),
+        ]);
+        await popup.getByText('web version').waitFor({ timeout: 5_000 });
+      }
+    },
+    60_000,
+  );
   it('stops the owned Chrome after its connection loses target setup', async () => {
     const { spawn, close } = await ownedRuntime();
     vi.mocked(chrome.stopChrome).mockImplementation(async (child) => {

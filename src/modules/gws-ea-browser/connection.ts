@@ -13,8 +13,6 @@ import { ensurePrivateDirectory, type BrowserPaths } from './paths.js';
 import { attachBrowserDiagnostics } from './diagnostics.js';
 import { attachModalController } from './vendor/modal-state.js';
 
-export const ERRAND_VIEWPORT = { width: 1280, height: 800 } as const;
-
 const allowedDownloads = new WeakSet<Page>();
 const downloadTails = new WeakMap<BrowserContext, Promise<void>>();
 
@@ -280,6 +278,30 @@ export async function applyChromeContextPolicy(
   );
 }
 
+/**
+ * Many sites try their phone app's link first and go on to the website when nothing opens. Chrome's policy refuses the
+ * app link by putting its own error page over the site, which ends that. Cancelling the attempt first keeps the page;
+ * the policy still refuses whatever this does not see.
+ */
+const KEEP_PAGE_ON_APP_LINK = `navigation.addEventListener('navigate', (event) => {
+  if (!/^(?:https?|about|data|blob):/u.test(event.destination.url)) event.preventDefault();
+});`;
+const keepingPages = new WeakMap<BrowserContext, Promise<unknown>>();
+
+/** Installed on the context, so a popup has it before its first document runs. */
+async function keepPagesOnAppLinks(context: BrowserContext): Promise<void> {
+  let installed = keepingPages.get(context);
+  if (!installed) {
+    // It also reaches every page already open, so one closing meanwhile fails it; the next errand then tries again.
+    installed = context.addInitScript(KEEP_PAGE_ON_APP_LINK).catch((error: unknown) => {
+      keepingPages.delete(context);
+      throw error;
+    });
+    keepingPages.set(context, installed);
+  }
+  await installed;
+}
+
 export interface CreateBackgroundPageHooks {
   readonly onTargetCreated?: (targetId: string) => void;
   readonly onPageMatched?: (page: Page) => void;
@@ -295,6 +317,7 @@ export async function createBackgroundPage(
   browserContextId?: string,
   hooks?: CreateBackgroundPageHooks,
 ): Promise<Page> {
+  await keepPagesOnAppLinks(context);
   let createdTargetId: string | undefined;
   let setupFailed = false;
   const closeCreatedTarget = async (): Promise<void> => {

@@ -23,6 +23,7 @@ import { quoted } from '../approvals/request-text.js';
 import { sendPrincipalNotice } from '../gws-ea-notices/index.js';
 import { isVerifiedPrincipalUser, principalApproverUserId } from '../gws-ea-profile/db.js';
 import type { BrowserExecutionContext } from './actions.js';
+import { clickControl } from './click.js';
 import { BrowserStore } from './db.js';
 import { ErrandControlCoordinator, parseErrandMandate, type BrowserErrandRow } from './errands.js';
 import {
@@ -1837,7 +1838,7 @@ export async function executeProviderPaymentCommit(
         pressAttempted = true;
         await settleAfterAction(
           page,
-          () => approvedControl.click({ timeout: Math.max(1, Math.min(5_000, context.remaining())) }),
+          () => clickControl(approvedControl, { timeout: Math.max(1, Math.min(5_000, context.remaining())) }),
           {
             settleMs: 300,
             requestCapMs: Math.min(5_000, context.remaining()),

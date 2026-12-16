@@ -113,8 +113,8 @@ export const browser = requestTool({
           action(
             'click',
             {
-              x: { type: 'number', minimum: 0, description: 'Viewport X coordinate in pixels (1280x800).' },
-              y: { type: 'number', minimum: 0, description: 'Viewport Y coordinate in pixels (1280x800).' },
+              x: { type: 'number', minimum: 0, description: 'X coordinate in pixels, as in the latest screenshot.' },
+              y: { type: 'number', minimum: 0, description: 'Y coordinate in pixels, as in the latest screenshot.' },
               effect: DECLARED_EFFECT,
             },
             ['x', 'y', 'effect'],

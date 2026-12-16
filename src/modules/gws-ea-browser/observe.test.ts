@@ -298,7 +298,7 @@ function lineOf(lines: readonly string[], ref: string): number {
 }
 
 it('orders visible elements top-to-bottom and left-to-right before off-screen elements', async () => {
-  const page = { ...fakePage(() => popupTree(4)), viewportSize: () => ({ width: 1280, height: 720 }) } as Page;
+  const page = { ...fakePage(() => popupTree(4)), evaluate: async () => ({ width: 1280, height: 720 }) } as Page;
   const lines = (await observePage(page)).snapshot.split('\n');
   const at = (ref: string): number => lineOf(lines, ref);
   expect(at('e2')).toBeLessThan(at('e901'));
@@ -322,7 +322,7 @@ it('puts a dialog first only among what shows in the same place', async () => {
         ],
       },
     ]),
-    viewportSize: () => ({ width: 1280, height: 720 }),
+    evaluate: async () => ({ width: 1280, height: 720 }),
   } as Page;
   const lines = (await observePage(page)).snapshot.split('\n');
   expect(lines.slice(1)).toEqual([

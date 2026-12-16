@@ -123,6 +123,7 @@ export const BROWSER_SNAPSHOT_BUDGET = 12_000;
 /** Kept within the budget for listing what was cut. */
 const CUT_LIST_ROOM = 2_000;
 const CUT_ENTRY_NAME_LENGTH = 60;
+const CUT_ENTRY_BUTTONS = 3;
 const DIALOG_ROLES = new Set(['dialog', 'alertdialog']);
 
 type AriaNode = Record<string, unknown> & { role: string };
@@ -144,6 +145,8 @@ interface RankedTree {
   readonly roots: readonly AriaNode[];
   children(node: AriaNode): readonly AriaNode[];
   facts(node: AriaNode): NodeFacts;
+  /** Whether a child of a part on the screen is on it too. A part read on its own counts as on the screen. */
+  onScreen(node: AriaNode): boolean;
 }
 
 function pageOrder(roots: readonly AriaNode[]): RankedTree {
@@ -151,6 +154,7 @@ function pageOrder(roots: readonly AriaNode[]): RankedTree {
     roots,
     children: (node) => ariaNodes(node.children),
     facts: () => NO_FACTS,
+    onScreen: () => true,
   };
 }
 
@@ -161,6 +165,16 @@ function overlap(left: ScreenBox, right: ScreenBox): ScreenBox | undefined {
   const width = Math.min(left.x + left.width, right.x + right.width) - x;
   const height = Math.min(left.y + left.height, right.y + right.height) - y;
   return width > 0 && height > 0 ? { x, y, width, height } : undefined;
+}
+
+/** A native window reports no size to Playwright, so the page is asked; unread, the page keeps its own order. */
+async function windowSize(page: Page): Promise<{ width: number; height: number } | null> {
+  try {
+    return await withinTime(page.evaluate('({ width: innerWidth, height: innerHeight })'), 1_000);
+    // eslint-disable-next-line no-catch-all/no-catch-all -- Ordering is optional; the observation is not.
+  } catch {
+    return null;
+  }
 }
 
 function rankTree(roots: readonly AriaNode[], viewport: { width: number; height: number } | null): RankedTree {
@@ -219,6 +233,7 @@ function rankTree(roots: readonly AriaNode[], viewport: { width: number; height:
     }
     return left.index - right.index;
   };
+  const offScreen = new Set<AriaNode>();
   const order = (nodes: readonly AriaNode[]): AriaNode[] => {
     const keyed = nodes.map((node, index): Keyed => ({
       node,
@@ -240,6 +255,7 @@ function rankTree(roots: readonly AriaNode[], viewport: { width: number; height:
         entry.dialog = lead.dialog;
       } else boxless.push(entry);
     }
+    for (const { node, at } of keyed) if (lead && !at) offScreen.add(node);
     return keyed.sort(compare).map(({ node }) => node);
   };
   const ordered = new Map<AriaNode, AriaNode[]>();
@@ -254,6 +270,7 @@ function rankTree(roots: readonly AriaNode[], viewport: { width: number; height:
       return list;
     },
     facts: (node) => facts.get(node) ?? NO_FACTS,
+    onScreen: (node) => !offScreen.has(node),
   };
 }
 
@@ -314,18 +331,26 @@ function withoutBoxes(item: unknown): unknown {
 }
 
 /** Page text stays JSON-quoted, so it can never read as a line of its own. */
-function presentNode(ranked: RankedTree, node: AriaNode, depth: number): string[] {
+function ownLines(ranked: RankedTree, node: AriaNode, depth: number): string[] {
   const indent = '  '.repeat(depth);
   if (node.role === 'text') return [`${indent}- text: ${JSON.stringify(String(node.text ?? ''))}`];
   const label = nodeLabel(node, ranked.facts(node));
   const properties = nodeProperties(node, indent);
-  const children = ranked.children(node).flatMap((child) => presentNode(ranked, child, depth + 1));
-  if (!properties.length && !children.length && typeof node.text === 'string')
-    return [`${indent}- ${label}: ${JSON.stringify(node.text)}`];
+  const opens = properties.length > 0 || ranked.children(node).length > 0;
+  if (typeof node.text !== 'string') return [`${indent}- ${label}${opens ? ':' : ''}`, ...properties];
+  const text = JSON.stringify(node.text);
+  return opens
+    ? [`${indent}- ${label}:`, ...properties, `${indent}  - text: ${text}`]
+    : [`${indent}- ${label}: ${text}`];
+}
+/** A node's own text stands for what is inside it. */
+function innerNodes(ranked: RankedTree, node: AriaNode): readonly AriaNode[] {
+  return node.role === 'text' || typeof node.text === 'string' ? [] : ranked.children(node);
+}
+function presentNode(ranked: RankedTree, node: AriaNode, depth: number): string[] {
   return [
-    `${indent}- ${label}${properties.length || children.length ? ':' : ''}`,
-    ...properties,
-    ...(typeof node.text === 'string' ? [`${indent}  - text: ${JSON.stringify(node.text)}`] : children),
+    ...ownLines(ranked, node, depth),
+    ...innerNodes(ranked, node).flatMap((child) => presentNode(ranked, child, depth + 1)),
   ];
 }
 function presentNodes(ranked: RankedTree, nodes: readonly AriaNode[]): string {
@@ -341,15 +366,35 @@ function unseenRefs(ranked: RankedTree, node: AriaNode): number {
     .reduce((total, child) => total + (typeof child.ref === 'string' ? 1 : 0) + unseenRefs(ranked, child), 0);
 }
 
+function shortName(node: AriaNode): string {
+  if (typeof node.name !== 'string' || !node.name) return '';
+  const { name } = node;
+  return ` ${JSON.stringify(name.length > CUT_ENTRY_NAME_LENGTH ? `${name.slice(0, CUT_ENTRY_NAME_LENGTH)}…` : name)}`;
+}
+
+/** The first differently named buttons inside a part, which tell the agent what an unnamed part is for. */
+function buttonsInside(node: AriaNode): string[] {
+  const named = new Map<string, string>();
+  const visit = (nodes: readonly AriaNode[]): void => {
+    for (const inner of nodes) {
+      if (named.size >= CUT_ENTRY_BUTTONS) return;
+      const name = shortName(inner);
+      if (inner.role === 'button' && name && typeof inner.ref === 'string' && !named.has(name))
+        named.set(name, `button${name} [ref=${inner.ref}]`);
+      visit(ariaNodes(inner.children));
+    }
+  };
+  visit(ariaNodes(node.children));
+  return [...named.values()];
+}
+
 function cutEntry(ranked: RankedTree, node: AriaNode): string {
-  const name =
-    typeof node.name === 'string' && node.name
-      ? ` ${JSON.stringify(node.name.length > CUT_ENTRY_NAME_LENGTH ? `${node.name.slice(0, CUT_ENTRY_NAME_LENGTH)}…` : node.name)}`
-      : '';
-  const facts = ranked.facts(node);
+  const name = shortName(node);
+  const entry = `${node.role}${name} [ref=${String(node.ref)}]`;
+  if (ranked.facts(node).unreadable) return `${entry}, unreadable`;
   const count = unseenRefs(ranked, node);
-  const unseen = facts.unreadable ? 'unreadable' : `${count} unseen ref${count === 1 ? '' : 's'}`;
-  return `${node.role}${name} [ref=${String(node.ref)}], ${unseen}`;
+  const buttons = name ? [] : buttonsInside(node);
+  return `${entry}, ${count} unseen ref${count === 1 ? '' : 's'}${buttons.length ? `: ${buttons.join(', ')}` : ''}`;
 }
 
 function cutLines(
@@ -378,42 +423,43 @@ function cutLines(
 }
 
 /**
- * Bounds what the agent reads, in ranked order. A part too large for the space left is opened into its
- * children; once the space is spent, the remaining parts are listed by ref so a scoped read can reach every
- * control.
+ * Bounds what the agent reads: first everything on the screen, so a long list never crowds out the controls beside it,
+ * then the rest in ranked order. What is left out is listed by ref, so a scoped read can reach every control.
  */
 function compactSnapshot(ranked: RankedTree, reading: readonly AriaNode[]): string {
   const text = presentNodes(ranked, reading);
   if (text.length <= BROWSER_SNAPSHOT_BUDGET) return text;
   const room = BROWSER_SNAPSHOT_BUDGET - CUT_LIST_ROOM;
-  const lines: string[] = [];
-  const cut: Array<{ node: AriaNode; depth: number }> = [];
+  const kept = new Set<AriaNode>();
   let used = 0;
-  let spent = false;
-  const visit = (node: AriaNode, depth: number): void => {
-    if (spent) {
-      cut.push({ node, depth });
-      return;
+  /** False once the next node no longer fits. */
+  const keep = (nodes: readonly AriaNode[], depth: number, onScreenOnly: boolean): boolean => {
+    for (const node of nodes) {
+      if (onScreenOnly && !ranked.onScreen(node)) continue;
+      if (!kept.has(node)) {
+        const size = textSize(ownLines(ranked, node, depth));
+        if (used + size > room) return false;
+        kept.add(node);
+        used += size;
+      }
+      if (!keep(innerNodes(ranked, node), depth + 1, onScreenOnly)) return false;
     }
-    const rendered = presentNode(ranked, node, depth);
-    if (used + textSize(rendered) <= room) {
-      lines.push(...rendered);
-      used += textSize(rendered);
-      return;
-    }
-    const indent = '  '.repeat(depth);
-    const header = [`${indent}- ${nodeLabel(node, ranked.facts(node))}:`, ...nodeProperties(node, indent)];
-    const children = typeof node.text === 'string' ? [] : ranked.children(node);
-    if (children.length && used + textSize(header) <= room) {
-      lines.push(...header);
-      used += textSize(header);
-      for (const child of children) visit(child, depth + 1);
-      return;
-    }
-    spent = true;
-    cut.push({ node, depth });
+    return true;
   };
-  for (const node of reading) visit(node, 0);
+  if (keep(reading, 0, true)) keep(reading, 0, false);
+
+  const cut: Array<{ node: AriaNode; depth: number }> = [];
+  const present = (node: AriaNode, depth: number): string[] => {
+    if (!kept.has(node)) {
+      cut.push({ node, depth });
+      return [];
+    }
+    return [
+      ...ownLines(ranked, node, depth),
+      ...innerNodes(ranked, node).flatMap((child) => present(child, depth + 1)),
+    ];
+  };
+  const lines = reading.flatMap((node) => present(node, 0));
   return [...lines, ...cutLines(ranked, cut, reading)].join('\n');
 }
 
@@ -714,7 +760,7 @@ export async function observePage(
   }
   const roots = ariaNodes(tree);
   state.text = presentNodes(pageOrder(roots), roots);
-  const ranked = rankTree(roots, typeof page.viewportSize === 'function' ? page.viewportSize() : null);
+  const ranked = rankTree(roots, await windowSize(page));
   let snapshot: string;
   if (options.within) {
     const part = findRef(roots, options.within.ref);
@@ -885,7 +931,7 @@ export type ObservationScreenshotReason =
   'navigation' | 'tab_change' | 'not_actionable' | 'post_handback' | 'explicit_annotate';
 
 export interface ErrandObservationOptions extends ObservePageOptions {
-  /** Selective vision trigger: captures a 1280x800 JPEG only on state transitions or explicit request. */
+  /** Selective vision trigger: captures a JPEG of the window only on state transitions or explicit request. */
   readonly screenshotReason?: ObservationScreenshotReason;
   /** Opt-in host-side Set-of-Marks `[eN]` box overlay rendered on an isolated canvas (zero page DOM mutation). */
   readonly annotate?: boolean;
@@ -1125,7 +1171,7 @@ function applyUnnamedHintsAndNewMarkers(
  *  - Marks newly appeared interactive controls on the same document with `*`
  *  - Adds concise `hint="..."` annotations on unnamed icon controls
  *  - Wraps untrusted snapshot text inside per-response cryptographic nonce delimiters
- *  - Captures selective 1280x800 JPEG screenshots (suppressed on tainted secret documents)
+ *  - Captures selective JPEG screenshots of the window (suppressed on tainted secret documents)
  *    and host-composited `[eN]` SoM boxes only when `annotate: true`
  */
 export async function observeErrandPage(
@@ -1173,7 +1219,7 @@ export async function observeErrandPage(
     if ((await pageMayShowSecret(page)) || browserDocumentIdentity(page) !== documentBeforeCheck) {
       screenshotSuppressed = 'secret_document';
     } else if (typeof page.screenshot === 'function') {
-      const rawJpeg = await page.screenshot({ type: 'jpeg', quality: 65 });
+      const rawJpeg = await page.screenshot({ type: 'jpeg', quality: 65, scale: 'css' });
       const loaderAfterCapture = await mainDocumentLoader(page).catch(() => undefined);
       if (
         browserDocumentIdentity(page) !== documentBeforeCheck ||

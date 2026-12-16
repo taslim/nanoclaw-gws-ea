@@ -18,7 +18,6 @@ import {
   applyChromeContextPolicy,
   connectChrome,
   createBackgroundPage,
-  ERRAND_VIEWPORT,
   verifyChromePolicy,
   waitForContextDownloads,
   type ChromeConnection,
@@ -755,7 +754,7 @@ export class BrowserRuntime {
 
       let captureState: 'pending' | 'captured' | 'aborted' = 'pending';
       let lateContextToClose: BrowserContext | undefined;
-      const newContextPromise = connection.browser.newContext({ viewport: ERRAND_VIEWPORT, acceptDownloads: false });
+      const newContextPromise = connection.browser.newContext({ viewport: null, acceptDownloads: false });
       const newContextSettled = newContextPromise.then(
         async (lateContext) => {
           if (captureState === 'aborted') {

@@ -181,8 +181,6 @@ export type BrowserActionResult = { index: number } & (
       status: 'stopped';
       reason: BrowserStopReason;
       cause?: BrowserStopCause;
-      /** The ref of what covers the control, when the stop is `target_covered` and the closing look shows it. */
-      covered_by?: string;
       trace_index?: number;
     }
 );
@@ -194,7 +192,6 @@ export type BrowserBatchResult = (
       status: 'stopped';
       reason: BrowserStopReason;
       cause?: BrowserStopCause;
-      covered_by?: string;
       actions?: BrowserActionResult[];
     }
 ) & {
