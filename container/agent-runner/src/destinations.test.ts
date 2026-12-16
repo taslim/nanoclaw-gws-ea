@@ -202,13 +202,13 @@ describe('buildSystemPromptAddendum — delivery worded for the tools the agent 
     seedDestination('inbox', 'Inbox', 'email', 'thread-1');
 
     const prompt = buildSystemPromptAddendum('Remy Vance', CHAT, new Set([...NO_REPLY, 'gws-ea-email-external']));
-    const sending = prompt.split('## Reading messages')[0] ?? '';
 
-    expect(sending).toContain('Your destination is `inbox`');
-    expect(sending).toContain('Email goes out only with `email_send`.');
-    expect(sending).toContain('a `<message>` block is refused');
-    expect(sending).not.toContain('<message to');
-    expect(sending).not.toMatch(/wrap/iu);
+    expect(prompt).toContain('Your destination is `inbox`');
+    expect(prompt).toContain('Email goes out only with `email_send`.');
+    expect(prompt).toContain('a `<message>` block is refused');
+    expect(prompt).toContain('Answer it as a turn here, through your tools.');
+    expect(prompt).not.toContain('<message to');
+    expect(prompt).not.toMatch(/wrap|address a `<message>` block/iu);
   });
 
   it('tells every chat agent that a turn with nothing to send ends with only <internal>, beside the wrapping rule', () => {

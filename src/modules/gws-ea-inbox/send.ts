@@ -89,11 +89,19 @@ async function findSent(
   return undefined;
 }
 
+/** Gmail stopped answering before it could say whether it holds the email, so the email may have gone. */
+export class SendUnconfirmedError extends Error {
+  constructor(cause: unknown) {
+    super('Gmail could not be asked whether it holds the email', { cause });
+    this.name = 'SendUnconfirmedError';
+  }
+}
+
 /**
  * Retries Gmail's own failures briefly, and never sends twice once Gmail
  * holds the email. Only Gmail refusing the email says it was not sent; after
  * any other failure, the last included, Gmail is checked for it before the
- * send counts as failed.
+ * send counts as failed, and the send is unconfirmed when that check fails.
  */
 async function sendWithBackoff(
   runtime: InboxRuntime,
@@ -112,7 +120,9 @@ async function sendWithBackoff(
         attempt,
       });
       if (delay !== undefined) await runtime.sleep(delay);
-      const found = await findSent(runtime.gmail, rfcMessageId, gmailThreadId);
+      const found = await findSent(runtime.gmail, rfcMessageId, gmailThreadId).catch((cause: unknown) => {
+        throw new SendUnconfirmedError(cause);
+      });
       if (found) return found;
       if (!(error instanceof GoogleApiError) || delay === undefined) throw error;
     }

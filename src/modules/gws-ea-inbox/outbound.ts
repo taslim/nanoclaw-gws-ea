@@ -91,6 +91,7 @@ import {
   MAX_REFERENCES,
   sendExactlyOnce,
   sendKey,
+  SendUnconfirmedError,
   type EmailWords,
 } from './send.js';
 import {
@@ -108,6 +109,10 @@ const SUBJECT_MAX = 200;
 
 /** to: external-email */
 const SENT = 'Your email is sent. Now give main your account of it with tell_main.';
+
+/** to: main, external-email */
+const UNCONFIRMED =
+  'Gmail stopped answering before it confirmed your email, so it may have gone out. Do not send it again; report it as unconfirmed.';
 
 function refused(reason: string): OutboundRefusedError {
   return new OutboundRefusedError(OUTSIDE_EMAIL_GUARD_ID, reason);
@@ -470,6 +475,8 @@ const emailSend: ActionAnswer = async (content, session, requestId) => {
   } catch (error) {
     if (error instanceof OutboundRefusedError) throw forbidden(`Your email was not sent: ${error.reason}`);
     if (error instanceof LinkCheckUnavailableError) throw forbidden(`Your email was not sent: ${LINKS_UNCHECKED}`);
+    // A new request is a new send, so sending again could reach them twice.
+    if (error instanceof SendUnconfirmedError) throw forbidden(UNCONFIRMED);
     throw error;
   }
 };

@@ -233,9 +233,12 @@ class FakeGmail implements GmailApi {
   readonly sent: SentMail[] = [];
   /**
    * Each entry fails one send with Gmail's `status`, or with the host stopping when there is none;
-   * `accepted` means Gmail kept the message before the call failed.
+   * `accepted` means Gmail kept the message before the call failed, and `thenDown` that it stopped
+   * answering searches from then on.
    */
-  readonly sendFailures: Array<{ readonly accepted: boolean; readonly status?: number }> = [];
+  readonly sendFailures: Array<{ readonly accepted: boolean; readonly status?: number; readonly thenDown?: boolean }> =
+    [];
+  down = false;
   private next = 1;
 
   receive(mail: IncomingMail): string {
@@ -285,6 +288,7 @@ class FakeGmail implements GmailApi {
   }
 
   async listMessages(input: { q?: string; labelIds?: readonly string[]; maxResults: number }) {
+    if (this.down) throw new GoogleApiError(503, 'unavailable');
     const byId = /^rfc822msgid:(.+)$/.exec(input.q ?? '');
     return [...this.messages.values()]
       .reverse()
@@ -295,6 +299,7 @@ class FakeGmail implements GmailApi {
   }
 
   async getThread(id: string) {
+    if (this.down) throw new GoogleApiError(503, 'unavailable');
     const messages = [...this.messages.values()].filter((m) => m.threadId === id);
     return messages.length > 0 ? messages : undefined;
   }
@@ -305,6 +310,7 @@ class FakeGmail implements GmailApi {
 
   async send(input: { raw: string; threadId?: string }) {
     const failure = this.sendFailures.shift();
+    if (failure?.thenDown) this.down = true;
     if (failure && !failure.accepted) throw new GoogleApiError(failure.status ?? 400, 'unavailable');
     const id = `s${this.next++}`;
     const threadId = input.threadId ?? `t${this.next++}`;
@@ -738,10 +744,13 @@ describe("external-email's reply by email_send", () => {
       kind: 'chat',
       content: { text: 'Tuesday at the Bluebird office works.', request: 'act-stopped' },
     };
-    // Gmail keeps the email, but the call fails: the send stays pending.
-    gmail.sendFailures.push({ accepted: true, status: 400 });
-    await expect(inbox.adapter.deliver(INBOX_PLATFORM_ID, key, message)).rejects.toThrow('unavailable');
+    // Gmail keeps the email, then answers nothing: the send stays pending.
+    gmail.sendFailures.push({ accepted: true, status: 503, thenDown: true });
+    await expect(inbox.adapter.deliver(INBOX_PLATFORM_ID, key, message)).rejects.toThrow(
+      'Gmail could not be asked whether it holds the email',
+    );
     expect(gmail.sent).toHaveLength(1);
+    gmail.down = false;
 
     // The principal names a private detail that email holds, after Gmail took it.
     await addPrivateValue({ label: 'Office', kind: 'other', value: 'Bluebird office' });
@@ -764,6 +773,15 @@ describe("external-email's reply by email_send", () => {
     const message = { kind: 'chat', content: { text: 'Tuesday works.', request: 'act-unrecorded' } };
     const first = await inbox.adapter.deliver(INBOX_PLATFORM_ID, key, message);
     expect(await inbox.adapter.deliver(INBOX_PLATFORM_ID, key, message)).toBe(first);
+    expect(gmail.sent).toHaveLength(1);
+  });
+
+  it('says the email may have gone, and not to send it again, when Gmail stops answering before confirming it', async () => {
+    const { session } = await arrives({ threadId: 'g-1', from: SAM, body: 'Next week?' });
+    gmail.sendFailures.push({ accepted: true, status: 503, thenDown: true });
+    expect(refusalOf(await emailSend(session, { text: 'Tuesday works.' }))).toBe(
+      'Gmail stopped answering before it confirmed your email, so it may have gone out. Do not send it again; report it as unconfirmed.',
+    );
     expect(gmail.sent).toHaveLength(1);
   });
 
