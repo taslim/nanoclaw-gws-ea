@@ -16,6 +16,7 @@ import { noVerifiedPrincipalMessage } from '../gws-ea-profile/approval-wording.j
 import { isVerifiedPrincipalUser, principalApproverUserId } from '../gws-ea-profile/db.js';
 import type { BrowserExecutionContext, BrowserQueuedAction } from './actions.js';
 import { browserAvailability } from './availability.js';
+import { clickControl } from './click.js';
 import { BrowserStore, type BrowserRequest } from './db.js';
 import { captureBrowserDiagnosticRefusal } from './diagnostics.js';
 import {
@@ -452,7 +453,7 @@ async function executeWatchBoundBookingCommit(
         pressed = true;
         await settleAfterAction(
           page,
-          () => target.element.click({ timeout: Math.max(1, Math.min(5_000, context.remaining())) }),
+          () => clickControl(target.element, { timeout: Math.max(1, Math.min(5_000, context.remaining())) }),
           {
             settleMs: 300,
             requestCapMs: Math.min(5_000, context.remaining()),

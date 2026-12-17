@@ -27,6 +27,7 @@ import {
 } from './actions.js';
 import { entryRefusal } from './authentication-signatures.js';
 import { browserAvailability } from './availability.js';
+import { clickControl, clickWasCovered } from './click.js';
 import {
   beginBrowserDiagnosticAction,
   BROWSER_DIAGNOSTIC_RULES,
@@ -601,7 +602,10 @@ function mapRuntimeError(error: unknown, context: BrowserExecutionContext, page:
   if (error instanceof ErrandSiteBusyError) return new LeanBatchStop('waiting_for_profile');
   if (error instanceof errors.TimeoutError) {
     if (context.remaining() > 0 && !context.signal.aborted) {
-      return new LeanBatchStop('not_actionable', 'actionability_timeout');
+      return new LeanBatchStop(
+        'not_actionable',
+        clickWasCovered(error.message) ? 'target_covered' : 'actionability_timeout',
+      );
     }
     return new LeanBatchStop('transient_error');
   }
@@ -621,9 +625,6 @@ function mapRuntimeError(error: unknown, context: BrowserExecutionContext, page:
     }
     if (/element is disabled/iu.test(error.message)) {
       return new LeanBatchStop('not_actionable', 'target_disabled');
-    }
-    if (/intercepts pointer events/iu.test(error.message)) {
-      return new LeanBatchStop('not_actionable', 'target_covered');
     }
     if (/element is not visible|outside of the viewport/iu.test(error.message)) {
       return new LeanBatchStop('not_actionable', 'target_hidden');
@@ -1141,7 +1142,11 @@ async function executeLeanBatch(
             if (alignment.status === 'not_actionable') {
               throw new LeanBatchStop(
                 'not_actionable',
-                alignment.reason === 'target_detached' ? 'target_detached' : 'actionability_timeout',
+                alignment.reason === 'target_detached'
+                  ? 'target_detached'
+                  : clickWasCovered(alignment.detail)
+                    ? 'target_covered'
+                    : 'actionability_timeout',
                 alignment.detail,
               );
             }
@@ -1305,7 +1310,7 @@ async function executeLeanBatch(
                   await assertWitnessFresh(page, witness, 'Target changed before coordinate click.');
                   await settleAfterAction(
                     page,
-                    () => witness!.handle.click({ timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) }),
+                    () => clickControl(witness!.handle, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) }),
                     settleBudget,
                   );
                 } else {
@@ -1318,7 +1323,7 @@ async function executeLeanBatch(
                 await assertWitnessFresh(page, witness, 'Target changed before click.');
                 await settleAfterAction(
                   page,
-                  () => clickHandle.click({ timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) }),
+                  () => clickControl(clickHandle, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) }),
                   settleBudget,
                 );
               });
@@ -1484,7 +1489,7 @@ async function executeLeanBatch(
                 async () => {
                   const clickHandle = witness ? witness.handle : target.element;
                   await assertWitnessFresh(page, witness, 'Target changed before download click.');
-                  await clickHandle.click({ timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) });
+                  await clickControl(clickHandle, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) });
                 },
               );
             }

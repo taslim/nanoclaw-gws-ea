@@ -930,6 +930,7 @@ describe('lean pay tool validation and Layer 0/1 mandate enforcement', () => {
     let clicked = false;
     let clickCount = 0;
     const fakeElement = {
+      evaluate: async () => 'center',
       click: vi.fn(async () => {
         clickCount += 1;
         clicked = true;

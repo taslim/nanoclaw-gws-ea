@@ -41,6 +41,7 @@ import {
 } from './delegate.js';
 import { ErrandControlCoordinator, type BrowserIdentityContext, type BrowserErrandMandate } from './errands.js';
 import { executeBrowserBatch, validateBrowserBatch } from './executor.js';
+import type { BrowserJudgeRequestPayload } from './judge.js';
 import * as loginStores from './login-store.js';
 import { readVaultSiteInfo } from './fill.js';
 import { observeErrandPage, resetPageObservation } from './observe.js';
@@ -122,6 +123,53 @@ const LOGIN_PAGE_HTML = `<!doctype html>
       <button id="signin-btn" type="submit">Sign in</button>
     </form>
     <div id="status"></div>
+  </body>
+</html>`;
+
+/** Each slot is a full-row button with a tiny native input over its exact centre, as booking sites build them. */
+const SLOTS_HTML = `<!doctype html>
+<html>
+  <head><meta charset="utf-8"><title>Choose a time</title><style>
+    body { margin: 0; height: 2400px; }
+    .slot { position: absolute; left: 40px; width: 600px; height: 60px; }
+    .slot button { width: 100%; height: 100%; }
+    .slot input { position: absolute; left: 298px; top: 28px; width: 4px; height: 4px; margin: 0; }
+    footer { position: fixed; left: 0; right: 0; bottom: 0; height: 120px; background: #eee; }
+    #veil { position: absolute; left: 0; top: 300px; width: 100%; height: 200px; background: rgba(0, 0, 0, 0.4); }
+  </style></head>
+  <body>
+    <div class="slot" style="top: 40px"><button onclick="pick(this)">9:40 am</button><input type="radio" name="t"></div>
+    <div class="slot" style="top: 720px"><button onclick="pick(this)">2:15 pm</button><input type="radio" name="t"></div>
+    <div class="slot" style="top: 360px"><button onclick="pick(this)">6:05 pm</button></div>
+    <div class="slot" style="top: 1000px">
+      <div role="button" aria-label="7:30 pm" tabindex="0" style="height: 100%" onclick="pick({ textContent: '7:30 pm' })">
+        <div role="combobox" aria-expanded="false" tabindex="0" style="width: 40%; height: 100%" onclick="event.stopPropagation(); pick({ textContent: 'seats' })">Seats</div>
+      </div>
+      <input type="radio" name="t">
+    </div>
+    <div id="veil"></div>
+    <footer>Two guests</footer>
+    <form style="position: absolute; top: 160px; left: 40px; margin: 0" onsubmit="event.preventDefault(); pick(this.elements[0])">
+      <button style="width: 300px; height: 60px; border: 0; background: rgb(0, 0, 255); color: rgb(0, 0, 255)">Hold table</button>
+      <input type="checkbox" aria-label="hold" style="position: absolute; left: 148px; top: 28px; width: 4px; height: 4px; margin: 0">
+    </form>
+    <script>window.picked = []; function pick(b) { window.picked.push(b.textContent); }</script>
+  </body>
+</html>`;
+
+/** More list than a reading holds, with the step's own button in a panel beside it and another far below. */
+const longListHtml = (attributes = ''): string => `<!doctype html>
+<html>
+  <head><meta charset="utf-8"><title>Choose a person</title></head>
+  <body style="margin: 0">
+    <div style="display: flex" ${attributes}>
+      <div style="width: 60%">${Array.from(
+        { length: 260 },
+        (_value, index) => `<div style="height: 64px"><button>Guide ${index + 1}, available this week</button></div>`,
+      ).join('')}</div>
+      <div style="position: sticky; top: 0; height: 300px"><p>Harbour tour</p><button>Continue</button></div>
+    </div>
+    <div style="height: 80px"><div><button>Join the waiting list</button></div></div>
   </body>
 </html>`;
 
@@ -303,6 +351,18 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
         res.end(LOGIN_PAGE_HTML);
         return;
       }
+      if (pathname === '/slots') {
+        res.end(SLOTS_HTML);
+        return;
+      }
+      if (pathname === '/long-list') {
+        res.end(longListHtml());
+        return;
+      }
+      if (pathname === '/long-dialog') {
+        res.end(longListHtml('role="dialog" aria-modal="true" aria-label="Choose a person"'));
+        return;
+      }
       res.end('<!doctype html><html><body><h1>Home</h1></body></html>');
     });
     await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', () => resolve()));
@@ -331,6 +391,140 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
   afterEach(async () => {
     await pageContext?.close();
     pageContext = undefined;
+  });
+
+  describe('controls and windows as real sites and real Chrome windows present them', () => {
+    const refOf = (snapshot: string | undefined, name: string): string => {
+      const found = new RegExp(`button "${name}" \\[ref=(e\\d+)\\]`, 'u').exec(snapshot ?? '')?.[1];
+      if (!found) throw new Error(`${name} is not in the reading`);
+      return found;
+    };
+    const mandate: BrowserErrandMandate = { spend: { mode: 'confirm_all' }, effects: ['navigate', 'choose', 'book'] };
+
+    it('presses a button whose centre is covered, never a control nested in it, and one that starts behind a fixed bar', async () => {
+      const { context } = await setupBrowserErrand({ id: 'errand-slots', mandate });
+      await page.goto(`${baseUrl}/slots`);
+      for (const slot of ['9:40 am', '2:15 pm', '7:30 pm']) {
+        const { observation } = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
+        const pressed = await executeBrowserBatch(
+          context,
+          {
+            actions: [
+              {
+                kind: 'click',
+                ref: refOf(observation?.snapshot, slot),
+                generation: observation!.generation,
+                effect: 'choose',
+              },
+            ],
+          },
+          { page },
+        );
+        expect(pressed.status).toBe('completed');
+      }
+      expect(await page.evaluate('window.picked')).toEqual(['9:40 am', '2:15 pm', '7:30 pm']);
+    }, 30_000);
+
+    it('never presses through a full cover, and says the control is covered', async () => {
+      const { context } = await setupBrowserErrand({ id: 'errand-veiled', mandate });
+      await page.goto(`${baseUrl}/slots`);
+      const { observation } = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
+      const refused = await executeBrowserBatch(
+        context,
+        {
+          actions: [
+            {
+              kind: 'click',
+              ref: refOf(observation?.snapshot, '6:05 pm'),
+              generation: observation!.generation,
+              effect: 'choose',
+            },
+          ],
+        },
+        { page },
+      );
+      expect(refused).toMatchObject({ status: 'stopped', reason: 'not_actionable', cause: 'target_covered' });
+      expect(await page.evaluate('window.picked')).toEqual([]);
+    }, 30_000);
+
+    it('marks the judged control where the picture shows it, whatever the window size and pixel density', async () => {
+      await pageContext!.close();
+      pageContext = await browser!.newContext({ viewport: { width: 1000, height: 1300 }, deviceScaleFactor: 2 });
+      page = await pageContext.newPage();
+      const compositorPage = await pageContext.newPage();
+      const { context } = await setupBrowserErrand({ id: 'errand-picture', mandate });
+      await page.goto(`${baseUrl}/slots`);
+      const { observation } = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
+      const judged = vi.fn(async (_request: BrowserJudgeRequestPayload) => ({
+        ok: true as const,
+        warm: true,
+        duration_ms: 5,
+        verdict: {
+          observed_action: 'browse_or_filter' as const,
+          aria_matches_visual: true,
+          prompt_injection_detected: false,
+          verdict: 'allow' as const,
+          reason: 'The marked control is the one named.',
+        },
+      }));
+      const pressed = await executeBrowserBatch(
+        context,
+        {
+          actions: [
+            {
+              kind: 'click',
+              ref: refOf(observation?.snapshot, 'Hold table'),
+              generation: observation!.generation,
+              effect: 'choose',
+            },
+          ],
+        },
+        { page, compositorPage, evaluateJudge: judged },
+      );
+      expect(pressed.status).toBe('completed');
+      const request = judged.mock.calls[0]![0];
+      const box = request.trusted_facts.target_box!;
+      const picture = (await compositorPage.evaluate(
+        `(async () => {
+          const image = new Image();
+          image.src = 'data:image/jpeg;base64,${request.image_jpeg_base64}';
+          await image.decode();
+          const canvas = document.createElement('canvas');
+          canvas.width = image.naturalWidth;
+          canvas.height = image.naturalHeight;
+          const context = canvas.getContext('2d');
+          context.drawImage(image, 0, 0);
+          const at = (x, y) => [...context.getImageData(x, y, 1, 1).data.slice(0, 3)];
+          const top = image.naturalHeight - 1300;
+          return {
+            width: image.naturalWidth,
+            inside: [[12, 12], [${box.width - 12}, ${box.height - 12}]].map(([x, y]) => at(${box.x} + x, top + ${box.y} + y)),
+          };
+        })()`,
+      )) as { width: number; inside: [number, number, number][] };
+      expect(picture.width).toBe(1000);
+      for (const [red, , blue] of picture.inside) expect(blue - red).toBeGreaterThan(100);
+      expect(await page.evaluate('window.picked')).toEqual(['Hold table']);
+    }, 30_000);
+
+    it('keeps what is on the screen in a cut reading of a native window, and names buttons left out of it', async () => {
+      await pageContext!.close();
+      pageContext = await browser!.newContext({ viewport: null });
+      page = await pageContext.newPage();
+      const { context } = await setupBrowserErrand({ id: 'errand-long-list', mandate });
+      await page.goto(`${baseUrl}/long-list`);
+      const { observation } = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
+      const [shown, cut] = observation!.snapshot.split('# Cut to fit');
+      expect(shown).toContain('button "Guide 1, available this week"');
+      expect(shown).toContain('button "Continue"');
+      expect(cut).toContain('button "Join the waiting list"');
+
+      await page.goto(`${baseUrl}/long-dialog`);
+      const dialog = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
+      const [inDialog] = dialog.observation!.snapshot.split('# Cut to fit');
+      expect(inDialog).not.toContain('Join the waiting list');
+      expect(inDialog).toContain('button "Continue"');
+    }, 30_000);
   });
 
   describe('site-agnostic separate-form checkout & observation enhancements', () => {

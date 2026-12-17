@@ -32,6 +32,7 @@ function fixture(injectPopup = false, failSetup = false) {
         };
         events.on('page', listener);
       }),
+    addInitScript: async () => undefined,
     newCDPSession: async (page: Page) => ({
       send: async (method: string) => {
         if (failSetup && method === 'Page.setInterceptFileChooserDialog') throw new Error('Page setup failed');
@@ -261,6 +262,7 @@ describe('quiet job windows', () => {
       once: pageEvents.once.bind(pageEvents),
       off: pageEvents.off.bind(pageEvents),
       context: () => ({
+        addInitScript: async () => undefined,
         newCDPSession: async () => ({ send: stopLoading, detach: async () => undefined }),
       }),
       async close() {
@@ -320,6 +322,7 @@ describe('quiet job windows', () => {
           };
           events.on('page', listener);
         }),
+      addInitScript: async () => undefined,
       newCDPSession: async (page: Page) => ({
         send: async (method: string) => {
           if (method === 'Target.getTargetInfo' && !targets.has(page)) {
@@ -417,6 +420,7 @@ describe('quiet job windows', () => {
           };
           events.on('page', listener);
         }),
+      addInitScript: async () => undefined,
       newCDPSession: async (page: Page) => ({
         on: () => undefined,
         once: () => undefined,
@@ -536,6 +540,7 @@ describe('quiet job windows', () => {
           };
           events.on('page', listener);
         }),
+      addInitScript: async () => undefined,
       newCDPSession: async (page: Page) => ({
         send: async () => ({ targetInfo: { targetId: targets.get(page) } }),
         detach: async () => undefined,
@@ -750,6 +755,7 @@ describe('quiet job windows', () => {
           };
           events.on('page', listener);
         }),
+      addInitScript: async () => undefined,
       newCDPSession: async (page: Page) => ({
         send: async (method: string) => {
           if (method === 'Target.getTargetInfo' && !targets.has(page) && delayLookup) {
@@ -854,6 +860,7 @@ describe('quiet job windows', () => {
           };
           events.on('page', listener);
         }),
+      addInitScript: async () => undefined,
       newCDPSession: async (page: Page) => ({
         send: async () => ({ targetInfo: { targetId: targets.get(page) } }),
         detach: async () => undefined,
@@ -1149,6 +1156,7 @@ describe('quiet job windows', () => {
           };
           events.on('page', listener);
         }),
+      addInitScript: async () => undefined,
       newCDPSession: async (page: Page) => ({
         on: () => undefined,
         once: () => undefined,

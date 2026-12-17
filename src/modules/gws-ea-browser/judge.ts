@@ -16,6 +16,7 @@ import { resolveSystemSession, writeSessionMessage } from '../../session-manager
 import type { Session } from '../../types.js';
 import { getSessionsByAgentGroup } from '../../db/sessions.js';
 import { getBrowserJudgeAgentGroupId } from '../gws-ea-profile/db.js';
+import { clickControl } from './click.js';
 import {
   ErrandControlCoordinator,
   type AdmitActor,
@@ -33,8 +34,6 @@ export const DEFAULT_JUDGE_TIMEOUT_MS = 12_000;
 export const JUDGE_DELIVERY_POLL_MS = 50;
 export const JUDGE_MAX_CONSECUTIVE_VETOES = 2;
 export const JUDGE_HEADER_HEIGHT_PX = 40;
-export const JUDGE_VIEWPORT_WIDTH = 1280;
-export const JUDGE_VIEWPORT_HEIGHT = 800;
 export const DEFAULT_DECISION_BINDING_TTL_MS = 10 * 60 * 1000;
 
 export const PASSIVE_ACTION_PRIMITIVES = ['observe', 'scroll', 'wait', 'hover', 'tabs'] as const;
@@ -430,7 +429,7 @@ export async function capturePinnedHandleWitness(
   if (!handle) return { ok: false, reason: 'target_detached', detail: `Element ref ${ref} was not found.` };
   if (!options.skipTrialClick) {
     try {
-      await locator.click({ trial: true, timeout });
+      await clickControl(handle, { trial: true, timeout });
     } catch (error) {
       await handle.dispose().catch(() => undefined);
       return { ok: false, reason: 'not_actionable', detail: error instanceof Error ? error.message : String(error) };
@@ -501,27 +500,23 @@ interface JudgeCompositePayload {
   readonly box: TargetBox | null;
   readonly point: { readonly x: number; readonly y: number } | null;
   readonly headerHeight: number;
-  readonly viewportWidth: number;
-  readonly viewportHeight: number;
   readonly jpegQuality: number;
 }
 
 interface AnnotatedCompositePayload {
   readonly imageB64: string;
   readonly marks: readonly AnnotatedMarkBox[];
-  readonly viewportWidth: number;
-  readonly viewportHeight: number;
   readonly jpegQuality: number;
 }
 
 const COMPOSITE_JUDGE_FN = new Function(
   'p',
-  `return(async()=>{const{imageB64,headerLine1,headerLine2,box,point,headerHeight,viewportWidth,viewportHeight,jpegQuality}=p,img=new Image();await new Promise((r,j)=>{img.onload=r;img.onerror=()=>j(new Error('Failed to decode captured viewport image'));img.src='data:image/jpeg;base64,'+imageB64;});const c=document.createElement('canvas');c.width=viewportWidth;c.height=viewportHeight+headerHeight;const x=c.getContext('2d');if(!x)throw new Error('2D canvas context unavailable');x.fillStyle='#0f172a';x.fillRect(0,0,viewportWidth,headerHeight);x.fillStyle='#334155';x.fillRect(0,headerHeight-1,viewportWidth,1);x.fillStyle='#f8fafc';x.font='bold 12px monospace';x.fillText(headerLine1,10,15,viewportWidth-20);x.fillStyle='#cbd5e1';x.font='12px monospace';x.fillText(headerLine2,10,32,viewportWidth-20);x.drawImage(img,0,headerHeight,viewportWidth,viewportHeight);if(box&&box.width>0&&box.height>0){const bx=Math.max(0,Math.min(viewportWidth-2,box.x)),by=headerHeight+Math.max(0,Math.min(viewportHeight-2,box.y)),bw=Math.min(viewportWidth-bx,Math.max(4,box.width)),bh=Math.min(viewportHeight+headerHeight-by,Math.max(4,box.height));x.fillStyle='rgba(239,68,68,0.14)';x.fillRect(bx,by,bw,bh);x.strokeStyle='#ef4444';x.lineWidth=3;x.strokeRect(bx,by,bw,bh);}else if(point){const cx=Math.max(0,Math.min(viewportWidth,point.x)),cy=headerHeight+Math.max(0,Math.min(viewportHeight,point.y));x.fillStyle='rgba(239,68,68,0.18)';x.fillRect(cx-14,cy-14,28,28);x.strokeStyle='#ef4444';x.lineWidth=3;x.strokeRect(cx-14,cy-14,28,28);x.beginPath();x.moveTo(cx-18,cy);x.lineTo(cx+18,cy);x.moveTo(cx,cy-18);x.lineTo(cx,cy+18);x.stroke();}const u=c.toDataURL('image/jpeg',jpegQuality),i=u.indexOf(',');return i===-1?u:u.slice(i+1);})();`,
+  `return(async()=>{const{imageB64,headerLine1,headerLine2,box,point,headerHeight,jpegQuality}=p,img=new Image();await new Promise((r,j)=>{img.onload=r;img.onerror=()=>j(new Error('Failed to decode captured viewport image'));img.src='data:image/jpeg;base64,'+imageB64;});const viewportWidth=img.naturalWidth,viewportHeight=img.naturalHeight,c=document.createElement('canvas');c.width=viewportWidth;c.height=viewportHeight+headerHeight;const x=c.getContext('2d');if(!x)throw new Error('2D canvas context unavailable');x.fillStyle='#0f172a';x.fillRect(0,0,viewportWidth,headerHeight);x.fillStyle='#334155';x.fillRect(0,headerHeight-1,viewportWidth,1);x.fillStyle='#f8fafc';x.font='bold 12px monospace';x.fillText(headerLine1,10,15,viewportWidth-20);x.fillStyle='#cbd5e1';x.font='12px monospace';x.fillText(headerLine2,10,32,viewportWidth-20);x.drawImage(img,0,headerHeight,viewportWidth,viewportHeight);if(box&&box.width>0&&box.height>0){const bx=Math.max(0,Math.min(viewportWidth-2,box.x)),by=headerHeight+Math.max(0,Math.min(viewportHeight-2,box.y)),bw=Math.min(viewportWidth-bx,Math.max(4,box.width)),bh=Math.min(viewportHeight+headerHeight-by,Math.max(4,box.height));x.fillStyle='rgba(239,68,68,0.14)';x.fillRect(bx,by,bw,bh);x.strokeStyle='#ef4444';x.lineWidth=3;x.strokeRect(bx,by,bw,bh);}else if(point){const cx=Math.max(0,Math.min(viewportWidth,point.x)),cy=headerHeight+Math.max(0,Math.min(viewportHeight,point.y));x.fillStyle='rgba(239,68,68,0.18)';x.fillRect(cx-14,cy-14,28,28);x.strokeStyle='#ef4444';x.lineWidth=3;x.strokeRect(cx-14,cy-14,28,28);x.beginPath();x.moveTo(cx-18,cy);x.lineTo(cx+18,cy);x.moveTo(cx,cy-18);x.lineTo(cx,cy+18);x.stroke();}const u=c.toDataURL('image/jpeg',jpegQuality),i=u.indexOf(',');return i===-1?u:u.slice(i+1);})();`,
 ) as (payload: JudgeCompositePayload) => Promise<string>;
 
 const COMPOSITE_ANNOTATED_FN = new Function(
   'p',
-  `return(async()=>{const{imageB64,marks,viewportWidth,viewportHeight,jpegQuality}=p,img=new Image();await new Promise((r,j)=>{img.onload=r;img.onerror=()=>j(new Error('Failed to decode captured viewport image'));img.src='data:image/jpeg;base64,'+imageB64;});const c=document.createElement('canvas');c.width=viewportWidth;c.height=viewportHeight;const x=c.getContext('2d');if(!x)throw new Error('2D canvas context unavailable');x.drawImage(img,0,0,viewportWidth,viewportHeight);x.font='bold 11px monospace';for(const m of marks){const{x:bx,y:by,width:bw,height:bh}=m.box;if(bw<=0||bh<=0)continue;x.strokeStyle='#dc2626';x.lineWidth=2;x.strokeRect(bx,by,bw,bh);const l='['+m.ref+']',lw=Math.ceil(x.measureText(l).width)+6,lx=Math.max(0,Math.min(viewportWidth-lw,bx)),ly=by>=15?by-15:by;x.fillStyle='#dc2626';x.fillRect(lx,ly,lw,15);x.fillStyle='#ffffff';x.fillText(l,lx+3,ly+11);}const u=c.toDataURL('image/jpeg',jpegQuality),i=u.indexOf(',');return i===-1?u:u.slice(i+1);})();`,
+  `return(async()=>{const{imageB64,marks,jpegQuality}=p,img=new Image();await new Promise((r,j)=>{img.onload=r;img.onerror=()=>j(new Error('Failed to decode captured viewport image'));img.src='data:image/jpeg;base64,'+imageB64;});const viewportWidth=img.naturalWidth,viewportHeight=img.naturalHeight,c=document.createElement('canvas');c.width=viewportWidth;c.height=viewportHeight;const x=c.getContext('2d');if(!x)throw new Error('2D canvas context unavailable');x.drawImage(img,0,0,viewportWidth,viewportHeight);x.font='bold 11px monospace';for(const m of marks){const{x:bx,y:by,width:bw,height:bh}=m.box;if(bw<=0||bh<=0)continue;x.strokeStyle='#dc2626';x.lineWidth=2;x.strokeRect(bx,by,bw,bh);const l='['+m.ref+']',lw=Math.ceil(x.measureText(l).width)+6,lx=Math.max(0,Math.min(viewportWidth-lw,bx)),ly=by>=15?by-15:by;x.fillStyle='#dc2626';x.fillRect(lx,ly,lw,15);x.fillStyle='#ffffff';x.fillText(l,lx+3,ly+11);}const u=c.toDataURL('image/jpeg',jpegQuality),i=u.indexOf(',');return i===-1?u:u.slice(i+1);})();`,
 ) as (payload: AnnotatedCompositePayload) => Promise<string>;
 
 export async function compositeJudgeImageOnPage(
@@ -541,8 +536,6 @@ export async function compositeJudgeImageOnPage(
     box: input.targetBox ?? null,
     point: input.targetPoint ?? null,
     headerHeight: JUDGE_HEADER_HEIGHT_PX,
-    viewportWidth: JUDGE_VIEWPORT_WIDTH,
-    viewportHeight: JUDGE_VIEWPORT_HEIGHT,
     jpegQuality: input.quality ?? 0.65,
   });
 }
@@ -554,8 +547,6 @@ export async function compositeAnnotatedImageOnPage(
   return compositorPage.evaluate(COMPOSITE_ANNOTATED_FN, {
     imageB64: input.screenshotJpeg.toString('base64'),
     marks: input.marks,
-    viewportWidth: JUDGE_VIEWPORT_WIDTH,
-    viewportHeight: JUDGE_VIEWPORT_HEIGHT,
     jpegQuality: input.quality ?? 0.65,
   });
 }
@@ -1624,7 +1615,7 @@ export async function verifyBrowserActionAlignment(
     }, 50);
     stateWatch.unref?.();
 
-    const rawScreenshot = await input.page.screenshot({ type: 'jpeg', quality: 65 });
+    const rawScreenshot = await input.page.screenshot({ type: 'jpeg', quality: 65, scale: 'css' });
     const header: JudgeCompositeHeader = {
       verifiedUrl,
       identityContext: errand.identity_context,
