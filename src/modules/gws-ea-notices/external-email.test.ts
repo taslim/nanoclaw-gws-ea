@@ -1,9 +1,8 @@
 /**
  * external-email's failures reach main: quiet never hides a problem.
- * When delivery gives up on an email it wrote, the host gives up on what
- * arrived in its thread, or its work on a thread fails, main hears one fact
- * naming who the conversation is with and the thread, and decides what the
- * principal needs to hear.
+ * When the host gives up on what arrived in its thread, or its work on a
+ * thread fails, main hears one fact naming who the conversation is with and
+ * the thread, and decides what the principal needs to hear.
  *
  * Drives the real core paths that report a failure (delivery, reconcile, and
  * the runner's `turn_failed` action) against a real central DB and real
@@ -38,8 +37,7 @@ vi.mock('../../request-wake.js', () => ({ requestWake: vi.fn().mockResolvedValue
 import { getDb } from '../../db/connection.js';
 import { recordDeliveryAttempt } from '../../db/coordination.js';
 import { closeDb, createAgentGroup, createMessagingGroup, initTestDb, runMigrations } from '../../db/index.js';
-import { deliverSessionMessages, registerDeliveryAction, setDeliveryAdapter } from '../../delivery.js';
-import { unguarded } from '../../guard/index.js';
+import { deliverSessionMessages, setDeliveryAdapter } from '../../delivery.js';
 import { inboundDbPath, outboundDbPath } from '../../mailbox/sqlite/paths.js';
 import { reconcileSession } from '../../reconcile-session.js';
 import { requestWake } from '../../request-wake.js';
@@ -374,60 +372,6 @@ describe('a sealed browser errand failure', () => {
   });
 });
 
-describe('an email external-email wrote that delivery gave up on', () => {
-  it('tells main who the email was for and which thread, once, and wakes it, with none of the email', async () => {
-    const { key, session } = await emailThread();
-    queue(session, { id: 'out-email', content: { text: EMAIL_WORDS }, route: threadRoute(session) });
-
-    await drain(session, 3);
-
-    const [fact, ...others] = facts();
-    expect(others).toEqual([]);
-    // Its words are all main reads; beside them only the thread it names, for the host if main's turn fails.
-    expect(Object.keys(fact).sort()).toEqual(['id', 'pieces', 'sender', 'senderId', 'text']);
-    expect(fact.text).toBe(
-      `An email external-email wrote in the conversation with ${DANA} and ${NOEL} didn't go out, even after retrying. (thread ${key})`,
-    );
-    expect(mainWakes()).toBe(1);
-  });
-
-  it('adds nothing when delivery reports the same email again after a stop', async () => {
-    const { session } = await emailThread();
-    queue(session, { id: 'out-again', content: { text: EMAIL_WORDS }, route: threadRoute(session) });
-    await drain(session, 3);
-    expect(facts()).toHaveLength(1);
-
-    await forgetOutcome(session, 'out-again', 3);
-    await drain(session, 1);
-
-    expect(facts()).toHaveLength(1);
-    expect(mainWakes()).toBe(1);
-  });
-
-  it('says nothing for a failed system action or reaction: no person missed an email', async () => {
-    const { session } = await emailThread();
-    registerDeliveryAction(
-      'test_gws_ea_external_email_explodes',
-      async () => {
-        throw new Error('system action failed');
-      },
-      unguarded('test action'),
-    );
-    const route = threadRoute(session);
-    queue(session, {
-      id: 'out-sys',
-      kind: 'system',
-      content: { action: 'test_gws_ea_external_email_explodes' },
-      route,
-    });
-    queue(session, { id: 'out-reaction', content: { operation: 'reaction', messageId: 'm-1', emoji: 'ok' }, route });
-
-    await drain(session, 3);
-
-    expect(facts()).toEqual([]);
-  });
-});
-
 describe('what arrived in a thread, given up after its last retry', () => {
   it('tells main whose conversation went unanswered and which thread, once, and wakes it; a replayed report adds nothing', async () => {
     const { key, session } = await emailThread();
@@ -437,6 +381,8 @@ describe('what arrived in a thread, given up after its last retry', () => {
 
     const [fact, ...others] = facts();
     expect(others).toEqual([]);
+    // Its words are all main reads; beside them only the thread it names, for the host if main's turn fails.
+    expect(Object.keys(fact).sort()).toEqual(['id', 'pieces', 'sender', 'senderId', 'text']);
     expect(fact.text).toBe(
       `external-email hasn't answered something that arrived in the conversation with ${DANA} and ${NOEL}: ` +
         `it couldn't be processed, even after retrying. (thread ${key})`,

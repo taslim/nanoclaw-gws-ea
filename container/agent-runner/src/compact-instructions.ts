@@ -11,7 +11,7 @@
  *   "command": "bun /app/src/compact-instructions.ts"
  */
 import { loadConfig, runnerCapabilities } from './config.js';
-import { getAllDestinations, REPLY_CAPABILITY } from './destinations.js';
+import { EMAIL_SEND_CAPABILITY, getAllDestinations, REPLY_CAPABILITY } from './destinations.js';
 import { getTaskSeriesId } from './db/session-routing.js';
 // The singular mailbox composition slot. The hook runs as its own process, so
 // without it every mailbox read throws and Claude Code compacts without these
@@ -42,6 +42,12 @@ export function buildDeliverySentences(
         : 'This is an isolated task run. A <message> block in it is not delivered.',
       `Final output is not delivered; it becomes the automatic summary in tasks/${taskId}.md.`,
       `Available destinations: ${formatDestinationNames(names)}.`,
+    ];
+  }
+  if (capabilities.has(EMAIL_SEND_CAPABILITY)) {
+    return [
+      'Email goes out only with email_send; a <message> block is refused.',
+      'A turn closes with only <internal>...</internal>, once its last tool has answered.',
     ];
   }
   return [

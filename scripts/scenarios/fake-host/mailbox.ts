@@ -7,6 +7,7 @@ import type {
   MailboxSessionKey,
   OutboundMessage,
   OutboundMessageDraft,
+  OutboundWindow,
   ProcessingStatus,
   SessionRouting,
   StateValue,
@@ -127,8 +128,17 @@ export class FixtureMailbox implements AgentMailbox, MailboxOperations {
       ? { threadId: this.routing.threadId, inReplyTo: 'synthetic-input' }
       : null;
   }
-  getUndeliveredMessages(): OutboundMessage[] {
-    return readState(this.file).outbound.map(parseOutboundRecord);
+  maxOutboundSeq(): number {
+    return Math.max(0, ...this.getUndeliveredMessages().map((entry) => entry.sequence ?? 0));
+  }
+  getUndeliveredMessages(window?: OutboundWindow): OutboundMessage[] {
+    const rows = readState(this.file).outbound.map(parseOutboundRecord);
+    if (window === undefined) return rows;
+    const { after, upto = Infinity, kind } = window;
+    return rows.filter(
+      ({ sequence, kind: rowKind }) =>
+        sequence !== null && sequence > after && sequence <= upto && (kind === undefined || rowKind === kind),
+    );
   }
   private sharedState(): Record<string, StateValue> {
     const file = path.join(path.dirname(this.file), 'mailbox-state.json');

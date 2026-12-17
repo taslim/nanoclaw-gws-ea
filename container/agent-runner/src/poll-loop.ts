@@ -1,6 +1,7 @@
 import { startWaiting, stopWaiting } from './acknowledge.js';
 import { deliveredByRequest } from './action-request.js';
-import { findByName, getAllDestinations, type DestinationEntry } from './destinations.js';
+import { runnerCapabilities } from './config.js';
+import { EMAIL_SEND_CAPABILITY, findByName, getAllDestinations, type DestinationEntry } from './destinations.js';
 import {
   getPendingMessages,
   markProcessing,
@@ -725,9 +726,11 @@ export async function processQuery(
                 : 'Wrap-nudge pushed: nothing was sent this turn',
             );
             pushRetry(
-              sentThisTurn.length > 0
-                ? buildInformedWrapNudge(sentThisTurn, undelivered, destinations)
-                : `<system>Your response was not delivered — nothing this turn was inside a <message to="name">...</message> block. ` +
+              runnerCapabilities().has(EMAIL_SEND_CAPABILITY)
+                ? buildEmailSendNudge(undelivered)
+                : sentThisTurn.length > 0
+                  ? buildInformedWrapNudge(sentThisTurn, undelivered, destinations)
+                  : `<system>Your response was not delivered — nothing this turn was inside a <message to="name">...</message> block. ` +
                     `If that text was meant for someone, send it now in a <message to="name">...</message> block. ` +
                     `If the turn had nothing to send, respond with only <internal>done</internal> and nothing will be sent. ` +
                     `Your destinations: ${names}.</system>`,
@@ -1219,6 +1222,16 @@ export function buildInformedWrapNudge(
     `If what was sent is the full reply, to where it was owed, or that text was only a note to yourself, respond with only <internal>done</internal> and nothing more will be sent. ` +
     `Otherwise send only what is still missing, wrapped in <message to="name">...</message>, without repeating what already went out. ` +
     `Your destinations: ${escapePromptXml(names)}.</system>`
+  );
+}
+
+/** The wrap-nudge of an agent that sends with `email_send`: the host refuses the `<message>` block the others ask for. */
+function buildEmailSendNudge(finalText: string): string {
+  return (
+    `<system>Your final text reached no one: email goes out only with email_send.\n` +
+    `<undelivered_text>${escapePromptXml(clipCodePoints(finalText, INFORMED_NUDGE_QUOTE_MAX))}</undelivered_text>\n` +
+    `If it was only a note to yourself, or your email already went out, respond with only <internal>done</internal>. ` +
+    `If it was an email for this thread that has not gone out, send it with email_send.</system>`
   );
 }
 

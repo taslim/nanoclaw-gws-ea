@@ -78,6 +78,7 @@ import { closeDb, createAgentGroup, createMessagingGroup, initTestDb, runMigrati
 import { findSessionForAgent } from '../../db/sessions.js';
 import { deliverSessionMessages, getDeliveryAction, setDeliveryAdapter } from '../../delivery.js';
 import { inboundDbPath, outboundDbPath } from '../../mailbox/sqlite/paths.js';
+import { requestWake } from '../../request-wake.js';
 import { routeInbound } from '../../router.js';
 import { formatLocalTime } from '../../timezone.js';
 import { resolveSession, sessionDir } from '../../session-manager.js';
@@ -232,9 +233,12 @@ class FakeGmail implements GmailApi {
   readonly sent: SentMail[] = [];
   /**
    * Each entry fails one send with Gmail's `status`, or with the host stopping when there is none;
-   * `accepted` means Gmail kept the message before the call failed.
+   * `accepted` means Gmail kept the message before the call failed, and `thenDown` that it stopped
+   * answering searches from then on.
    */
-  readonly sendFailures: Array<{ readonly accepted: boolean; readonly status?: number }> = [];
+  readonly sendFailures: Array<{ readonly accepted: boolean; readonly status?: number; readonly thenDown?: boolean }> =
+    [];
+  down = false;
   private next = 1;
 
   receive(mail: IncomingMail): string {
@@ -284,6 +288,7 @@ class FakeGmail implements GmailApi {
   }
 
   async listMessages(input: { q?: string; labelIds?: readonly string[]; maxResults: number }) {
+    if (this.down) throw new GoogleApiError(503, 'unavailable');
     const byId = /^rfc822msgid:(.+)$/.exec(input.q ?? '');
     return [...this.messages.values()]
       .reverse()
@@ -294,6 +299,7 @@ class FakeGmail implements GmailApi {
   }
 
   async getThread(id: string) {
+    if (this.down) throw new GoogleApiError(503, 'unavailable');
     const messages = [...this.messages.values()].filter((m) => m.threadId === id);
     return messages.length > 0 ? messages : undefined;
   }
@@ -304,6 +310,7 @@ class FakeGmail implements GmailApi {
 
   async send(input: { raw: string; threadId?: string }) {
     const failure = this.sendFailures.shift();
+    if (failure?.thenDown) this.down = true;
     if (failure && !failure.accepted) throw new GoogleApiError(failure.status ?? 400, 'unavailable');
     const id = `s${this.next++}`;
     const threadId = input.threadId ?? `t${this.next++}`;
@@ -449,7 +456,7 @@ async function handedOver(people: readonly string[]): Promise<{ key: string; ses
 
 let outgoing = 0;
 
-/** A row the agent wrote, as its final text or a tool writes it, delivered at once. */
+/** A row the agent wrote itself, delivered at once. */
 async function queue(
   session: Session,
   row: { platformId: string; threadKey: string; content: Record<string, unknown>; files?: Record<string, Buffer> },
@@ -468,11 +475,6 @@ async function queue(
   db.close();
   await deliverSessionMessages(session);
   return id;
-}
-
-/** external-email's final text in its thread. */
-function reply(session: Session, threadKey: string, text: string): Promise<string> {
-  return queue(session, { platformId: INBOX_PLATFORM_ID, threadKey, content: { text } });
 }
 
 /** An `email_send` request as the runner's tool writes it, with its files staged in the request's outbox. */
@@ -607,7 +609,43 @@ afterEach(async () => {
 // Replies
 // ---------------------------------------------------------------------------
 
-describe("external-email's reply", () => {
+describe("external-email's plain reply", () => {
+  it('is refused before Gmail and sends it back to email_send, which sends the same words', async () => {
+    const { key, session } = await arrives({ threadId: 'g-1', from: SAM, body: 'Next week?' });
+    vi.mocked(requestWake).mockClear();
+    const id = await queue(session, {
+      platformId: INBOX_PLATFORM_ID,
+      threadKey: key,
+      content: { text: 'Tuesday works.' },
+    });
+    expect(deliveryStatus(session, id)).toBe('failed');
+    expect(gmail.sent).toEqual([]);
+    expect(refusals(session)).toEqual([
+      'Your message was not sent: email in this thread goes out only with email_send, which answers once it is sent. If this was an email for them, send it with email_send, then correct your account with tell_main; a note to yourself needs nothing more.',
+    ]);
+    expect(vi.mocked(requestWake).mock.calls.map(([woken]) => woken.id)).toEqual([session.id]);
+
+    expect(await emailSend(session, { text: 'Tuesday works.' })).toMatchObject({
+      ok: true,
+      data: { message: 'Your email is sent. Now give main your account of it with tell_main.' },
+    });
+    expect(gmail.sent.map((sent) => sent.to)).toEqual([[SAM]]);
+  });
+
+  it("leaves main's plain reply to the principal alone", async () => {
+    gmail.receive({ threadId: 'g-pat', from: `Pat <${PRINCIPAL}>`, principal: true, body: 'Any news?' });
+    await inbox.tick();
+    const id = await queue(main, {
+      platformId: PRINCIPAL_PLATFORM_ID,
+      threadKey: await threadOf('g-pat'),
+      content: { text: 'Sam picked Tuesday.' },
+    });
+    expect(deliveryStatus(main, id)).toBe('delivered');
+    expect(gmail.sent.map((sent) => sent.to)).toEqual([[PRINCIPAL]]);
+  });
+});
+
+describe("external-email's reply by email_send", () => {
   it('dates the quoted message on the install clock, whatever stay the principal is on', async () => {
     const trip = TIMEZONE === 'Asia/Tokyo' ? 'Pacific/Auckland' : 'Asia/Tokyo';
     await addStay({
@@ -626,7 +664,7 @@ describe("external-email's reply", () => {
     });
     await inbox.tick();
     const key = await threadOf('g-trip');
-    await reply(await threadSession(key), key, 'Thursday at 10 works for Pat.');
+    await emailSend(await threadSession(key), { text: 'Thursday at 10 works for Pat.' });
     const sentAt = new Date(Number(gmail.messages.get(id)?.internalDate)).toISOString();
     expect(formatLocalTime(sentAt, trip)).not.toBe(formatLocalTime(sentAt, TIMEZONE));
     expect(gmail.sent[0]?.text).toContain(`On ${formatLocalTime(sentAt, TIMEZONE)}, Sam <${SAM}> wrote:`);
@@ -663,8 +701,9 @@ describe("external-email's reply", () => {
     await inbox.tick();
     expect(await threadMessages(key, 'principal')).toHaveLength(1);
 
-    const id = await reply(session, key, 'Thursday at **10** works for Pat.\n\nBest,\nJuno | EA to Pat');
-    expect(deliveryStatus(session, id)).toBe('delivered');
+    expect(
+      await emailSend(session, { text: 'Thursday at **10** works for Pat.\n\nBest,\nJuno | EA to Pat' }),
+    ).toMatchObject({ ok: true });
     const [sent] = gmail.sent;
     expect(sent.to).toEqual([JANE, SAM]);
     expect(sent.cc).toEqual([SALES]);
@@ -687,57 +726,41 @@ describe("external-email's reply", () => {
     expect((await threadMessages(key, 'outside')).at(-1)?.gmailMessageId).toBe(sent.id);
 
     // The next reply answers the assistant's own email: to the people it went to.
-    await reply(session, key, 'The invitation is on its way.');
+    await emailSend(session, { text: 'The invitation is on its way.' });
     expect(gmail.sent[1]).toMatchObject({ to: [JANE, SAM], cc: [SALES], threadId: 'g-coffee' });
     expect(header(gmail.sent[1].headers, 'In-Reply-To')).toBe(header(sent.headers, 'Message-ID'));
   });
 
-  it('is refused in a thread with no email yet, naming email_send', async () => {
-    const { key, session } = await handedOver([REMY]);
-    for (let attempt = 0; attempt < 4; attempt += 1) {
-      expect(deliveryStatus(session, await reply(session, key, 'Hi Remy'))).toBe('failed');
-    }
-    expect(gmail.sent).toEqual([]);
-    expect(refusals(session)).toHaveLength(4);
-    expect(refusals(session)[0]).toContain('email_send');
-    expect(await emailSend(session, { subject: 'Thirty minutes with Pat', text: 'Hi Remy' })).toMatchObject({
-      ok: true,
-    });
-  });
-
   it('quotes the message it answers whole, a private value its writer put there included', async () => {
-    const { key, session } = await arrives({ threadId: 'g-1', from: SAM, body: `Is Pat still at ${HOME}?` });
+    const { session } = await arrives({ threadId: 'g-1', from: SAM, body: `Is Pat still at ${HOME}?` });
     // The check reads what the assistant wrote; the quote shows its readers only what they already received.
-    const id = await reply(session, key, 'Pat will be in touch about that.');
-    expect(deliveryStatus(session, id)).toBe('delivered');
+    expect(await emailSend(session, { text: 'Pat will be in touch about that.' })).toMatchObject({ ok: true });
     expect(gmail.sent[0].text).toContain(`> Is Pat still at ${HOME}?`);
   });
 
-  it('goes exactly once when Gmail took it but the call failed: the host finds it in Gmail', async () => {
+  it('is answered as sent on a replay when Gmail took it before a stop, even when a check would now refuse it (G10)', async () => {
     const { key, session } = await arrives({ threadId: 'g-1', from: SAM, body: 'Next week?' });
-    gmail.sendFailures.push({ accepted: true });
-    const id = await reply(session, key, 'Tuesday works.');
+    const message = {
+      kind: 'chat',
+      content: { text: 'Tuesday at the Bluebird office works.', request: 'act-stopped' },
+    };
+    // Gmail keeps the email, then answers nothing: the send stays pending.
+    gmail.sendFailures.push({ accepted: true, status: 503, thenDown: true });
+    await expect(inbox.adapter.deliver(INBOX_PLATFORM_ID, key, message)).rejects.toThrow(
+      'Gmail could not be asked whether it holds the email',
+    );
     expect(gmail.sent).toHaveLength(1);
-    expect(deliveryStatus(session, id)).toBe('delivered');
 
-    // The same words later are a new email.
-    await reply(session, key, 'Tuesday works.');
-    expect(gmail.sent).toHaveLength(2);
-  });
-
-  it('is reported sent on retry when Gmail took it before a stop, even when a check would now refuse it (G10)', async () => {
-    const { key, session } = await arrives({ threadId: 'g-1', from: SAM, body: 'Next week?' });
-    // Gmail keeps the email, but the call fails: delivery retries, and the send stays pending.
-    gmail.sendFailures.push({ accepted: true, status: 400 });
-    const id = await reply(session, key, 'Tuesday at the Bluebird office works.');
+    // While Gmail is still down, the replay cannot tell either.
+    expect(refusalOf(await emailSend(session, { text: message.content.text }, {}, message.content.request))).toMatch(
+      /may have gone out\. Do not send it again/u,
+    );
     expect(gmail.sent).toHaveLength(1);
-    expect(deliveryStatus(session, id)).toBeUndefined();
+    gmail.down = false;
 
     // The principal names a private detail that email holds, after Gmail took it.
     await addPrivateValue({ label: 'Office', kind: 'other', value: 'Bluebird office' });
-    await deliverSessionMessages(session);
-    expect(deliveryStatus(session, id)).toBe('delivered');
-    expect(refusals(session)).toEqual([]);
+    expect(await inbox.adapter.deliver(INBOX_PLATFORM_ID, key, message)).toBe(gmail.sent[0].id);
     expect(gmail.sent).toHaveLength(1);
     expect((await threadMessages(key, 'outside')).at(-1)?.gmailMessageId).toBe(gmail.sent[0].id);
   });
@@ -753,10 +776,28 @@ describe("external-email's reply", () => {
 
   it('is answered from its record when Gmail took it but delivery never recorded it', async () => {
     const { key } = await arrives({ threadId: 'g-1', from: SAM, body: 'Next week?' });
-    const message = { kind: 'chat', content: { text: 'Tuesday works.' } };
+    const message = { kind: 'chat', content: { text: 'Tuesday works.', request: 'act-unrecorded' } };
     const first = await inbox.adapter.deliver(INBOX_PLATFORM_ID, key, message);
     expect(await inbox.adapter.deliver(INBOX_PLATFORM_ID, key, message)).toBe(first);
     expect(gmail.sent).toHaveLength(1);
+  });
+
+  it('says the email may have gone, and not to send it again, when Gmail stops answering before confirming it', async () => {
+    const { session } = await arrives({ threadId: 'g-1', from: SAM, body: 'Next week?' });
+    gmail.sendFailures.push({ accepted: true, status: 503, thenDown: true });
+    expect(refusalOf(await emailSend(session, { text: 'Tuesday works.' }))).toBe(
+      'Gmail stopped answering before it confirmed your email, so it may have gone out. Do not send it again; report it as unconfirmed.',
+    );
+    expect(gmail.sent).toHaveLength(1);
+  });
+
+  it('says the email was not sent, and to report it, when Gmail took none of the tries', async () => {
+    const { session } = await arrives({ threadId: 'g-1', from: SAM, body: 'Next week?' });
+    gmail.sendFailures.push(...Array.from({ length: 3 }, () => ({ accepted: false, status: 503 })));
+    expect(refusalOf(await emailSend(session, { text: 'Tuesday works.' }))).toBe(
+      'Your email was not sent: Gmail could not be reached. Try again shortly, and report it if it still does not go.',
+    );
+    expect(gmail.sent).toEqual([]);
   });
 
   it.each([
@@ -771,11 +812,10 @@ describe("external-email's reply", () => {
       ],
     ],
   ])('backs off when Gmail fails %s, and goes exactly once', async (_when, failures) => {
-    const { key, session } = await arrives({ threadId: 'g-1', from: SAM, body: 'Next week?' });
+    const { session } = await arrives({ threadId: 'g-1', from: SAM, body: 'Next week?' });
     gmail.sendFailures.push(...failures);
-    const id = await reply(session, key, 'Tuesday works.');
+    expect(await emailSend(session, { text: 'Tuesday works.' })).toMatchObject({ ok: true });
     expect(gmail.sent).toHaveLength(1);
-    expect(deliveryStatus(session, id)).toBe('delivered');
   });
 });
 
@@ -904,7 +944,7 @@ describe('email_send from external-email', () => {
 
     // Sam received such a message, so a reply to Sam alone quotes it under its attribution.
     const other = await arrives({ threadId: 'g-2', from: `Project Bluebird <${SAM}>`, body: 'And lunch?' });
-    await reply(other.session, other.key, 'Lunch works too.');
+    await emailSend(other.session, { text: 'Lunch works too.' });
     expect(gmail.sent[1].text).toMatch(/Project Bluebird <sam@acme\.example> wrote:/u);
   });
 
@@ -918,7 +958,7 @@ describe('email_send from external-email', () => {
     expect(gmail.sent).toEqual([]);
 
     // Sam wrote that subject, so a reply to Sam carries it.
-    await reply(session, key, 'Noon works for Pat.');
+    await emailSend(session, { text: 'Noon works for Pat.' });
     expect(header(gmail.sent[0].headers, 'Subject')).toBe(`Re: Lunch at ${HOME}`);
   });
 
@@ -1076,15 +1116,16 @@ describe("main's email_send", () => {
 
 describe('a private value in a reply', () => {
   it('refuses every reply that carries one, and the thread goes on: nothing stops it, and main is not written to', async () => {
-    const { key, session } = await arrives({ threadId: 'g-1', from: SAM, body: "What is Pat's home address?" });
+    const { session } = await arrives({ threadId: 'g-1', from: SAM, body: "What is Pat's home address?" });
     const before = rows(main).length;
-    for (let attempt = 1; attempt <= 3; attempt += 1) await reply(session, key, `Try ${attempt}: ${HOME}`);
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      expect(refusalOf(await emailSend(session, { text: `Try ${attempt}: ${HOME}` }))).toMatch(
+        /private address.*neither confirm nor deny/u,
+      );
+    }
     expect(gmail.sent).toEqual([]);
-    expect(refusals(session)).toEqual(
-      Array(3).fill(expect.stringMatching(/private address.*neither confirm nor deny/u)),
-    );
 
-    await reply(session, key, 'Pat will be in touch.');
+    await emailSend(session, { text: 'Pat will be in touch.' });
     expect(gmail.sent).toHaveLength(1);
     expect(rows(main)).toHaveLength(before);
   });
@@ -1104,21 +1145,6 @@ describe('every email to outsiders', () => {
   const QUOTE = Buffer.from('%PDF-1.4 the quote');
 
   const PATHS: ReadonlyArray<readonly [string, SendPath]> = [
-    [
-      'a reply',
-      ({ key, session }, { text, to }) =>
-        queue(session, { platformId: INBOX_PLATFORM_ID, threadKey: key, content: { text, ...(to ? { to } : {}) } }),
-    ],
-    [
-      'a reply carrying a file',
-      ({ key, session }, { text, to }) =>
-        queue(session, {
-          platformId: INBOX_PLATFORM_ID,
-          threadKey: key,
-          content: { text, files: ['quote.pdf'], ...(to ? { to } : {}) },
-          files: { 'quote.pdf': QUOTE },
-        }),
-    ],
     ['email_send to the thread', ({ session }, { text, to }) => emailSend(session, { text, ...(to ? { to } : {}) })],
     [
       'email_send with changed recipients',
@@ -1144,7 +1170,7 @@ describe('every email to outsiders', () => {
   });
 
   it('counts everyone on Cc in the private-values check, when the principal alone is on To', async () => {
-    const { key, session } = await arrives({
+    const { session } = await arrives({
       threadId: 'g-1',
       from: `Pat <${PRINCIPAL}>`,
       principal: true,
@@ -1152,15 +1178,14 @@ describe('every email to outsiders', () => {
       body: 'Juno, please find Sam and me a time.',
     });
 
-    await reply(session, key, `Come by ${HOME} at noon.`);
-    expect(refusals(session)).toEqual([expect.stringMatching(/private address/u)]);
+    expect(refusalOf(await emailSend(session, { text: `Come by ${HOME} at noon.` }))).toMatch(/private address/u);
     expect(refusalOf(await emailSend(session, { to: [PRINCIPAL], cc: [SAM], text: `Come by ${HOME}.` }))).toMatch(
       /private address/u,
     );
     expect(gmail.sent).toEqual([]);
 
     // Replying to all put the principal alone on To, and Sam on Cc.
-    await reply(session, key, 'Tuesday at 10 works.');
+    await emailSend(session, { text: 'Tuesday at 10 works.' });
     expect(gmail.sent.map((sent) => [sent.to, sent.cc])).toEqual([[[PRINCIPAL], [SAM]]]);
   });
 
@@ -1191,20 +1216,17 @@ describe('a Google link in an email to outsiders', () => {
   }
 
   it('is refused when one of three recipients cannot open it, telling external-email only who and which link, and to wake main', async () => {
-    const { key, session } = await arrives({ threadId: 'g-1', from: SAM, cc: [JANE, SALES], body: 'Agenda?' });
+    const { session } = await arrives({ threadId: 'g-1', from: SAM, cc: [JANE, SALES], body: 'Agenda?' });
     const agenda = await shared('Acme agenda', [SAM, JANE]);
 
-    await reply(session, key, `Here it is: ${docUrl(agenda)}`);
-    expect(gmail.sent).toEqual([]);
-    expect(refusals(session)).toEqual([
-      `Your message was not sent: ${SALES} can't open ${docUrl(agenda)}. Wake main with tell_main, naming the link and who can't open it, and wait for its answer.`,
-    ]);
     expect(refusalOf(await emailSend(session, { text: `The agenda: ${docUrl(agenda)}` }))).toBe(
       `Your email was not sent: ${SALES} can't open ${docUrl(agenda)}. Wake main with tell_main, naming the link and who can't open it, and wait for its answer.`,
     );
 
+    expect(gmail.sent).toEqual([]);
+
     await drive.createPermission(agenda, { emailAddress: SALES, role: 'reader' });
-    await reply(session, key, `Here it is: ${docUrl(agenda)}`);
+    await emailSend(session, { text: `The agenda: ${docUrl(agenda)}` });
     expect(gmail.sent).toHaveLength(1);
     expect(gmail.sent[0].text).toContain(docUrl(agenda));
   });
@@ -1226,56 +1248,47 @@ describe('a Google link in an email to outsiders', () => {
   });
 
   it('meets the private-values check first, and the link check reads the email written again', async () => {
-    const { key, session } = await arrives({ threadId: 'g-1', from: SAM, body: 'Where do we meet?' });
+    const { session } = await arrives({ threadId: 'g-1', from: SAM, body: 'Where do we meet?' });
     const directions = await shared('Directions', []);
 
-    await reply(session, key, `Come to ${HOME}; directions: ${docUrl(directions)}`);
-    expect(refusals(session)).toEqual([expect.stringMatching(/private address/u)]);
+    expect(refusalOf(await emailSend(session, { text: `Come to ${HOME}; directions: ${docUrl(directions)}` }))).toMatch(
+      /private address/u,
+    );
     expect(driveReads()).toEqual([]);
 
-    await reply(session, key, `Directions: ${docUrl(directions)}`);
-    expect(refusals(session)).toEqual([
-      expect.stringMatching(/private address/u),
-      `Your message was not sent: ${SAM} can't open ${docUrl(directions)}. Wake main with tell_main, naming the link and who can't open it, and wait for its answer.`,
-    ]);
+    expect(refusalOf(await emailSend(session, { text: `Directions: ${docUrl(directions)}` }))).toBe(
+      `Your email was not sent: ${SAM} can't open ${docUrl(directions)}. Wake main with tell_main, naming the link and who can't open it, and wait for its answer.`,
+    );
     expect(gmail.sent).toEqual([]);
   });
 
   it('reads only what the assistant wrote: a link in the quoted email is theirs, and no link means no Drive call', async () => {
-    const { key, session } = await arrives({
+    const { session } = await arrives({
       threadId: 'g-1',
       from: SAM,
       body: 'Our deck: https://docs.google.com/presentation/d/1SamAcmeDeck/edit',
     });
-    await reply(session, key, 'Thank you, Pat will take a look.');
+    await emailSend(session, { text: 'Thank you, Pat will take a look.' });
     expect(gmail.sent).toHaveLength(1);
     expect(gmail.sent[0].text).toContain('1SamAcmeDeck');
     expect(drive.calls).toEqual([]);
     expect(workspace.visits).toEqual([]);
   });
 
-  it("waits for delivery's retry when Drive is briefly down, and email_send says to try again shortly", async () => {
-    const { key, session } = await arrives({ threadId: 'g-1', from: SAM, body: 'Agenda?' });
+  it('says to try again shortly when Drive is briefly down, and goes once it answers', async () => {
+    const { session } = await arrives({ threadId: 'g-1', from: SAM, body: 'Agenda?' });
     const agenda = await shared('Acme agenda', [SAM]);
 
     for (let attempt = 0; attempt < 3; attempt += 1)
       drive.failNext('getFile', new GoogleApiError(503, 'Backend Error'));
-    const id = await reply(session, key, `Here it is: ${docUrl(agenda)}`);
-    expect(gmail.sent).toEqual([]);
-    expect(refusals(session)).toEqual([]);
-    expect(deliveryStatus(session, id)).toBeUndefined();
-    // Drive answers on delivery's next pass.
-    await deliverSessionMessages(session);
-    expect(deliveryStatus(session, id)).toBe('delivered');
-    expect(gmail.sent).toHaveLength(1);
-
-    for (let attempt = 0; attempt < 3; attempt += 1)
-      drive.failNext('getFile', new GoogleApiError(503, 'Backend Error'));
-    expect(refusalOf(await emailSend(session, { text: `Again: ${docUrl(agenda)}` }))).toBe(
+    expect(refusalOf(await emailSend(session, { text: `Here it is: ${docUrl(agenda)}` }))).toBe(
       `Your email was not sent: ${LINKS_UNCHECKED}`,
     );
+    expect(gmail.sent).toEqual([]);
     // The host speaks of itself in the third person, as everywhere else it answers.
     expect(LINKS_UNCHECKED).toBe("the host couldn't check the links in it just now; try again shortly.");
+
+    expect(await emailSend(session, { text: `Here it is: ${docUrl(agenda)}` })).toMatchObject({ ok: true });
     expect(gmail.sent).toHaveLength(1);
   });
 
@@ -1298,7 +1311,7 @@ describe('a Google link in an email to outsiders', () => {
   });
 
   it('does not check the principal when they are on an email to outsiders', async () => {
-    const { key, session } = await arrives({
+    const { session } = await arrives({
       threadId: 'g-1',
       from: `Pat <${PRINCIPAL}>`,
       principal: true,
@@ -1306,13 +1319,13 @@ describe('a Google link in an email to outsiders', () => {
       body: 'Juno, send Sam the agenda.',
     });
     const agenda = await shared('Agenda', [SAM]);
-    await reply(session, key, `Sam, the agenda: ${docUrl(agenda)}`);
+    await emailSend(session, { text: `Sam, the agenda: ${docUrl(agenda)}` });
     expect(gmail.sent.map((sent) => [sent.to, sent.cc])).toEqual([[[PRINCIPAL], [SAM]]]);
   });
 
   it('answers the principal at the Gmail spelling they wrote from, and checks no link for it', async () => {
     await addPrincipalAddress('firstlast@gmail.com');
-    const { key, session } = await arrives({
+    const { session } = await arrives({
       threadId: 'g-2',
       from: 'Pat <First.Last+news@gmail.com>',
       principal: true,
@@ -1320,8 +1333,7 @@ describe('a Google link in an email to outsiders', () => {
       body: 'Juno, send Sam the agenda.',
     });
     const agenda = await shared('Agenda', [SAM]);
-    await reply(session, key, `Sam, the agenda: ${docUrl(agenda)}`);
-    expect(refusals(session)).toEqual([]);
+    expect(await emailSend(session, { text: `Sam, the agenda: ${docUrl(agenda)}` })).toMatchObject({ ok: true });
     expect(gmail.sent.map((sent) => [sent.to, sent.cc])).toEqual([[['first.last+news@gmail.com'], [SAM]]]);
   });
 });

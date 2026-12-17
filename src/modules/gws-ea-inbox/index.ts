@@ -8,9 +8,9 @@
  *   on it is `external-email`'s, a session per thread (`email:inbox`).
  * - `main`'s replies leave through ordinary delivery to the principal alone,
  *   which the audience check resolves to the same address
- *   (principal-reply.ts). `external-email`'s go only to the thread's
- *   addresses (outbound.ts, recipients.ts). `email_send` lets either write in
- *   a thread at any time, each by its own rules.
+ *   (principal-reply.ts), or through `email_send` at any time.
+ *   `external-email` writes only with `email_send`, and only to the thread's
+ *   addresses (outbound.ts, recipients.ts).
  * - Mail is the principal's only when Gmail verified that the domain of one
  *   of their addresses sent it (authentication.ts). Mail in their name that
  *   Gmail could not verify is outside mail, and the principal hears of it
@@ -27,7 +27,12 @@ import { isContainerRunning, killContainer } from '../../container-runner.js';
 import { getDb } from '../../db/connection.js';
 import { registerMigration } from '../../db/migrations/index.js';
 import { deleteSession, getSessionsByAgentGroup, updateSession } from '../../db/sessions.js';
-import { registerDeliveryAction, registerDeliveryFailedHook, registerPostDeliveryHook } from '../../delivery.js';
+import {
+  registerDeliveryAction,
+  registerDeliveryFailedHook,
+  registerOutboundGuard,
+  registerPostDeliveryHook,
+} from '../../delivery.js';
 import { readEnvFile } from '../../env.js';
 import { onHostStart } from '../../host-lifecycle.js';
 import { log } from '../../log.js';
@@ -58,10 +63,16 @@ import {
   gwsEaInboxThreadPlacementMigration,
   gwsEaInboxUnsignedNoticesMigration,
 } from './migration.js';
-import { EMAIL_SEND_ACTION, EMAIL_SEND_GUARD, emailSendHandler } from './outbound.js';
+import {
+  EMAIL_SEND_ACTION,
+  EMAIL_SEND_GUARD,
+  emailSendHandler,
+  judgeOutsideEmail,
+  OUTSIDE_EMAIL_GUARD_ID,
+} from './outbound.js';
 import { inboundPace } from './pace.js';
 import { principalRecipients } from './principal-reply.js';
-import { EMAIL_CHANNEL_TYPE, INBOX_PLATFORM_ID, PRINCIPAL_PLATFORM_ID } from './runtime.js';
+import { EMAIL_CHANNEL_TYPE, PRINCIPAL_PLATFORM_ID } from './runtime.js';
 import { emailWords, sendKey } from './send.js';
 import {
   clearThreadAccounts,
@@ -113,6 +124,7 @@ registerRecipientResolver(EMAIL_CHANNEL_TYPE, (send) =>
 );
 
 registerDeliveryAction(EMAIL_SEND_ACTION, emailSendHandler, EMAIL_SEND_GUARD);
+registerOutboundGuard(OUTSIDE_EMAIL_GUARD_ID, judgeOutsideEmail);
 
 // A mail sender is only as trustworthy as the domain behind it, so no email
 // identity may hold a privilege: commands and approvals stay with chat users
@@ -130,16 +142,11 @@ registerInboundDelay(async (_event, session) => {
   return pace.held ? HOLD_UNTIL_RELEASED : pace.deadline;
 });
 
-/** The send record of a row the channel sent: an agent's email on one side of its thread. */
-function emailSend(msg: OutboundMessage): { readonly scope: SendScope; readonly key: string } | undefined {
-  if (msg.channelType !== EMAIL_CHANNEL_TYPE || msg.threadId === null) return undefined;
-  const side =
-    msg.platformId === INBOX_PLATFORM_ID
-      ? 'outside'
-      : msg.platformId === PRINCIPAL_PLATFORM_ID
-        ? 'principal'
-        : undefined;
-  if (side === undefined) return undefined;
+/** The send record of a row the channel sent: `main`'s reply to the principal, the only email an agent's row sends. */
+function replySend(msg: OutboundMessage): { readonly scope: SendScope; readonly key: string } | undefined {
+  if (msg.channelType !== EMAIL_CHANNEL_TYPE || msg.platformId !== PRINCIPAL_PLATFORM_ID || msg.threadId === null) {
+    return undefined;
+  }
   /* eslint-disable no-catch-all/no-catch-all -- a row the inbox could never have sent has no send record */
   let content: unknown;
   try {
@@ -151,11 +158,11 @@ function emailSend(msg: OutboundMessage): { readonly scope: SendScope; readonly 
   const words = emailWords(content);
   return words === undefined
     ? undefined
-    : { scope: { threadKey: msg.threadId, side }, key: sendKey(msg.threadId, words) };
+    : { scope: { threadKey: msg.threadId, side: 'principal' }, key: sendKey(msg.threadId, words) };
 }
 
 async function forgetSend(msg: OutboundMessage, state: 'pending' | 'sent'): Promise<void> {
-  const send = emailSend(msg);
+  const send = replySend(msg);
   if (send !== undefined) await deleteSends(send.scope, send.key, state);
 }
 
