@@ -13,6 +13,8 @@ export const REDACTED = '[REDACTED]';
 
 const MINIMUM_SECRET_LENGTH = 8;
 const MAX_SECRET_FILE_BYTES = 1024 * 1024;
+/** SQLite pages never match printed text, and a live database grows and drops its side files at any moment. */
+const DATABASE_FILE = /\.sqlite(?:-(?:wal|shm|journal))?$/u;
 const MAX_PENDING_LINE_CHARACTERS = 64 * 1024;
 const OMITTED_LINE = `[output line over ${MAX_PENDING_LINE_CHARACTERS / 1024} KiB omitted]`;
 // Enough of a dropped line's unscanned end to finish a PEM marker split across chunks.
@@ -54,7 +56,7 @@ export function registerSecret(value: string): void {
   if (secrets.size !== before) secretsByLength = [...secrets].sort((left, right) => right.length - left.length);
 }
 
-/** Register the contents of every regular file beneath a secret directory. A missing directory registers nothing. */
+/** Register the contents of every regular file beneath a secret directory, databases aside. A missing directory registers nothing. */
 export async function registerSecretDirectory(directory: string): Promise<void> {
   let entries;
   try {
@@ -67,7 +69,7 @@ export async function registerSecretDirectory(directory: string): Promise<void> 
     entries.map(async (entry) => {
       const file = path.join(directory, entry.name);
       if (entry.isDirectory()) return registerSecretDirectory(file);
-      if (!entry.isFile()) return;
+      if (!entry.isFile() || DATABASE_FILE.test(entry.name)) return;
       if ((await lstat(file)).size > MAX_SECRET_FILE_BYTES) {
         throw new GwsEaError('unsafe_secret', `Secret file is too large to register for redaction: ${file}`);
       }

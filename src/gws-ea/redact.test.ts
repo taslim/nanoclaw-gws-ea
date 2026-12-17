@@ -68,6 +68,22 @@ describe('GWS-EA redactor', () => {
     expect(redact(`refresh ${nestedToken}`)).toBe(`refresh ${REDACTED}`);
   });
 
+  it('passes over databases kept beside the secrets, however large, and still refuses another oversized file', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'gws-ea-redact-'));
+    roots.push(root);
+    const apiKey = uniqueSecret('api-key');
+    const oversized = Buffer.alloc(1024 * 1024 + 1, 'x');
+    await writeFile(path.join(root, 'api-key'), apiKey, { mode: 0o600 });
+    for (const suffix of ['', '-wal', '-shm', '-journal'])
+      await writeFile(path.join(root, `messages.sqlite${suffix}`), oversized, { mode: 0o600 });
+
+    await registerSecretDirectory(root);
+    expect(redact(`rejected ${apiKey}`)).toBe(`rejected ${REDACTED}`);
+
+    await writeFile(path.join(root, 'oversized-key'), oversized, { mode: 0o600 });
+    await expect(registerSecretDirectory(root)).rejects.toMatchObject({ code: 'unsafe_secret' });
+  });
+
   it('redacts PEM blocks, including JSON-escaped newlines and truncated blocks', () => {
     expect(redact(`before\n${PEM}\nafter`)).toBe(`before\n${REDACTED}\nafter`);
 
