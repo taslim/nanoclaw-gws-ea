@@ -141,6 +141,12 @@ const SLOTS_HTML = `<!doctype html>
     <div class="slot" style="top: 40px"><button onclick="pick(this)">9:40 am</button><input type="radio" name="t"></div>
     <div class="slot" style="top: 720px"><button onclick="pick(this)">2:15 pm</button><input type="radio" name="t"></div>
     <div class="slot" style="top: 360px"><button onclick="pick(this)">6:05 pm</button></div>
+    <div class="slot" style="top: 1000px">
+      <div role="button" aria-label="7:30 pm" tabindex="0" style="height: 100%" onclick="pick({ textContent: '7:30 pm' })">
+        <div role="combobox" aria-expanded="false" tabindex="0" style="width: 40%; height: 100%" onclick="event.stopPropagation(); pick({ textContent: 'seats' })">Seats</div>
+      </div>
+      <input type="radio" name="t">
+    </div>
     <div id="veil"></div>
     <footer>Two guests</footer>
     <form style="position: absolute; top: 160px; left: 40px; margin: 0" onsubmit="event.preventDefault(); pick(this.elements[0])">
@@ -395,10 +401,10 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
     };
     const mandate: BrowserErrandMandate = { spend: { mode: 'confirm_all' }, effects: ['navigate', 'choose', 'book'] };
 
-    it('presses a button whose centre is under another control, and one that starts behind a fixed bar', async () => {
+    it('presses a button whose centre is covered, never a control nested in it, and one that starts behind a fixed bar', async () => {
       const { context } = await setupBrowserErrand({ id: 'errand-slots', mandate });
       await page.goto(`${baseUrl}/slots`);
-      for (const slot of ['9:40 am', '2:15 pm']) {
+      for (const slot of ['9:40 am', '2:15 pm', '7:30 pm']) {
         const { observation } = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
         const pressed = await executeBrowserBatch(
           context,
@@ -416,7 +422,7 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
         );
         expect(pressed.status).toBe('completed');
       }
-      expect(await page.evaluate('window.picked')).toEqual(['9:40 am', '2:15 pm']);
+      expect(await page.evaluate('window.picked')).toEqual(['9:40 am', '2:15 pm', '7:30 pm']);
     }, 30_000);
 
     it('never presses through a full cover, and says the control is covered', async () => {
