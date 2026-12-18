@@ -1500,33 +1500,53 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
     }
   });
 
-  it('shows a decision deadline in the principal timezone on the page, status and live viewer', async () => {
-    const id = 'decision-zone';
-    await createControlErrand(id);
-    const deadline = new Date(Date.now() + 600_000).toISOString();
-    const expected = formatLocalTime(deadline, 'Asia/Tokyo');
-    await getDb().run("UPDATE gws_ea_profile SET principal_timezone = 'Asia/Tokyo' WHERE singleton = 1");
-    const opened = await coordinator.openDecision({
-      errandId: id,
-      expectedEpoch: 1,
-      kind: 'judge_confirm',
-      binding: { expires_at: deadline },
-      prompt: { title: 'Confirm', options: ['Approve', 'Deny'] },
-    });
-    expect(opened.ok).toBe(true);
-    errandCockpit.attachErrand(id, makeFakePage().page);
-    const get = (suffix: string) =>
-      httpCall(port, { path: '/browser/' + id + suffix, headers: { 'cf-access-jwt-assertion': PRINCIPAL } });
-    expect((await get('')).body).toContain('Expires ' + expected);
-    const expiry = { expiresAt: deadline, expiresLabel: expected };
-    expect(JSON.parse((await get('/status')).body)).toMatchObject({ openDecision: expiry });
-    const viewer = await openViewer(id);
-    try {
-      expect(viewer.messages.find((message) => message.type === 'decision')).toMatchObject({ decision: expiry });
-    } finally {
-      viewer.ws.close();
-    }
-  });
+  it.each(['current', 'missing', 'later', 'expired grant'])(
+    'applies the bound deadline in the principal timezone on the page, status and live viewer (%s)',
+    async (outer) => {
+      const id = 'decision-zone';
+      await createControlErrand(id);
+      const expired = outer === 'expired grant';
+      const deadline = new Date(Date.now() + (expired ? -60_000 : 600_000)).toISOString();
+      const expected = formatLocalTime(deadline, 'Asia/Tokyo');
+      await getDb().run("UPDATE gws_ea_profile SET principal_timezone = 'Asia/Tokyo' WHERE singleton = 1");
+      const opened = await coordinator.openDecision({
+        errandId: id,
+        expectedEpoch: 1,
+        kind: 'judge_confirm',
+        binding: { expires_at: deadline },
+        prompt: { title: 'Confirm', options: ['Approve', 'Deny'] },
+      });
+      expect(opened.ok).toBe(true);
+      if (outer !== 'current') {
+        await getDb().run(
+          'UPDATE gws_ea_browser_decisions SET expires_at = ? WHERE errand_id = ?',
+          outer === 'missing' ? null : new Date(Date.parse(deadline) + 3_600_000).toISOString(),
+          id,
+        );
+      }
+      errandCockpit.attachErrand(id, makeFakePage().page);
+      const get = (suffix: string) =>
+        httpCall(port, { path: '/browser/' + id + suffix, headers: { 'cf-access-jwt-assertion': PRINCIPAL } });
+      const html = (await get('')).body;
+      if (expired) {
+        expect(html).toContain('data-open-decision-id=""');
+      } else {
+        expect(html).toContain('Expires ' + expected);
+        expect(html).toContain(`datetime="${deadline}"`);
+        expect(html).toMatch(/data-server-now-ms="\d+"/u);
+      }
+      const expiry = expired ? null : { expiresAt: deadline, expiresLabel: expected, serverNowMs: expect.any(Number) };
+      expect(JSON.parse((await get('/status')).body)).toMatchObject({ openDecision: expiry });
+      const viewer = await openViewer(id);
+      try {
+        expect(
+          viewer.messages.find((message) => message.type === 'decision' || message.type === 'decision_cleared'),
+        ).toMatchObject(expired ? { type: 'decision_cleared' } : { type: 'decision', decision: expiry });
+      } finally {
+        viewer.ws.close();
+      }
+    },
+  );
 
   it('uses the principal clock for hold deadlines on the page, status and viewer', async () => {
     const id = 'hold-zone';
@@ -4024,7 +4044,10 @@ describe('ErrandCockpitClient behavioral regressions', () => {
     getContext?: () => Record<string, unknown>;
   }
 
-  function mountCockpitClient(initialDataset: Record<string, string>) {
+  function mountCockpitClient(
+    initialDataset: Record<string, string>,
+    initialDecision?: { readonly id: string; readonly expiresAt: string; readonly serverNowMs: number },
+  ) {
     const byId = new Map<string, MockElement>();
     const allElements: MockElement[] = [];
     const docListeners = new Map<string, Array<(ev: unknown) => void>>();
@@ -4183,8 +4206,14 @@ describe('ErrandCockpitClient behavioral regressions', () => {
       controller: 'agent',
       controlEpoch: '1',
       initialRole: 'watch',
+      openDecisionId: initialDecision?.id ?? '',
       ...initialDataset,
     };
+    const decisionBanner = makeEl(FakeHTMLElement, 'cockpit-decision-banner', { hidden: !initialDecision });
+    const decisionExpiry = Object.assign(makeEl(FakeHTMLElement, 'cockpit-decision-expiry'), {
+      dateTime: initialDecision?.expiresAt ?? '',
+    });
+    if (initialDecision) decisionExpiry.dataset.serverNowMs = String(initialDecision.serverNowMs);
     const frame = makeEl(FakeHTMLElement, 'takeover-frame');
     const stage = makeEl(FakeHTMLElement, 'takeover-stage');
     const canvas = makeEl(FakeHTMLCanvasElement, 'takeover-canvas', { width: 640, height: 400 });
@@ -4380,6 +4409,8 @@ describe('ErrandCockpitClient behavioral regressions', () => {
 
     return {
       root,
+      decisionBanner,
+      decisionExpiry,
       frame,
       stage,
       canvas: canvas as MockElement & { drawCalls: unknown[][] },
@@ -4426,6 +4457,73 @@ describe('ErrandCockpitClient behavioral regressions', () => {
       },
     };
   }
+
+  it.each(['page', 'socket', 'status'])(
+    'times %s decisions against the server despite device clock skew',
+    async (source) => {
+      vi.useFakeTimers();
+      const serverNowMs = Date.parse('2026-12-18T12:00:00Z');
+      vi.setSystemTime(serverNowMs + 15 * 60_000);
+      const decision = { id: 'confirm', expiresAt: new Date(serverNowMs + 600_000).toISOString(), serverNowMs };
+      const client = mountCockpitClient({ controller: 'awaiting_decision' }, source === 'page' ? decision : undefined);
+      try {
+        const socket = client.sockets[0];
+        if (source === 'socket') socket.emitMessage(JSON.stringify({ type: 'decision', decision }));
+        if (source === 'status') {
+          client.fetchMock.mockResolvedValueOnce({
+            ...statusResponse(true, 1),
+            json: async () => ({
+              controller: 'awaiting_decision',
+              controlEpoch: 1,
+              live: true,
+              openDecision: decision,
+            }),
+          });
+          socket.emitClose(4410);
+        }
+        await vi.advanceTimersByTimeAsync(1);
+        expect(client.decisionBanner.hidden).toBe(false);
+        expect(client.decisionExpiry.dateTime).toBe(decision.expiresAt);
+        vi.setSystemTime(serverNowMs - 15 * 60_000);
+        await vi.advanceTimersByTimeAsync(599_998);
+        expect(client.decisionBanner.hidden).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(client.decisionBanner.hidden).toBe(true);
+      } finally {
+        client.dispose();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it('cancels the previous expiry when a confirmation is replaced or cleared', () => {
+    vi.useFakeTimers();
+    const client = mountCockpitClient({ controller: 'awaiting_decision' });
+    try {
+      const socket = client.sockets[0];
+      const show = (id: string, duration: number) =>
+        socket.emitMessage(
+          JSON.stringify({
+            type: 'decision',
+            decision: { id, expiresAt: new Date(Date.now() + duration).toISOString(), serverNowMs: Date.now() },
+          }),
+        );
+      show('first', 100);
+      show('second', 200);
+      vi.advanceTimersByTime(100);
+      expect(client.decisionBanner.hidden).toBe(false);
+      socket.emitMessage(JSON.stringify({ type: 'decision_cleared' }));
+      expect(client.decisionBanner.hidden).toBe(true);
+      show('third', 300);
+      vi.advanceTimersByTime(100);
+      expect(client.decisionBanner.hidden).toBe(false);
+      vi.advanceTimersByTime(200);
+      expect(client.decisionBanner.hidden).toBe(true);
+    } finally {
+      client.dispose();
+      vi.useRealTimers();
+    }
+  });
 
   it.each(['replaced', 'expired', 'disconnected', 'private'] as const)(
     'removes private forms and the modal focus trap on %s',

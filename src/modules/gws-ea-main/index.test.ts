@@ -344,6 +344,7 @@ describe("GWS-EA's guidance for main", () => {
     expect(document.match(/Never ask for or accept card details in chat/gu)).toHaveLength(1);
     expect(document).toContain('Keep browser steps and links out of routine updates.');
     expect(document).toContain('If `open_decision.chat_approval` is sending or sent, wait for the answer.');
+    expect(document).toContain('Share the link on request even while approval is pending.');
     expect(document).toContain('Only the principal can confirm a browser action.');
     expect(document).toContain('If a reply is enough, ask in chat without a link.');
     expect(document).toContain('when they ask for browser access or need to act on the page');

@@ -243,42 +243,27 @@ function parseDecisionView(
   decision: BrowserDecisionRow | undefined,
   clock?: PrincipalClock,
 ): OpenDecisionViewData | undefined {
-  if (!decision) return undefined;
+  const view = publicDecision(decision, clock);
+  if (!view) return undefined;
+  const { prompt, ...details } = view;
   let title = 'Decision needed';
   let question = '';
   const options: Array<{ readonly label: string; readonly value: string }> = [];
-  /* eslint-disable no-catch-all/no-catch-all -- tolerate partial prompt JSON */
-  try {
-    const parsed = JSON.parse(decision.prompt_json);
-    if (isRecord(parsed)) {
-      if (typeof parsed.title === 'string' && parsed.title.trim()) title = stripUnsafeChars(parsed.title);
-      if (typeof parsed.question === 'string') question = stripUnsafeChars(parsed.question);
-      else if (typeof parsed.summary === 'string') question = stripUnsafeChars(parsed.summary);
-      if (Array.isArray(parsed.options)) {
-        for (const opt of parsed.options) {
-          if (typeof opt === 'string' && opt.trim()) options.push({ label: stripUnsafeChars(opt), value: opt });
-          else if (isRecord(opt) && typeof opt.label === 'string' && opt.label.trim()) {
-            options.push({
-              label: stripUnsafeChars(opt.label),
-              value: typeof opt.value === 'string' ? opt.value : opt.label,
-            });
-          }
-        }
+  if (typeof prompt.title === 'string' && prompt.title.trim()) title = stripUnsafeChars(prompt.title);
+  if (typeof prompt.question === 'string') question = stripUnsafeChars(prompt.question);
+  else if (typeof prompt.summary === 'string') question = stripUnsafeChars(prompt.summary);
+  if (Array.isArray(prompt.options)) {
+    for (const opt of prompt.options) {
+      if (typeof opt === 'string' && opt.trim()) options.push({ label: stripUnsafeChars(opt), value: opt });
+      else if (isRecord(opt) && typeof opt.label === 'string' && opt.label.trim()) {
+        options.push({
+          label: stripUnsafeChars(opt.label),
+          value: typeof opt.value === 'string' ? opt.value : opt.label,
+        });
       }
     }
-  } catch {
-    // defaults remain
   }
-  /* eslint-enable no-catch-all/no-catch-all */
-  return {
-    id: decision.id,
-    kind: decision.kind,
-    title,
-    question,
-    options,
-    expiresAt: decision.expires_at,
-    expiresLabel: formatPrincipalTime(clock, decision.expires_at),
-  };
+  return { ...details, title, question, options };
 }
 
 function extractMultipartBoundary(contentType: string): string | undefined {
@@ -814,7 +799,7 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
               holdExpiresAt: errand.hold_expires_at,
               holdExpiresLabel: formatPrincipalTime(clock, errand.hold_expires_at),
               ...(pendingPayment ? { pendingPaymentAmount: pendingPayment.amountSummary } : {}),
-              openDecision: openDecision ? publicDecision(openDecision, clock) : null,
+              openDecision: publicDecision(openDecision, clock),
             };
             response.writeHead(200, {
               ...pageHeaders(),
@@ -873,7 +858,7 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
         if (errand) {
           const liveTab = hasLiveErrand(id);
           const watchId = new URLSearchParams(request.url?.split('?')[1] ?? '').get('watch');
-          const [shell, clock, openDecision, row] = await Promise.all([
+          const [shell, clock, decisionRow, row] = await Promise.all([
             isHead ? undefined : loadShell(),
             isHead ? undefined : safePrincipalClock(),
             coordinator.getOpenDecision(id),
@@ -893,6 +878,7 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
                 )
               : undefined;
           if (watchId !== null && !sleepingWatchRow) return refuse(response);
+          const openDecision = parseDecisionView(decisionRow, clock);
           const isStatic =
             errand.controller === 'completed' ||
             errand.controller === 'cancelled' ||
@@ -960,7 +946,7 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
                 privateMode: errand.private_mode === 1,
                 holdExpiresAt: errand.hold_expires_at ?? '',
                 ...(pendingPayment ? { pendingPaymentAmount: pendingPayment.amountSummary } : {}),
-                openDecision: parseDecisionView(openDecision, clock),
+                openDecision,
               },
             },
             outcome: '',

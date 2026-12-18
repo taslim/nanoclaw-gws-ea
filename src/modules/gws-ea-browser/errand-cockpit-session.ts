@@ -14,6 +14,7 @@ import { refuseUpgrade } from '../gws-ea-web/server.js';
 import { getModalController } from './vendor/modal-state.js';
 import {
   ErrandControlCoordinator,
+  decisionDeadline,
   decisionExpired,
   type BrowserDecisionRow,
   type BrowserErrandRow,
@@ -446,7 +447,10 @@ function errandStatePayload(
   };
 }
 
-export function publicDecision(decision: BrowserDecisionRow, clock: PrincipalClock | undefined) {
+export function publicDecision(decision: BrowserDecisionRow | null | undefined, clock: PrincipalClock | undefined) {
+  const serverNowMs = Date.now();
+  if (!decision || decisionExpired(decision, serverNowMs)) return null;
+  const expiresAt = decisionDeadline(decision);
   let prompt: Record<string, unknown> = {};
   /* eslint-disable no-catch-all/no-catch-all -- defensive parse of stored prompt JSON */
   try {
@@ -461,8 +465,9 @@ export function publicDecision(decision: BrowserDecisionRow, clock: PrincipalClo
     kind: decision.kind,
     controlEpoch: decision.control_epoch,
     prompt,
-    expiresAt: decision.expires_at,
-    expiresLabel: formatPrincipalTime(clock, decision.expires_at),
+    serverNowMs,
+    expiresAt,
+    expiresLabel: formatPrincipalTime(clock, expiresAt),
   };
 }
 
@@ -1145,12 +1150,8 @@ export class ErrandCockpitManager {
   }
 
   private sendDecision(client: CockpitClient, decision: BrowserDecisionRow | null | undefined): void {
-    sendJson(
-      client,
-      decision && !decisionExpired(decision, Date.now())
-        ? { type: 'decision', decision: publicDecision(decision, client.clock) }
-        : { type: 'decision_cleared' },
-    );
+    const view = publicDecision(decision, client.clock);
+    sendJson(client, view ? { type: 'decision', decision: view } : { type: 'decision_cleared' });
   }
 
   broadcastErrandDecision(errandId: string, decision: BrowserDecisionRow | null): void {

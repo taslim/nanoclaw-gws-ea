@@ -696,22 +696,27 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     });
   }
 
-  function scheduleDecisionExpiry(expiresAt) {
-    clearTimeout(decisionExpiryTimer);
-    const remaining = Date.parse(expiresAt || '') - Date.now();
-    if (!Number.isFinite(remaining) || !activeDecisionId) return;
-    const id = activeDecisionId;
-    decisionExpiryTimer = setTimeout(() => {
-      if (disposed || id !== activeDecisionId) return;
-      if (Date.parse(expiresAt) > Date.now()) { scheduleDecisionExpiry(expiresAt); return; }
-      renderDecision(null);
-    }, Math.max(0, Math.min(remaining, 2147483647)));
+  function scheduleDecisionExpiry(expiresAt, serverNowMs) {
+    if (!activeDecisionId || !expiresAt || !Number.isFinite(serverNowMs)) return;
+    // Only the server's clock determines the time left. Track elapsed time
+    // locally even if the device clock changes while the prompt is open.
+    const deadline = performance.now() + (Date.parse(expiresAt) - serverNowMs);
+    function check() {
+      const remaining = deadline - performance.now();
+      if (!(remaining > 0)) return renderDecision(null);
+      const timer = setTimeout(() => {
+        if (!disposed && decisionExpiryTimer === timer) check();
+      }, Math.min(Math.ceil(remaining), 2147483647));
+      decisionExpiryTimer = timer;
+    }
+    check();
   }
 
   function renderDecision(decision) {
     if (!decisionBanner) return;
     clearTimeout(decisionExpiryTimer);
-    if (!decision || Date.parse(decision.expiresAt || '') <= Date.now()) {
+    decisionExpiryTimer = undefined;
+    if (!decision) {
       activeDecisionId = '';
       decisionBanner.hidden = true;
       return;
@@ -739,7 +744,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       }
     }
     decisionBanner.hidden = false;
-    scheduleDecisionExpiry(decision.expiresAt);
+    scheduleDecisionExpiry(decision.expiresAt, decision.serverNowMs);
   }
 
   async function submitDecision(choice, customText) {
@@ -1792,7 +1797,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     window.visualViewport.addEventListener('resize', sizeViewport);
     sizeViewport();
   }
-  if (decisionExpiry) scheduleDecisionExpiry(decisionExpiry.dateTime);
+  if (decisionExpiry) scheduleDecisionExpiry(decisionExpiry.dateTime, Number(decisionExpiry.dataset.serverNowMs));
   window.addEventListener('pagehide', () => {
     clearTimeout(decisionExpiryTimer);
     if (stageResize) stageResize.disconnect();
