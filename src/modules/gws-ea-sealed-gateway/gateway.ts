@@ -64,9 +64,9 @@ export async function setSealedGatewayGrants(
   for (const id of secrets) {
     if (target.kind === 'none' || id !== target.secretId) await client.detachAgentSecretGrant(agentId, id);
   }
-  if (target.kind === 'none' || connections.length || secrets.some((id) => id !== target.secretId)) {
-    await client.invalidateGatewayCache();
-  }
+  // On retry the previous pass may have removed everything in storage but
+  // failed to clear the gateway. Confirm that removal before adding a model.
+  await client.invalidateGatewayCache();
   if (target.kind === 'model-only' && !secrets.includes(target.secretId)) {
     await client.attachAgentSecretGrant(agentId, target.secretId);
   }
@@ -74,8 +74,9 @@ export async function setSealedGatewayGrants(
 
 /** Create this group's identity if absent, enforce model-only access and verify the result. */
 export async function reconcileSealedGateway(group: string, label: string): Promise<void> {
-  if ((await sealedGatewayDrift(group, label)).length === 0) return;
   const client = sealedGatewayAdmin(label);
+  // A failed invalidation can also leave exactly the desired model in storage.
+  if ((await sealedGatewayDrift(group, label, client)).length === 0) return client.invalidateGatewayCache();
   const secret = await modelSecret(client, group, label);
   if (!secret) throw new Error(`${label} cannot start because ${UNRECORDED_MODEL}`);
   let current = await sealedGatewayIdentity(client, group, label);
@@ -90,13 +91,16 @@ export async function reconcileSealedGateway(group: string, label: string): Prom
     throw new Error(`${label} gateway identity is in legacy all-secrets mode; upgrade or reconvert OneCLI`);
   }
   await setSealedGatewayGrants(client, current.id, { kind: 'model-only', secretId: secret });
-  const problems = await sealedGatewayDrift(group, label);
+  const problems = await sealedGatewayDrift(group, label, client);
   if (problems.length > 0) throw new Error(`${label} gateway reconciliation failed: ${problems.join('; ')}`);
 }
 
 /** Admission reads the gateway; a cached successful reconcile is not authority to start. */
-export async function sealedGatewayDrift(group: string, label: string): Promise<string[]> {
-  const client = sealedGatewayAdmin(label);
+export async function sealedGatewayDrift(
+  group: string,
+  label: string,
+  client: OnecliAdmin = sealedGatewayAdmin(label),
+): Promise<string[]> {
   const model = modelSecret(client, group, label);
   // The identity's own drift returns before the model credential is awaited; its failure must not go unhandled.
   void model.catch(() => undefined);
@@ -115,10 +119,11 @@ export async function sealedGatewayDrift(group: string, label: string): Promise<
 export function sealedGatewayAdmission(group: string, label: string): ExistingGatewayIdentity {
   return {
     async verifyGatewayIdentity() {
-      const problems = await sealedGatewayDrift(group, label);
+      const client = sealedGatewayAdmin(label);
+      const problems = await sealedGatewayDrift(group, label, client);
       if (problems.length) throw new Error(`${label} may not start: ${problems.join('; ')}`);
       // Even an already-clean grant list can follow a lost DELETE acknowledgement.
-      await sealedGatewayAdmin(label).invalidateGatewayCache();
+      await client.invalidateGatewayCache();
     },
   };
 }

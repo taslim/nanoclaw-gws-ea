@@ -109,3 +109,34 @@ it('requires readback even when the gateway acknowledges a connection removal', 
     'browser gateway reconciliation failed: its gateway identity has app connection grants',
   );
 });
+
+it.each(['kept', 'missing'])(
+  'requires fresh cache acknowledgement after removing an app even when the model grant was %s',
+  async (model) => {
+    const sealed = useFakeGateway().createDefault('ag-sealed', 'browser');
+    if (model === 'kept') sealed.secrets.push(MODEL_SECRET.id);
+    sealed.connections.push('app');
+    const serve = fetch;
+    const acknowledge = vi
+      .fn<() => boolean>()
+      .mockReturnValueOnce(false)
+      .mockReturnValueOnce(false)
+      .mockReturnValue(true);
+    const api = vi.fn(async (input: string | URL | Request, init?: RequestInit) =>
+      String(input).endsWith('/v1/cache/invalidate') && init?.method === 'POST'
+        ? Response.json({ invalidated: acknowledge() })
+        : serve(input, init),
+    );
+    vi.stubGlobal('fetch', api);
+
+    const reconcile = () => reconcileSealedGateway('ag-sealed', 'browser');
+    await expect(reconcile()).rejects.toThrow('did not confirm gateway cache invalidation');
+    expect(sealed.connections).toEqual([]);
+    await expect(reconcile()).rejects.toThrow('did not confirm gateway cache invalidation');
+    expect(sealed.secrets).toEqual(model === 'kept' ? [MODEL_SECRET.id] : []);
+    await expect(reconcile()).resolves.toBeUndefined();
+    expect(sealed.secrets).toEqual([MODEL_SECRET.id]);
+    expect(api.mock.calls.filter(([, init]) => init?.method === 'DELETE')).toHaveLength(1);
+    expect(acknowledge).toHaveBeenCalledTimes(3);
+  },
+);
