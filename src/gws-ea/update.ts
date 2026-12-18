@@ -794,7 +794,7 @@ export function updatePreviewLines(preview: UpdatePreview): string[] {
       : []),
     ...(!onecliUsesAgentGrants(gateway.currentVersion) && onecliUsesAgentGrants(gateway.releaseVersion)
       ? [
-          'The upgrade stops before conversion if OneCLI would discard network rules, behavioral rules or a blocking project default.',
+          'The upgrade stops if conversion would publish pending policy changes or remove rate limits, network or behavioral rules, secret blocks or approvals, or a blocking project default.',
           'This release migrates the OneCLI database, converting agents to explicit grants. Rolling back restores the pre-upgrade database, undoing later credential and grant changes.',
         ]
       : []),

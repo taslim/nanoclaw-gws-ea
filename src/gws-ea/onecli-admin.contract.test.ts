@@ -46,6 +46,7 @@ import {
 import { createOnecliAdmin, fetchOnecliApiKey, type OnecliAdmin } from './onecli-admin.js';
 import { createOnecliRuntimeLayout, renderOnecliCompose, type OnecliRuntimeLayout } from './onecli-compose.js';
 import { resolveWrapperGatewayImage } from './onecli-gateway-image.js';
+import { POLICY_LOSS_QUERY } from './onecli-upgrade-policy.js';
 import { ONECLI_GATEWAY_VERSION } from './pins.js';
 import { resolveDockerEndpoint } from './prerequisites.js';
 import { buildToolEnvironment, runSanitizedCommand, type SanitizedCommandResult } from './process.js';
@@ -359,22 +360,49 @@ async function verifyPolicyFence(layout: OnecliRuntimeLayout, file: string): Pro
   const blocked = randomUUID();
   const disabled = randomUUID();
   const blocklist = randomUUID();
+  const publishedBlocklist = randomUUID();
   const legacyRule = randomUUID();
+  const connection = randomUUID();
+  const limit = randomUUID();
+  const toolBlock = randomUUID();
+  const draftToolBlock = randomUUID();
+  const safe = randomUUID();
+  const safeDraft = randomUUID();
+  const held = randomUUID();
+  const secretBlock = randomUUID();
   await sql(`
     BEGIN;
     INSERT INTO projects(id, organization_id, updated_at)
     SELECT project.id, org.id, now() FROM (SELECT id FROM organizations LIMIT 1) org
     CROSS JOIN (VALUES ('${project}'), ('${legacy}')) AS project(id);
+    INSERT INTO app_connections(id,project_id,provider,updated_at)
+      VALUES ('${connection}','${project}','github',now());
     INSERT INTO policy_rules_v2(id,scope,project_id,status,generation,priority,source,enabled,is_default,name,action,conditions,updated_at) VALUES
       ('${old}','project','${project}','published',1,0,'custom',true,false,'previous','block',null,now()),
-      ('${active}','project','${project}','published',2,0,'custom',true,false,'network','block',null,now()),
-      ('${behavior}','project','${project}','draft',0,0,'custom',true,false,'behavior','block','[{"target":"path","operator":"equals","value":"/private"}]',now()),
+      ('${active}','project','${project}','published',2,3,'custom',true,false,'network','block',null,now()),
+      ('${behavior}','project','${project}','draft',0,3,'custom',true,false,'behavior','block','[{"target":"path","operator":"equals","value":"/private"}]',now()),
       ('${disabled}','project','${project}','draft',0,1,'custom',false,false,'disabled','block',null,now()),
       ('${blocklist}','project','${project}','draft',0,2,'blocklist',true,false,'retained','block',null,now()),
-      ('${blocked}','project','${project}','draft',0,3,'default',true,true,'terminal','block',null,now());
+      ('${publishedBlocklist}','project','${project}','published',2,2,'blocklist',true,false,'retained','block',null,now()),
+      ('${blocked}','project','${project}','draft',0,3,'default',true,true,'terminal','block',null,now()),
+      ('${limit}','project','${project}','draft',0,4,'custom',true,false,'capped','allow',null,now()),
+      ('${toolBlock}','project','${project}','published',2,5,'custom',true,false,'tool','block',null,now()),
+      ('${draftToolBlock}','project','${project}','draft',0,5,'custom',false,false,'tool','block',null,now()),
+      ('${safe}','project','${project}','published',2,0,'custom',true,false,'ordinary','allow',null,now()),
+      ('${safeDraft}','project','${project}','draft',0,1,'custom',true,false,'renamed','allow',null,now()),
+      ('${held}','project','${project}','draft',0,7,'custom',true,false,'held','allow',null,now()),
+      ('${secretBlock}','project','${project}','draft',0,8,'custom',true,false,'denied','block',null,now());
+    UPDATE policy_rules_v2 SET rate_limit=3, rate_limit_window='minute' WHERE id='${limit}';
+    UPDATE policy_rules_v2 SET require_approval=true WHERE id='${held}';
     INSERT INTO policy_rule_targets(id,rule_id,kind,host_pattern)
     SELECT gen_random_uuid()::text, id,'network','contract.invalid' FROM policy_rules_v2
-    WHERE project_id='${project}' AND id IN ('${old}','${active}','${disabled}','${blocklist}');
+    WHERE project_id='${project}' AND id IN ('${old}','${active}','${disabled}','${blocklist}','${publishedBlocklist}');
+    INSERT INTO policy_rule_targets(id,rule_id,kind,app_connection_id,app_tools)
+    SELECT gen_random_uuid()::text, id,'connection','${connection}',
+      CASE WHEN id='${safeDraft}' THEN ARRAY['write','read'] ELSE ARRAY['read','write'] END
+    FROM policy_rules_v2 WHERE id IN ('${limit}','${toolBlock}','${draftToolBlock}','${safe}','${safeDraft}');
+    INSERT INTO policy_rule_targets(id,rule_id,kind,secret_scope)
+    SELECT gen_random_uuid()::text,id,'secret','project' FROM policy_rules_v2 WHERE id IN ('${held}','${secretBlock}');
     INSERT INTO policy_rules(id, project_id, name, host_pattern, action, enabled, updated_at)
     VALUES ('${legacyRule}','${legacy}','legacy','contract.invalid','block',true,now());
     COMMIT;
@@ -386,15 +414,48 @@ async function verifyPolicyFence(layout: OnecliRuntimeLayout, file: string): Pro
   if (!(failure instanceof Error)) throw new Error('Expected a policy loss diagnostic');
   for (const affected of [project, legacy, active, behavior, blocked, legacyRule])
     expect(failure.message).toContain(affected);
-  for (const excluded of [old, disabled, blocklist, '/private', 'contract.invalid'])
+  expect(failure.message).toContain(`draft rate-limit rule ${limit}`);
+  expect(failure.message).toContain(`unpublished change to published rule ${toolBlock}`);
+  for (const id of [held, secretBlock]) expect(failure.message).toContain(`draft secret-policy rule ${id}`);
+  for (const excluded of [
+    old,
+    disabled,
+    blocklist,
+    publishedBlocklist,
+    draftToolBlock,
+    safe,
+    safeDraft,
+    connection,
+    '/private',
+    'contract.invalid',
+  ])
     expect(failure.message).not.toContain(excluded);
   await expect(stat(file)).rejects.toMatchObject({ code: 'ENOENT' });
+  // Isolate the connection rules. A renamed allow and a published Block with the same tools are safe.
   await sql(`
     BEGIN;
     DELETE FROM policy_rules WHERE project_id = '${legacy}';
-    DELETE FROM projects WHERE id IN ('${project}','${legacy}');
+    DELETE FROM policy_rules_v2 WHERE project_id='${project}'
+      AND id NOT IN ('${safe}','${safeDraft}','${toolBlock}','${draftToolBlock}');
+    UPDATE policy_rules_v2 SET enabled=true WHERE id='${draftToolBlock}';
     COMMIT;
   `);
+  const inspect = async (): Promise<unknown> => JSON.parse((await sql(POLICY_LOSS_QUERY)).stdout);
+  expect(await inspect()).toEqual([]);
+  await sql(`UPDATE policy_rule_targets SET app_tools=ARRAY['read'] WHERE rule_id='${draftToolBlock}'`);
+  expect(await inspect()).toEqual([
+    [project, 'unpublished', 'draft', draftToolBlock],
+    [project, 'unpublished', 'published', toolBlock],
+  ]);
+  await sql(`
+    UPDATE policy_rule_targets SET app_tools=ARRAY['read','write'] WHERE rule_id='${draftToolBlock}';
+    UPDATE policy_rules_v2 SET rate_limit=3,rate_limit_window='minute' WHERE id IN ('${safe}','${safeDraft}');
+  `);
+  expect(await inspect()).toEqual([
+    [project, 'rate-limit', 'draft', safeDraft],
+    [project, 'rate-limit', 'published', safe],
+  ]);
+  await sql(`DELETE FROM projects WHERE id IN ('${project}','${legacy}')`);
 }
 
 describe.runIf(CONTRACT)('OneCLI 1.42.0 -> 1.45.0 -> 1.42.0 upgrade and rollback contract', () => {

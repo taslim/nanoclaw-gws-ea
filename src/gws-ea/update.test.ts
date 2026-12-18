@@ -1950,6 +1950,7 @@ describe('OneCLI 1.42.0 -> 1.45.0 gateway upgrade', GIT_HEAVY, () => {
     const preview = updatePreviewLines(staged.preview).join('\n');
     expect(preview).toContain(`Gateway version: 1.42.0 → ${LAUNCHER_PINS.onecliGateway}`);
     expect(preview).toContain('converting agents to explicit grants');
+    expect(preview).toContain('publish pending policy changes or remove rate limits');
 
     const { run } = cli(host, state, next, runtime);
     expect(await run(['update', '--id', runtime.instance_id, '--yes'])).toBe(0);

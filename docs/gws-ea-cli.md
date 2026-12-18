@@ -429,12 +429,17 @@ what the assistant retains.
 
 The OneCLI upgrade from 1.42.0 to 1.45.0 converts access to per-agent grants.
 Before the first 1.45 boot, the assistant stops the gateway and its policy
-editor, then checks each project's policies. The upgrade stops if conversion
-would drop a network or behavioral rule or change a blocking project default
-to allow. The error lists the project and rule IDs for the current publication,
-draft or legacy policy. Verify an equivalent restriction is in force before
-retiring an affected rule. Publish the replacement in 1.42 and retry the
-update. If there is no equivalent protection, keep the assistant on 1.42.
+editor, then checks each project's policies. Conversion publishes the draft.
+If the draft changes access, the upgrade stops. Review the pending edits in
+1.42 and publish or discard them before retrying. Renaming a rule or changing
+the order of tools within a target does not change access.
+
+The upgrade also stops if conversion would drop a request rate limit, a
+network or behavioral rule, a Block or approval requirement on a secret,
+or a blocking project default. The error lists the affected project and rule
+IDs. Verify an equivalent restriction is in force before retiring a rule.
+Publish the replacement in 1.42 and retry the update. If there is no
+equivalent protection, keep the assistant on 1.42.
 The [upstream converter](https://github.com/onecli/onecli/blob/v1.45.0/packages/api/src/services/policy-grant-conversion/convert.ts)
 retains blocklist entries and can report success after discarding other rules.
 

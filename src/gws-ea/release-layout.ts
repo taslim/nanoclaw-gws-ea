@@ -403,6 +403,14 @@ async function copyState(from: string, to: string, complete?: (building: string)
   await syncDirectory(path.dirname(to));
 }
 
+/** A failed publish or a process exit between the two renames leaves the old snapshot here. */
+async function recoverSnapshot(snapshot: string, previous: string): Promise<void> {
+  if (!(await exists(snapshot)) && (await exists(previous))) {
+    await rename(previous, snapshot);
+    await syncDirectory(path.dirname(snapshot));
+  }
+}
+
 /**
  * Copy `state/` to `snapshots/<op>/` while fenced, beside a record of the
  * release it was taken from and the fence it was taken under. A snapshot `op`
@@ -420,21 +428,39 @@ export async function takeSnapshot(
 ): Promise<string> {
   requireReleaseName(release);
   const snapshot = layout.snapshot(op);
+  const previous = `${snapshot}.previous`;
   const epoch = await assertFenced(layout, 'no snapshot is taken');
-  if (await lstatIfPresent(snapshot)) {
-    const previous = await readRecordFile(path.join(snapshot, SNAPSHOT_RECORD));
-    if (previous?.release !== release || !validEpoch(previous.epoch) || !canonicalTimestamp(previous.taken_at)) {
+  await recoverSnapshot(snapshot, previous);
+  const replacing = await exists(snapshot);
+  if (replacing) {
+    const record = await readRecordFile(path.join(snapshot, SNAPSHOT_RECORD));
+    if (record?.release !== release || !validEpoch(record.epoch) || !canonicalTimestamp(record.taken_at)) {
       throw unsafe(`Snapshot ${op} has no valid fence record and cannot be replaced safely.`);
     }
-    if (previous.epoch === epoch) return snapshot;
+    // A retry after publication must finish the directory sync before retiring the older copy.
+    if (await exists(previous)) {
+      await syncDirectory(path.dirname(snapshot));
+      await rm(previous, { recursive: true });
+    }
+    if (record.epoch === epoch) return snapshot;
   }
   await mkdir(snapshotsRoot(layout.root), { recursive: true, mode: 0o700 });
-  await copyState(layout.state, snapshot, async (building) => {
-    await backupOnecli?.(path.join(building, ONECLI_DUMP));
-    await writePrivate(path.join(building, SNAPSHOT_RECORD), { release, epoch, taken_at: new Date().toISOString() });
-    // Keep an earlier fence's snapshot until this replacement is complete.
-    await rm(snapshot, { recursive: true, force: true });
-  });
+  try {
+    await copyState(layout.state, snapshot, async (building) => {
+      await backupOnecli?.(path.join(building, ONECLI_DUMP));
+      await writePrivate(path.join(building, SNAPSHOT_RECORD), { release, epoch, taken_at: new Date().toISOString() });
+      // A nonempty directory cannot be replaced in one rename. Keep its state and dump together until publication.
+      if (replacing) {
+        await rename(snapshot, previous);
+        await syncDirectory(path.dirname(snapshot));
+      }
+    });
+  } catch (error) {
+    // If even this rename fails, the next fenced attempt recovers the same private copy before building anything.
+    if (replacing) await recoverSnapshot(snapshot, previous).catch(() => undefined);
+    throw error;
+  }
+  if (replacing) await rm(previous, { recursive: true });
   return snapshot;
 }
 

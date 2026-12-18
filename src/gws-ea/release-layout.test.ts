@@ -48,6 +48,7 @@ import {
 const cut = vi.hoisted(() => ({
   at: undefined as number | undefined,
   changes: 0,
+  refuseRenameFrom: new Set<string>(),
   killed: new Error('killed mid-change'),
 }));
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -61,6 +62,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   };
   const rename: typeof actual.rename = async (...args) => {
     change();
+    if (cut.refuseRenameFrom.has(String(args[0]))) throw cut.killed;
     return actual.rename(...args);
   };
   const rm: typeof actual.rm = async (...args) => {
@@ -86,6 +88,7 @@ const roots: string[] = [];
 
 afterEach(async () => {
   cut.at = undefined;
+  cut.refuseRenameFrom.clear();
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
 });
 
@@ -570,6 +573,50 @@ describe('snapshots', STAGING, () => {
     ).rejects.toBe(failure);
     expect(await readdir(path.dirname(prior))).toEqual([UPDATE]);
     expect(await readFile(layout.onecliSnapshotBackup(UPDATE), 'utf8')).toBe('original');
+  });
+
+  it.each([false, true])(
+    'keeps the previous complete snapshot on failed publication (restore fails: %s)',
+    async (failRestore) => {
+      const { layout, a } = await fencedForUpdate();
+      const snapshot = await takeSnapshot(layout, UPDATE, a, (file) => writeFile(file, 'original'));
+      await pointCurrent(layout, a);
+      await writeFile(path.join(layout.state, 'data', 'v2.db'), 'later state');
+      await fence(layout);
+      cut.refuseRenameFrom.add(`${snapshot}.building`);
+      if (failRestore) cut.refuseRenameFrom.add(`${snapshot}.previous`);
+      await expect(takeSnapshot(layout, UPDATE, a, (file) => writeFile(file, 'replacement'))).rejects.toBe(cut.killed);
+      const kept = failRestore ? `${snapshot}.previous` : snapshot;
+      expect(await readFile(path.join(kept, 'onecli-db.sql'), 'utf8')).toBe('original');
+      expect(await readFile(path.join(kept, 'data', 'v2.db'), 'utf8')).toBe('central v1');
+      expect(await readdir(path.dirname(snapshot))).toEqual([path.basename(kept)]);
+
+      cut.refuseRenameFrom.clear();
+      await takeSnapshot(layout, UPDATE, a, async (file) => {
+        expect(await readFile(layout.onecliSnapshotBackup(UPDATE), 'utf8')).toBe('original');
+        await writeFile(file, 'replacement');
+      });
+      expect(await readdir(path.dirname(snapshot))).toEqual([UPDATE]);
+      expect(await readFile(layout.onecliSnapshotBackup(UPDATE), 'utf8')).toBe('replacement');
+      expect(await readFile(path.join(snapshot, 'data', 'v2.db'), 'utf8')).toBe('later state');
+    },
+  );
+
+  it('finishes an interrupted cleanup without replacing a published dump under the same fence', async () => {
+    const { layout, a } = await fencedForUpdate();
+    const snapshot = await takeSnapshot(layout, UPDATE, a, (file) => writeFile(file, 'old'));
+    await pointCurrent(layout, a);
+    await fence(layout);
+    const replacement = await takeSnapshot(layout, LATER_UPDATE, a, (file) => writeFile(file, 'current'));
+    // Publication finished just before a crash, leaving both the new snapshot and its private predecessor.
+    await rename(snapshot, `${snapshot}.previous`);
+    await rename(replacement, snapshot);
+
+    const backup = vi.fn(async (file: string) => writeFile(file, 'already migrated'));
+    await takeSnapshot(layout, UPDATE, a, backup);
+    expect(backup).not.toHaveBeenCalled();
+    expect(await readFile(layout.onecliSnapshotBackup(UPDATE), 'utf8')).toBe('current');
+    expect(await readdir(path.dirname(snapshot))).toEqual([UPDATE]);
   });
 
   it('keeps a snapshot taken under the fence still in force', async () => {

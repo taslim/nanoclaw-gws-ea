@@ -1613,6 +1613,9 @@ describe('OneCLI 1.42 -> 1.45 upgrade, backup, restore, and grant conversion', (
       ['p1', 'network', 'draft', 'network-rule'],
       ['p2', 'behavioral', 'published', 'behavior-rule'],
       ['p3', 'block-default', 'legacy', 'default'],
+      ['p4', 'rate-limit', 'draft', 'limited-rule'],
+      ['p5', 'unpublished', 'published', 'tool-block'],
+      ['p6', 'secret-policy', 'draft', 'held-secret'],
     ]);
     let dumps = 0;
     const dockerCommandRunner: OnecliCommandRunner = async (command) => {
@@ -1630,7 +1633,9 @@ describe('OneCLI 1.42 -> 1.45 upgrade, backup, restore, and grant conversion', (
     const capture = () => backupOnecliDatabase(layout, file, 'grant_conversion', { dockerCommandRunner });
     await expect(capture()).rejects.toMatchObject({
       code: 'onecli_policy_loss',
-      message: expect.stringMatching(/p1.*network-rule.*p2.*behavior-rule.*p3.*block-default/s),
+      message: expect.stringMatching(
+        /p1.*network-rule.*p2.*behavior-rule.*p3.*block-default.*p4.*rate-limit.*limited-rule.*p5.*unpublished.*tool-block.*p6.*secret-policy.*held-secret/s,
+      ),
     });
     for (const corrupt of [
       '',
