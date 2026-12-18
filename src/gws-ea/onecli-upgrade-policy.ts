@@ -5,7 +5,8 @@ import { parseJson } from './validation.js';
  * OneCLI 1.45.0, packages/api/src/services/policy-grant-conversion/convert.ts:
  * Grant conversion publishes from draft, dropping rate limits, network and
  * behavioral rules, and a blocking default. Secret grants have no Block or
- * approval modifier. Compare enabled draft rules to the latest publication by
+ * approval modifier. Allow rules over a whole scope become a fixed list of
+ * today's credentials. Compare enabled draft rules to the latest publication by
  * their effect, including identities and targets, regardless of per-copy IDs.
  * With no published generation the OSS legacy pass first turns non-blocklist
  * policy_rules into network rules and copies the organization's default.
@@ -28,6 +29,12 @@ WITH published AS (
       WHEN EXISTS (SELECT 1 FROM policy_rule_targets t WHERE t.rule_id = r.id AND t.kind = 'network') THEN 'network'
       WHEN (r.action = 'block' OR r.require_approval)
         AND EXISTS (SELECT 1 FROM policy_rule_targets t WHERE t.rule_id = r.id AND t.kind = 'secret') THEN 'secret-policy'
+      WHEN r.action = 'allow' AND EXISTS (
+        SELECT 1 FROM policy_rule_targets t WHERE t.rule_id = r.id AND (
+          (t.kind = 'secret' AND t.secret_id IS NULL AND t.secret_scope IN ('project', 'organization'))
+          OR (t.kind = 'app' AND t.app_provider IS NOT NULL AND t.app_connection_scope IN ('project', 'organization'))
+        )
+      ) THEN 'scope-based'
     END AS loss,
     -- 1.42 selects defaults by flag and renumbers priorities when publishing
     -- generated equipment. Only the relative order of explicit rules matters.
@@ -78,10 +85,18 @@ COMMIT;
 `;
 
 const UNREADABLE = 'onecli_policy_unreadable';
-const RISKS = new Set(['network', 'behavioral', 'block-default', 'rate-limit', 'secret-policy', 'unpublished']);
+const RISKS = new Set([
+  'network',
+  'behavioral',
+  'block-default',
+  'rate-limit',
+  'secret-policy',
+  'scope-based',
+  'unpublished',
+]);
 const identifier = (id: unknown): id is string => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/u.test(id);
 
-function affectedRule(row: unknown): string {
+function affectedRule(row: unknown): { kind: string; description: string } {
   if (Array.isArray(row) && row.length === 4) {
     const [project, kind, status, rule]: unknown[] = row;
     if (
@@ -91,8 +106,13 @@ function affectedRule(row: unknown): string {
       RISKS.has(kind) &&
       (status === 'draft' || status === 'published' || status === 'legacy')
     ) {
-      if (kind === 'unpublished') return `project ${project}, unpublished change to ${status} rule ${rule}`;
-      return `project ${project}, ${status} ${kind} rule ${rule}`;
+      return {
+        kind,
+        description:
+          kind === 'unpublished'
+            ? `project ${project}, unpublished change to ${status} rule ${rule}`
+            : `project ${project}, ${status} ${kind} rule ${rule}`,
+      };
     }
   }
   throw new GwsEaError(UNREADABLE, 'OneCLI returned an invalid policy record.');
@@ -104,9 +124,13 @@ export function assertConvertiblePolicies(output: string): void {
   if (!Array.isArray(risks)) throw new GwsEaError(UNREADABLE, 'OneCLI policy inspection did not return a list.');
   if (risks.length === 0) return;
   const rules = risks.map(affectedRule);
+  const scopeAdvice = rules.some(({ kind }) => kind === 'scope-based')
+    ? 'Scope-based rules would stop covering future credentials. Publish explicit grants for individual secrets and connections in 1.42 before retrying. '
+    : '';
   throw new GwsEaError(
     'onecli_policy_loss',
-    `OneCLI grant conversion would change policy for ${rules.join(' and ')}. ` +
+    `OneCLI grant conversion would change policy for ${rules.map(({ description }) => description).join(' and ')}. ` +
+      scopeAdvice +
       'Publish or discard pending edits in legacy OneCLI. Replace protections that conversion would drop before retrying. If that is not possible, stay on the current release.',
   );
 }

@@ -805,8 +805,8 @@ async function docker(state: World, spec: SanitizedCommand): Promise<{ stdout: s
   }
   if (first === 'container' && second === 'logs') {
     const line = state.failGrantConversion
-      ? '[grant-conversion] Converted 1 agent(s), 1 failed, 0 skipped, 0 preempted, 0 verify-failed\n'
-      : '[grant-conversion] Converted 1 agent(s), 0 failed, 0 skipped, 0 preempted, 0 verify-failed\n';
+      ? '[grant-conversion] projects: 0 converted, 0 skipped, 1 failed, 0 preempted, 0 verify-failed; agents flipped: 0\n'
+      : '[grant-conversion] projects: 1 converted, 0 skipped, 0 failed, 0 preempted, 0 verify-failed; agents flipped: 1\n';
     return { stdout: line, stderr: '' };
   }
   if (first === 'image' && second === 'pull') {

@@ -28,7 +28,7 @@ import {
   listOneCliCredentialsForHost,
   removeOneCliCredentialsById,
 } from '../gateway-providers/onecli-credentials.js';
-import { reconcileGroupGoogleGrants } from '../modules/gws-ea-google/gateway-grants.js';
+import { publishedGoogleSecretIds, reconcileGroupGoogleGrants } from '../modules/gws-ea-google/gateway-grants.js';
 import { CALENDAR_ONLY_CREDENTIAL } from '../modules/gws-ea-google/grant.js';
 import {
   backupOnecliDatabase,
@@ -442,6 +442,24 @@ async function verifyPolicyFence(layout: OnecliRuntimeLayout, file: string): Pro
   `);
   const inspect = async (): Promise<unknown> => JSON.parse((await sql(POLICY_LOSS_QUERY)).stdout);
   expect(await inspect()).toEqual([]);
+  // Identical published and draft scopes still change meaning when converted to today's set of IDs.
+  const scopeRisks = [
+    [project, 'scope-based', 'draft', safeDraft],
+    [project, 'scope-based', 'published', safe],
+  ];
+  await sql(`
+    INSERT INTO policy_rule_targets(id,rule_id,kind,secret_scope)
+    SELECT gen_random_uuid()::text, id,'secret','project' FROM policy_rules_v2 WHERE id IN ('${safe}','${safeDraft}');
+  `);
+  expect(await inspect()).toEqual(scopeRisks);
+  await sql(`
+    DELETE FROM policy_rule_targets WHERE kind='secret' AND rule_id IN ('${safe}','${safeDraft}');
+    INSERT INTO policy_rule_targets(id,rule_id,kind,app_provider,app_connection_scope)
+    SELECT gen_random_uuid()::text,id,'app','github','organization' FROM policy_rules_v2 WHERE id IN ('${safe}','${safeDraft}');
+  `);
+  expect(await inspect()).toEqual(scopeRisks);
+  await sql(`DELETE FROM policy_rule_targets WHERE kind='app' AND rule_id IN ('${safe}','${safeDraft}')`);
+  expect(await inspect()).toEqual([]);
   await sql(`UPDATE policy_rule_targets SET app_tools=ARRAY['read'] WHERE rule_id='${draftToolBlock}'`);
   expect(await inspect()).toEqual([
     [project, 'unpublished', 'draft', draftToolBlock],
@@ -513,6 +531,7 @@ describe.runIf(CONTRACT)('OneCLI 1.42.0 -> 1.45.0 -> 1.42.0 upgrade and rollback
         headerName: 'Authorization',
         valueFormat: 'Bearer {value}',
       });
+      expect(publishedGoogleSecretIds(await admin142.listSecrets()).get('google-calendar')).toBe(gcal);
       const opMcp = await admin142.createSecret({
         name: 'Operator MCP',
         type: 'generic',

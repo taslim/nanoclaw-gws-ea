@@ -603,15 +603,16 @@ export async function verifyOnecliGrantConversion(
     });
     conversionLine = `${logs.stdout}\n${logs.stderr}`
       .split(/\r?\n/u)
-      .filter((line) => line.includes('[grant-conversion]'))
+      .filter((line) => line.includes('[grant-conversion] projects:'))
       .at(-1);
     if (!conversionLine) await sleep(Math.min(CONVERSION_POLL_MS, remaining()));
   }
-  if (
-    !conversionLine.includes(', 0 failed,') ||
-    !conversionLine.includes(', 0 verify-failed') ||
-    !conversionLine.includes(', 0 preempted,')
-  ) {
+  // Only the completed project summary covers every conversion on this boot.
+  const failures =
+    /\[grant-conversion\] projects: \d+ converted, \d+ skipped, (?<failed>\d+) failed, (?<preempted>\d+) preempted, (?<verifyFailed>\d+) verify-failed;/u.exec(
+      conversionLine,
+    )?.groups;
+  if (!failures || Object.values(failures).some((count) => count !== '0')) {
     throw new GwsEaError(
       'onecli_grant_conversion_failed',
       'OneCLI grant conversion did not succeed cleanly on this boot.',

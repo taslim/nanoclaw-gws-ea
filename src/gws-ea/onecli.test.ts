@@ -1637,6 +1637,11 @@ describe('OneCLI 1.42 -> 1.45 upgrade, backup, restore, and grant conversion', (
         /p1.*network-rule.*p2.*behavior-rule.*p3.*block-default.*p4.*rate-limit.*limited-rule.*p5.*unpublished.*tool-block.*p6.*secret-policy.*held-secret/s,
       ),
     });
+    policies = JSON.stringify([['p7', 'scope-based', 'published', 'all-github']]);
+    await expect(capture()).rejects.toMatchObject({
+      code: 'onecli_policy_loss',
+      message: expect.stringMatching(/p7.*scope-based.*all-github.*future.*explicit/s),
+    });
     for (const corrupt of [
       '',
       '{}',
@@ -1853,8 +1858,9 @@ describe('OneCLI 1.42 -> 1.45 upgrade, backup, restore, and grant conversion', (
     vi.spyOn(performance, 'now').mockImplementation(() => now);
     const dockerCommandRunner: OnecliCommandRunner = async (command) => {
       if (command.args[1] !== 'logs') return runner(command);
-      const complete = '[grant-conversion] Converted 0 agent(s), 0 failed, 0 skipped, 0 preempted, 0 verify-failed';
-      return { stdout: now >= 40_000 ? complete : '', stderr: '' };
+      const complete =
+        '[grant-conversion] projects: 0 converted, 1 skipped, 0 failed, 0 preempted, 0 verify-failed; agents flipped: 0';
+      return { stdout: now >= 40_000 ? complete : '[grant-conversion] project=test in progress', stderr: '' };
     };
     await verifyOnecliGrantConversion(layout, {
       dockerCommandRunner,
@@ -1883,7 +1889,8 @@ describe('OneCLI 1.42 -> 1.45 upgrade, backup, restore, and grant conversion', (
       const probe: OnecliCommandRunner = async (command) => {
         if (command.args[1] === 'logs') {
           return {
-            stdout: '[grant-conversion] Converted 1 agent(s), 0 failed, 0 skipped, 0 preempted, 0 verify-failed\n',
+            stdout:
+              '[grant-conversion] projects: 1 converted, 0 skipped, 0 failed, 0 preempted, 0 verify-failed; agents flipped: 1\n',
             stderr: '',
           };
         }
@@ -1928,8 +1935,9 @@ describe('OneCLI 1.42 -> 1.45 upgrade, backup, restore, and grant conversion', (
       renderOnecliCompose(layout, TO_PINS, GATEWAY_IMAGE),
     );
     const appId = world.services.get('app')!.id;
-    let logOutput =
-      '[grant-conversion] Converted 2 agent(s), 0 failed, 0 skipped, 0 preempted, 0 verify-failed in 12ms\n';
+    const clean =
+      '[grant-conversion] projects: 1 converted, 0 skipped, 0 failed, 0 preempted, 0 verify-failed; agents flipped: 2\n';
+    let logOutput = clean;
     let agents: Array<{ id: string; identifier: string; name: string; secretMode?: string }> = [
       { id: 'oc-main', identifier: 'ag-main', name: 'main', secretMode: 'selective' },
     ];
@@ -1937,7 +1945,7 @@ describe('OneCLI 1.42 -> 1.45 upgrade, backup, restore, and grant conversion', (
     const runner: OnecliCommandRunner = async (command) => {
       if (command.args[0] === 'container' && command.args[1] === 'logs') {
         expect(command.args).toEqual(['container', 'logs', '--since', '2026-11-26T12:00:00.000000000Z', appId]);
-        return { stdout: logOutput, stderr: '' };
+        return { stdout: logOutput, stderr: '[grant-conversion] project=test in progress' };
       }
       return baseRunner(command);
     };
@@ -1954,20 +1962,21 @@ describe('OneCLI 1.42 -> 1.45 upgrade, backup, restore, and grant conversion', (
       verifyOnecliGrantConversion(layout, { dockerCommandRunner: runner, fetch, sleep }),
     ).resolves.toBeUndefined();
 
-    // Non-zero failed count -> fails closed.
-    logOutput = '[grant-conversion] Converted 1 agent(s), 1 failed, 0 skipped, 0 preempted, 0 verify-failed\n';
+    fetch.mockClear();
+    for (const failed of ['failed', 'preempted', 'verify-failed']) {
+      logOutput = clean + clean.replace(`0 ${failed}`, `1 ${failed}`);
+      await expect(
+        verifyOnecliGrantConversion(layout, { dockerCommandRunner: runner, fetch, sleep }),
+      ).rejects.toMatchObject({ code: 'onecli_grant_conversion_failed' });
+    }
+    logOutput = clean.replace('0 verify-failed;', '0 verify-failed (incomplete)');
     await expect(
       verifyOnecliGrantConversion(layout, { dockerCommandRunner: runner, fetch, sleep }),
     ).rejects.toMatchObject({ code: 'onecli_grant_conversion_failed' });
-
-    // Non-zero preempted count -> fails closed.
-    logOutput = '[grant-conversion] Converted 1 agent(s), 0 failed, 0 skipped, 1 preempted, 0 verify-failed\n';
-    await expect(
-      verifyOnecliGrantConversion(layout, { dockerCommandRunner: runner, fetch, sleep }),
-    ).rejects.toMatchObject({ code: 'onecli_grant_conversion_failed' });
+    expect(fetch).not.toHaveBeenCalled();
 
     // Clean log, but an agent still in 'all' mode -> fails closed.
-    logOutput = '[grant-conversion] Converted 1 agent(s), 0 failed, 0 skipped, 0 preempted, 0 verify-failed\n';
+    logOutput = clean;
     agents = [{ id: 'oc-main', identifier: 'ag-main', name: 'main', secretMode: 'all' }];
     await expect(
       verifyOnecliGrantConversion(layout, { dockerCommandRunner: runner, fetch, sleep }),
@@ -1993,7 +2002,8 @@ describe('OneCLI 1.42 -> 1.45 upgrade, backup, restore, and grant conversion', (
       if (command.args[0] === 'container' && command.args[1] === 'logs') {
         logsChecked = true;
         return {
-          stdout: '[grant-conversion] Converted 1 agent(s), 0 failed, 0 skipped, 0 preempted, 0 verify-failed\n',
+          stdout:
+            '[grant-conversion] projects: 1 converted, 0 skipped, 0 failed, 0 preempted, 0 verify-failed; agents flipped: 1\n',
           stderr: '',
         };
       }
