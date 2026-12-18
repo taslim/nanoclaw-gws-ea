@@ -235,6 +235,93 @@ describe('browser errand delegation regressions', () => {
     }
   });
 
+  it('limits unanswered terminal edits and resumes cleanup once the channel responds', async () => {
+    const card = {
+      approval_id: 'stalled',
+      request_id: 'stalled',
+      action: decisionApproval.BROWSER_CONFIRMATION,
+      payload: '{}',
+      created_at: new Date().toISOString(),
+      channel_type: 'whatsapp',
+      platform_id: '12000@lid',
+      platform_message_id: 'posted-card',
+      status: 'retiring' as const,
+      title: 'Reserve seats?',
+      options_json: '[]',
+    };
+    await createPendingApproval(card);
+    const replies: Array<() => void> = [];
+    const deliver = vi.fn<delivery.ChannelDeliveryAdapter['deliver']>(
+      () => new Promise<string>((resolve) => replies.push(() => resolve('posted-card'))),
+    );
+    vi.spyOn(delivery, 'getDeliveryAdapter').mockReturnValue({ deliver });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const sweep = async () => {
+      await decisionApproval.retireClosedDecisionCards();
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    try {
+      for (let i = 0; i < 5; i++) {
+        await sweep();
+        await vi.advanceTimersByTimeAsync(60_000);
+      }
+      expect(deliver).toHaveBeenCalledTimes(2);
+      replies[0]!();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await getPendingApproval(card.approval_id)).toMatchObject({ status: 'retiring' });
+      deliver.mockResolvedValueOnce('posted-card');
+      await sweep();
+      expect(deliver).toHaveBeenCalledTimes(3);
+      expect(await getPendingApproval(card.approval_id)).toBeUndefined();
+    } finally {
+      for (const reply of replies) reply();
+      await vi.advanceTimersByTimeAsync(0);
+      vi.useRealTimers();
+    }
+  });
+
+  it('bounds cleanup during an outage and recovers every durable receipt on a replacement adapter', async () => {
+    const total = 20;
+    for (let i = 0; i < total; i++) {
+      await createPendingApproval({
+        approval_id: `outage-${i}`,
+        request_id: `outage-${i}`,
+        action: decisionApproval.BROWSER_CONFIRMATION,
+        payload: '{}',
+        created_at: new Date().toISOString(),
+        channel_type: 'whatsapp',
+        platform_id: '12000@lid',
+        platform_message_id: `posted-${i}`,
+        status: 'retiring',
+        title: 'Reserve seats?',
+        options_json: '[]',
+      });
+    }
+    let release!: () => void;
+    const outage = new Promise<undefined>((resolve) => {
+      release = () => resolve(undefined);
+    });
+    const stalled = vi.fn(() => outage);
+    const adapter = vi.spyOn(delivery, 'getDeliveryAdapter').mockReturnValue({ deliver: stalled });
+    const flush = async () => {
+      await decisionApproval.retireClosedDecisionCards();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    };
+    try {
+      await flush();
+      expect(stalled).toHaveBeenCalledTimes(16);
+      const recovered = vi.fn(async () => 'edited');
+      adapter.mockReturnValue({ deliver: recovered });
+      await flush();
+      await flush();
+      expect(recovered).toHaveBeenCalledTimes(total);
+      expect(await getDb().all("SELECT approval_id FROM pending_approvals WHERE status = 'retiring'")).toEqual([]);
+    } finally {
+      release();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  });
+
   it('omits a confirmation that expires while reading chat delivery state', async () => {
     const { main, errand, deadline } = await startWithConfirmation();
     const chat = vi.spyOn(decisionApproval, 'decisionChatApproval').mockImplementationOnce(async () => {

@@ -1596,6 +1596,7 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
     ['book', 'seat changes during click'],
     ['book', 'countdown changes'],
     ['book', 'expires during click'],
+    ['book', 'only approval expires during click'],
     ['book', 'temporary overlay'],
     ['book', 'total changes during review'],
     ['book', 'changed total'],
@@ -1903,7 +1904,7 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
     if (scenario.endsWith('during click') || scenario === 'temporary overlay') {
       // Advance the clock only after redemption, during the actual point
       // search. Judge latency can never consume this test's dispatch budget.
-      const expire = scenario === 'expires during click';
+      const expire = scenario.endsWith('expires during click');
       const click = await import('./click.js');
       const prepare = click.prepareClick;
       const prepared = vi.fn(async (...args: Parameters<typeof prepare>) => {
@@ -1917,6 +1918,11 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
         .mockImplementation(async (id) => {
           const result = await consume(id);
           if (!result) return false;
+          if (scenario === 'only approval expires during click') {
+            // Leave three seconds on the separate five-second action budget when the grant expires.
+            const shift = Date.parse(decision!.expires_at!) - 2_000 - Date.now();
+            vi.spyOn(Date, 'now').mockImplementation(() => new Date().getTime() + shift);
+          }
           vi.spyOn(click, 'prepareClick').mockImplementationOnce(prepared);
           await page.locator('button').evaluate((button, change) => {
             const doc = button.ownerDocument;
@@ -2392,6 +2398,32 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
     expect(sentAfterClaim).toEqual([]);
     expect(await button.getAttribute('data-events')).toBe(events);
     expect(result).toBe(outcome);
+    await button.dispose();
+  });
+
+  it('does not install an input veto after recipient setup exceeds the approval budget', async () => {
+    await page.goto(baseUrl);
+    await setBody('<button onclick="this.dataset.clicked=1">Reserve</button>');
+    const button = await page.locator('button').elementHandle();
+    const binding = await inspectNativeActionControl(button);
+    if (!binding) throw new Error('Missing reservation binding.');
+    const primary = await page.context().newCDPSession(page);
+    const recipient = await page.context().newCDPSession(page);
+    vi.spyOn(page.context(), 'newCDPSession').mockResolvedValueOnce(primary).mockResolvedValueOnce(recipient);
+    const deadline = Date.now() + 5_000;
+    const send = recipient.send.bind(recipient);
+    const scripts: string[] = [];
+    vi.spyOn(recipient, 'send').mockImplementation(async (method, params) => {
+      const result = await send(method, params);
+      if (method === 'Page.enable') vi.spyOn(Date, 'now').mockReturnValue(deadline);
+      if (method === 'Page.addScriptToEvaluateOnNewDocument' && params && 'source' in params)
+        scripts.push(params.source);
+      return result;
+    });
+    const outcome = await activateNativeActionControl(button, binding, deadline, async () => true, { kind: 'click' });
+    expect(outcome).toBe('changed');
+    expect(scripts.some((source) => source.includes('addEventListener'))).toBe(false);
+    expect(await button.getAttribute('data-clicked')).toBeNull();
     await button.dispose();
   });
 

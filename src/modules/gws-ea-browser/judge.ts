@@ -536,9 +536,18 @@ const WATCH_REVIEW_TARGET = new Function(
     else frame = requestAnimationFrame(check);
   };
   let frame = requestAnimationFrame(check);
-  return () => {
+  const stop = () => {
     observer?.disconnect();
     cancelAnimationFrame(frame);
+  };
+  // A lost protocol reply may leave the host without the cleanup handle.
+  const expiry = setTimeout(() => {
+    state = 'changed';
+    stop();
+  }, ${DEFAULT_JUDGE_TIMEOUT_MS});
+  return () => {
+    clearTimeout(expiry);
+    stop();
     return state === 'visible' && matches();
   };`,
 ) as (el: unknown, point?: ClickPoint) => () => boolean;

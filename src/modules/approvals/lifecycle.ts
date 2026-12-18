@@ -6,7 +6,7 @@ import {
   getSession,
   transitionPendingApprovalStatus,
 } from '../../db/sessions.js';
-import { getDeliveryAdapter } from '../../delivery.js';
+import { getDeliveryAdapter, type ChannelDeliveryAdapter } from '../../delivery.js';
 import { log } from '../../log.js';
 import type { PendingApproval } from '../../types.js';
 import { getLinkedApprovalHandler, getRegisteredApprovalActions, notifyApprovalResolved } from './primitive.js';
@@ -52,37 +52,49 @@ export async function retireUnboundCard(approval: PendingApproval, messageId: st
   if (saved) queueApprovalCardRetirement(receipt, 'This request is closed.');
 }
 
-// A linked decision is already closed. Neither its caller nor the recovery
-// sweep needs a channel acknowledgement to proceed.
-const editing = new Set<string>();
+interface CardEdit {
+  readonly id: string;
+  phase: 'editing' | 'timed_out';
+}
+const editing = new WeakMap<ChannelDeliveryAdapter, Set<CardEdit>>();
 const CARD_EDIT_TIMEOUT_MS = 30_000;
+const MAX_OUTSTANDING_EDITS = 16;
 
-/** Concurrent sweeps share one attempt. Only the original withdrawal notifies. */
+/** The adapter cannot cancel requests. Allow one retry of a stalled edit,
+ * and keep counting timed-out transports until they actually finish. A new
+ * adapter can recover the durable receipts even if the old one never replies. */
 export function queueApprovalCardRetirement(approval: PendingApproval, resolution: string): void {
+  const adapter = getDeliveryAdapter();
+  if (!adapter) return;
   const id = approval.approval_id;
-  if (editing.has(id)) return;
-  editing.add(id);
-  void editRetiringCard(approval, resolution)
-    .finally(() => editing.delete(id))
+  const pending = editing.get(adapter) ?? new Set<CardEdit>();
+  if (pending.size >= MAX_OUTSTANDING_EDITS) return;
+  const earlier = [...pending].filter((edit) => edit.id === id);
+  if (earlier.length >= 2 || earlier.some((edit) => edit.phase === 'editing')) return;
+  const attempt: CardEdit = { id, phase: 'editing' };
+  pending.add(attempt);
+  editing.set(adapter, pending);
+  void editRetiringCard(adapter, approval, resolution, attempt)
+    .finally(() => pending.delete(attempt))
     .catch((err: unknown) => log.warn('Approval card cleanup deferred', { approvalId: id, err }));
 }
 
-async function editRetiringCard(approval: PendingApproval, resolution: string): Promise<void> {
+async function editRetiringCard(
+  adapter: ChannelDeliveryAdapter,
+  approval: PendingApproval,
+  resolution: string,
+  attempt: CardEdit,
+): Promise<void> {
   const db = getDb();
-  const id = approval.approval_id;
+  const id = attempt.id;
   const row = await getPendingApproval(id);
   if (row?.status !== 'retiring' || row.platform_message_id !== approval.platform_message_id) return;
-  let timer: NodeJS.Timeout | undefined;
+  const timer = setTimeout(() => {
+    attempt.phase = 'timed_out';
+  }, CARD_EDIT_TIMEOUT_MS).unref();
   try {
-    // The adapter cannot cancel an edit. Race just the transport so a late
-    // reply cannot acknowledge a retry or remove its durable receipt.
-    const edited = await Promise.race([
-      editApprovalCard(getDeliveryAdapter(), row, resolution, { recordOutcome: false }),
-      new Promise<boolean>((resolve) => {
-        timer = setTimeout(() => resolve(false), CARD_EDIT_TIMEOUT_MS).unref();
-      }),
-    ]);
-    if (edited) {
+    const edited = await editApprovalCard(adapter, row, resolution, { recordOutcome: false });
+    if (edited && attempt.phase === 'editing') {
       await db.run(
         "DELETE FROM pending_approvals WHERE approval_id = ? AND status = 'retiring' AND platform_message_id = ?",
         id,

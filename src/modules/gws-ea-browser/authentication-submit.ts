@@ -721,15 +721,15 @@ export async function activateNativeActionControl(
       })
       .catch(() => undefined);
     if (!armed?.result.objectId || armed.exceptionDetails) return 'changed';
-    return dispatchGuardedInput(
+    return dispatchGuardedInput({
       session,
-      armed.result.objectId,
-      { page: frame.page(), worldName: nativeWorldName, token },
+      guard: armed.result.objectId,
+      recipient: { page: frame.page(), worldName: nativeWorldName, token },
       handle,
       input,
       deadline,
       stillAuthorized,
-      () => inputFrameTransforms(session, tree, binding.frameId),
-    );
+      frameTransforms: () => inputFrameTransforms(session, tree, binding.frameId),
+    });
   });
 }

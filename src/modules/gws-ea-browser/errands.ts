@@ -160,7 +160,6 @@ export function decisionDeadline(
   row: Pick<BrowserDecisionRow, 'kind' | 'binding_json' | 'expires_at' | 'created_at'>,
 ): string | null {
   if (row.kind !== 'judge_confirm' || row.binding_json === null) return row.expires_at;
-  // A malformed grant expires no later than creation.
   const invalidDeadline = row.expires_at !== null && row.expires_at < row.created_at ? row.expires_at : row.created_at;
   let binding: unknown;
   try {
@@ -1246,8 +1245,6 @@ export class ErrandControlCoordinator {
           return { admitted: false, reason: 'waiting_for_profile', leaseHolderErrandId: leaseHolder.id };
         }
       }
-      // Only the dispatch that owns this exact attempt may continue it.
-      // Losing the hold is a revocation, even if a later admission would pass.
       if (inputAttempt && (errand.effect_state !== 'unknown' || errand.effect_attempt_id !== inputAttempt)) {
         return { admitted: false, reason: 'effect_outcome_unknown' };
       }
@@ -2096,8 +2093,6 @@ export class ErrandControlCoordinator {
   }
 
   async latestJudgeConfirmation(errandId: string): Promise<BrowserDecisionRow | undefined> {
-    // The pointer advances inside openDecision, including for stop-only
-    // requests. A tied or regressing wall clock cannot revive an older answer.
     return this.db.get<BrowserDecisionRow>(
       `SELECT d.* FROM gws_ea_browser_errands e JOIN gws_ea_browser_decisions d
          ON d.errand_id = e.id AND d.id = e.latest_confirmation_id

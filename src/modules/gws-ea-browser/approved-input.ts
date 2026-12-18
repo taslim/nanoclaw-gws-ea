@@ -4,7 +4,14 @@ import type { BrowserContext, CDPSession, ElementHandle, Page } from 'playwright
 
 import { isRecord } from '../../gws-ea/validation.js';
 import type { ClickPoint } from './click.js';
-import { bounded, frameTreeFrames, openTargetSessions, withinTime, type FrameTreeNode } from './page-targets.js';
+import {
+  bounded,
+  frameTreeFrames,
+  openTargetSessions,
+  PROTOCOL_READ_TIMEOUT_MS,
+  withinTime,
+  type FrameTreeNode,
+} from './page-targets.js';
 import { buildKeyEventParams, CDP_MODIFIER_SHIFT, resolveKeyDescriptor } from './vendor/input-model.js';
 
 export type ApprovedInput =
@@ -19,7 +26,8 @@ const events = {
   key: ['keydown', 'keypress', 'keyup', 'click'],
 };
 
-const activationEvents = [...new Set([...events.click, ...events.key])].filter((name) => name !== 'pointermove');
+const inputEvents = [...new Set([...events.click, ...events.key])];
+const activationEvents = inputEvents.filter((name) => name !== 'pointermove');
 const recipientProbe = `gws-ea-recipient-${randomUUID()}`;
 
 /** Playwright installs this before site scripts even in out-of-process frames,
@@ -56,6 +64,8 @@ async function withInputRecipient(
   deadline: number,
   dispatch: (unchanged: () => boolean) => Promise<void>,
 ): Promise<void> {
+  const remaining = () => Math.max(1, Math.min(PROTOCOL_READ_TIMEOUT_MS, deadline - Date.now()));
+  if (!(Date.now() < deadline)) return;
   let changed = false;
   const invalidate = () => {
     changed = true;
@@ -63,14 +73,18 @@ async function withInputRecipient(
   page.on('frameattached', invalidate);
   page.on('framenavigated', invalidate);
   page.on('framedetached', invalidate);
-  const sessions = await openTargetSessions(page, () => false).catch(() => undefined);
-  const run = (session: CDPSession, source: string) =>
-    bounded(session.send('Page.addScriptToEvaluateOnNewDocument', { worldName, runImmediately: true, source }));
+  const sessions = await openTargetSessions(page, () => false, AbortSignal.timeout(remaining())).catch(() => undefined);
+  const run = (session: CDPSession, source: string, timeout: number) =>
+    bounded(
+      session.send('Page.addScriptToEvaluateOnNewDocument', { worldName, runImmediately: true, source }),
+      timeout,
+    );
   try {
-    if (!sessions) return;
+    if (!sessions || changed || !(Date.now() < deadline)) return;
     const armed = await Promise.allSettled(
       [...sessions.values()].map(async (session) => {
-        await bounded(session.send('Page.enable'));
+        await bounded(session.send('Page.enable'), remaining());
+        if (changed || !(Date.now() < deadline)) return invalidate();
         await run(
           session,
           `(() => {
@@ -85,10 +99,11 @@ async function withInputRecipient(
         globalThis['${token}'] = remove;
         window.addEventListener('${recipientProbe}', block, true);
       })()`,
+          remaining(),
         );
       }),
     );
-    if (changed || armed.some((result) => result.status === 'rejected')) return;
+    if (changed || !(Date.now() < deadline) || armed.some((result) => result.status === 'rejected')) return;
     await dispatch(() => !changed);
   } finally {
     page.off('frameattached', invalidate);
@@ -97,8 +112,8 @@ async function withInputRecipient(
     if (sessions)
       await Promise.all(
         [...sessions.values()].map(async (session) => {
-          await run(session, `globalThis['${token}']?.()`).catch(() => undefined);
-          await session.detach().catch(() => undefined);
+          await run(session, `globalThis['${token}']?.()`, PROTOCOL_READ_TIMEOUT_MS).catch(() => undefined);
+          await bounded(session.detach()).catch(() => undefined);
         }),
       );
   }
@@ -165,7 +180,7 @@ export async function installApprovedInput(session: CDPSession, worldName: strin
         event.preventDefault();
       }, true);
       const capture = event => { if (event.isTrusted) input.active?.(event); };
-      for (const type of ${JSON.stringify([...new Set([...events.click, ...events.key])])})
+      for (const type of ${JSON.stringify(inputEvents)})
         window.addEventListener(type, capture, {capture:true,passive:false});
     })()`,
   });
@@ -314,16 +329,25 @@ type InputPhase = (typeof clickPhases)[number] | (typeof keyPhases)[number];
 /** A Playwright click can queue the release before the press handler has run.
  * Use separate native commands so the isolated guard can veto each step.
  * No synthetic release on failure. It could activate the replacement page. */
-export async function dispatchGuardedInput(
-  session: CDPSession,
-  guard: string,
-  recipient: InputRecipient,
-  handle: ElementHandle,
-  input: ApprovedInput,
-  deadline: number,
-  stillAuthorized: () => Promise<boolean>,
-  frameTransforms: () => Promise<FrameTransform[]>,
-): Promise<InputOutcome> {
+export async function dispatchGuardedInput({
+  session,
+  guard,
+  recipient,
+  handle,
+  input,
+  deadline,
+  stillAuthorized,
+  frameTransforms,
+}: {
+  readonly session: CDPSession;
+  readonly guard: string;
+  readonly recipient: InputRecipient;
+  readonly handle: ElementHandle;
+  readonly input: ApprovedInput;
+  readonly deadline: number;
+  readonly stillAuthorized: () => Promise<boolean>;
+  readonly frameTransforms: () => Promise<FrameTransform[]>;
+}): Promise<InputOutcome> {
   const check = async (phase: InputPhase | 'finish'): Promise<unknown> => {
     const position = phase === 'hover' && input.kind === 'click' ? input.position : undefined;
     if (phase === 'hover' && !position) return 'center';
