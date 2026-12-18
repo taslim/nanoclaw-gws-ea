@@ -14,9 +14,19 @@ vi.mock('../../config.js', async (original) => ({
 }));
 vi.mock('../../request-wake.js', () => ({ requestWake: vi.fn(async () => true) }));
 
-import { closeDb, createAgentGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
-import { resolveSystemSession, withExistingMailboxSession } from '../../session-manager.js';
+import {
+  closeDb,
+  createAgentGroup,
+  createPendingApproval,
+  getDb,
+  getPendingApproval,
+  initTestDb,
+  runMigrations,
+} from '../../db/index.js';
+import * as delivery from '../../delivery.js';
+import { resolveSession, resolveSystemSession, withExistingMailboxSession } from '../../session-manager.js';
 import * as approvalsLifecycle from '../approvals/lifecycle.js';
+import { bindWhatsAppPrincipal } from '../gws-ea-profile/bind.js';
 import '../gws-ea-profile/index.js';
 import '../gws-ea-matters/index.js';
 import * as mattersDb from '../gws-ea-matters/db.js';
@@ -126,7 +136,7 @@ describe('browser errand delegation regressions', () => {
     expect(await read()).toMatchObject({ controller: 'principal_frozen', current_url: null, takeover_available: true });
   });
 
-  async function startWithConfirmation() {
+  async function startWithConfirmation(approvalId?: string) {
     const main = (await resolveSystemSession('main', 'system:test:main-confirm')).session;
     const started = await handleStartBrowserErrand(
       {
@@ -145,12 +155,85 @@ describe('browser errand delegation regressions', () => {
       errandId: errand.id,
       expectedEpoch: errand.control_epoch,
       kind: 'judge_confirm',
+      approvalId,
       prompt: { title: 'Reserve seats?' },
       expiresAt: new Date(deadline).toISOString(),
     });
     if (!opened.ok) throw new Error(opened.reason);
     return { main, errand, decision: opened.decision, deadline };
   }
+
+  it('finishes amendment and retries a stalled edit without replaying the outcome or accepting a late receipt', async () => {
+    const approvalId = 'reserve-seats';
+    const { main, errand, decision } = await startWithConfirmation(approvalId);
+    const { messagingGroupId } = await bindWhatsAppPrincipal(
+      { lid: '12000', phoneJid: '447700900123@s.whatsapp.net' },
+      decision.created_at,
+    );
+    const { session } = await resolveSession('main', messagingGroupId, null, 'agent-shared');
+    const card = {
+      approval_id: approvalId,
+      request_id: approvalId,
+      session_id: errand.browser_session_id,
+      action: decisionApproval.BROWSER_CONFIRMATION,
+      payload: JSON.stringify({ decisionId: decision.id }),
+      created_at: decision.created_at,
+      channel_type: 'whatsapp',
+      platform_id: '12000@lid',
+      platform_message_id: 'posted-card',
+      title: 'Reserve seats?',
+      options_json: '[]',
+    };
+    await createPendingApproval(card);
+    const replies: Array<() => void> = [];
+    const deliver = vi.fn<delivery.ChannelDeliveryAdapter['deliver']>(
+      () => new Promise<string>((resolve) => replies.push(() => resolve('posted-card'))),
+    );
+    vi.spyOn(delivery, 'getDeliveryAdapter').mockReturnValue({ deliver });
+    const wake = vi.fn(async () => true);
+    configureBrowserDelegateHooks({ wakeSession: wake });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const amended = handleManageBrowserErrand({ errand_id: errand.id, operation: 'amend', goal: 'Check dates' }, main);
+    try {
+      await vi.waitFor(() => expect(wake).toHaveBeenCalledOnce());
+      expect(await amended).toMatchObject({ status: 'amended', superseded_decision_ids: [decision.id] });
+      expect(await getPendingApproval(approvalId)).toMatchObject({ status: 'retiring' });
+      expect(deliver).toHaveBeenCalledOnce();
+
+      // An unbound post has no decision link. Recovery must reach its
+      // receipt even while the first edit is still awaiting a reply.
+      await createPendingApproval({
+        ...card,
+        approval_id: 'unbound',
+        request_id: 'unbound',
+        status: 'retiring',
+        platform_message_id: 'late-post',
+      });
+      deliver.mockResolvedValueOnce('late-post');
+      await takeoverApproval.recoverPendingErrandDecisionWakes();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(deliver).toHaveBeenCalledTimes(2);
+      expect(await getPendingApproval('unbound')).toBeUndefined();
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      await takeoverApproval.recoverPendingErrandDecisionWakes();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(deliver).toHaveBeenCalledTimes(3);
+      expect(deliver.mock.calls.at(-1)?.[4]).toContain('"messageId":"posted-card"');
+      replies[0]!();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await getPendingApproval(approvalId)).toMatchObject({ status: 'retiring' });
+      replies[1]!();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await getPendingApproval(approvalId)).toBeUndefined();
+      const notes = await withExistingMailboxSession('main', session.id, (box) => box.getInboundRecords());
+      expect(notes?.filter((row) => row.content.includes(approvalId))).toHaveLength(1);
+    } finally {
+      for (const reply of replies) reply();
+      vi.useRealTimers();
+      await amended;
+    }
+  });
 
   it('omits a confirmation that expires while reading chat delivery state', async () => {
     const { main, errand, deadline } = await startWithConfirmation();

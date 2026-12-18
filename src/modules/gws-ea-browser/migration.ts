@@ -594,6 +594,22 @@ export const browserHandbackMigration = sqlMigration(
    CREATE INDEX gws_ea_browser_pending_handback ON gws_ea_browser_errands(id) WHERE pending_handback_epoch IS NOT NULL;`,
 );
 
+// Older hosts did not record insertion order. Only an open confirmation
+// or the sole candidate for the current mandate can safely be carried over.
+// Leave ambiguous histories intact for the principal and require a fresh grant.
+export const browserConfirmationMigration = sqlMigration(
+  'module:gws-ea-browser:current-confirmation',
+  `ALTER TABLE gws_ea_browser_errands ADD COLUMN latest_confirmation_id TEXT;
+   UPDATE gws_ea_browser_errands
+   SET latest_confirmation_id = (
+     SELECT CASE WHEN COUNT(*) = 1 THEN MAX(d.id) ELSE MAX(CASE WHEN d.status = 'open' THEN d.id END) END
+       FROM gws_ea_browser_decisions d
+      WHERE d.errand_id = gws_ea_browser_errands.id AND d.kind = 'judge_confirm'
+        AND d.control_epoch = gws_ea_browser_errands.control_epoch
+        AND d.mandate_revision = gws_ea_browser_errands.mandate_revision
+   );`,
+);
+
 export const browserLegacyCleanupMigration: BrowserMigration = {
   version: 1,
   name: 'module:gws-ea-browser:legacy-cleanup',

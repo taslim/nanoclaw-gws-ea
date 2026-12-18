@@ -10,7 +10,7 @@ import {
   registerApprovalHandler,
   requestApproval,
 } from '../approvals/index.js';
-import { retireApprovalCard } from '../approvals/lifecycle.js';
+import { queueApprovalCardRetirement } from '../approvals/lifecycle.js';
 import { quoted } from '../approvals/request-text.js';
 import { isVerifiedPrincipalUser, principalApproverUserId } from '../gws-ea-profile/db.js';
 import { getUserDm } from '../permissions/db/user-dms.js';
@@ -173,7 +173,7 @@ export async function retireClosedDecisionCards(errandId?: string): Promise<void
         : 'This request is closed.';
     try {
       if (card.status === 'retiring') {
-        await retireApprovalCard(card, label);
+        queueApprovalCardRetirement(card, label);
         continue;
       }
       const detached = await detachApproval(card.approval_id);

@@ -23,6 +23,7 @@ import {
   browserFreeAttemptsRetiredMigration,
   browserGenericCheckoutMigration,
   browserIncidentsMigration,
+  browserConfirmationMigration,
   browserHandbackMigration,
   browserLegacyCleanupMigration,
   browserPaymentIntentsMigration,
@@ -138,6 +139,7 @@ registerMigration(browserErrandFkRepointMigration);
 registerMigration(browserWatchOverhaulMigration);
 registerMigration(browserLegacyCleanupMigration);
 registerMigration(browserHandbackMigration);
+registerMigration(browserConfirmationMigration);
 
 const runtime = new BrowserRuntime(undefined, browserAdmissionReady, undefined, async (jobId) => {
   const store = new BrowserStore();

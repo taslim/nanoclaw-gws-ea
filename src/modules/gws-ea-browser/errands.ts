@@ -4,6 +4,7 @@ import type { DbDriver } from '../../db/driver.js';
 import { isUniqueViolation } from '../../db/errors.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import type { PendingApproval } from '../../types.js';
+import type { InputOutcome } from './approved-input.js';
 
 export type BrowserIdentityContext = 'guest' | 'assistant' | 'principal';
 export type PersistentIdentityContext = 'assistant' | 'principal';
@@ -74,6 +75,7 @@ export interface BrowserErrandRow {
   readonly principal_touched: number;
   readonly principal_touch_id: string | null;
   readonly pending_handback_epoch: number | null;
+  readonly latest_confirmation_id: string | null;
   readonly reconciliation_required: number;
   readonly judge_in_flight: number;
   readonly input_draining: number;
@@ -158,8 +160,7 @@ export function decisionDeadline(
   row: Pick<BrowserDecisionRow, 'kind' | 'binding_json' | 'expires_at' | 'created_at'>,
 ): string | null {
   if (row.kind !== 'judge_confirm' || row.binding_json === null) return row.expires_at;
-  // A malformed grant expires on creation. Its stored wall-clock deadline
-  // can precede the logical creation time when the clock moved backwards.
+  // A malformed grant expires no later than creation.
   const invalidDeadline = row.expires_at !== null && row.expires_at < row.created_at ? row.expires_at : row.created_at;
   let binding: unknown;
   try {
@@ -248,6 +249,18 @@ export type AmendMandateResult =
 
 export type AdmitActor = 'agent' | 'watch' | 'principal' | 'payment_commit';
 export type AdmitEffect = BrowserActionEffect | 'observe' | 'wake';
+
+export interface ApprovedInputRequest {
+  readonly errandId: string;
+  readonly expectedEpoch: number;
+  readonly mandateRevision: number;
+  readonly decisionId: string;
+  readonly effect: BrowserActionEffect;
+}
+
+// The host owns the live dispatch. A restart drops only this exclusion,
+// leaving the durable unknown attempt available for explicit settlement.
+const dispatchingInputs = new Set<string>();
 
 export interface AdmitRequest {
   readonly errandId: string;
@@ -1185,7 +1198,11 @@ export class ErrandControlCoordinator {
     });
   }
 
-  async admit(request: AdmitRequest): Promise<AdmitResult> {
+  admit(request: AdmitRequest): Promise<AdmitResult> {
+    return this.checkAdmission(request);
+  }
+
+  private checkAdmission(request: AdmitRequest, inputAttempt?: string): Promise<AdmitResult> {
     return this.db.transaction(async () => {
       const errand = await this.getErrand(request.errandId);
       if (!errand) return { admitted: false, reason: 'not_found' };
@@ -1229,17 +1246,18 @@ export class ErrandControlCoordinator {
           return { admitted: false, reason: 'waiting_for_profile', leaseHolderErrandId: leaseHolder.id };
         }
       }
-      if (
-        errand.effect_state === 'unknown' &&
-        request.actor === 'agent' &&
-        request.effect !== 'observe' &&
-        request.effect !== 'wake'
-      ) {
+      // Only the dispatch that owns this exact attempt may continue it.
+      // Losing the hold is a revocation, even if a later admission would pass.
+      if (inputAttempt && (errand.effect_state !== 'unknown' || errand.effect_attempt_id !== inputAttempt)) {
+        return { admitted: false, reason: 'effect_outcome_unknown' };
+      }
+      const unresolved = errand.effect_state === 'unknown' && !inputAttempt;
+      if (unresolved && request.actor === 'agent' && request.effect !== 'observe' && request.effect !== 'wake') {
         return { admitted: false, reason: 'effect_outcome_unknown' };
       }
       if (
         (request.actor === 'payment_commit' || UNKNOWN_BLOCKED_EFFECTS.has(request.effect)) &&
-        (errand.effect_state === 'unknown' ||
+        (unresolved ||
           (await hasUnresolvedWatchClaim(this.db, errand)) ||
           (await hasUnknownOutcomePaymentIntent(this.db, errand)))
       ) {
@@ -1296,6 +1314,9 @@ export class ErrandControlCoordinator {
       if (input.expectedMandateRevision !== undefined && input.expectedMandateRevision !== errand.mandate_revision) {
         return { ok: false, reason: 'invalid_state' };
       }
+      if (input.kind === 'judge_confirm' && errand.effect_state === 'unknown') {
+        return { ok: false, reason: 'invalid_state' };
+      }
       if (
         input.kind === 'judge_confirm' &&
         input.binding?.mandate_revision !== undefined &&
@@ -1303,10 +1324,7 @@ export class ErrandControlCoordinator {
       )
         return { ok: false, reason: 'invalid_state' };
       if (await this.getOpenDecision(input.errandId)) return { ok: false, reason: 'decision_already_open' };
-      // Keep confirmation creation order strictly increasing across tied or
-      // regressing clocks. Deadlines and event times still use the wall clock.
       const prior = input.kind === 'judge_confirm' ? await this.latestJudgeConfirmation(errand.id) : undefined;
-      const createdAt = prior && prior.created_at >= at ? new Date(Date.parse(prior.created_at) + 1).toISOString() : at;
       // A replacement (even a stop-only decision) permanently revokes the
       // prior grant. Keep denials and their undelivered notifications intact.
       if (prior?.status === 'answered' && approvedDecisionAnswer(prior.answer_json)) {
@@ -1327,11 +1345,14 @@ export class ErrandControlCoordinator {
         JSON.stringify(input.prompt),
         bindingJson,
         deadline,
-        createdAt,
+        at,
       );
       await this.db.run(
-        "UPDATE gws_ea_browser_errands SET controller = 'awaiting_decision', updated_at = ? WHERE id = ? AND control_epoch = ? AND controller = 'agent'",
+        `UPDATE gws_ea_browser_errands SET controller = 'awaiting_decision', updated_at = ?,
+           latest_confirmation_id = COALESCE(?, latest_confirmation_id)
+         WHERE id = ? AND control_epoch = ? AND controller = 'agent'`,
         at,
+        input.kind === 'judge_confirm' ? id : null,
         errand.id,
         input.expectedEpoch,
       );
@@ -2075,11 +2096,12 @@ export class ErrandControlCoordinator {
   }
 
   async latestJudgeConfirmation(errandId: string): Promise<BrowserDecisionRow | undefined> {
-    // Include denials and unbound decisions. Only legacy rows can tie on
-    // created_at since openDecision now orders confirmations on insertion.
+    // The pointer advances inside openDecision, including for stop-only
+    // requests. A tied or regressing wall clock cannot revive an older answer.
     return this.db.get<BrowserDecisionRow>(
-      `SELECT * FROM gws_ea_browser_decisions WHERE errand_id = ? AND kind = 'judge_confirm'
-       ORDER BY created_at DESC, id DESC LIMIT 1`,
+      `SELECT d.* FROM gws_ea_browser_errands e JOIN gws_ea_browser_decisions d
+         ON d.errand_id = e.id AND d.id = e.latest_confirmation_id
+       WHERE e.id = ? AND d.kind = 'judge_confirm'`,
       errandId,
     );
   }
@@ -2089,10 +2111,11 @@ export class ErrandControlCoordinator {
       const row = await this.db.get<BrowserDecisionRow>(
         `SELECT d.* FROM gws_ea_browser_decisions d JOIN gws_ea_browser_errands e ON e.id = d.errand_id
          WHERE d.id = ? AND d.kind = 'judge_confirm' AND d.status = 'answered' AND d.binding_json IS NOT NULL
-           AND e.controller = 'agent' AND e.control_epoch = d.control_epoch AND e.mandate_revision = d.mandate_revision`,
+           AND e.controller = 'agent' AND e.control_epoch = d.control_epoch AND e.mandate_revision = d.mandate_revision
+           AND e.latest_confirmation_id = d.id AND e.effect_state <> 'unknown'`,
         decisionId,
       );
-      if (!row || (await this.latestJudgeConfirmation(row.errand_id))?.id !== decisionId) return false;
+      if (!row) return false;
       const when = now ?? new Date();
       if (decisionExpired(row, when.getTime())) return false;
       const answer = approvedDecisionAnswer(row.answer_json);
@@ -2104,6 +2127,76 @@ export class ErrandControlCoordinator {
       );
       return updated.changes > 0;
     });
+  }
+
+  /** Consume the approval and reserve its possible effect in one commit.
+   * No transaction spans Chrome I/O. A crash, partial press or missing receipt
+   * leaves the hold in place, even if a fresh request asks for another card. */
+  async runApprovedInput(
+    input: ApprovedInputRequest,
+    dispatch: (authorized: () => Promise<boolean>) => Promise<InputOutcome>,
+  ): Promise<InputOutcome> {
+    const request: AdmitRequest = {
+      errandId: input.errandId,
+      expectedEpoch: input.expectedEpoch,
+      actor: 'agent',
+      effect: input.effect,
+      confirmedByPrincipal: true,
+    };
+    const admission = async (owner?: string) => {
+      const result = await this.checkAdmission(request, owner);
+      return result.admitted &&
+        result.errand.mandate_revision === input.mandateRevision &&
+        result.errand.latest_confirmation_id === input.decisionId
+        ? result.errand
+        : undefined;
+    };
+    const attemptId = `input-${randomUUID()}`;
+    dispatchingInputs.add(attemptId);
+    try {
+      const prior = await this.db.transaction(async () => {
+        const errand = await admission();
+        if (!errand || !(await this.consumeAnsweredJudgeConfirmDecision(input.decisionId))) return undefined;
+        await this.markEffectUnknown(input.errandId, 'approved_input', { attemptId, decisionId: input.decisionId });
+        return errand;
+      });
+      if (!prior) return 'changed';
+      const outcome = await dispatch(
+        async () => (await admission(attemptId)) !== undefined && dispatchingInputs.has(attemptId),
+      );
+      if (outcome === 'uncertain') return outcome;
+      // A full input receipt proves delivery only. Restore the previous
+      // evidence, never fabricate a booking confirmation or erase newer work.
+      return await this.db.transaction(async () => {
+        const at = new Date().toISOString();
+        const restored = await this.db.run(
+          `UPDATE gws_ea_browser_errands
+         SET effect_state = ?, effect_attempt_id = ?, effect_proof_json = ?, updated_at = ?
+         WHERE id = ? AND effect_state = 'unknown' AND effect_attempt_id = ?
+           AND control_epoch = ? AND controller = 'agent' AND principal_touched = 0`,
+          prior.effect_state,
+          prior.effect_attempt_id,
+          prior.effect_proof_json,
+          at,
+          prior.id,
+          attemptId,
+          prior.control_epoch,
+        );
+        if (restored.changes !== 1) return 'uncertain';
+        await appendEvent(
+          this.db,
+          prior.id,
+          prior.control_epoch,
+          'approved_input_finished',
+          'host',
+          { effect_attempt_id: attemptId, decision_id: input.decisionId, outcome },
+          at,
+        );
+        return outcome;
+      });
+    } finally {
+      dispatchingInputs.delete(attemptId);
+    }
   }
 
   async recordIndependentEffectProof(
@@ -2128,6 +2221,9 @@ export class ErrandControlCoordinator {
     return this.db.transaction(async () => {
       const errand = await this.getErrand(errandId);
       if (!errand) return { ok: false, reason: 'not_found' };
+      if (errand.effect_attempt_id && dispatchingInputs.has(errand.effect_attempt_id)) {
+        return { ok: false, reason: 'invalid_state' };
+      }
       if (options?.expectedEpoch !== undefined && errand.control_epoch !== options.expectedEpoch) {
         return { ok: false, reason: 'stale_epoch' };
       }
@@ -2225,6 +2321,9 @@ export class ErrandControlCoordinator {
     return this.db.transaction(async () => {
       const errand = await this.getErrand(errandId);
       if (!errand) return { ok: false, reason: 'not_found' };
+      if (errand.effect_attempt_id && dispatchingInputs.has(errand.effect_attempt_id)) {
+        return { ok: false, reason: 'invalid_state' };
+      }
       if (TERMINAL_CONTROLLERS.has(errand.controller) && errand.effect_state !== 'unknown') {
         return { ok: false, reason: 'invalid_state' };
       }

@@ -418,6 +418,34 @@ describe('one decision shared by the browser page and principal chat', () => {
     return { ...state, approvalId: approval_id, reply };
   }
 
+  it.each(['startup', 'cancellation'] as const)(
+    'finishes %s while a terminal card edit is still pending',
+    async (path) => {
+      const { approvalId, coordinator, errand, decision, reply } = await posted();
+      let release!: () => void;
+      const pending = new Promise<string>((resolve) => {
+        release = () => resolve('posted-card');
+      });
+      deliver.mockReturnValueOnce(pending);
+      try {
+        if (path === 'startup') {
+          await recoverBrowserErrandsOnStartup(new Date(decision.expires_at!));
+          expect((await coordinator.getDecision(decision.id))?.status).toBe('expired');
+        } else {
+          const { cancelBrowserJob } = await import('./cancel.js');
+          expect((await cancelBrowserJob(errand.id)).status).toBe('cancelled');
+          expect((await coordinator.getErrand(errand.id))?.controller).toBe('cancelled');
+        }
+        expect(await getPendingApproval(approvalId)).toMatchObject({ status: 'retiring' });
+        expect(await reply()).not.toBe('accepted');
+        expect(deliver).toHaveBeenCalledTimes(2);
+      } finally {
+        release();
+      }
+      await vi.waitFor(async () => expect(await getPendingApproval(approvalId)).toBeUndefined());
+    },
+  );
+
   it('reads a coherent status after a principal replies during web readiness', async () => {
     const { errand, reply } = await posted();
     const main = (await resolveSystemSession('main', 'system:test:read')).session;
@@ -1840,6 +1868,13 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
         cause: 'effect_outcome_unknown',
       });
       expect(await page.locator('body').getAttribute('data-events')).toBe('pointerdown,');
+      const durable = await new ErrandControlCoordinator(getDb()).getErrand(errand.id);
+      expect(durable).toMatchObject({ effect_state: 'unknown', effect_attempt_id: expect.any(String) });
+      const retry = await reserve();
+      expect(retry.cause).toBe('effect_outcome_unknown');
+      expect(retry.decision_id).toBeUndefined();
+      expect(await coordinator.getOpenDecision(errand.id)).toBeUndefined();
+      expect(deliver).toHaveBeenCalledOnce();
       expect(await page.locator('[data-clicked]').count()).toBe(0);
       return;
     }
@@ -1866,43 +1901,44 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       return;
     }
     if (scenario.endsWith('during click') || scenario === 'temporary overlay') {
-      // Start covering the control only after review and redemption.
-      const expiresAt = scenario === 'expires during click' ? Date.now() + 1600 : 0;
-      if (expiresAt)
-        await getDb().run(
-          'UPDATE gws_ea_browser_decisions SET expires_at = ? WHERE id = ?',
-          new Date(expiresAt).toISOString(),
-          decision!.id,
-        );
+      // Advance the clock only after redemption, during the actual point
+      // search. Judge latency can never consume this test's dispatch budget.
+      const expire = scenario === 'expires during click';
+      const click = await import('./click.js');
+      const prepare = click.prepareClick;
+      const prepared = vi.fn(async (...args: Parameters<typeof prepare>) => {
+        const point = await prepare(...args);
+        if (expire) vi.spyOn(Date, 'now').mockReturnValue(Date.parse(decision!.expires_at!));
+        return point;
+      });
       const consume = coordinator.consumeAnsweredJudgeConfirmDecision.bind(coordinator);
       const claim = vi
         .spyOn(ErrandControlCoordinator.prototype, 'consumeAnsweredJudgeConfirmDecision')
         .mockImplementation(async (id) => {
           const result = await consume(id);
-          expect(result).toBe(true);
-          await page.locator('button').evaluate(
-            (button, { change, expiresAt }) => {
-              const doc = button.ownerDocument;
-              const cover = doc.body.appendChild(doc.createElement('div'));
-              cover.style.cssText = 'position:fixed;inset:0;z-index:9999';
-              // The first click-point lookup signals the start of the actual wait.
-              Object.assign(button, {
-                scrollIntoViewIfNeeded: () => {
-                  if (change === 'total changes during click') doc.querySelector('p')!.textContent = 'Total $85.00';
-                  if (change === 'page changes during click')
-                    doc.defaultView!.history.replaceState({}, '', '/replacement');
-                  if (change === 'seat changes during click')
-                    doc.querySelector('p')!.textContent = 'Different seat, total $75.00';
-                  setTimeout(() => cover.remove(), expiresAt ? Math.max(0, expiresAt - Date.now() + 50) : 80);
-                },
-              });
-            },
-            { change: scenario, expiresAt },
-          );
+          if (!result) return false;
+          vi.spyOn(click, 'prepareClick').mockImplementationOnce(prepared);
+          await page.locator('button').evaluate((button, change) => {
+            const doc = button.ownerDocument;
+            const cover = doc.body.appendChild(doc.createElement('div'));
+            cover.style.cssText = 'position:fixed;inset:0;z-index:9999';
+            // The first click-point lookup signals the start of the actual wait.
+            Object.assign(button, {
+              scrollIntoViewIfNeeded: () => {
+                if (change === 'total changes during click') doc.querySelector('p')!.textContent = 'Total $85.00';
+                if (change === 'page changes during click')
+                  doc.defaultView!.history.replaceState({}, '', '/replacement');
+                if (change === 'seat changes during click')
+                  doc.querySelector('p')!.textContent = 'Different seat, total $75.00';
+                setTimeout(() => cover.remove(), 80);
+              },
+            });
+          }, scenario);
           return result;
         });
       const result = await reserve();
       expect(claim).toHaveBeenCalledOnce();
+      expect(prepared).toHaveBeenCalledOnce();
       expect((await coordinator.getDecision(decision!.id))?.status).toBe('superseded');
       if (scenario === 'temporary overlay') {
         expect(result.status).toBe('completed');
@@ -1989,7 +2025,7 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       });
       await page.goto(`${baseUrl}/event`);
       await setBody(
-        `<p>Total $75.00</p><button onkeydown="if(event.key==='Enter' && event.isTrusted)this.dataset.submitted='yes'">Reserve Tickets</button>`,
+        `<p>Total $75.00</p><button onfocus="this.dataset.focused=1" onkeydown="if(event.key==='Enter' && event.isTrusted)this.dataset.submitted='yes'">Reserve Tickets</button>`,
       );
       const label = 'Reserve Tickets ' + 'at this venue '.repeat(18);
       if (scenario === 'long label' || scenario === 'changed label suffix')
@@ -2081,6 +2117,8 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       const result = await press();
       expect(claim).toHaveBeenCalledOnce();
       if (scenario.startsWith('focus exceeds')) expect(stalledFocus).toHaveBeenCalledOnce();
+      if (scenario === 'changed mandate' || scenario === 'expired')
+        expect(await page.locator('button').getAttribute('data-focused')).toBeNull();
       if (scenario === 'valid' || scenario === 'long label') {
         expect(result.status).toBe('completed');
         expect(await page.locator('button').getAttribute('data-submitted')).toBe('yes');
@@ -2090,6 +2128,89 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       }
     },
   );
+
+  it.each(['draft', 'terms', 'payment'] as const)(
+    'excludes editable drafts while still checking %s',
+    async (change) => {
+      await page.goto(baseUrl);
+      await setBody(`<p>Total USD 75</p><button onclick="this.dataset.booked=1">Reserve</button>
+      <div contenteditable><strong>private draft</strong></div><textarea>private notes</textarea>`);
+      const handle = await page.locator('button').elementHandle();
+      const binding = await inspectNativeActionControl(handle);
+      if (!binding) throw new Error('Missing reservation binding');
+      expect(binding.facts.document).not.toContain('private');
+      expect(binding.facts.document).toContain('Total USD 75');
+      await page.locator('[contenteditable]').fill('other notes');
+      if (change === 'terms')
+        await page.locator('p').evaluate((p) => {
+          p.textContent = 'Total USD 90';
+        });
+      if (change === 'payment')
+        await page.locator('p').evaluate((p) => {
+          p.innerHTML = 'Pay<b>ment</b> method on file';
+        });
+      const result = await activateNativeActionControl(handle, binding, Date.now() + 4000, async () => true, {
+        kind: 'click',
+      });
+      expect(result).toBe(change === 'draft' ? 'activated' : 'changed');
+      expect(await handle.getAttribute('data-booked')).toBe(change === 'draft' ? '1' : null);
+      if (change === 'payment') expect((await inspectNativeActionControl(handle))?.facts.payment).toBe(true);
+      await handle.dispose();
+    },
+  );
+
+  it.each([
+    ['local', 'press'],
+    ['local', 'release'],
+    ['local', 'character'],
+    ['remote', 'press'],
+    ['remote', 'release'],
+    ['remote', 'character'],
+  ] as const)('withholds approved input if a %s iframe takes the %s during authorization', async (origin, phase) => {
+    await page.goto(baseUrl);
+    const contents = `<button style="position:fixed;inset:0">Other</button>
+      <script>
+        for (const name of ['pointerdown','mousedown','pointerup','mouseup','click','keydown','keypress','keyup'])
+          window.addEventListener(name, () => document.body.dataset.received=name, true);
+      </script>`;
+    const src = origin === 'remote' ? baseUrl.replace('tix.example', 'other.example') + '/other' : baseUrl + '/other';
+    await page.route(src, (route) => route.fulfill({ contentType: 'text/html', body: contents }));
+    await setBody(`<button style="position:fixed;top:50px;left:50px;width:100px;height:50px"
+      onpointermove="this.dataset.hover=1" onpointerdown="this.dataset.down=1" onkeydown="this.dataset.down=1">Reserve</button>
+      <iframe style="position:fixed;top:300px;left:0;border:none;width:300px;height:200px" src="${src}"></iframe>`);
+    const other = page.frameLocator('iframe').locator('button');
+    await other.waitFor();
+    const handle = await page.locator('button').elementHandle();
+    if (phase === 'character') await handle.focus();
+    const binding = await inspectNativeActionControl(handle);
+    if (!binding) throw new Error('Missing binding');
+    let moved = false;
+    const authorize = async () => {
+      if (!moved && (await handle.getAttribute(phase === 'press' ? 'data-hover' : 'data-down'))) {
+        moved = true;
+        if (phase === 'character') await other.focus();
+        else
+          await page.locator('iframe').evaluate((frame) => {
+            frame.style.top = '0px';
+          });
+      }
+      return true;
+    };
+    const result = await activateNativeActionControl(
+      handle,
+      binding,
+      Date.now() + 4000,
+      authorize,
+      phase === 'character' ? { kind: 'key', key: 'Enter' } : { kind: 'click' },
+    );
+    expect(moved).toBe(true);
+    expect(await page.frameLocator('iframe').locator('body').getAttribute('data-received')).toBeNull();
+    expect(result).not.toBe('activated');
+    // An interrupted agent gesture cannot leave the user's frame locked.
+    await other.click({ timeout: 1500 });
+    expect(await page.frameLocator('iframe').locator('body').getAttribute('data-received')).toBe('click');
+    await handle.dispose();
+  });
 
   it('distinguishes a stalled click-point search from a detached handle', async () => {
     await page.goto(baseUrl);

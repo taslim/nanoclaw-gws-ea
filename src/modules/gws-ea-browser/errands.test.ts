@@ -18,6 +18,7 @@ import {
   browserDisclosuresMigration,
   browserErrandFkRepointMigration,
   browserErrandsMigration,
+  browserConfirmationMigration,
   browserHandbackMigration,
   browserLegacyCleanupMigration,
   browserPaymentIntentsMigration,
@@ -110,6 +111,7 @@ beforeEach(async () => {
   await browserWatchOverhaulMigration.up(db);
   await browserLegacyCleanupMigration.up(db);
   await browserHandbackMigration.up(db);
+  await browserConfirmationMigration.up(db);
   coordinator = new ErrandControlCoordinator(db);
 });
 
@@ -976,7 +978,97 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
     },
   );
 
-  it('does not extend a malformed grant to the logical creation time after a clock reversal', async () => {
+  it.each(['uncertain', 'crash', 'changed', 'activated', 'replaced', 'takeover'] as const)(
+    'reserves exactly one input and fences settlement and late receipts (%s)',
+    async (outcome) => {
+      const group = await seedGroupsAndSession('dispatch', { groupId: 'main' });
+      const created = await coordinator.createErrand(baseCreate(group));
+      if (!created.ok) throw new Error(created.message);
+      const errandId = created.errand.id;
+      const scope = { errandId, expectedEpoch: 1 };
+      const opened = await coordinator.openDecision({
+        ...scope,
+        kind: 'judge_confirm',
+        prompt: { title: 'Reserve tickets' },
+        binding: { expires_at: new Date(Date.now() + 60_000).toISOString() },
+      });
+      if (!opened.ok) throw new Error(opened.reason);
+      const decisionId = opened.decision.id;
+      expect((await coordinator.answerDecision({ ...scope, decisionId, answer: { choice: 'Approve' } })).ok).toBe(true);
+      const input = { ...scope, decisionId, mandateRevision: 1, effect: 'book' } as const;
+      const request = { ...scope, actor: 'agent', effect: 'book', confirmedByPrincipal: true } as const;
+      const competing = new ErrandControlCoordinator(db);
+      const proof = JSON.stringify({ source: 'prior receipt' });
+      if (outcome === 'activated')
+        await db.run(
+          "UPDATE gws_ea_browser_errands SET effect_state='confirmed',effect_attempt_id='prior',effect_proof_json=? WHERE id=?",
+          proof,
+          errandId,
+        );
+      let attemptId = '';
+      const dispatched = coordinator.runApprovedInput(input, async (authorized) => {
+        const held = await competing.getErrand(errandId);
+        expect(held?.effect_state).toBe('unknown');
+        if (!held?.effect_attempt_id) throw new Error('Expected durable booking hold.');
+        attemptId = held.effect_attempt_id;
+        expect(await authorized()).toBe(true);
+        expect((await competing.getDecision(decisionId))?.status).toBe('superseded');
+        expect(await competing.admit(request)).toMatchObject({ admitted: false, reason: 'effect_outcome_unknown' });
+        expect((await competing.admit({ ...request, effect: 'observe' })).admitted).toBe(true);
+        expect(
+          await competing.runApprovedInput(input, async () => {
+            throw new Error('Duplicate dispatch');
+          }),
+        ).toBe('changed');
+        expect(
+          (
+            await competing.disposeUnknownEffect(errandId, 1, 'did_not_submit', undefined, undefined, {
+              expectedAttemptId: attemptId,
+            })
+          ).ok,
+        ).toBe(false);
+        if (outcome === 'crash') throw new Error('Lost receipt');
+        if (outcome === 'replaced' || outcome === 'takeover') {
+          if (outcome === 'replaced')
+            await competing.markEffectUnknown(errandId, 'separate event', { attemptId: 'newer' });
+          else expect((await competing.requestTakeControl(errandId, 1)).ok).toBe(true);
+          expect(await authorized()).toBe(false);
+          return 'activated';
+        }
+        return outcome;
+      });
+      if (outcome === 'crash') await expect(dispatched).rejects.toThrow('Lost receipt');
+      else expect(await dispatched).toBe(outcome === 'replaced' || outcome === 'takeover' ? 'uncertain' : outcome);
+      const current = await competing.getErrand(errandId);
+      if (outcome === 'activated') {
+        expect(current).toMatchObject({
+          effect_state: 'confirmed',
+          effect_attempt_id: 'prior',
+          effect_proof_json: proof,
+        });
+      } else if (outcome === 'changed') {
+        expect(current).toMatchObject({ effect_state: 'none', effect_attempt_id: null });
+      } else {
+        expect(current).toMatchObject({
+          effect_state: 'unknown',
+          effect_attempt_id: outcome === 'replaced' ? 'newer' : attemptId,
+        });
+        if (outcome === 'replaced' || outcome === 'takeover') return;
+        expect((await competing.admit(request)).admitted).toBe(false);
+        expect(
+          (
+            await competing.disposeUnknownEffect(errandId, 1, 'did_not_submit', undefined, undefined, {
+              expectedAttemptId: attemptId,
+            })
+          ).ok,
+        ).toBe(true);
+      }
+      expect((await competing.admit(request)).admitted).toBe(true);
+      expect(await competing.consumeAnsweredJudgeConfirmDecision(decisionId)).toBe(false);
+    },
+  );
+
+  it('does not extend a malformed grant after a clock reversal', async () => {
     const main = await seedGroupsAndSession('invalid-replacement', { groupId: 'main' });
     const created = await coordinator.createErrand(baseCreate(main));
     if (!created.ok) throw new Error(created.message);

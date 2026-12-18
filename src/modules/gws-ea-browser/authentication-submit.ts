@@ -5,6 +5,7 @@ import {
   ARM_INPUT_SOURCE,
   dispatchGuardedInput,
   inputFrameTransforms,
+  installRecipientProbe,
   type ApprovedInput,
   type InputOutcome,
 } from './approved-input.js';
@@ -70,6 +71,7 @@ export async function prepareAuthenticationIsolation(
       registered = selectors.register(name, selectorSource, { contentScript: true }).then(() => name);
       latestRegisteredSelector = registered;
     }
+    registered = Promise.all([registered, installRecipientProbe(context)]).then(([selector]) => selector);
     contextSelectors.set(context, registered);
   }
   await registered;
@@ -625,7 +627,7 @@ const readActionNode = String.raw`(node, predictClick = false) => {
   const countdown = /\b(time (?:remaining|left)|(?:ends?|expires?) in)(\s*:?\s*)\d{1,3}:[0-5]\d(?::[0-5]\d)?(?=\s|$)/giu;
   // innerText stops at shadow boundaries. A range also covers bare text
   // directly under the root and display:contents wrappers without a box.
-  const shadowTerms = (view, root) => {
+  const renderedTerms = (view, root) => {
     const walker = view.document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     const range = view.document.createRange();
     const parts = [];
@@ -644,10 +646,15 @@ const readActionNode = String.raw`(node, predictClick = false) => {
     const body = view.document.body;
     if (!body) return null;
     const choices = [];
-    const rendered = [body.innerText];
+    const rendered = [];
     for (const root of exactNodeRoots(view.document)) {
-      if (root !== view.document) {
-        const parts = shadowTerms(view, root);
+      // Keep Chrome’s fast layout-aware innerText for ordinary pages. Rich
+      // text editors put the actual draft in text nodes, unlike input.value.
+      if (root === view.document && !body.isContentEditable &&
+          !body.querySelector('[contenteditable], textarea')) {
+        rendered.push(body.innerText);
+      } else {
+        const parts = renderedTerms(view, root === view.document ? body : root);
         if (parts.length) rendered.push(parts.join(' '));
         // Also check payment words split by inline markup, e.g. Pay<b>ment</b>.
         if (parts.length > 1) inlineText.push(parts.join(''));
@@ -695,6 +702,7 @@ export async function activateNativeActionControl(
   if (binding.formBackendNodeId !== null) nodes.push(binding.formBackendNodeId);
   return withBoundNodes<InputOutcome>(frame, binding, nodes, 'changed', async (session, [control, form], tree) => {
     if (!(await stillAuthorized().catch(() => false)) || !(Date.now() < deadline)) return 'changed';
+    const token = randomUUID();
     const armed = await session
       .send('Runtime.callFunctionOn', {
         objectId: control,
@@ -703,8 +711,9 @@ export async function activateNativeActionControl(
           form ? { objectId: form } : { value: null },
           { value: deadline },
           { value: input.kind === 'key' ? input.key : null },
+          { value: token },
         ],
-        functionDeclaration: `function (expected, form, deadline, key) {
+        functionDeclaration: `function (expected, form, deadline, key, token) {
         ${readControlSource}
         const readAction = ${readActionNode};
         ${ARM_INPUT_SOURCE}
@@ -712,8 +721,15 @@ export async function activateNativeActionControl(
       })
       .catch(() => undefined);
     if (!armed?.result.objectId || armed.exceptionDetails) return 'changed';
-    return dispatchGuardedInput(session, armed.result.objectId, handle, input, deadline, stillAuthorized, () =>
-      inputFrameTransforms(session, tree, binding.frameId),
+    return dispatchGuardedInput(
+      session,
+      armed.result.objectId,
+      { page: frame.page(), worldName: nativeWorldName, token },
+      handle,
+      input,
+      deadline,
+      stillAuthorized,
+      () => inputFrameTransforms(session, tree, binding.frameId),
     );
   });
 }

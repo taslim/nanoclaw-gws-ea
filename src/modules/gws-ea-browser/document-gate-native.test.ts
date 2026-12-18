@@ -21,6 +21,7 @@ import * as loginStoreModule from './login-store.js';
 import {
   browserDisclosuresMigration,
   browserErrandFkRepointMigration,
+  browserConfirmationMigration,
   browserErrandsMigration,
   browserHandbackMigration,
   browserLegacyCleanupMigration,
@@ -73,6 +74,7 @@ async function jobDb(...jobs: string[]): Promise<SqliteDriver> {
   await browserErrandFkRepointMigration.up(db);
   await browserLegacyCleanupMigration.up(db);
   await browserHandbackMigration.up(db);
+  await browserConfirmationMigration.up(db);
   const coordinator = new ErrandControlCoordinator(db);
   for (const job of jobs) {
     await db.run(

@@ -52,6 +52,7 @@ import {
   ErrandControlCoordinator,
   hasErrandCredentialFilled,
   type AdmitDenialReason,
+  type ApprovedInputRequest,
   type BrowserActionEffect,
   type BrowserErrandRow,
   type BrowserIdentityContext,
@@ -571,42 +572,44 @@ class LeanBatchStop extends Error {
 interface ConfirmedInput {
   readonly binding: NativeActionBinding;
   readonly deadline: number;
-  readonly stillAuthorized: () => Promise<boolean>;
+  readonly coordinator: ErrandControlCoordinator;
+  readonly request: ApprovedInputRequest;
+  readonly remaining: () => number;
+  readonly stillAuthorized: (authorized: () => Promise<boolean>) => Promise<boolean>;
 }
 
-async function dispatchConfirmedInput(
-  handle: ElementHandle,
-  grant: ConfirmedInput,
-  remaining: number,
-  key?: string,
-): Promise<void> {
+async function dispatchConfirmedInput(handle: ElementHandle, grant: ConfirmedInput, key?: string): Promise<void> {
   const changed = new LeanBatchStop(
     'needs_principal',
     'judge_confirm',
     'The page changed or the approval expired before input. Stop and request fresh confirmation.',
   );
-  const start = Date.now();
-  const timeout = Math.min(ACTIONABLE_WAIT_MS, remaining, grant.deadline - start);
-  if (!(timeout > 0)) throw changed;
-  // Scrolling or focusing can change the rendered terms. Recheck them
-  // after preparation and again as the browser dispatches each event.
-  const waitUntil = start + timeout;
-  let position: ClickPoint | undefined;
-  try {
-    if (key) await withinTime(handle.focus(), timeout, () => changed);
-    else position = await prepareClick(handle, timeout);
-  } catch (error) {
-    if (!(error instanceof errors.TimeoutError)) throw error;
-    throw changed;
-  }
-  if (!(Date.now() < waitUntil)) throw changed;
-  const result = await activateNativeActionControl(
-    handle,
-    grant.binding,
-    waitUntil,
-    grant.stillAuthorized,
-    key ? { kind: 'key', key } : { kind: 'click', position },
-  );
+  const result = await grant.coordinator.runApprovedInput(grant.request, async (authorized) => {
+    const waitUntil = Math.min(Date.now() + Math.min(ACTIONABLE_WAIT_MS, grant.remaining()), grant.deadline);
+    const stillAuthorized = () => grant.stillAuthorized(authorized);
+    // Focus and scroll run page handlers. A revoked grant must stop before
+    // preparation as well as before the press, character and release.
+    const left = waitUntil - Date.now();
+    if (!(left > 0) || !(await withinTime(stillAuthorized(), left).catch(() => false))) return 'changed';
+    const budget = waitUntil - Date.now();
+    if (!(budget > 0)) return 'changed';
+    let position: ClickPoint | undefined;
+    try {
+      if (key) await withinTime(handle.focus(), budget);
+      else position = await prepareClick(handle, budget);
+      // eslint-disable-next-line no-catch-all/no-catch-all -- No activation was sent if the control vanished or preparation timed out.
+    } catch {
+      return 'changed';
+    }
+    if (!(Date.now() < waitUntil)) return 'changed';
+    return activateNativeActionControl(
+      handle,
+      grant.binding,
+      waitUntil,
+      stillAuthorized,
+      key ? { kind: 'key', key } : { kind: 'click', position },
+    );
+  });
   if (result === 'changed') throw changed;
   if (result === 'uncertain') throw mapAdmitDenial('effect_outcome_unknown');
 }
@@ -1322,8 +1325,8 @@ async function executeLeanBatch(
                       reviewDigest(alignment.verdict, control?.digest) !== grant.review_digest ||
                       (witness && witness.snapshot.digest !== grant.target_digest)));
                 // Retire an obsolete approval even if the site later returns to its old total.
-                const consumed = await coordinator.consumeAnsweredJudgeConfirmDecision(matchedApprovedDecision.id);
                 if (changed) {
+                  await coordinator.consumeAnsweredJudgeConfirmDecision(matchedApprovedDecision.id);
                   throw new LeanBatchStop(
                     'needs_principal',
                     'judge_confirm',
@@ -1334,20 +1337,21 @@ async function executeLeanBatch(
                   confirmedInput = {
                     binding: control.binding,
                     deadline: Date.parse(grant.expires_at),
-                    stillAuthorized: async () => {
+                    coordinator,
+                    request: {
+                      errandId: admitted.errand.id,
+                      expectedEpoch: admitted.errand.control_epoch,
+                      mandateRevision: grant.mandate_revision,
+                      decisionId: matchedApprovedDecision.id,
+                      effect: declaredEffect,
+                    },
+                    remaining: () => context.remaining(),
+                    stillAuthorized: async (authorized) => {
                       await context.assertActive();
-                      const latest = await coordinator.admit({
-                        errandId: admitted.errand.id,
-                        expectedEpoch: admitted.errand.control_epoch,
-                        actor: 'agent',
-                        effect: declaredEffect,
-                        confirmedByPrincipal: true,
-                      });
                       return (
+                        (await authorized()) &&
                         !context.signal.aborted &&
                         context.remaining() > 0 &&
-                        latest.admitted &&
-                        latest.errand.mandate_revision === grant.mandate_revision &&
                         activeTabId() === grant.tab_id &&
                         navigatedCount === verifiedNavCount &&
                         computeActionMaterialFactsDigest({
@@ -1359,8 +1363,7 @@ async function executeLeanBatch(
                       );
                     },
                   };
-                }
-                if (!consumed) {
+                } else if (!(await coordinator.consumeAnsweredJudgeConfirmDecision(matchedApprovedDecision.id))) {
                   throw new LeanBatchStop(
                     'needs_principal',
                     'judge_confirm',
@@ -1500,7 +1503,7 @@ async function executeLeanBatch(
                   page,
                   () =>
                     confirmedInput
-                      ? dispatchConfirmedInput(clickHandle, confirmedInput, context.remaining())
+                      ? dispatchConfirmedInput(clickHandle, confirmedInput)
                       : clickControl(clickHandle, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) }),
                   settleBudget,
                 );
@@ -1563,7 +1566,7 @@ async function executeLeanBatch(
                 if (confirmedInput) {
                   if (!keyHandle)
                     throw new LeanBatchStop('needs_principal', 'judge_confirm', 'The approved control is missing.');
-                  return dispatchConfirmedInput(keyHandle, confirmedInput, context.remaining(), action.key);
+                  return dispatchConfirmedInput(keyHandle, confirmedInput, action.key);
                 }
                 return keyHandle
                   ? keyHandle.press(action.key, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) })

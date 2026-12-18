@@ -7,6 +7,7 @@ import {
   transitionPendingApprovalStatus,
 } from '../../db/sessions.js';
 import { getDeliveryAdapter } from '../../delivery.js';
+import { log } from '../../log.js';
 import type { PendingApproval } from '../../types.js';
 import { getLinkedApprovalHandler, getRegisteredApprovalActions, notifyApprovalResolved } from './primitive.js';
 import { editApprovalCard } from './terminal-card.js';
@@ -48,30 +49,52 @@ export async function retireUnboundCard(approval: PendingApproval, messageId: st
     );
     return updated.changes === 1 || createPendingApproval(receipt);
   });
-  if (saved) await retireApprovalCard(receipt, 'This request is closed.');
+  if (saved) queueApprovalCardRetirement(receipt, 'This request is closed.');
 }
 
-// The host has one writer. Concurrent recovery and interactive withdrawals
-// can share an edit. A crash drops this map, leaving the durable receipt.
-const editing = new Map<string, Promise<boolean>>();
+// A linked decision is already closed. Neither its caller nor the recovery
+// sweep needs a channel acknowledgement to proceed.
+const editing = new Set<string>();
+const CARD_EDIT_TIMEOUT_MS = 30_000;
 
-/** Retry just the channel edit, never a notification or an approval. */
-export function retireApprovalCard(approval: PendingApproval, resolution: string): Promise<boolean> {
+/** Concurrent sweeps share one attempt. Only the original withdrawal notifies. */
+export function queueApprovalCardRetirement(approval: PendingApproval, resolution: string): void {
   const id = approval.approval_id;
-  const existing = editing.get(id);
-  if (existing) return existing;
-  const attempt = (async () => {
-    const row = await getPendingApproval(id);
-    if (row?.status !== 'retiring') return false;
-    const edited = await editApprovalCard(getDeliveryAdapter(), row, resolution, { recordOutcome: false });
-    if (edited) await getDb().run("DELETE FROM pending_approvals WHERE approval_id = ? AND status = 'retiring'", id);
-    return edited;
-  })().finally(() => editing.delete(id));
-  editing.set(id, attempt);
-  return attempt;
+  if (editing.has(id)) return;
+  editing.add(id);
+  void editRetiringCard(approval, resolution)
+    .finally(() => editing.delete(id))
+    .catch((err: unknown) => log.warn('Approval card cleanup deferred', { approvalId: id, err }));
 }
 
-/** Finish a detached approval once, returning whether its original card was edited. */
+async function editRetiringCard(approval: PendingApproval, resolution: string): Promise<void> {
+  const db = getDb();
+  const id = approval.approval_id;
+  const row = await getPendingApproval(id);
+  if (row?.status !== 'retiring' || row.platform_message_id !== approval.platform_message_id) return;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    // The adapter cannot cancel an edit. Race just the transport so a late
+    // reply cannot acknowledge a retry or remove its durable receipt.
+    const edited = await Promise.race([
+      editApprovalCard(getDeliveryAdapter(), row, resolution, { recordOutcome: false }),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), CARD_EDIT_TIMEOUT_MS).unref();
+      }),
+    ]);
+    if (edited) {
+      await db.run(
+        "DELETE FROM pending_approvals WHERE approval_id = ? AND status = 'retiring' AND platform_message_id = ?",
+        id,
+        row.platform_message_id,
+      );
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Return true for a confirmed inline edit. Linked cards are retired in the background. */
 export async function finishApprovalWithdrawal(
   approval: PendingApproval,
   resolution: string,
@@ -80,13 +103,15 @@ export async function finishApprovalWithdrawal(
   privateDetails?: string,
 ): Promise<boolean> {
   const session = approval.session_id ? await getSession(approval.session_id) : undefined;
-  const edited =
-    approval.status === 'retiring'
-      ? await retireApprovalCard(approval, resolution)
-      : await editApprovalCard(getDeliveryAdapter(), approval, resolution, {
-          recordOutcome: !session,
-          privateDetails,
-        });
+  let edited = false;
+  if (approval.status === 'retiring') {
+    queueApprovalCardRetirement(approval, resolution);
+  } else {
+    edited = await editApprovalCard(getDeliveryAdapter(), approval, resolution, {
+      recordOutcome: !session,
+      privateDetails,
+    });
+  }
   if (session) await notifyApprovalResolved({ approval, session, outcome, userId: '', reason: resolution });
   return edited;
 }

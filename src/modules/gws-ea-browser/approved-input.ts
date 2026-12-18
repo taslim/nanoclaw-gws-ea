@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
 
-import type { CDPSession, ElementHandle } from 'playwright-core';
+import type { BrowserContext, CDPSession, ElementHandle, Page } from 'playwright-core';
 
 import { isRecord } from '../../gws-ea/validation.js';
 import type { ClickPoint } from './click.js';
-import { bounded, frameTreeFrames, withinTime, type FrameTreeNode } from './page-targets.js';
+import { bounded, frameTreeFrames, openTargetSessions, withinTime, type FrameTreeNode } from './page-targets.js';
 import { buildKeyEventParams, CDP_MODIFIER_SHIFT, resolveKeyDescriptor } from './vendor/input-model.js';
 
 export type ApprovedInput =
@@ -18,6 +18,91 @@ const events = {
   click: ['pointermove', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'],
   key: ['keydown', 'keypress', 'keyup', 'click'],
 };
+
+const activationEvents = [...new Set([...events.click, ...events.key])].filter((name) => name !== 'pointermove');
+const recipientProbe = `gws-ea-recipient-${randomUUID()}`;
+
+/** Playwright installs this before site scripts even in out-of-process frames,
+ * where a CDP session may attach too late to beat a window capture listener.
+ * The bridge can only veto input. Authority and the binding stay isolated. */
+export async function installRecipientProbe(context: BrowserContext): Promise<void> {
+  await context.addInitScript(`(() => {
+    const dispatch = window.dispatchEvent.bind(window);
+    const EventClass = Event;
+    const prevent = Function.prototype.call.bind(Event.prototype.preventDefault);
+    const stop = Function.prototype.call.bind(Event.prototype.stopImmediatePropagation);
+    const capture = event => {
+      if (event.isTrusted && !dispatch(new EventClass('${recipientProbe}', {cancelable:true}))) {
+        prevent(event);
+        stop(event);
+      }
+    };
+    for (const type of ${JSON.stringify(activationEvents)})
+      window.addEventListener(type, capture, {capture:true, passive:false});
+  })()`);
+}
+
+interface InputRecipient {
+  readonly page: Page;
+  readonly worldName: string;
+  readonly token: string;
+}
+
+/** Shield the other documents for just this gesture. Native input is routed
+ * after the host's last authority read, so even a freshly verified hit test
+ * cannot prevent a sibling document from stealing the release or focus. */
+async function withInputRecipient(
+  { page, worldName, token }: InputRecipient,
+  deadline: number,
+  dispatch: (unchanged: () => boolean) => Promise<void>,
+): Promise<void> {
+  let changed = false;
+  const invalidate = () => {
+    changed = true;
+  };
+  page.on('frameattached', invalidate);
+  page.on('framenavigated', invalidate);
+  page.on('framedetached', invalidate);
+  const sessions = await openTargetSessions(page, () => false).catch(() => undefined);
+  const run = (session: CDPSession, source: string) =>
+    bounded(session.send('Page.addScriptToEvaluateOnNewDocument', { worldName, runImmediately: true, source }));
+  try {
+    if (!sessions) return;
+    const armed = await Promise.allSettled(
+      [...sessions.values()].map(async (session) => {
+        await bounded(session.send('Page.enable'));
+        await run(
+          session,
+          `(() => {
+        if (globalThis.gwsEaInputGuard?.active?.token === '${token}') return;
+        const block = event => { event.preventDefault(); event.stopImmediatePropagation(); };
+        const remove = () => {
+          clearTimeout(timer);
+          window.removeEventListener('${recipientProbe}', block, true);
+          delete globalThis['${token}'];
+        };
+        const timer = setTimeout(remove, Math.max(0, ${deadline} - Date.now()) + 5000);
+        globalThis['${token}'] = remove;
+        window.addEventListener('${recipientProbe}', block, true);
+      })()`,
+        );
+      }),
+    );
+    if (changed || armed.some((result) => result.status === 'rejected')) return;
+    await dispatch(() => !changed);
+  } finally {
+    page.off('frameattached', invalidate);
+    page.off('framenavigated', invalidate);
+    page.off('framedetached', invalidate);
+    if (sessions)
+      await Promise.all(
+        [...sessions.values()].map(async (session) => {
+          await run(session, `globalThis['${token}']?.()`).catch(() => undefined);
+          await session.detach().catch(() => undefined);
+        }),
+      );
+  }
+}
 
 type FrameTransform = readonly [number, number, number, number, number, number];
 
@@ -198,6 +283,7 @@ export const ARM_INPUT_SOURCE = String.raw`
     for (const type of types) window.removeEventListener(type, block, true);
     if (input.active === guard) input.active = null;
   };
+  guard.token = token;
   input.active = guard;
   // Also clean up after a host crash or loss of the debugger connection.
   const timer = setTimeout(remove, Math.max(0, deadline - Date.now()) + 5000);
@@ -231,6 +317,7 @@ type InputPhase = (typeof clickPhases)[number] | (typeof keyPhases)[number];
 export async function dispatchGuardedInput(
   session: CDPSession,
   guard: string,
+  recipient: InputRecipient,
   handle: ElementHandle,
   input: ApprovedInput,
   deadline: number,
@@ -251,7 +338,7 @@ export async function dispatchGuardedInput(
   };
   let lastSent: InputPhase | undefined;
   const remaining = () => Math.max(1, deadline - Date.now());
-  const dispatch = async () => {
+  const dispatch = async (unchanged: () => boolean) => {
     for (const phase of input.kind === 'key' ? keyPhases : clickPhases) {
       if (!(Date.now() < deadline)) return;
       const permit = await withinTime(check(phase), remaining());
@@ -259,7 +346,7 @@ export async function dispatchGuardedInput(
       // A takeover can commit while Chrome is checking the document. Read
       // authority last, then enqueue this command without another await.
       // After a press, withholding the release leaves the outcome uncertain.
-      if (!(await withinTime(stillAuthorized(), remaining())) || !(Date.now() < deadline)) return;
+      if (!(await withinTime(stillAuthorized(), remaining())) || !unchanged() || !(Date.now() < deadline)) return;
       const down = phase === 'press';
       if (input.kind === 'key') {
         if (phase === 'character' && permit === 'skip') continue;
@@ -302,7 +389,7 @@ export async function dispatchGuardedInput(
       }
     }
   };
-  await dispatch().catch(() => undefined);
+  await withInputRecipient(recipient, deadline, dispatch).catch(() => undefined);
   const receipt = await bounded(check('finish')).catch(() => undefined);
   if (!lastSent || receipt === 'changed') return 'changed';
   // A principal's own release can complete the renderer's event sequence.

@@ -18,7 +18,7 @@ import { getSessionsByAgentGroup } from '../../db/sessions.js';
 import { getBrowserJudgeAgentGroupId } from '../gws-ea-profile/db.js';
 import { isApprovedActivationKey } from './approved-input.js';
 import { ACTION_LABEL_SOURCE, inspectNativeActionControl, type NativeActionBinding } from './authentication-submit.js';
-import { prepareClick } from './click.js';
+import { FIND_CLICK_POINT_SOURCE, prepareClick, type ClickPoint } from './click.js';
 import {
   ErrandControlCoordinator,
   type AdmitActor,
@@ -505,6 +505,88 @@ export async function verifyPinnedHandleWitness(
   return !after || after.digest !== witness.snapshot.digest
     ? { ok: false, reason: 'toctou_target_drifted', before: witness.snapshot, after }
     : { ok: true, snapshot: after };
+}
+
+// A control can move away and back between two host reads. Sample the exact
+// node on rendered frames while Chrome captures the viewport, without scrolling
+// or sending trial input. A coordinate must keep hitting the original node.
+const WATCH_REVIEW_TARGET = new Function(
+  'el',
+  'point',
+  `const initial = el.getBoundingClientRect();
+  const exposed = ${FIND_CLICK_POINT_SOURCE};
+  const matches = () => {
+    if (!el.isConnected || !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
+    const now = el.getBoundingClientRect();
+    if (now.x !== initial.x || now.y !== initial.y || now.width !== initial.width || now.height !== initial.height)
+      return false;
+    return point ? el.ownerDocument.elementFromPoint(point.x, point.y) === el : !!exposed(el);
+  };
+  if (!matches()) throw new Error('Review target is not exposed.');
+  // An iframe cannot hit-test a covering element in its parent. Chrome's
+  // visibility observation accounts for clipping and occlusion up to the top viewport.
+  let state = window === window.top ? 'visible' : 'pending';
+  const observer = state === 'visible' ? null : new IntersectionObserver(entries => {
+    if (state !== 'changed')
+      state = entries.every(entry => entry.isVisible && entry.isIntersecting) ? 'visible' : 'changed';
+  }, { trackVisibility: true, delay: 100 });
+  observer?.observe(el);
+  const check = () => {
+    if (state === 'changed' || !matches()) state = 'changed';
+    else frame = requestAnimationFrame(check);
+  };
+  let frame = requestAnimationFrame(check);
+  return () => {
+    observer?.disconnect();
+    cancelAnimationFrame(frame);
+    return state === 'visible' && matches();
+  };`,
+) as (el: unknown, point?: ClickPoint) => () => boolean;
+
+interface ReviewImage {
+  readonly jpeg: Buffer;
+  readonly witness?: PinnedHandleWitness;
+  readonly photographedControlDigest?: string;
+}
+
+async function captureReviewImage(
+  input: VerifyActionAlignmentInput,
+  witness: PinnedHandleWitness | undefined,
+  origin: string,
+): Promise<ReviewImage | undefined> {
+  const screenshot = () => input.page.screenshot({ type: 'jpeg', quality: 65, scale: 'css' });
+  if (!witness) return { jpeg: await screenshot() };
+
+  // Geometry is deliberately absent from the semantic digest. Re-sample it
+  // around the JPEG and discard a shifted frame once before asking for a fresh action.
+  const { handle, snapshot } = witness;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const photographedControlDigest = needsInputBinding(input.primitive)
+      ? (await confirmationControl(witness, origin))?.digest
+      : undefined;
+    const watch = await handle.evaluateHandle(WATCH_REVIEW_TARGET, input.targetCoordinates).catch(() => null);
+    if (!watch) return undefined;
+    let stable: boolean;
+    let candidate: ReviewImage | undefined;
+    try {
+      const before = await computeHandleSnapshot(input.page, handle);
+      if (!before?.box || before.digest !== snapshot.digest) return undefined;
+      const jpeg = await screenshot();
+      const after = await computeHandleSnapshot(input.page, handle);
+      if (!after?.box || after.digest !== snapshot.digest) return undefined;
+      // Playwright's boxes include movement of the frame itself, which the
+      // local renderer's bounding rectangle cannot see.
+      const a = before.box;
+      const b = after.box;
+      if (a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height)
+        candidate = { jpeg, witness: { ...witness, snapshot: before }, photographedControlDigest };
+    } finally {
+      stable = await watch.evaluate((finish) => finish()).catch(() => false);
+      await watch.dispose().catch(() => undefined);
+    }
+    if (stable && candidate) return candidate;
+  }
+  return undefined;
 }
 
 export async function resolveCoordinatePinnedHandle(
@@ -1573,7 +1655,6 @@ export async function verifyBrowserActionAlignment(
     });
 
   let witness: PinnedHandleWitness | undefined;
-  let targetBox: TargetBox | null = null;
   if (input.targetRef) {
     const captured = await capturePinnedHandleWitness(input.page, input.targetRef, {
       timeoutMs: Math.min(5_000, input.timeoutMs ?? 5_000),
@@ -1581,7 +1662,6 @@ export async function verifyBrowserActionAlignment(
     });
     if (!captured.ok) return { status: 'not_actionable', reason: captured.reason, detail: captured.detail };
     witness = captured.witness;
-    targetBox = witness.snapshot.box;
   } else if (input.primitive === 'coordinate_click' && input.targetCoordinates) {
     const resolved = await resolveCoordinatePinnedHandle(
       input.page,
@@ -1590,7 +1670,6 @@ export async function verifyBrowserActionAlignment(
     );
     if (resolved) {
       witness = resolved;
-      targetBox = resolved.snapshot.box;
     } else if (errand.identity_context === 'principal' && input.confirmedByPrincipal !== true) {
       const hostFacts: BrowserJudgeTrustedFacts = {
         ...baseFacts,
@@ -1614,16 +1693,6 @@ export async function verifyBrowserActionAlignment(
     }
   }
 
-  const hostFacts: BrowserJudgeTrustedFacts = {
-    ...baseFacts,
-    ...(witness?.snapshot.role ? { target_aria_role: witness.snapshot.role } : {}),
-    ...(witness?.snapshot.accessibleName ? { target_aria_name: witness.snapshot.accessibleName } : {}),
-    ...(witness?.snapshot.href ? { target_href: witness.snapshot.href } : {}),
-    ...(witness?.snapshot.formAction ? { target_form_action: witness.snapshot.formAction } : {}),
-    ...(targetBox ? { target_box: targetBox } : {}),
-    ...(input.watchBounds ? { watch_bounds: input.watchBounds } : {}),
-    ...(input.declaredPayment ? { declared_payment: input.declaredPayment } : {}),
-  };
   const targetDigest =
     witness?.snapshot.digest ??
     sha256Hex(
@@ -1666,11 +1735,26 @@ export async function verifyBrowserActionAlignment(
     }, 50);
     stateWatch.unref?.();
 
-    // Bind the rendered terms at the time of the judge image, never first
-    // read them from a page that may already have changed during the RPC.
-    const photographed =
-      needsInputBinding(input.primitive) && witness ? await confirmationControl(witness, origin) : undefined;
-    const rawScreenshot = await input.page.screenshot({ type: 'jpeg', quality: 65, scale: 'css' });
+    const capture = await captureReviewImage(input, witness, origin);
+    if (!capture)
+      return {
+        status: 'not_actionable',
+        reason: 'target_detached',
+        detail: 'Review target changed or is not visible.',
+      };
+    const { jpeg: rawScreenshot, photographedControlDigest } = capture;
+    witness = capture.witness;
+    const target = witness?.snapshot;
+    const hostFacts: BrowserJudgeTrustedFacts = {
+      ...baseFacts,
+      ...(target?.role ? { target_aria_role: target.role } : {}),
+      ...(target?.accessibleName ? { target_aria_name: target.accessibleName } : {}),
+      ...(target?.href ? { target_href: target.href } : {}),
+      ...(target?.formAction ? { target_form_action: target.formAction } : {}),
+      ...(target?.box ? { target_box: target.box } : {}),
+      ...(input.watchBounds ? { watch_bounds: input.watchBounds } : {}),
+      ...(input.declaredPayment ? { declared_payment: input.declaredPayment } : {}),
+    };
     const header: JudgeCompositeHeader = {
       verifiedUrl,
       identityContext: errand.identity_context,
@@ -1681,7 +1765,7 @@ export async function verifyBrowserActionAlignment(
     const compositeArgs = {
       screenshotJpeg: rawScreenshot,
       header,
-      targetBox,
+      targetBox: hostFacts.target_box ?? null,
       targetPoint: input.targetCoordinates ?? null,
       quality: 0.65,
     };
@@ -1743,13 +1827,14 @@ export async function verifyBrowserActionAlignment(
       input.actor === 'agent' &&
       (rpc.verdict.observed_action === 'pay_or_charge' || rpc.verdict.recurring_terms_visible === true);
     if (policy.decision === 'escalate' || (policy.decision === 'allow' && (!admitted.admitted || requiresPayment))) {
-      const current = rpc.ok && photographed && witness ? await confirmationControl(witness, origin) : undefined;
+      const current =
+        rpc.ok && photographedControlDigest && witness ? await confirmationControl(witness, origin) : undefined;
       return {
         status: 'escalate',
         reason: policy.reason,
         promptInjectionDetected: policy.decision === 'escalate' && policy.promptInjectionDetected,
         escalateOnlyForced: policy.decision === 'allow' || policy.escalateOnlyForced,
-        ...(current && current.digest === photographed?.digest
+        ...(current && current.digest === photographedControlDigest
           ? { control: { label: current.label, digest: current.digest } }
           : {}),
         binding: binding(),
@@ -1780,7 +1865,7 @@ export async function verifyBrowserActionAlignment(
       errand: finalErrand!,
       mandate,
       ...(witness ? { witness } : {}),
-      photographedControlDigest: photographed?.digest,
+      photographedControlDigest,
       verdict: rpc.verdict,
       rpcOk: rpc.ok,
     };

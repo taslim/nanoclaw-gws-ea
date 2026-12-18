@@ -595,6 +595,18 @@ Completing a challenge in another browser does not sign this browser in.
 
 ### Watching and taking control
 
+For an eligible action such as reserving tickets, you can answer the approval
+card in chat. The card and browser page share one decision. Answering either
+closes both, even if the chat card takes time to update. The assistant shares
+the browser link when you ask for access or need to act on the page.
+
+An approval covers one attempt. If the page changes, check the new details
+before approving again. After an upgrade, the assistant asks again if it
+cannot tell which earlier approval is current. If an interrupted click or
+keypress might have submitted a booking, the assistant pauses retries until
+the outcome is verified. Check the receipt or account history before asking
+it to try again.
+
 Open the assistant’s **Browser** page or follow its authenticated `/browser/<id>`
 link. **Needs you** includes decisions and paused sessions. **Live tabs** shows
 open pages. **Pending** and **Watches** can contain work without a live page.
