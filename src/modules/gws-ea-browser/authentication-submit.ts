@@ -728,11 +728,10 @@ const WATCH_REVIEW_SOURCE = `function(expected, point, pointer, timeout) {
   const initial = el.getBoundingClientRect();
   const aim = pointer && !point ? exposed(el) : null;
   const width = innerWidth, height = innerHeight;
-  let mutations;
   // An unobstructed hit alone does not prove that a transparent or
   // filtered control (or its embedding frame) can be seen.
   const painted = () => {
-    for (let node = el; node; node = node.assignedSlot || node.parentElement || node.getRootNode().host) {
+    for (let node = aim?.label ?? el; node; node = node.assignedSlot || node.parentElement || node.getRootNode().host) {
       const css = getComputedStyle(node);
       if (css.opacity !== '1' || css.filter !== 'none' || css.maskImage !== 'none') return false;
     }
@@ -740,13 +739,16 @@ const WATCH_REVIEW_SOURCE = `function(expected, point, pointer, timeout) {
   };
   const matches = () => {
     if (!el.isConnected || !el.checkVisibility({opacityProperty:true, visibilityProperty:true})) return false;
-    if (innerWidth !== width || innerHeight !== height || (mutations && !painted())) return false;
+    if (innerWidth !== width || innerHeight !== height || !painted()) return false;
     const now = el.getBoundingClientRect();
     if (now.x !== initial.x || now.y !== initial.y || now.width !== initial.width || now.height !== initial.height)
       return false;
     if (expected && JSON.stringify(read(el)) !== terms) return false;
     if (point) return el.ownerDocument.elementFromPoint(point.x, point.y) === el;
-    return !pointer || (!!aim && JSON.stringify(exposed(el)) === JSON.stringify(aim));
+    if (!pointer) return true;
+    const current = exposed(el);
+    return !!aim && !!current && current.label === aim.label && current.x === aim.x && current.y === aim.y &&
+      JSON.stringify(current.position) === JSON.stringify(aim.position);
   };
   if (!matches()) return null;
   // Chrome reports even a tiny inset over the centre as occlusion of
@@ -761,13 +763,15 @@ const WATCH_REVIEW_SOURCE = `function(expected, point, pointer, timeout) {
   };
   const observer = new IntersectionObserver(observe, { trackVisibility: true, delay: 100 });
   observer.observe(el);
-  const invalidate = () => {
-    state = 'changed';
-    mutations?.disconnect();
-  };
   const check = () => {
     try {
       if (state !== 'changed' && matches()) {
+        // Chrome coalesces visibility changes for at least 100 ms. A cover
+        // can be present only on the frame used for the JPEG. Drain each
+        // frame before requesting a fresh initial visibility sample.
+        observe(observer.takeRecords());
+        observer.unobserve(el);
+        observer.observe(el);
         frame = requestAnimationFrame(check);
         return;
       }
@@ -777,7 +781,6 @@ const WATCH_REVIEW_SOURCE = `function(expected, point, pointer, timeout) {
   let frame = requestAnimationFrame(check);
   const stop = () => {
     observer.disconnect();
-    mutations?.disconnect();
     cancelAnimationFrame(frame);
   };
   // A lost protocol reply may leave the host without the cleanup handle.
@@ -787,19 +790,9 @@ const WATCH_REVIEW_SOURCE = `function(expected, point, pointer, timeout) {
   }, timeout);
   return {
     sample: aim && { width, height, inset: aim.position !== 'center', x: aim.x, y: aim.y },
-    // Once already occluded, a second cover need not produce a visibility
-    // change. For this fallback only, require an unchanged render tree
-    // across the two native hit tests, including click-through overlays.
-    watchInset() {
-      mutations = new MutationObserver(invalidate);
-      if (state === 'changed' || !matches()) return false;
-      for (const root of exactNodeRoots())
-        mutations.observe(root, {attributes:true, childList:true, characterData:true, subtree:true});
-      return true;
-    },
+    label: aim?.label,
     finish() {
       clearTimeout(expiry);
-      if (mutations?.takeRecords().length) invalidate();
       observe(observer.takeRecords());
       stop();
       return matches() ? state : 'changed';
@@ -836,32 +829,31 @@ function isReviewSample(value: unknown): value is ReviewSample {
   );
 }
 
+/** The painted node may be the exact label hit by the pointer. Comparing
+ * backend ids also rejects a click-through cover inside the same button. */
+async function paintedLabel({ session, watchId }: ReviewLayer, backendNodeId: number): Promise<boolean> {
+  const { result, exceptionDetails } = await session.send('Runtime.callFunctionOn', {
+    objectId: watchId,
+    functionDeclaration: 'function(){return this.label;}',
+  });
+  if (exceptionDetails || !result.objectId) return false;
+  const { node } = await session.send('DOM.describeNode', { objectId: result.objectId, depth: 0 });
+  return node.backendNodeId === backendNodeId;
+}
+
 /** Follow the button's one exposed point, never an arbitrary clear part of
  * its iframe. A local child shares the target's hit test and backend ids.
  * At a process boundary the host target can see only the embedding frame. */
-async function reviewPointVisible(layers: readonly ReviewLayer[], phase: 'before' | 'after'): Promise<boolean> {
+async function reviewPointVisible(layers: readonly ReviewLayer[]): Promise<boolean> {
   if (!layers.at(-1)?.root) return false;
-  if (phase === 'before') {
-    const armed = await Promise.all(
-      layers.map(async ({ session, watchId }) => {
-        const result = await session.send('Runtime.callFunctionOn', {
-          objectId: watchId,
-          functionDeclaration: 'function(){return this.watchInset();}',
-          returnByValue: true,
-        });
-        return !result.exceptionDetails && result.result.value === true;
-      }),
-    );
-    if (!armed.every(Boolean)) return false;
-  }
   let { x, y } = layers[0].sample;
-  let expected = layers[0].backendNodeId;
+  let expected = layers[0];
   for (const [index, layer] of layers.entries()) {
     const child = layers[index - 1];
     // Content quads already include every ancestor in this CDP target.
     // Project once from the leaf and once more per process boundary.
     if (child && (index === 1 || child.root)) {
-      if (child.root) expected = layer.backendNodeId;
+      if (child.root) expected = layer;
       const [a, b, c, d, left, top] = await frameContentTransform(layer.session, layer.backendNodeId);
       const u = x / child.sample.width;
       const v = y / child.sample.height;
@@ -874,9 +866,32 @@ async function reviewPointVisible(layers: readonly ReviewLayer[], phase: 'before
       y: Math.floor(y),
       ignorePointerEventsNone: true,
     });
-    if (hit.backendNodeId !== expected) return false;
+    if (
+      hit.backendNodeId !== expected.backendNodeId &&
+      (expected !== layers[0] || !(await paintedLabel(expected, hit.backendNodeId)))
+    )
+      return false;
   }
   return true;
+}
+
+/** Style rules can change and be restored without a single DOM mutation.
+ * When a partial obstruction already masks visibility notifications, we
+ * also require a stable layout and style pass in each renderer. */
+async function layoutRevision(layers: readonly ReviewLayer[], phase: 'before' | 'after'): Promise<string | undefined> {
+  const revisions = await Promise.all(
+    layers
+      .filter((layer) => layer.root)
+      .map(async ({ session }) => {
+        // withBoundNodes owns this short-lived CDP session and detaches it on every exit.
+        if (phase === 'before') await session.send('Performance.enable');
+        const { metrics } = await session.send('Performance.getMetrics');
+        const layout = metrics.find((metric) => metric.name === 'LayoutCount')?.value;
+        const styles = metrics.find((metric) => metric.name === 'RecalcStyleCount')?.value;
+        return Number.isSafeInteger(layout) && Number.isSafeInteger(styles) ? [layout, styles] : undefined;
+      }),
+  );
+  return revisions.every(Boolean) ? JSON.stringify(revisions) : undefined;
 }
 
 interface ReviewedImage<T> {
@@ -928,10 +943,9 @@ async function watchReviewFrame<T>(
       try {
         let path = layers;
         if (options.pointer && !options.point) {
-          const watchId = watch.result.objectId;
           const proof = await bounded(
             session.send('Runtime.callFunctionOn', {
-              objectId: watchId,
+              objectId: watch.result.objectId,
               functionDeclaration: 'function(){return this.sample;}',
               returnByValue: true,
             }),
@@ -939,7 +953,10 @@ async function watchReviewFrame<T>(
           const sample: unknown = proof?.result.value;
           if (proof?.exceptionDetails || !isReviewSample(sample)) return undefined;
           const root = tree.frame.id === bound.frameId;
-          path = [...layers, { session, watchId, backendNodeId: bound.controlBackendNodeId, root, sample }];
+          path = [
+            ...layers,
+            { session, watchId: watch.result.objectId, backendNodeId: bound.controlBackendNodeId, root, sample },
+          ];
         }
         if (frame.parentFrame()) {
           const owner = await frame.frameElement().catch(() => undefined);
@@ -955,9 +972,12 @@ async function watchReviewFrame<T>(
             await owner.dispose().catch(() => undefined);
           }
         } else if (path.some((layer) => layer.sample.inset)) {
-          if (!(await bounded(reviewPointVisible(path, 'before')).catch(() => false))) return undefined;
+          const before = await bounded(layoutRevision(path, 'before')).catch(() => undefined);
+          if (!before || !(await bounded(reviewPointVisible(path)).catch(() => false))) return undefined;
           const value = await capture();
-          if (!(await bounded(reviewPointVisible(path, 'after')).catch(() => false))) return undefined;
+          if (!(await bounded(reviewPointVisible(path)).catch(() => false))) return undefined;
+          const after = await bounded(layoutRevision(path, 'after')).catch(() => undefined);
+          if (after !== before) return undefined;
           result = { visibility: 'verified_inset', value };
         } else result = { visibility: 'observer', value: await capture() };
       } finally {

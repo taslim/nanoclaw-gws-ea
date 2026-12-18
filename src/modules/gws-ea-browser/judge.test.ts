@@ -1023,35 +1023,49 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
     });
     afterAll(async () => browser?.close());
 
-    const insets = [
+    const obstacles = [
       ['button inset', 320],
       ['frame inset', 320],
+      ['button inset over label', 320],
+      ['frame inset over label', 320],
+      ['frame inset over nested link', null],
+      ['button inset over covered label', null],
+      ['button inset over hidden label', null],
+      ['frame inset over hidden label', null],
       ['covered button', null],
       ['covered frame', null],
       ['late cover', null],
       ['temporary cover', 320],
+      ['temporary cover without inset', 320],
+      ['stylesheet cover', 320],
+      ['stylesheet cover without inset', 320],
+      ['unrelated repaint', 320],
       ['filter', null],
       ['faded ancestor', null],
     ] as const;
-    type Inset = (typeof insets)[number][0];
-    const isInset = (scenario: string): scenario is Inset => insets.some(([name]) => name === scenario);
+    type Obstacle = (typeof obstacles)[number][0];
+    const hasObstacle = (scenario: string): scenario is Obstacle => obstacles.some(([name]) => name === scenario);
     const offsetCases = (kind: 'frame' | 'cross-origin frame') => [
       [kind, 'offset', 320] as const,
-      ...insets.map(([scenario, x]) => [kind, scenario, x] as const),
+      ...obstacles.map(([scenario, x]) => [kind, scenario, x] as const),
     ];
 
-    async function addInset(page: Page, scenario: Inset, inFrame: boolean) {
-      const onFrame = scenario === 'frame inset' || scenario === 'covered frame';
+    async function arrangeObstacle(page: Page, scenario: Obstacle, inFrame: boolean) {
+      const onFrame = scenario.startsWith('frame inset') || scenario === 'covered frame';
       const button = (inFrame ? page.frameLocator('iframe') : page).locator('#book');
-      const target = onFrame ? page.locator('iframe') : button;
-      await target.evaluate((el, nativeInset) => {
-        const box = el.getBoundingClientRect();
-        // Booking widgets often place a native checkbox over a custom button.
-        const dot = el.ownerDocument.createElement(nativeInset ? 'input' : 'div');
-        if (nativeInset) dot.setAttribute('type', 'checkbox');
-        dot.style.cssText = `position:fixed;left:${box.x + box.width / 2 - 2}px;top:${box.y + box.height / 2 - 2}px;width:4px;height:4px;margin:0;background:orange`;
-        el.after(dot);
-      }, scenario === 'button inset');
+      const markCentre = (target: typeof button) =>
+        target.evaluate((el, nativeInset) => {
+          const box = el.getBoundingClientRect();
+          // Booking widgets often place a native checkbox over a custom button.
+          const dot = el.ownerDocument.createElement(nativeInset ? 'input' : 'div');
+          if (nativeInset) dot.setAttribute('type', 'checkbox');
+          dot.style.cssText = `position:fixed;left:${box.x + box.width / 2 - 2}px;top:${box.y + box.height / 2 - 2}px;width:4px;height:4px;margin:0;background:orange`;
+          el.after(dot);
+        }, scenario === 'button inset');
+      if (!scenario.endsWith('without inset') && scenario !== 'unrelated repaint') {
+        await markCentre(onFrame ? page.locator('iframe') : button);
+        if (scenario === 'stylesheet cover' && inFrame) await markCentre(page.locator('iframe'));
+      }
       // Cover the button while leaving the rest of the frame clear. A
       // pointer-transparent cover can fool the document's elementFromPoint.
       const coverButton = async () => {
@@ -1070,13 +1084,44 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
           );
         });
       if (scenario === 'filter') await button.evaluate((el) => (el.style.filter = 'opacity(0)'));
+      if (scenario.endsWith('hidden label'))
+        await button.locator('span').evaluate((el) => (el.style.filter = 'opacity(0)'));
       if (scenario === 'faded ancestor') await page.locator('iframe').evaluate((el) => (el.style.opacity = '0.01'));
-      if (scenario === 'late cover' || scenario === 'temporary cover') {
-        const screenshot = page.screenshot.bind(page);
+      const screenshot = page.screenshot.bind(page);
+      if (scenario === 'unrelated repaint') {
+        vi.spyOn(page, 'screenshot').mockImplementation(async (options) => {
+          await page.locator('p').evaluate((p) => (p.style.color = p.style.color === 'red' ? 'blue' : 'red'));
+          return screenshot(options);
+        });
+      }
+      if (scenario.startsWith('stylesheet cover')) {
+        // Mutating a CSS rule changes the paint without changing a DOM node.
+        const box = await button.boundingBox();
+        if (!box) throw new Error('Missing booking button geometry');
+        const overlay = page.locator('#other');
+        const ruleIndex = await overlay.evaluate((el) =>
+          el.ownerDocument.styleSheets[0].insertRule('#other { pointer-events:none; z-index:10 }'),
+        );
+        const move = (over: boolean) =>
+          overlay.evaluate(
+            (el, { x, y, over, ruleIndex }) => {
+              const rule = el.ownerDocument.styleSheets[0].cssRules[ruleIndex];
+              rule.style.transform = over ? `translate(${x - 300}px, ${y - 10}px)` : 'none';
+            },
+            { x: box.x, y: box.y, over, ruleIndex },
+          );
+        vi.spyOn(page, 'screenshot').mockImplementationOnce(async (options) => {
+          await move(true);
+          const jpeg = await screenshot(options);
+          await move(false);
+          return jpeg;
+        });
+      }
+      if (scenario === 'late cover' || scenario.startsWith('temporary cover')) {
         vi.spyOn(page, 'screenshot').mockImplementationOnce(async (options) => {
           await coverButton();
           const jpeg = await screenshot(options);
-          if (scenario === 'temporary cover')
+          if (scenario !== 'late cover')
             await page.locator('#other').evaluate((el) => (el.style.cssText = 'left:300px;background:green'));
           return jpeg;
         });
@@ -1093,6 +1138,10 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
       ['reference', 'click-through cover', null],
       ['reference', 'click-through cover with inset', null],
       ['reference', 'temporary cover', 30],
+      ['reference', 'temporary cover without inset', 30],
+      ['reference', 'stylesheet cover', 30],
+      ['reference', 'stylesheet cover without inset', 30],
+      ['reference', 'unrelated repaint', 30],
       ['reference', 'filter', null],
       ['reference', 'repainted terms', 30],
       ['reference', 'file assignment', 30],
@@ -1129,10 +1178,17 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
       const style =
         '<style>button { position:fixed; top:10px; width:150px; height:40px; border:0; color:white }</style>';
       const inFrame = kind.endsWith('frame');
-      const offset = inFrame && (scenario === 'offset' || isInset(scenario));
+      const offset = inFrame && (scenario === 'offset' || hasObstacle(scenario));
       const button = offset ? 'left:20px;top:20px' : `left:${inFrame ? 0 : 30}px`;
       const frame = offset ? 'left:300px;top:200px' : 'left:30px;top:0';
-      const book = `<button id="book" style="${button};background:blue">Reserve Tickets</button>`;
+      const label =
+        scenario.endsWith('label') || scenario.endsWith('nested link')
+          ? `<span style="display:block;width:100%;height:100%"${scenario.endsWith('nested link') ? ' role="link"' : ''}>Reserve Tickets</span>`
+          : 'Reserve Tickets';
+      const cover = scenario.endsWith('covered label')
+        ? '<span style="position:absolute;inset:0;pointer-events:none;background:green"></span>'
+        : '';
+      const book = `<button id="book" ${scenario.endsWith('nested link') ? 'aria-label="Reserve Tickets"' : ''} style="${button};background:blue">${label}${cover}</button>`;
       if (kind === 'cross-origin frame')
         await page.route('https://embedded.example/seat', (route) =>
           route.fulfill({ contentType: 'text/html', body: style + book }),
@@ -1166,7 +1222,7 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
         if (!active) return;
         if (scenario === 'moved before capture') await swap();
         if (scenario === 'covered') await page.locator('#other').evaluate((el) => (el.style.left = '30px'));
-        if (isInset(scenario)) await addInset(page, scenario, inFrame);
+        if (hasObstacle(scenario)) await arrangeObstacle(page, scenario, inFrame);
         if (scenario === 'file assignment')
           await page.locator('#book').evaluate((el) => {
             el.style.pointerEvents = 'none';
@@ -1250,7 +1306,12 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
         return;
       }
       expect(judged).toHaveBeenCalledOnce();
-      if (scenario === 'repainted terms' || scenario === 'temporary cover')
+      if (scenario === 'unrelated repaint') expect(page.screenshot).toHaveBeenCalledTimes(1);
+      if (
+        scenario === 'repainted terms' ||
+        scenario.startsWith('temporary cover') ||
+        scenario.startsWith('stylesheet cover')
+      )
         expect(page.screenshot).toHaveBeenCalledTimes(2);
       if (scenario === 'file assignment') {
         expect(outcome.status).toBe('allow');

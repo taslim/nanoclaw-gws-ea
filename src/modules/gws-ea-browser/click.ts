@@ -34,17 +34,25 @@ export const FIND_CLICK_POINT_SOURCE = `(el, scrollTo) => {
       if (!inner || inner === hit) break;
       hit = inner;
     }
+    // A styled label can be the painted node. Keep its exact identity
+    // for review, but never count another interactive control as a label.
+    let label = hit === el ? null : hit;
     for (let node = hit; node; node = node.assignedSlot || node.parentNode || node.host) {
-      if (node === el || (centre && node === owner)) return true;
-      if (!centre && node.matches && node.matches(nested)) return false;
+      if (node === el) return { label };
+      if (centre && node === owner) return { label: null };
+      if (node.matches && node.matches(nested)) {
+        if (!centre) return null;
+        label = null;
+      }
     }
-    return false;
+    return null;
   };
   const rects = [...el.getClientRects()].filter((rect) => rect.width > 0 && rect.height > 0).slice(0, 4);
   if (!rects.length) return null;
   const middle = rects[0];
   const centerX = middle.x + middle.width / 2, centerY = middle.y + middle.height / 2;
-  if (lands(centerX, centerY, true)) return { x: centerX, y: centerY, position: 'center' };
+  const center = lands(centerX, centerY, true);
+  if (center) return { ...center, x: centerX, y: centerY, position: 'center' };
   const box = el.getBoundingClientRect();
   const style = getComputedStyle(el);
   const left = box.x + (parseInt(style.borderLeftWidth, 10) || 0);
@@ -55,7 +63,9 @@ export const FIND_CLICK_POINT_SOURCE = `(el, scrollTo) => {
       for (const across of steps) {
         const x = rect.x + rect.width * across;
         const y = rect.y + rect.height * down;
-        if (x > left && y > top && lands(x, y, false)) return { x, y, position: { x: x - left, y: y - top } };
+        if (x <= left || y <= top) continue;
+        const point = lands(x, y, false);
+        if (point) return { ...point, x, y, position: { x: x - left, y: y - top } };
       }
   return null;
 }`;

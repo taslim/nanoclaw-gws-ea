@@ -1761,7 +1761,8 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
           contentType: 'text/html',
           body: `<p>Total $75.00</p>
             <button style="position:fixed;left:20px;top:60px;width:160px;height:40px"
-              onclick="if(event.isTrusted)this.dataset.clicked=Number(this.dataset.clicked||0)+1">Reserve Tickets</button>
+              onclick="if(event.isTrusted)this.dataset.clicked=Number(this.dataset.clicked||0)+1">
+              <span style="display:block;width:100%;height:100%">Reserve Tickets</span></button>
             <div style="position:fixed;left:98px;top:78px;width:4px;height:4px;background:orange"></div>`,
         }),
       );
