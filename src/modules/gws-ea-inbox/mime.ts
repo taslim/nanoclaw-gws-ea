@@ -995,11 +995,19 @@ const ATTACHMENT_TYPES: Readonly<Record<string, string>> = {
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
   gif: 'image/gif',
+  webp: 'image/webp',
+  html: 'text/html',
+  eml: 'message/rfc822',
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
   zip: 'application/zip',
 };
+
+export function unnamedAttachment(type: string, index: number): string {
+  const extension = Object.keys(ATTACHMENT_TYPES).find((key) => ATTACHMENT_TYPES[key] === type);
+  return `attachment-${index}.${extension ?? 'bin'}`;
+}
 
 /** A file's name as a parameter: quoted when it is plain ASCII, RFC 2231 encoded when it is not. */
 function fileParameter(name: 'name' | 'filename', filename: string): string {
@@ -1014,10 +1022,16 @@ function fileParameter(name: 'name' | 'filename', filename: string): string {
 
 function attachmentEntity(file: MailFile): Entity {
   const extension = /\.([A-Za-z0-9]+)$/u.exec(file.filename)?.[1]?.toLowerCase() ?? '';
-  const type =
+  const declared =
     file.mimeType && /^[a-z0-9][a-z0-9.+-]*\/[a-z0-9][a-z0-9.+-]*$/iu.test(file.mimeType)
       ? file.mimeType
       : (ATTACHMENT_TYPES[extension] ?? 'application/octet-stream');
+  // Base64 would be invalid on a message or multipart container. A copied
+  // calendar is a download, not a fresh invitation from the assistant.
+  const type =
+    /^(?:message\/|multipart\/)/iu.test(declared) || file.mimeType === 'text/calendar'
+      ? 'application/octet-stream'
+      : declared;
   if (file.inlineId && !/^[a-z0-9.-]+@[a-z0-9.-]+$/iu.test(file.inlineId)) throw new Error('Invalid inline image id');
   return {
     headers: [

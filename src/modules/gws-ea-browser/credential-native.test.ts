@@ -34,6 +34,7 @@ import { recordWebAlias } from '../gws-ea-profile/testing/web-alias.js';
 import { routeSignInMail } from '../gws-ea-inbox/route-mail.js';
 import { parseGmailMessage } from '../gws-ea-inbox/mime.js';
 import { gwsEaInboxMigration } from '../gws-ea-inbox/migration.js';
+import { signInWindowsMigration } from '../gws-ea-inbox/sign-in-windows.js';
 import { setActiveInbox, type InboxRuntime } from '../gws-ea-inbox/runtime.js';
 import { prepareAuthenticationIsolation } from './authentication-submit.js';
 import { ensureLeanNavigationGuard } from './navigation-guard.js';
@@ -54,6 +55,7 @@ import type { BrowserExecutionContext } from './actions.js';
 import { answerSignInReply, openSignupVerification, recoverBrowserSignInMail } from './sign-in-mail.js';
 
 registerMigration(gwsEaInboxMigration);
+registerMigration(signInWindowsMigration);
 
 const chromePath = process.env.GWS_EA_BROWSER_TEST_CHROME;
 const JOB = 'system:a2a:main:native-credential-job';

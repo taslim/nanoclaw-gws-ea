@@ -59,6 +59,7 @@ import {
   gwsEaInboxDropThreadHoldsMigration,
   gwsEaInboxEmailChannelMigration,
   gwsEaInboxMessageOriginMigration,
+  gwsEaInboxRefusedSendsMigration,
   gwsEaInboxMigration,
   gwsEaInboxRelativeFilePathsMigration,
   gwsEaInboxThreadAccountsMigration,
@@ -86,6 +87,7 @@ import {
 } from './thread-map.js';
 import { ensureInbox, ensurePrincipalConversation } from './wiring-policy.js';
 import { threadAuthenticationMigration } from './thread-authentication-migration.js';
+import { signInWindowsMigration } from './sign-in-windows.js';
 import '../gws-ea-whereabouts/index.js';
 
 registerMigration(gwsEaInboxMigration);
@@ -98,6 +100,8 @@ registerMigration(gwsEaInboxThreadAccountsMigration);
 registerMigration(gwsEaInboxThreadPlacementMigration);
 registerMigration(threadAuthenticationMigration);
 registerMigration(gwsEaInboxMessageOriginMigration);
+registerMigration(signInWindowsMigration);
+registerMigration(gwsEaInboxRefusedSendsMigration);
 
 let live: Inbox | undefined;
 

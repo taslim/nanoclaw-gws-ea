@@ -1,11 +1,11 @@
 /**
- * The link check: no message goes to someone other than the principal
- * carrying a Google link they cannot open, and the agent that wrote it
- * learns why.
+ * Check that recipients can open the Google links the assistant sends.
+ * In forwarded originals, third-party Drive links may already be shared
+ * outside the assistant's view. Never change permissions to forward mail.
  *
  * One function over the texts a message carries and the people it reaches,
  * called wherever a message reaches someone other than the principal. It
- * reads only what the assistant wrote, and never checks the principal's
+ * reads what the assistant wrote or forwards, and never checks the principal's
  * addresses, which it tells apart exactly as the privacy check does, so
  * nothing `main` sends the principal is checked.
  *
@@ -70,8 +70,10 @@ export const LINKS_UNCHECKED = "the host couldn't check the links in it just now
 export type LinkWriter = 'main' | 'external-email' | 'external-chat' | 'job';
 
 export interface LinkCheckRequest {
-  /** What the assistant wrote; never text it quotes from someone else. */
+  /** What the assistant wrote or is forwarding. Reply quotes are excluded. */
   readonly texts: readonly string[];
+  /** Only for the unchanged original message. The new note is checked separately. */
+  readonly forwardedOriginal?: boolean;
   /** Everyone the message reaches. The principal's addresses are never checked. */
   readonly recipients: readonly string[];
   /** Host-confirmed artifact identities when a chat has stricter identity requirements than Google. */
@@ -173,7 +175,7 @@ type Unconfirmed =
   | { readonly kind: 'published' }
   | { readonly kind: 'no-drive' };
 
-type Outcome = 'opens' | typeof UNAVAILABLE | Unconfirmed;
+type Outcome = 'opens' | 'forwardable' | typeof UNAVAILABLE | Unconfirmed;
 
 /**
  * Nothing when Drive cannot be asked or could not answer; else the file, when
@@ -278,7 +280,7 @@ export function createLinkAccess(options: LinkAccessOptions): LinkAccess {
       const failure = failureClass(error);
       if (failure === 'unavailable') return UNAVAILABLE;
       if (failure === 'no-drive') return NO_DRIVE;
-      if (error instanceof GoogleApiError) return {};
+      if (error instanceof GoogleApiError) return error.status === 401 ? NO_DRIVE : {};
       throw error;
     }
     if (file === undefined) return {};
@@ -309,9 +311,16 @@ export function createLinkAccess(options: LinkAccessOptions): LinkAccess {
     return id !== undefined && users.some((user) => user.permissionId === id);
   }
 
-  async function outcomesFor(link: GoogleLink, recipients: readonly string[]): Promise<Outcome[]> {
+  async function outcomesFor(
+    link: GoogleLink,
+    recipients: readonly string[],
+    forwardedFor?: PrincipalRecognizer,
+  ): Promise<Outcome[]> {
     if (link.kind !== 'file') {
       const verdict = await visit({ url: link.probeUrl, form: link.kind === 'form' });
+      if (forwardedFor && (verdict === 'sign-in' || verdict === 'unconfirmed')) {
+        return recipients.map(() => 'forwardable');
+      }
       const outcome: Outcome =
         verdict === UNAVAILABLE || verdict === 'opens'
           ? verdict
@@ -327,6 +336,19 @@ export function createLinkAccess(options: LinkAccessOptions): LinkAccess {
     if (permissions?.some((permission) => permission.type === 'anyone')) return recipients.map(() => 'opens');
     const file = read === NO_DRIVE ? undefined : read.file;
     if (file?.trashed === true) return recipients.map(() => ({ kind: 'trashed' }));
+    // A missing file or someone else's view-only file tells us nothing about
+    // the recipient's access. Keep checking when Drive is disconnected, an
+    // access list could be read, or the principal owns the document.
+    if (
+      forwardedFor &&
+      read !== NO_DRIVE &&
+      (!file ||
+        (file.canShare === false &&
+          file.owners?.length &&
+          file.owners.every((owner) => owner.emailAddress && !forwardedFor.has(owner.emailAddress))))
+    ) {
+      return recipients.map(() => 'forwardable');
+    }
 
     // What Drive itself says of each recipient: by the access list when the assistant may read it, else by the owners.
     const users = permissions
@@ -377,14 +399,16 @@ export function createLinkAccess(options: LinkAccessOptions): LinkAccess {
       // Told apart as written, as the privacy check reads the same recipients.
       const recipients = [...new Set(request.recipients.filter((address) => !principal.has(address)).map(normalized))];
       if (recipients.length === 0) return { allowed: true };
-      const outcomes = await inTurn(links, READS_AT_ONCE, (link) => outcomesFor(link, recipients));
+      const forwardedFor = request.writer === 'main' && request.forwardedOriginal ? principal : undefined;
+      const outcomes = await inTurn(links, READS_AT_ONCE, (link) => outcomesFor(link, recipients, forwardedFor));
       const refused: Refused[] = [];
       let unavailable = false;
       links.forEach((link, linkIndex) => {
         recipients.forEach((recipient, recipientIndex) => {
           const outcome = outcomes[linkIndex]?.[recipientIndex];
           if (outcome === UNAVAILABLE) unavailable = true;
-          else if (outcome !== undefined && outcome !== 'opens') refused.push({ link, recipient, why: outcome });
+          else if (outcome !== undefined && outcome !== 'opens' && outcome !== 'forwardable')
+            refused.push({ link, recipient, why: outcome });
         });
       });
       if (refused.length > 0) {

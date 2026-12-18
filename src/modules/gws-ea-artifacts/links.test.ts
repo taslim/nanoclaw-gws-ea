@@ -115,6 +115,14 @@ afterEach(async () => {
 it('checks exact applied named/public/private audiences locally and refuses unknown named identities', async () => {
   expect((await check(`${base}/${artifactId}`, ['principal@example.com'])).allowed).toBe(true);
   expect((await check(`${base}/${artifactId}`)).allowed).toBe(false);
+  expect(
+    await checkLinksOpenable({
+      texts: [`${base}/${artifactId}`],
+      recipients: ['juno@example.com'],
+      writer: 'main',
+      forwardedOriginal: true,
+    }),
+  ).toMatchObject({ allowed: false });
   expect((await check(`${base}/share/${shareId}`)).allowed).toBe(true);
   expect((await check(`${base}/share/${shareId}`, ['unknown-person'])).allowed).toBe(false);
   expect((await check(`${base}/share/${shareId}`, ['other@example.com'])).allowed).toBe(false);

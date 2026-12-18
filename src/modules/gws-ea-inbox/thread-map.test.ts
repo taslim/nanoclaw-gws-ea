@@ -20,6 +20,7 @@ import {
   insertPendingSend,
   placeThread,
   previouslyContactedAddresses,
+  recordRefusal,
   recordSent,
   recordThreadAddresses,
   recordAuthenticatedThreadSender,
@@ -47,6 +48,23 @@ afterEach(async () => {
 });
 
 describe('resolving a message to its thread', () => {
+  it('does not attach replies, bounces or late receipts to a refused send', async () => {
+    const { threadKey } = await createThread(null, AT);
+    const scope: SendScope = { threadKey, side: 'outside' };
+    const rfcMessageId = '<refused@juno.test>';
+    const send = { id: 'refused', scope, contentHash: 'hash', rfcMessageId };
+    await insertPendingSend(send, AT);
+    await recordRefusal(send.id, AT);
+    const mail = { gmailThreadId: 'g-unknown', inReplyTo: [rfcMessageId], references: [] };
+    expect(await findThreadFor(mail)).toBeUndefined();
+    expect(await findOutboundThreadForBounce({ ...mail, originalMessageIds: [rfcMessageId] })).toBeUndefined();
+    await expect(
+      recordSent(send, { gmailMessageId: 'gm-1', gmailThreadId: 'g-1', rfcMessageId }, LATER),
+    ).rejects.toThrow();
+    expect(await findSend(scope, send.contentHash)).toMatchObject({ state: 'refused' });
+    expect(await threadMessages(threadKey, 'outside')).toEqual([]);
+  });
+
   it('finds the thread by its Gmail thread, and by a Message-ID it answers once a changed subject split the Gmail thread', async () => {
     const thread = await createThread('g-acme', AT);
     await recordThreadMessage(

@@ -17,12 +17,21 @@ import { getGwsEaProfile } from '../gws-ea-profile/db.js';
 import { GoogleApiError, RECONCILIATION_HEADERS, type GmailApi } from './gmail-api.js';
 import { domainOf, headerValues, messageIdsOf, newMessageId, type Mailbox } from './mime.js';
 import type { InboxRuntime } from './runtime.js';
-import { findSend, getThread, insertPendingSend, recordSent, type NewSend, type SendScope } from './thread-map.js';
+import {
+  findSend,
+  getThread,
+  insertPendingSend,
+  recordRefusal,
+  recordSent,
+  type NewSend,
+  type SendScope,
+} from './thread-map.js';
 
 const SEND_BACKOFF_MS: readonly number[] = [1_000, 3_000];
 export const MAX_REFERENCES = 20;
 /** Recently sent messages checked when Gmail search cannot find a pre-allocated ID. */
 const RECENT_SENT_CHECKED = 10;
+const FORWARD_REFUSED = 'Gmail refused this forward. Nothing was sent.';
 
 export interface EmailWords {
   readonly text: string;
@@ -183,6 +192,7 @@ export async function sendExactlyOnce(
   const existing = await findSend(scope, key);
   // Gmail took this send, but its delivery was never recorded: answer from the record.
   if (existing?.state === 'sent') return existing.gmailMessageId;
+  if (existing?.state === 'refused') throw new Error(FORWARD_REFUSED);
   // A pending send Gmail may hold already, if a stop came between Gmail taking it and its record.
   if (existing !== undefined) {
     const gmailThreadId = (await getThread(scope.threadKey))?.gmailThreadId ?? null;
@@ -239,6 +249,7 @@ export async function sendForwardOnce(
       ));
     if (!existing) throw new Error('This request already belongs to a different forward.');
     if (existing.state === 'sent') return;
+    if (existing.state === 'refused') throw new Error(FORWARD_REFUSED);
     const found = await findSent(runtime.gmail, existing.rfcMessageId, null).catch(unconfirmed);
     if (!found) unconfirmed();
     await completeSend(runtime, existing, found, runtime.now().toISOString()).catch(unconfirmed);
@@ -256,7 +267,16 @@ export async function sendForwardOnce(
   // Any failure after acceptance, including one saving the receipt, leaves a
   // recoverable pending send. Don't tell the caller to send a second copy.
   const sent = await runtime.gmail.send({ raw: prepared.raw }).catch(async (error: unknown) => {
-    if (error instanceof GoogleApiError && !error.retryable) throw error;
+    if (
+      error instanceof GoogleApiError &&
+      error.status >= 400 &&
+      error.status < 500 &&
+      error.status !== 408 &&
+      !error.retryable
+    ) {
+      await recordRefusal(send.id, runtime.now().toISOString());
+      throw new Error(FORWARD_REFUSED, { cause: error });
+    }
     await runtime.sleep(SEND_BACKOFF_MS[0]);
     return undefined;
   });

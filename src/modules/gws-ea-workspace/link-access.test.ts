@@ -197,6 +197,33 @@ describe('a file the assistant can only view', () => {
   });
 });
 
+describe('links copied from an original email', () => {
+  it('allows an unverifiable form in an original but still refuses closed forms and ordinary sends', async () => {
+    const { check, answers } = world();
+    answers.set(RSVP, ['sign-in', 'unconfirmed', 'not-accepting', 'sign-in']);
+    const original = { texts: [RSVP], forwardedOriginal: true };
+    expect(await check(original)).toEqual({ allowed: true });
+    expect(await check(original)).toEqual({ allowed: true });
+    expect(await check(original)).toMatchObject({ allowed: false });
+    expect(await check({ texts: [RSVP] })).toMatchObject({ allowed: false });
+  });
+
+  it('does not treat lost Drive access, unreadable permission lists or trashed files as third-party links', async () => {
+    const { drive, check, owned } = world();
+    const id = await owned();
+    const original = { texts: [docUrl(id)], forwardedOriginal: true };
+    drive.failNext('getFile', new GoogleApiError(401, 'unauthorized'));
+    expect(await check(original)).toMatchObject({ allowed: false });
+    drive.failNext('listPermissions', new GoogleApiError(403, 'forbidden'));
+    expect(await check(original)).toMatchObject({ allowed: false });
+    drive.trash(id);
+    expect(await check(original)).toMatchObject({ allowed: false });
+    expect(await check({ ...original, texts: [docUrl('unseen')], writer: 'external-email' })).toMatchObject({
+      allowed: false,
+    });
+  });
+});
+
 describe('a file the assistant cannot see', () => {
   it('passes only when anyone with the link opens it, visiting the page Google serves it on, never the link as written', async () => {
     const { visits, answers, check } = world();

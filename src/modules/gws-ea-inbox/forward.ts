@@ -23,7 +23,7 @@ import { checkLinksOpenable, LinkCheckUnavailableError, LINKS_UNCHECKED } from '
 import { forwardSource, checkForwardSource } from './forward-source.js';
 import { buildMime, encodeRaw, htmlLinks, htmlToText } from './mime.js';
 import { addressesOf, filesText } from './outbound.js';
-import { renderForward } from './render.js';
+import { renderEmail, renderForwardOriginal, type RenderedEmail } from './render.js';
 import { activeInbox, assistantAddresses, EMAIL_CHANNEL_TYPE, INBOX_PLATFORM_ID } from './runtime.js';
 import { assistantMailbox, sendForwardOnce } from './send.js';
 import { createThread, getThread, insertPendingSend, recordThreadAddresses } from './thread-map.js';
@@ -40,6 +40,10 @@ export const EMAIL_FORWARD_GUARD = answeredGuard(
 );
 
 const FIELDS = new Set(['action', 'requestId', 'message_id', 'to', 'cc', 'note']);
+
+function renderedTexts(body: RenderedEmail): string[] {
+  return [body.text, htmlToText(body.html), ...htmlLinks(body.html).map(({ href }) => href)];
+}
 
 function forwardFields(content: Record<string, unknown>) {
   if (Object.keys(content).some((field) => !FIELDS.has(field)))
@@ -82,7 +86,11 @@ const emailForward: ActionAnswer = async (content, session, requestId) => {
       const source = await forwardSource(runtime, id);
       const { mail, files } = source;
       const subject = /^fwd?:/iu.test(mail.subject) ? mail.subject : `Fwd: ${mail.subject}`.trimEnd();
-      const body = renderForward(source, note, TIMEZONE);
+      const intro = note ? renderEmail({ markdown: note }) : undefined;
+      const original = renderForwardOriginal(source, TIMEZONE);
+      const body = intro
+        ? { text: `${intro.text}\n\n${original.text}`, html: `${intro.html}<br>${original.html}` }
+        : original;
       const referenced = new Set(Array.from(body.html.matchAll(/src="cid:([^"]+)"/gu), (match) => match[1]));
       const attachments = files.map((file) => {
         if (!file.inlineId || referenced.has(file.inlineId)) return file;
@@ -98,21 +106,28 @@ const emailForward: ActionAnswer = async (content, session, requestId) => {
         files: attachments,
         content: JSON.stringify({ text: note, to, cc }),
       });
-      const texts = [
-        subject,
-        note,
-        body.text,
-        htmlToText(body.html),
-        ...htmlLinks(body.html).map(({ href }) => href),
-        ...filesText(attachments),
-      ];
-      const privacy = await checkOutbound([...texts, ...recipients], audience);
-      if (!privacy.allowed) throw forbidden(privacy.reason);
-      if (audience === 'others' && (await privateValuesGivenAwayInHtml(body.html, subject)).length) {
-        throw forbidden('This forward would disclose private information.');
+      const texts = [subject, ...renderedTexts(original), ...filesText(attachments)];
+      const written = intro ? [note, ...renderedTexts(intro)] : [];
+      const privacy = await checkOutbound([...written, ...texts, ...recipients], audience);
+      if (
+        !privacy.allowed ||
+        (audience === 'others' && (await privateValuesGivenAwayInHtml(body.html, subject)).length)
+      ) {
+        throw forbidden(
+          'This forward would disclose private information. Remove any private detail from the note. If it is in the original, the principal can forward it themselves.',
+        );
       }
-      const links = await checkLinksOpenable({ texts, recipients, writer: 'main' });
-      if (!links.allowed) throw forbidden(links.reason);
+      // A link repeated in the new note always needs confirmed access.
+      if (written.length) {
+        const links = await checkLinksOpenable({ texts: written, recipients, writer: 'main' });
+        if (!links.allowed) throw forbidden(links.reason);
+      }
+      const links = await checkLinksOpenable({ texts, recipients, writer: 'main', forwardedOriginal: true });
+      if (!links.allowed) {
+        throw forbidden(
+          'A recipient may not have access to a link in the original message. Check sharing with the owner before forwarding. The original cannot be edited.',
+        );
+      }
       const raw = encodeRaw(
         buildMime({
           from,
@@ -132,7 +147,7 @@ const emailForward: ActionAnswer = async (content, session, requestId) => {
         claim: (send, at) =>
           getDb().transaction(async () => {
             if (await getThread(threadKey)) return false;
-            await checkForwardSource(mail, runtime.now());
+            await checkForwardSource(mail);
             const current = await loadPrincipalRecognizer();
             if (recipients.some((address) => current.has(address) !== principal.has(address))) {
               throw forbidden('A recipient’s principal status changed. Check the recipients again.');

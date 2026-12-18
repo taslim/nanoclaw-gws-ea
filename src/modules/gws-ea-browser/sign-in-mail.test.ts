@@ -52,12 +52,14 @@ import type { GmailApi, GmailMessage } from '../gws-ea-inbox/gmail-api.js';
 import { setActiveInbox, type InboxRuntime } from '../gws-ea-inbox/runtime.js';
 import { getSignInClaim } from '../gws-ea-inbox/claims.js';
 import { gwsEaInboxMigration } from '../gws-ea-inbox/migration.js';
+import { signInWindowsMigration } from '../gws-ea-inbox/sign-in-windows.js';
 import { registerMigration } from '../../db/migrations/index.js';
 import '../gws-ea-profile/index.js';
 import { addPrincipalAddress } from '../gws-ea-profile/db.js';
 import { recordWebAlias } from '../gws-ea-profile/testing/web-alias.js';
 
 registerMigration(gwsEaInboxMigration);
+registerMigration(signInWindowsMigration);
 registerSignInMailDelivery();
 
 /** The assistant's web alias: its email on every site. */

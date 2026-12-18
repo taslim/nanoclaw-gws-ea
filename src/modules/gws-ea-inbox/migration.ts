@@ -319,3 +319,31 @@ export const gwsEaInboxMessageOriginMigration: ModuleMigration = {
     `);
   },
 };
+
+/** A refused forward still owns its request. Extend the state constraint without losing pending or sent mail. */
+export const gwsEaInboxRefusedSendsMigration: ModuleMigration = {
+  version: 11,
+  name: 'module:gws-ea-inbox:refused-sends',
+  async up(db) {
+    await db.exec(`
+      CREATE TABLE gws_ea_thread_sends_new (
+        id                TEXT PRIMARY KEY,
+        thread_key        TEXT NOT NULL REFERENCES gws_ea_threads(thread_key) ON DELETE CASCADE,
+        side              TEXT NOT NULL CHECK (side IN ('principal', 'outside')),
+        content_hash      TEXT NOT NULL,
+        rfc_message_id    TEXT NOT NULL UNIQUE,
+        state             TEXT NOT NULL CHECK (state IN ('pending', 'sent', 'refused')),
+        gmail_message_id  TEXT,
+        created_at        TEXT NOT NULL,
+        updated_at        TEXT NOT NULL,
+        CHECK ((state = 'sent') = (gmail_message_id IS NOT NULL))
+      );
+      INSERT INTO gws_ea_thread_sends_new
+        SELECT id, thread_key, side, content_hash, rfc_message_id, state, gmail_message_id, created_at, updated_at
+        FROM gws_ea_thread_sends;
+      DROP TABLE gws_ea_thread_sends;
+      ALTER TABLE gws_ea_thread_sends_new RENAME TO gws_ea_thread_sends;
+      CREATE INDEX idx_gws_ea_thread_sends_content ON gws_ea_thread_sends (thread_key, side, content_hash);
+    `);
+  },
+};

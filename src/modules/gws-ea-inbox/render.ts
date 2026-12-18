@@ -259,12 +259,7 @@ export function renderEmail(content: EmailContent): RenderedEmail {
 }
 
 /** Only visible message headers belong in a forward. None participates in the new envelope. */
-export function renderForward(
-  { mail, segments, inline }: ForwardSource,
-  note: string,
-  timezone: string,
-): RenderedEmail {
-  const intro = note ? renderEmail({ markdown: note }) : undefined;
+export function renderForwardOriginal({ mail, segments, inline }: ForwardSource, timezone: string): RenderedEmail {
   const date = Date.parse(headerValue(mail.headers, 'Date') ?? '');
   const sentAt = Number.isNaN(date) ? mail.receivedAt : new Date(date);
   const fields = [
@@ -276,9 +271,8 @@ export function renderForward(
     ...(mail.cc.length ? [`Cc: ${mail.cc.map((m) => writer(m)).join(', ')}`] : []),
   ];
   return {
-    text: [intro?.text, fields.join('\n'), ...segments.map((part) => part.text)].filter(Boolean).join('\n\n'),
+    text: [fields.join('\n'), ...segments.map((part) => part.text)].filter(Boolean).join('\n\n'),
     html:
-      (intro ? intro.html + '<br>' : '') +
       `<div class="gmail_quote"><div dir="ltr" class="gmail_attr">${fields.map(escapeHtml).join('<br>')}<br><br></div>` +
       segments.map((part) => originalHtml(part.html, inline) ?? plainToHtml(quotedLines(part.text))).join('<br><br>') +
       '</div>',

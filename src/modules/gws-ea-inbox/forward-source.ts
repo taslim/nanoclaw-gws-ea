@@ -2,7 +2,8 @@
 import { randomUUID } from 'node:crypto';
 
 import { forbidden } from '../../cli/delivery-action.js';
-import { awaitingSignIn } from './claims.js';
+import { getDb } from '../../db/connection.js';
+import { matchesSignInWindow } from './sign-in-windows.js';
 import { isReservedSignInMail } from './db.js';
 import type { GmailMessagePart } from './gmail-api.js';
 import {
@@ -10,13 +11,16 @@ import {
   MAX_ATTACHMENT_BYTES,
   parseGmailMessage,
   partMimeType,
+  unnamedAttachment,
   type MailFile,
   type ParsedMail,
 } from './mime.js';
 import type { InboxRuntime } from './runtime.js';
 
-export async function checkForwardSource(mail: ParsedMail, at: Date): Promise<void> {
-  if ((await isReservedSignInMail(mail.id)) || (await awaitingSignIn(mail, at))) {
+export async function checkForwardSource(mail: ParsedMail): Promise<void> {
+  if (!mail.receivedAt)
+    throw forbidden('Gmail did not provide a receipt time for this message. Nothing was forwarded.');
+  if ((await isReservedSignInMail(mail.id)) || (await matchesSignInWindow(getDb(), mail))) {
     throw forbidden('A sign-in message cannot be forwarded.');
   }
 }
@@ -41,10 +45,7 @@ export async function forwardSource(runtime: InboxRuntime, id: string): Promise<
   if (message?.id !== id || !message.payload || message.labelIds?.includes('DRAFT')) {
     throw forbidden('Select an existing, sent or received Gmail message to forward.');
   }
-  await checkForwardSource(
-    parseGmailMessage({ ...message, payload: { headers: message.payload.headers } }),
-    runtime.now(),
-  );
+  await checkForwardSource(parseGmailMessage({ ...message, payload: { headers: message.payload.headers } }));
   let bytes = 0;
   let count = 0;
 
@@ -52,9 +53,13 @@ export async function forwardSource(runtime: InboxRuntime, id: string): Promise<
   // can have no filename and be supplied directly in the message.
   async function hydrate(part: GmailMessagePart): Promise<GmailMessagePart> {
     const type = partMimeType(part);
-    if (type.startsWith('multipart/') && part.parts?.length && !part.filename) {
+    if (
+      type.startsWith('multipart/') &&
+      !part.filename &&
+      (part.parts?.length || (part.body?.size === 0 && !part.body.data && !part.body.attachmentId))
+    ) {
       const parts: GmailMessagePart[] = [];
-      for (const child of part.parts) parts.push(await hydrate(child));
+      for (const child of part.parts ?? []) parts.push(await hydrate(child));
       return { ...part, parts };
     }
     const attachment =
@@ -78,7 +83,7 @@ export async function forwardSource(runtime: InboxRuntime, id: string): Promise<
       ...part,
       mimeType: type,
       body: { size: length, data },
-      ...(attachment && !part.filename ? { filename: `attachment-${++count}` } : {}),
+      ...(attachment && !part.filename ? { filename: unnamedAttachment(type, ++count) } : {}),
     };
   }
   const payload = await hydrate(message.payload);

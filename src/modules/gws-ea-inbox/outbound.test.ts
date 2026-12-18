@@ -106,7 +106,15 @@ import {
   type Inbox,
 } from './index.js';
 import { browserSignInMigration, browserSignInAssistantOnlyMigration } from '../gws-ea-browser/sign-in-migration.js';
-import { createSignInClaim, getSignInClaim } from './claims.js';
+import {
+  claimSignInMail,
+  cleanupSignInClaims,
+  createSignInClaim,
+  finishSignInClaim,
+  getSignInClaim,
+  SIGN_IN_CLAIM_LIFETIME_MS,
+} from './claims.js';
+import { parseGmailMessage } from './mime.js';
 import { emailMessagingGroupIds, reserveSignInMessage } from './db.js';
 import { createThread, findThreadFor, getThread, recordThreadAddresses, threadMessages } from './thread-map.js';
 import { LINKS_UNCHECKED } from '../gws-ea-workspace/link-access.js';
@@ -1223,6 +1231,43 @@ describe('email_forward', () => {
     expect(gmail.sent).toEqual([]);
   });
 
+  it('keeps resends out of forwards after the first code is reserved, used and cleaned up', async () => {
+    await browserSignInMigration.up(getDb());
+    await browserSignInAssistantOnlyMigration.up(getDb());
+    const at = new Date();
+    await createSignInClaim({
+      id: 'claim',
+      jobId: 'job',
+      origin: 'https://shop.example',
+      binding: { username: JUNO },
+      at,
+    });
+    const from = 'login@shop.example';
+    const first = gmail.receive({ from, body: 'First code' });
+    await claimSignInMail(parseGmailMessage(gmail.messages.get(first)!), at);
+    expect((await getSignInClaim('claim'))?.gmail_message_id).toBe(first);
+    const resend = gmail.receive({ from, body: 'Replacement code' });
+    const send = (id: string) => forward({ message_id: id, to: [REMY] });
+    expect(refusalOf(await send(resend))).toMatch(/sign-in/iu);
+    await finishSignInClaim('claim');
+    const link = gmail.receive({ from, body: 'Magic link' });
+    expect(refusalOf(await send(link))).toMatch(/sign-in/iu);
+    const expiry = at.getTime() + SIGN_IN_CLAIM_LIFETIME_MS;
+    await cleanupSignInClaims(new Date(expiry));
+    expect(await getSignInClaim('claim')).toBeUndefined();
+    const late = gmail.receive({ from, body: 'Delayed link' });
+    gmail.messages.set(late, { ...gmail.messages.get(late)!, internalDate: String(expiry + 1000) });
+    for (const id of [first, resend, link, late]) expect(refusalOf(await send(id))).toMatch(/sign-in/iu);
+    expect(gmail.sent).toEqual([]);
+    expect(await send(gmail.receive({ from, to: [JANE] }))).toMatchObject({ ok: true });
+    const later = gmail.receive({ from, body: 'Your receipt' });
+    gmail.messages.set(later, {
+      ...gmail.messages.get(later)!,
+      internalDate: String(expiry + SIGN_IN_CLAIM_LIFETIME_MS + 1),
+    });
+    expect(await send(later)).toMatchObject({ ok: true });
+  });
+
   it('rejects drafts, self aliases, truncated and oversized parts before sending', async () => {
     const id = gmail.receive({ from: SAM });
     const mail = gmail.messages.get(id)!;
@@ -1256,11 +1301,72 @@ describe('email_forward', () => {
     expect(gmail.sent).toEqual([]);
   });
 
+  it('allows unseen or view-only third-party Drive links in the original, never in a new note', async () => {
+    const id = drive.shareWithAssistant({ name: 'Travel', owner: SAM, role: 'reader' });
+    const deck = 'https://docs.google.com/presentation/d/1SamAcmeDeck/edit';
+    const doc = `https://docs.google.com/document/d/${id}/edit`;
+    const fields = { message_id: source(`<a href="${doc}">Agenda</a> ${deck}`), to: [REMY] };
+    expect(await forward(fields)).toMatchObject({ ok: true });
+    expect(gmail.sent[0].html).toContain(doc);
+    expect(gmail.sent[0].html).toContain(deck);
+    expect(workspace.visits).toEqual([]);
+    for (const link of [doc, deck]) {
+      expect(await forward({ ...fields, note: `[See here](${link})` })).toMatchObject({ ok: false });
+      const message_id = gmail.receive({ from: PRINCIPAL, principal: true, subject: link });
+      expect(await forward({ message_id, to: [REMY] })).toMatchObject({ ok: true });
+    }
+    expect(gmail.sent).toHaveLength(3);
+    expect(drive.writes).toEqual([]);
+  });
+
+  it('keeps private values and principal-owned links protected and gives advice specific to forwards', async () => {
+    const id = drive.shareWithAssistant({ name: 'Personal', owner: PRINCIPAL, role: 'reader' });
+    const url = `https://docs.google.com/document/d/${id}/edit`;
+    const reason = refusalOf(await forward({ message_id: source(url), to: [REMY] }));
+    expect(reason).toMatch(/forward/iu);
+    expect(reason).not.toMatch(/without the link/iu);
+    const privateReason = refusalOf(await forward({ message_id: source(HOME), to: [REMY] }));
+    expect(privateReason).toMatch(/forward.*themselves/iu);
+    expect(privateReason).not.toContain(HOME);
+    expect(gmail.sent).toEqual([]);
+  });
+
   it('refuses an incomplete attachment without sending a partial message', async () => {
     const id = source('ok');
     vi.mocked(gmail.getAttachment).mockResolvedValue(undefined);
     expect(refusalOf(await forward({ message_id: id, to: [REMY] }))).toMatch(/attachment/iu);
     expect(gmail.sent).toEqual([]);
+  });
+
+  it('skips empty MIME containers and carries attached messages and calendar files as downloads', async () => {
+    const id = gmail.receive({ from: SAM });
+    const mail = gmail.messages.get(id)!;
+    const eml = 'From: sam@example.com\r\n\r\nAttached email';
+    const calendar = 'BEGIN:VCALENDAR\r\nEND:VCALENDAR';
+    gmail.messages.set(id, {
+      ...mail,
+      payload: {
+        mimeType: 'multipart/mixed',
+        headers: mail.payload?.headers,
+        parts: [
+          { mimeType: 'text/plain', body: { data: b64('Here you go') } },
+          { mimeType: 'multipart/alternative', body: { size: 0 }, parts: [] },
+          { mimeType: 'message/rfc822', body: { data: b64(eml) } },
+          { mimeType: 'text/calendar', body: { data: b64(calendar) } },
+          { mimeType: 'multipart/mixed', filename: 'archive.mime', body: { data: b64('container') } },
+        ],
+      },
+    });
+    const send = vi.spyOn(gmail, 'send');
+    expect(await forward({ message_id: id, to: [REMY] })).toMatchObject({ ok: true });
+    expect(gmail.sent[0].files).toEqual([
+      { name: 'attachment-1.eml', data: Buffer.from(eml) },
+      { name: 'attachment-2.ics', data: Buffer.from(calendar) },
+      { name: 'archive.mime', data: Buffer.from('container') },
+    ]);
+    const raw = Buffer.from(send.mock.calls[0][0].raw, 'base64url').toString('utf8');
+    const files = leaves(entity(raw)).filter((p) => header(p.headers, 'Content-Disposition')?.startsWith('attachment'));
+    for (const file of files) expect(header(file.headers, 'Content-Type')).toMatch(/^application\/octet-stream;/u);
   });
 
   it('fetches an attachment-backed HTML body and preserves referenced images with fresh inline ids', async () => {
@@ -1343,6 +1449,30 @@ describe('email_forward', () => {
     await addPrincipalAddress(JANE);
     loseAnswer('act-forward-replay');
     expect(await forward(fields, main, 'act-forward-replay')).toMatchObject({ ok: true });
+    expect(gmail.sent).toHaveLength(1);
+  });
+
+  it('remembers a definitive Gmail refusal even when the answer is lost', async () => {
+    const fields = { message_id: gmail.receive({ from: SAM }), to: [JANE] };
+    const requestId = 'act-forward-refused';
+    gmail.sendFailures.push({ accepted: false, status: 400 });
+    const post = vi.spyOn(gmail, 'send');
+    const search = vi.spyOn(gmail, 'listMessages');
+    const result = await forward(fields, main, requestId);
+    expect(refusalOf(result)).toMatch(/Gmail refused/iu);
+    loseAnswer(requestId);
+    expect(await forward(fields, main, requestId)).toEqual(result);
+    expect(post).toHaveBeenCalledOnce();
+    expect(search).not.toHaveBeenCalled();
+    expect(gmail.sent).toEqual([]);
+  });
+
+  it('reconciles a request timeout instead of treating it as a refusal', async () => {
+    const id = gmail.receive({ from: SAM });
+    gmail.sendFailures.push({ accepted: true, status: 408 });
+    const post = vi.spyOn(gmail, 'send');
+    expect(await forward({ message_id: id, to: [REMY] })).toMatchObject({ ok: true });
+    expect(post).toHaveBeenCalledOnce();
     expect(gmail.sent).toHaveLength(1);
   });
 
