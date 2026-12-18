@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
+import { googleCredentialFor } from '../modules/gws-ea-google/grant.js';
+import { googleSecretMetadata } from '../modules/gws-ea-google/testing/onecli.js';
 import { reconcileMainIdentity, type MainIdentityDependencies } from './identity.js';
 import { createOnecliAdmin } from './onecli-admin.js';
 import type { InstanceRuntimeConfig } from './service.js';
@@ -229,7 +231,7 @@ function harness(
   });
   const onecliAdmin = async (config: InstanceRuntimeConfig) =>
     createOnecliAdmin(config.onecli_app_url, ADMIN_KEY, { fetch: onecli as unknown as typeof globalThis.fetch });
-  return { state, dependencies: { runNcl, onecliAdmin } };
+  return { state, dependencies: { runNcl, onecliAdmin, onecliPins: { gateway: '1.45.0' } } };
 }
 
 /** Main once it is published: the profile holds the principal, and a reconcile names none. */
@@ -263,12 +265,26 @@ describe('main identity reconciliation', () => {
     expect(state).toMatchObject({ groupCreated: 0, provider: null, profileWrites: 0, agents: [] });
   });
 
+  it('refuses a same-host operator secret under a managed name before attaching grants or publishing main', async () => {
+    const { state, dependencies } = harness();
+    const unrelated = {
+      ...googleSecretMetadata(googleCredentialFor('calendar'), 'sec-other'),
+      pathPattern: '/drive/v3',
+    };
+    state.secrets.push(unrelated);
+    await expect(reconcileMainIdentity(runtimeConfig(), create, dependencies)).rejects.toThrow('pathPattern');
+    expect(state.agents.flatMap((agent) => agent.grants)).toEqual([]);
+    expect(state.profileWrites).toBe(0);
+  });
+
   it('stamps one main group, selects its provider, grants its model and Google secrets while preserving operator grants, then publishes the profile', async () => {
     const { state, dependencies } = harness();
-    state.secrets.push(
-      { id: 'sec-gcal', name: 'google-calendar', type: 'generic', hostPattern: 'www.googleapis.com' },
-      { id: 'sec-op', name: 'Operator MCP', type: 'generic', hostPattern: 'mcp.internal.test' },
-    );
+    state.secrets.push(googleSecretMetadata(googleCredentialFor('calendar'), 'sec-gcal'), {
+      id: 'sec-op',
+      name: 'Operator MCP',
+      type: 'generic',
+      hostPattern: 'mcp.internal.test',
+    });
     state.agents.push({
       id: 'oc-main',
       identifier: GROUP_ID,
@@ -408,8 +424,23 @@ describe('main identity reconciliation', () => {
     await expect(reconcileMainIdentity(runtimeConfig(), create, dependencies)).rejects.toMatchObject({
       code: 'onecli_secret_mode_mismatch',
     });
+    expect(state.grantWrites).toBe(0);
     expect(state.profileWrites).toBe(0);
   });
+
+  it.each(['selective', undefined] as const)(
+    'refuses to publish a 1.42 main with secretMode %s even when the model grant is present',
+    async (secretMode) => {
+      const { state, dependencies } = harness();
+      state.agents.push({ id: 'oc-main', identifier: GROUP_ID, name: 'main', secretMode, grants: ['sec-anthropic'] });
+
+      await expect(
+        reconcileMainIdentity(runtimeConfig(), create, { ...dependencies, onecliPins: { gateway: '1.42.0' } }),
+      ).rejects.toMatchObject({ code: 'onecli_secret_mode_mismatch' });
+      expect(state.grantWrites).toBe(0);
+      expect(state.profileWrites).toBe(0);
+    },
+  );
 
   it('rejects a pre-existing OneCLI identity collision instead of adopting it', async () => {
     const { state, dependencies } = harness();

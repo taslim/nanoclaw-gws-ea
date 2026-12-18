@@ -9,7 +9,7 @@
  * Google Chat health, and `ncl` are faked at their boundaries (see
  * `testing/cutover-fixture.ts`).
  */
-import { mkdirSync, readlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readlinkSync, writeFileSync } from 'node:fs';
 import { mkdir, readdir, readFile, readlink, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -55,7 +55,7 @@ import {
 import { acquireInstanceOperation } from './journal.js';
 import { readOperationRecord, readRollbackPoint, type OperationPhase, type RollbackMode } from './operation.js';
 import { getInstanceReservation } from './registry.js';
-import { releaseName } from './release-layout.js';
+import { pointCurrent, releaseName } from './release-layout.js';
 import { rollBack, rollbackPreviewLines, summarizeDiscard, type RollbackPreview } from './rollback.js';
 import { loadInstanceRuntimeConfig, type InstanceRuntimeConfig } from './service.js';
 import { releaseOf } from './types.js';
@@ -964,6 +964,7 @@ describe('what a snapshot restore discards', () => {
         },
         snapshotAt: '2026-09-28T12:00:00.000Z',
         reason: 'requested',
+        onecliDatabase: 'current',
         discarded,
         keptAt: path.join(root, 'quarantine'),
       },
@@ -1056,7 +1057,10 @@ describe('OneCLI 1.45.0 -> 1.42.0 gateway rollback', GIT_HEAVY, () => {
     const point = await readRollbackPoint(host.paths, runtime.instance_id);
     const snapshotBackup = layoutOf(host, runtime).onecliSnapshotBackup(point!.snapshot);
 
-    expect(await cli(host, state, next, runtime).run(['rollback', '--id', runtime.instance_id])).toBe(0);
+    const { run, transcript } = cli(host, state, next, runtime);
+    expect(await run(['rollback', '--id', runtime.instance_id])).toBe(0);
+    expect(transcript.join('\n')).toContain('OneCLI credentials and grants were restored');
+    expect(transcript.join('\n')).not.toContain('Only its code went back');
 
     await expectRolledBack(host, runtime, next, state);
     expect(await centralInode(runtime)).toBe(inode);
@@ -1066,6 +1070,30 @@ describe('OneCLI 1.45.0 -> 1.42.0 gateway rollback', GIT_HEAVY, () => {
     // Quarantined 1.45.0 dump was captured before overwriting Postgres.
     expect(state.onecliBackups).toHaveLength(2);
     expect(state.onecliBackups[1]).toContain('quarantine');
+  });
+
+  it('counts lost groups without reporting orphaned grants when both databases go back', async () => {
+    const { host, runtime, next, state } = await upgradedAssistant();
+    const database = new Database(path.join(runtime.state_root, 'data', 'v2.db'));
+    try {
+      database
+        .prepare('INSERT INTO agent_groups VALUES (?, ?, ?, NULL, ?)')
+        .run('ag-added', 'added', 'added', '2026-10-01T00:00:00.000Z');
+    } finally {
+      database.close();
+    }
+    const previews: RollbackPreview[] = [];
+    const { run } = cli(host, state, next, runtime, {
+      confirmRollback: async (preview) => {
+        previews.push(preview);
+        return true;
+      },
+    });
+    expect(await run(['rollback', '--id', runtime.instance_id, '--snapshot'])).toBe(0);
+    const discarded = { centralRows: [{ table: 'agent_groups', count: 1 }], orphanedAgents: [] };
+    expect(previews).toMatchObject([{ onecliDatabase: 'snapshot', discarded }]);
+    const receipt = path.join(layoutOf(host, runtime).kept(releaseName(host.first)), 'rollback.json');
+    expect(JSON.parse(await readFile(receipt, 'utf8'))).toMatchObject({ mode: 'snapshot', discarded });
   });
 
   it('refuses to roll back across 1.45.0 -> 1.42.0 before fencing when the pre-upgrade OneCLI backup is missing', async () => {
@@ -1103,6 +1131,86 @@ describe('OneCLI 1.45.0 -> 1.42.0 gateway rollback', GIT_HEAVY, () => {
     expect(quarantine.some((name) => name.endsWith('-onecli-db.sql'))).toBe(false);
   });
 
+  it('refuses a corrupt pre-upgrade dump with a valid completion marker before stopping the assistant', async () => {
+    const { host, runtime, next, state } = await upgradedAssistant();
+    const point = await readRollbackPoint(host.paths, runtime.instance_id);
+    const backup = layoutOf(host, runtime).onecliSnapshotBackup(point!.snapshot);
+    await writeFile(backup, (await readFile(backup, 'utf8')).replace('1.42-initial', '1.42-damaged'));
+    state.events.length = 0;
+    const { run, err } = cli(host, state, next, runtime);
+    expect(await run(['rollback', '--id', runtime.instance_id])).toBe(1);
+    expect(err.join('\n')).toContain('OneCLI PostgreSQL backup');
+    expect(state.events).toEqual([]);
+    expect(state.onecliRestores).toEqual([]);
+    expect(state.onecliDbState).toBe('migrated-1.45');
+  });
+
+  it('restores quarantined grants before restarting even if the live link already points back', async () => {
+    const { host, runtime, next, state } = await upgradedAssistant();
+    state.onecliDbState = '1.45-with-later-grants';
+    state.onStart = (root) => {
+      state.chatDown = readlinkSync(root) === releaseName(host.first);
+    };
+    records.killReturning = true;
+    await killRollback(host, runtime, state, next, {});
+    expect(state.onecliDbState).toBe('1.42-initial');
+    await pointCurrent(layoutOf(host, runtime), releaseName(next.commit));
+    const atStart: string[] = [];
+    state.onStart = () => {
+      atStart.push(state.onecliDbState);
+      state.chatDown = false;
+    };
+    const { run, err } = cli(host, state, next, runtime);
+    expect(await run(['rollback', '--id', runtime.instance_id, '--yes'])).toBe(1);
+    expect(err.join('\n')).toContain('went back');
+    expect(atStart).toEqual(['1.45-with-later-grants']);
+    expect(state.onecliRestores).toEqual([state.onecliBackups[0]!.replace('.building/', '/'), state.onecliBackups[1]]);
+    expect(await exists(state.onecliBackups[1]!)).toBe(false);
+    expect(await readOperationRecord(host.paths, runtime.instance_id)).toBeUndefined();
+  });
+
+  it('keeps writes made after the 1.42 link went live but before rollback recorded the switch', async () => {
+    const { host, runtime, next, state } = await upgradedAssistant();
+    await killRollback(host, runtime, state, next, { before: 'switched' });
+    expect(await readlink(runtime.checkout_root)).toBe(releaseName(host.first));
+    expect((await readOperationRecord(host.paths, runtime.instance_id))?.phase).toBe('snapshotted');
+    reboot(state, runtime);
+    state.onecliDbState = '1.42-new-writes';
+    expect(await cli(host, state, next, runtime).run(['rollback', '--id', runtime.instance_id, '--yes'])).toBe(0);
+    expect(state.onecliDbState).toBe('1.42-new-writes');
+    expect(state.onecliRestores).toHaveLength(1);
+  });
+
+  it('uses rollback rules when 1.45 served before the update recorded the link switch', async () => {
+    const host = await machine();
+    const runtime = await assistant(host, { onecliGatewayVersion: '1.42.0' });
+    const next = await nextRelease(host);
+    const state = world(runtime);
+    records.killBefore = 'switched';
+    records.reached = () => state.reached?.();
+    await killDuringUpdate(host, runtime, state, next);
+    expect((await readOperationRecord(host.paths, runtime.instance_id))?.phase).toBe('snapshotted');
+    expect(await readlink(runtime.checkout_root)).toBe(releaseName(next.commit));
+    reboot(state, runtime);
+    await migratedByNext(runtime, 'm-upgraded');
+    state.onecliDbState = '1.45-with-new-grants';
+    let atStart: string | undefined;
+    state.onStart = () => {
+      const quarantine = state.onecliBackups[1];
+      if (quarantine) atStart = readFileSync(quarantine, 'utf8');
+    };
+    const confirmRollback = vi.fn(async () => true);
+    const { run } = cli(host, state, next, runtime, { confirmRollback });
+    expect(await run(['rollback', '--id', runtime.instance_id])).toBe(0);
+    expect(confirmRollback).toHaveBeenCalledTimes(1);
+    expect(readCentralMigrations(runtime.state_root)).toEqual([...LIVE_MIGRATIONS]);
+    expect(state.onecliDbState).toBe('1.42-initial');
+    expect(state.onecliBackups).toHaveLength(2);
+    expect(atStart).toContain('1.45-with-new-grants');
+    // Only a failed rollback can use the quarantined SQL. A successful rollback prunes it.
+    expect(await exists(state.onecliBackups[1]!)).toBe(false);
+  });
+
   it('restores the 1.42.0 Postgres backup when reverting a snapshotted update killed after OneCLI migrated', async () => {
     const host = await machine();
     const runtime = await assistant(host, { onecliGatewayVersion: '1.42.0' });
@@ -1117,7 +1225,7 @@ describe('OneCLI 1.45.0 -> 1.42.0 gateway rollback', GIT_HEAVY, () => {
     expect(await cli(host, state, next, runtime).run(['rollback', '--id', runtime.instance_id])).toBe(0);
 
     expect(state.onecliDbState).toBe('1.42-initial');
-    expect(state.onecliRestores).toEqual(state.onecliBackups);
+    expect(state.onecliRestores).toEqual([state.onecliBackups[0]!.replace('.building/', '/')]);
     expect(await readlink(runtime.checkout_root)).toBe(releaseName(host.first));
     expect(state.running).toBe(true);
     expect(await readOperationRecord(host.paths, runtime.instance_id)).toBeUndefined();

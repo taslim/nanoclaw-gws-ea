@@ -1,138 +1,176 @@
-/**
- * Capability-exact OneCLI grants for agents' Google credentials.
- *
- * Each published secret in `AGENT_GOOGLE_CREDENTIALS` is granted to a non-sealed
- * group strictly when that group holds an eligible Google capability (matching
- * the same `MAIN_ONLY_KEYS` rule as `gog`'s env vars in `index.ts`), and
- * detached when it no longer does. Model credentials and operator-attached
- * grants are never touched here, and host-owned sealed groups are skipped so
- * `gws-ea-sealed-gateway` remains their sole fail-closed authority.
- */
-import { getGroupCapabilities } from '../../capabilities.js';
+import { getConfiguredGroupCapabilities, withGroupCapabilityLock } from '../../capabilities.js';
 import { protectedGroupReason } from '../../cli/guard.js';
 import { getAllAgentGroups } from '../../db/agent-groups.js';
 import { readEnvFile } from '../../env.js';
+import { findOneCliCredential } from '../../gateway-providers/onecli-credentials.js';
 import { createOnecliAdmin, type OnecliAdmin, type OnecliAgent } from '../../gws-ea/onecli-admin.js';
-import { knownMainAgentGroupId } from '../gws-ea-profile/db.js';
+import { readMainAgentGroupId } from '../gws-ea-profile/db.js';
 import {
   AGENT_GOOGLE_CREDENTIALS,
   AGENT_GOOGLE_SERVICES,
+  CALENDAR_ONLY_CREDENTIAL,
   EXPOSED_GOOGLE_SERVICES,
+  ONECLI_GOOGLE_CREDENTIALS,
+  type AgentGoogleCredential,
+  type AgentGoogleServiceId,
   type GoogleCapability,
 } from './grant.js';
+import { googleCredentialTarget } from './refresher.js';
 
 /**
  * Keys whose Google access only the profile's `main` is given, since a new
  * group stores `all` and so holds every default-on key. Shared by both the
  * container `gog` env vars and OneCLI gateway grant reconciliation.
  */
-export const MAIN_ONLY_KEYS: ReadonlySet<GoogleCapability> = new Set(['google-workspace']);
+const MAIN_ONLY_KEYS: ReadonlySet<GoogleCapability> = new Set(['google-workspace']);
 
-/** Exact `AGENT_GOOGLE_CREDENTIALS` secret names a group with `capabilities` is entitled to hold. */
-export function entitledGoogleSecretNames(capabilities: ReadonlySet<string>, isMain: boolean): ReadonlySet<string> {
-  const names = new Set<string>();
-  for (const credential of AGENT_GOOGLE_CREDENTIALS) {
-    const entitled = credential.services.some((serviceId) => {
-      if (!EXPOSED_GOOGLE_SERVICES.includes(serviceId)) return false;
-      const capability = AGENT_GOOGLE_SERVICES[serviceId].capability;
-      return capabilities.has(capability) && (isMain || !MAIN_ONLY_KEYS.has(capability));
-    });
-    if (entitled) names.add(credential.secretName);
-  }
-  return names;
+/** Every token must be safe to use directly, even outside gog's command list. */
+export function entitledGoogleCredentials(
+  capabilities: ReadonlySet<string>,
+  isMain: boolean,
+): readonly AgentGoogleCredential[] {
+  const eligible = (service: AgentGoogleServiceId): boolean => {
+    const capability = AGENT_GOOGLE_SERVICES[service].capability;
+    return (
+      EXPOSED_GOOGLE_SERVICES.includes(service) &&
+      capabilities.has(capability) &&
+      (isMain || !MAIN_ONLY_KEYS.has(capability))
+    );
+  };
+  const credentials = AGENT_GOOGLE_CREDENTIALS.filter(({ services }) => services.every(eligible));
+  if (eligible('calendar') && !eligible('drive')) credentials.push(CALENDAR_ONLY_CREDENTIAL);
+  return credentials;
 }
 
-/**
- * Map of `secretName -> secretId` for every `AGENT_GOOGLE_CREDENTIALS` entry
- * currently published unambiguously on its exact host in OneCLI.
- */
-export function publishedGoogleSecretIds(secrets: readonly Record<string, unknown>[]): ReadonlyMap<string, string> {
+export function entitledGoogleSecretNames(capabilities: ReadonlySet<string>, isMain: boolean): ReadonlySet<string> {
+  return new Set(entitledGoogleCredentials(capabilities, isMain).map(({ secretName }) => secretName));
+}
+
+/** A namesake the publisher would refuse must never confer access or be treated as ours to revoke. */
+export function findGoogleSecretId(secrets: readonly unknown[], credential: AgentGoogleCredential): string | null {
+  const target = googleCredentialTarget(credential);
+  return findOneCliCredential(secrets, {
+    name: target.name,
+    type: 'generic',
+    hostPattern: target.host,
+    pathPattern: target.path,
+    injectionConfig: target.injection,
+  });
+}
+
+/** Main's seven credentials by default. Reconciliation also manages the Calendar-only token. */
+export function publishedGoogleSecretIds(
+  secrets: readonly unknown[],
+  credentials: readonly AgentGoogleCredential[] = AGENT_GOOGLE_CREDENTIALS,
+): ReadonlyMap<string, string> {
   const result = new Map<string, string>();
-  for (const credential of AGENT_GOOGLE_CREDENTIALS) {
-    const matches = secrets.filter(
-      (secret) =>
-        typeof secret.id === 'string' &&
-        secret.id.length > 0 &&
-        secret.name === credential.secretName &&
-        secret.hostPattern === credential.host,
-    );
-    if (matches.length === 1) result.set(credential.secretName, matches[0]!.id as string);
+  for (const credential of credentials) {
+    const id = findGoogleSecretId(secrets, credential);
+    if (id !== null) result.set(credential.secretName, id);
   }
   return result;
 }
 
-/** Host-side OneCLI admin client when `ONECLI_URL` and `ONECLI_API_KEY` are configured. */
-export function hostOnecliAdmin(): OnecliAdmin | undefined {
-  const stored = readEnvFile(['ONECLI_URL', 'ONECLI_API_KEY']);
-  const url = process.env.ONECLI_URL || stored.ONECLI_URL;
-  const key = process.env.ONECLI_API_KEY || stored.ONECLI_API_KEY;
-  if (!url || !key) return undefined;
+/** Managed OneCLI instances must be able to check and revoke published grants. */
+export function hostOnecliAdmin(): OnecliAdmin {
+  const stored =
+    process.env.ONECLI_URL && process.env.ONECLI_API_KEY ? undefined : readEnvFile(['ONECLI_URL', 'ONECLI_API_KEY']);
+  const url = process.env.ONECLI_URL || stored?.ONECLI_URL;
+  const key = process.env.ONECLI_API_KEY || stored?.ONECLI_API_KEY;
+  if (!url || !key) throw new Error('OneCLI credentials are required to reconcile Google access');
   return createOnecliAdmin(url, key);
 }
 
-export interface ReconcileGroupGoogleGrantsOptions {
+interface GrantPolicy {
+  readonly getCapabilities?: (agentGroupId: string) => Promise<ReadonlySet<string> | undefined>;
+  readonly mainGroupId?: () => string | null | Promise<string | null>;
+}
+
+export interface ReconcileGroupGoogleGrantsOptions extends GrantPolicy {
   readonly admin: OnecliAdmin;
-  readonly capabilities: ReadonlySet<string>;
-  readonly isMain: boolean;
   /** Required when `createMissingAgent` is true and the group has no OneCLI agent yet. */
   readonly groupName?: string;
   /** Create the OneCLI agent if absent and the group holds at least one Google capability. */
   readonly createMissingAgent?: boolean;
-  /** Pre-fetched vault secret list when batch-reconciling multiple groups. */
-  readonly secrets?: readonly Record<string, unknown>[];
-  /** Pre-fetched agent list when batch-reconciling multiple groups. */
-  readonly agents?: readonly OnecliAgent[];
+  /** A batch shares this vault snapshot, but each group's configuration must still be live. */
+  readonly batch?: {
+    readonly published: ReadonlyMap<string, string>;
+    readonly agentsByGroup: ReadonlyMap<string, readonly OnecliAgent[]>;
+  };
 }
 
 /**
- * Reconcile one non-sealed group's Google secret grants against its resolved
- * capabilities. Only secrets belonging to `AGENT_GOOGLE_CREDENTIALS` are ever
- * attached or detached; model and operator grants are preserved untouched.
+ * Called under the group's capability lock. Confirm revocations before the
+ * selection can change. New access is safe only after the new selection commits.
+ * Only this module's exact published Google credentials belong to either step.
  */
-export async function reconcileGroupGoogleGrants(
+export async function prepareGroupGoogleGrants(
   agentGroupId: string,
   options: ReconcileGroupGoogleGrantsOptions,
-): Promise<void> {
-  const secrets = options.secrets ?? (await options.admin.listSecrets());
-  const published = publishedGoogleSecretIds(secrets);
+): Promise<(() => Promise<void>) | undefined> {
+  const { admin, batch } = options;
+  const capabilities = await (options.getCapabilities ?? getConfiguredGroupCapabilities)(agentGroupId);
+  if (!capabilities) {
+    if (batch) return; // A group can be deleted between enumeration and acquiring its lock.
+    throw new Error(`No container config for group: ${agentGroupId}`);
+  }
+  const published = batch?.published ?? publishedGoogleSecretIds(await admin.listSecrets(), ONECLI_GOOGLE_CREDENTIALS);
   if (published.size === 0) return;
 
-  const entitledNames = entitledGoogleSecretNames(options.capabilities, options.isMain);
-  const wantedIds = new Set<string>();
-  for (const name of entitledNames) {
-    const id = published.get(name);
-    if (id !== undefined) wantedIds.add(id);
-  }
-  const allGoogleIds = new Set(published.values());
-
-  const agents = options.agents ?? (await options.admin.listAgents());
-  const matches = agents.filter((agent) => agent.identifier === agentGroupId);
+  const matches = batch
+    ? (batch.agentsByGroup.get(agentGroupId) ?? [])
+    : (await admin.listAgents()).filter((agent) => agent.identifier === agentGroupId);
   if (matches.length > 1) {
     throw new Error(`Multiple OneCLI agents claim group ${agentGroupId}`);
   }
   let agent = matches[0];
+  if (!agent && !options.createMissingAgent) return;
+  // The control plane verifies main's grants *before* publishing its ID.
+  // Never classify that group as a peer from a batch-wide or startup snapshot.
+  const mainId = await (options.mainGroupId ?? readMainAgentGroupId)();
+  if (mainId === null) throw new Error('Waiting for the profile to publish main before syncing Google access');
+  const names = entitledGoogleSecretNames(capabilities, agentGroupId === mainId);
+  const wanted = new Set([...published].filter(([name]) => names.has(name)).map(([, id]) => id));
   if (!agent) {
-    if (wantedIds.size === 0 || !options.createMissingAgent || !options.groupName) return;
-    await options.admin.createAgent({ identifier: agentGroupId, name: options.groupName });
-    const refreshed = (await options.admin.listAgents()).filter((entry) => entry.identifier === agentGroupId);
+    if (wanted.size === 0 || !options.groupName) return;
+    await admin.createAgent({ identifier: agentGroupId, name: options.groupName });
+    const refreshed = (await admin.listAgents()).filter((entry) => entry.identifier === agentGroupId);
     if (refreshed.length !== 1) throw new Error(`OneCLI agent for group ${agentGroupId} could not be resolved`);
     agent = refreshed[0]!;
   }
-  if (agent.secretMode === 'all') return;
+  if (agent.secretMode === 'all') throw new Error(`OneCLI agent for group ${agentGroupId} has unrestricted access`);
 
-  const granted = new Set(await options.admin.listAgentSecretGrants(agent.id));
-  for (const id of wantedIds) {
-    if (!granted.has(id)) await options.admin.attachAgentSecretGrant(agent.id, id);
+  const readGrants = async () => new Set(await admin.listAgentSecretGrants(agent.id));
+  let granted = await readGrants();
+  const revoked = [...published.values()].filter((id) => !wanted.has(id) && granted.has(id));
+  if (revoked.length) {
+    for (const id of revoked) await admin.detachAgentSecretGrant(agent.id, id);
+    granted = await readGrants();
+    if (revoked.some((id) => granted.has(id)))
+      throw new Error(`OneCLI did not revoke Google access for ${agentGroupId}`);
   }
-  for (const id of allGoogleIds) {
-    if (!wantedIds.has(id) && granted.has(id)) await options.admin.detachAgentSecretGrant(agent.id, id);
-  }
+  const missing = [...wanted].filter((id) => !granted.has(id));
+  if (!missing.length) return;
+  return async () => {
+    for (const id of missing) await admin.attachAgentSecretGrant(agent.id, id);
+    const verified = await readGrants();
+    if (missing.some((id) => !verified.has(id)))
+      throw new Error(`OneCLI did not grant Google access to ${agentGroupId}`);
+  };
 }
 
-export interface ReconcileAllGoogleGrantsDependencies {
+export async function reconcileGroupGoogleGrants(
+  agentGroupId: string,
+  options: ReconcileGroupGoogleGrantsOptions,
+): Promise<void> {
+  await withGroupCapabilityLock(agentGroupId, async () => {
+    const apply = await prepareGroupGoogleGrants(agentGroupId, options);
+    await apply?.();
+  });
+}
+
+export interface ReconcileAllGoogleGrantsDependencies extends GrantPolicy {
   readonly listGroups?: () => Promise<readonly { readonly id: string; readonly name: string }[]>;
-  readonly getCapabilities?: (agentGroupId: string) => Promise<ReadonlySet<string>>;
-  readonly mainGroupId?: () => string | null;
   readonly isProtected?: (agentGroupId: string) => Promise<boolean>;
 }
 
@@ -145,26 +183,33 @@ export async function reconcileAllGoogleGrants(
   admin: OnecliAdmin,
   dependencies: ReconcileAllGoogleGrantsDependencies = {},
 ): Promise<void> {
-  const secrets = await admin.listSecrets();
-  if (publishedGoogleSecretIds(secrets).size === 0) return;
+  const published = publishedGoogleSecretIds(await admin.listSecrets(), ONECLI_GOOGLE_CREDENTIALS);
+  if (published.size === 0) return;
 
   const [groups, agents] = await Promise.all([(dependencies.listGroups ?? getAllAgentGroups)(), admin.listAgents()]);
-  const mainId = (dependencies.mainGroupId ?? knownMainAgentGroupId)();
-  const getCapabilities = dependencies.getCapabilities ?? getGroupCapabilities;
   const isProtected =
     dependencies.isProtected ?? (async (groupId: string) => (await protectedGroupReason(groupId)) !== undefined);
 
-  for (const group of groups) {
-    if (await isProtected(group.id)) continue;
-    const capabilities = await getCapabilities(group.id);
-    await reconcileGroupGoogleGrants(group.id, {
-      admin,
-      capabilities,
-      isMain: group.id === mainId,
-      groupName: group.name,
-      createMissingAgent: false,
-      secrets,
-      agents,
-    });
+  const agentsByGroup = new Map<string, OnecliAgent[]>();
+  for (const agent of agents) {
+    const matches = agentsByGroup.get(agent.identifier);
+    if (matches) matches.push(agent);
+    else agentsByGroup.set(agent.identifier, [agent]);
   }
+  let firstFailure: { error: unknown } | undefined;
+  for (const group of groups) {
+    try {
+      if (!agentsByGroup.has(group.id) || (await isProtected(group.id))) continue;
+      await reconcileGroupGoogleGrants(group.id, {
+        admin,
+        getCapabilities: dependencies.getCapabilities,
+        mainGroupId: dependencies.mainGroupId,
+        batch: { published, agentsByGroup },
+      });
+      // eslint-disable-next-line no-catch-all/no-catch-all -- Finish other groups before reporting the failure for retry.
+    } catch (error) {
+      firstFailure ??= { error };
+    }
+  }
+  if (firstFailure) throw firstFailure.error;
 }

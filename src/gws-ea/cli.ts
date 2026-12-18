@@ -1872,11 +1872,18 @@ function rollbackOutcome(instanceId: string, outcome: RollbackOutcome, timezone:
         message: `Assistant ${instanceId} was rolled back to ${releaseLine(outcome.to)}.`,
         details: [
           ...(outcome.mode === 'code_only'
-            ? ['Only its code went back: every conversation, memory, and setting since the update was kept.']
+            ? [
+                outcome.onecliDatabase === 'snapshot'
+                  ? 'The assistant kept its conversations and memory.'
+                  : 'Only its code went back: every conversation, memory, and setting since the update was kept.',
+              ]
             : [
                 `Its snapshot from ${formatLocalTime(outcome.snapshotAt, timezone)} was restored.`,
                 `What it recorded since on ${releaseLine(outcome.from)} is kept in ${outcome.keptAt} until another snapshot restore replaces it, or the assistant is removed.`,
               ]),
+          ...(outcome.onecliDatabase === 'snapshot'
+            ? ['OneCLI credentials and grants were restored to their pre-upgrade state.']
+            : []),
           ...signInDetails(outcome.signInNeeded),
         ],
       };

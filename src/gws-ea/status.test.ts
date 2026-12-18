@@ -35,6 +35,8 @@ import { LoginKey } from '../modules/gws-ea-browser/login-key.js';
 import * as browserAvailability from '../modules/gws-ea-browser/availability.js';
 import * as connectorInspection from './connector-inspection.js';
 import { useAvailableBrowser } from '../modules/gws-ea-browser/testing/browser-runtime.js';
+import { googleCredentialFor } from '../modules/gws-ea-google/grant.js';
+import { googleSecretMetadata } from '../modules/gws-ea-google/testing/onecli.js';
 import { deriveGcpClaims } from './gcp-identity.js';
 import { acquireInstanceOperation, reserveInstance } from './journal.js';
 import { createOnecliRuntimeLayout, renderOnecliCompose } from './onecli-compose.js';
@@ -180,6 +182,19 @@ function stateOf(reservation: InstanceReservation): string {
   return machineOf.get(reservation.instance_id)!.instanceLayout(reservation.instance_id).state;
 }
 
+async function keepReleaseReceipt(paths: ControlPlanePaths, instanceId: string, commit: string, gateway: string) {
+  const receipt = paths.releasePreflightFile(instanceId, commit);
+  await writePrivate(receipt, {
+    schema_version: 1,
+    instance_id: instanceId,
+    deployed_commit: commit,
+    provider: 'claude',
+    providerCredential: CREDENTIAL,
+    packageManager: 'pnpm@10.34.5',
+    onecli: { gateway, sdk: '0.4.0' },
+  });
+}
+
 /**
  * An assistant create finished: its reservation, its release live, its marker and runtime in its state, its
  * release receipt, and its Compose file.
@@ -227,21 +242,7 @@ async function assistant(
     }),
     () => undefined,
   );
-  const receipt = paths.releasePreflightFile(instanceId, from.commit);
-  await mkdir(path.dirname(receipt), { recursive: true, mode: 0o700 });
-  await writeFile(
-    receipt,
-    `${JSON.stringify({
-      schema_version: 1,
-      instance_id: instanceId,
-      deployed_commit: from.commit,
-      provider: 'claude',
-      providerCredential: CREDENTIAL,
-      packageManager: 'pnpm@10.34.5',
-      onecli: { ...PINS, sdk: '0.4.0' },
-    })}\n`,
-    { mode: 0o600 },
-  );
+  await keepReleaseReceipt(paths, instanceId, from.commit, PINS.gateway);
   await mkdir(onecli.rootDirectory, { recursive: true, mode: 0o700 });
   await writeFile(onecli.composeFile, renderOnecliCompose(onecli, PINS, wrapperImageTag('0'.repeat(16))), {
     mode: 0o600,
@@ -265,7 +266,9 @@ async function keepRollbackPoint(
   reservation: InstanceReservation,
   commit: string,
   manifest: SnapshotManifest = MANIFEST,
+  gateway: string = PINS.gateway,
 ): Promise<void> {
+  await keepReleaseReceipt(paths, reservation.instance_id, commit, gateway);
   await writePrivate(paths.rollbackPointFile(reservation.instance_id), {
     schema_version: 1,
     instance_id: reservation.instance_id,
@@ -511,6 +514,7 @@ const RECEIVING_CHAT = {
   signInNeeded: false,
 } as const;
 
+const APP_BOOT = { id: 'app-1', startedAt: NOW.toISOString(), version: PINS.gateway };
 /** OneCLI's agents: main and external-email under OneCLI 1.45 grants. */
 const onecliAgents: StatusObservers['onecliAgents'] = async () => [
   { id: 'agent-main', identifier: MAIN, name: 'main', secretMode: 'selective' },
@@ -526,7 +530,7 @@ const onecliSecrets: StatusObservers['onecliSecrets'] = async () => [
   },
 ];
 const onecliAgentSecretGrants: StatusObservers['onecliAgentSecretGrants'] = async (_runtime, agentId) =>
-  agentId === 'agent-main' ? ['secret-model'] : ['secret-model'];
+  agentId === 'agent-main' || agentId === 'agent-ee' ? ['secret-model'] : [];
 
 /** OneCLI as observing finds it once its containers are stopped. */
 const STOPPED_VAULT = { status: 'absent', reason: 'its containers are not running' } as const;
@@ -562,6 +566,7 @@ function healthyObservers(state: World): StatusObservers {
   return {
     runCommand: recordingRunner(state),
     ncl: ncl(state),
+    onecliAppBoot: async () => APP_BOOT,
     onecliAgents,
     onecliSecrets,
     onecliAgentSecretGrants,
@@ -858,6 +863,7 @@ describe('status', () => {
         available: false,
         previous_commit: null,
         schema_moved: null,
+        onecli_database: null,
         reason: `Assistant ${reservation.instance_id} keeps no rollback point, so there is nothing to roll back to.`,
       },
       schema: {
@@ -1004,7 +1010,7 @@ describe('status', () => {
     const base = healthyObservers(state);
     const secretsWithGoogleAndExtra = [
       ...(await onecliSecrets(null as never)),
-      { id: 'secret-cal', name: 'google-calendar', type: 'generic', hostPattern: 'www.googleapis.com' },
+      googleSecretMetadata(googleCredentialFor('calendar'), 'secret-cal'),
       { id: 'secret-extra', name: 'operator-custom', type: 'generic', hostPattern: 'api.custom.example' },
     ];
 
@@ -1047,7 +1053,8 @@ describe('status', () => {
         ...secretsWithGoogleAndExtra,
         { id: 'secret-ungranted', name: 'other-vault-secret', type: 'generic', hostPattern: 'api.other.example' },
       ],
-      onecliAgentSecretGrants: async () => ['secret-model', 'secret-cal', 'secret-extra'],
+      onecliAgentSecretGrants: async (_runtime, agentId) =>
+        agentId === 'agent-main' ? ['secret-model', 'secret-cal', 'secret-extra'] : [],
     });
     expect(healthyWithExtra.status.probes.main_identity).toMatchObject({ status: 'ok', reason: null });
   });
@@ -1061,7 +1068,10 @@ describe('status', () => {
       mode: 0o600,
     });
     const state = world(reservation);
-    const base = healthyObservers(state);
+    const base = {
+      ...healthyObservers(state),
+      onecliAppBoot: async () => ({ ...APP_BOOT, version: '1.42.0' }),
+    };
 
     const okLegacy = await statusJson(host, state, reservation.instance_id, {
       ...base,
@@ -1083,6 +1093,91 @@ describe('status', () => {
       status: 'degraded',
       reason: expect.stringContaining('granted selective secrets, not all'),
     });
+
+    // During an update the old receipt is still deployed while the new app already serves the API.
+    const upgraded = await statusJson(host, state, reservation.instance_id, {
+      ...healthyObservers(state),
+      onecliAgentSecretGrants: async () => [],
+    });
+    expect(upgraded.status.probes.main_identity).toMatchObject({
+      status: 'degraded',
+      reason: expect.stringContaining('model credential grant'),
+    });
+    const allOnNewApp = await statusJson(host, state, reservation.instance_id, {
+      ...healthyObservers(state),
+      onecliAgents: async () => [{ id: 'agent-main', identifier: MAIN, name: 'main', secretMode: 'all' }],
+    });
+    expect(allOnNewApp.status.probes.main_identity).toMatchObject({
+      status: 'degraded',
+      reason: expect.stringContaining('legacy all-secrets mode'),
+    });
+  });
+
+  it('uses the older live app during rollback, before the release receipt changes', async () => {
+    const host = await machine();
+    const reservation = await assistant(host, { label: 'alpha', port: 36_001 });
+    const state = world(reservation);
+    const grants = vi.fn(async () => []);
+    const { status } = await statusJson(host, state, reservation.instance_id, {
+      ...healthyObservers(state),
+      onecliAppBoot: async () => ({ ...APP_BOOT, version: '1.42.0' }),
+      onecliAgents: async () => [{ id: 'agent-main', identifier: MAIN, name: 'main', secretMode: 'all' }],
+      onecliAgentSecretGrants: grants,
+    });
+    expect(status.probes.main_identity).toMatchObject({ status: 'ok', reason: null });
+    expect(grants).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['restarted', { ...APP_BOOT, startedAt: new Date(NOW.getTime() + 1_000).toISOString() }],
+    ['replaced', { ...APP_BOOT, id: 'app-2' }],
+    ['switched versions', { ...APP_BOOT, version: '1.42.0' }],
+  ] as const)('reports Main access as unknown if OneCLI %s during grant reads', async (_change, next) => {
+    const host = await machine();
+    const reservation = await assistant(host, { label: 'alpha', port: 36_001 });
+    const state = world(reservation);
+    let boot: typeof APP_BOOT | typeof next = APP_BOOT;
+    const { status } = await statusJson(host, state, reservation.instance_id, {
+      ...healthyObservers(state),
+      onecliAppBoot: async () => boot,
+      onecliAgentSecretGrants: async () => {
+        boot = next;
+        return ['secret-model'];
+      },
+    });
+    expect(status.probes.main_identity).toMatchObject({ status: 'unknown', reason: expect.stringContaining('OneCLI') });
+  });
+
+  it('leaves Main access unknown when it cannot identify the running OneCLI app', async () => {
+    const host = await machine();
+    const reservation = await assistant(host, { label: 'alpha', port: 36_001 });
+    const state = world(reservation);
+    const { status } = await statusJson(host, state, reservation.instance_id, {
+      ...healthyObservers(state),
+      onecliAppBoot: async () => {
+        throw new GwsEaError('unsafe_onecli_owner', 'Invalid ownership labels');
+      },
+    });
+    expect(status.probes.main_identity).toMatchObject({ status: 'unknown', reason: expect.stringContaining('OneCLI') });
+  });
+
+  it('does not check Main against a runtime port different from the owned OneCLI app', async () => {
+    const host = await machine();
+    const reservation = await assistant(host, { label: 'alpha', port: 36_001 });
+    const state = world(reservation);
+    const file = host.paths.runtimeFile(reservation.instance_id);
+    const runtime = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>;
+    const ports = { ...reservation.allocated_ports, onecli_app: 37_002 };
+    await writeFile(file, JSON.stringify({ ...runtime, allocated_ports: ports }));
+    const agents = vi.fn(onecliAgents);
+
+    const { status } = await statusJson(host, state, reservation.instance_id, {
+      ...healthyObservers(state),
+      onecliAgents: agents,
+    });
+
+    expect(status.probes.main_identity).toMatchObject({ status: 'unknown', reason: expect.stringContaining('OneCLI') });
+    expect(agents).not.toHaveBeenCalled();
   });
 
   it("reports a OneCLI unsafe-image refusal as that probe's failure without aborting the others", async () => {
@@ -1801,17 +1896,97 @@ describe('status', () => {
       available: true,
       previous_commit: previousCommit,
       schema_moved: false,
+      onecli_database: 'current',
       reason: null,
     });
     // Either schema moving alone makes a rollback restore the pre-update snapshot.
-    expect(central.rollback).toMatchObject({ available: true, previous_commit: previousCommit, schema_moved: true });
-    expect(session.rollback).toMatchObject({ available: true, previous_commit: previousCommit, schema_moved: true });
+    for (const status of [central, session]) {
+      expect(status.rollback).toMatchObject({
+        available: true,
+        previous_commit: previousCommit,
+        schema_moved: true,
+        onecli_database: 'current',
+      });
+    }
+    const { runtime, output } = command(host, state, observers);
+    expect(await runStatusCommand(runtime, { instanceId: reservation.instance_id, json: false, details: true })).toBe(
+      0,
+    );
+    expect(output.stdout.join('\n')).toContain('keeps the current OneCLI database');
     // Each fingerprint follows its own schema alone.
     expect(central.schema.central_fingerprint).not.toBe(unmoved.schema.central_fingerprint);
     expect(central.schema.session_fingerprint).toBe(unmoved.schema.session_fingerprint);
     expect(session.schema.session_fingerprint).not.toBe(unmoved.schema.session_fingerprint);
     expect(session.schema.central_fingerprint).toBe(unmoved.schema.central_fingerprint);
   });
+
+  it.each([false, true, null])(
+    'reports the OneCLI database restore independently of the assistant schema (moved: %s)',
+    async (moved) => {
+      const host = await machine();
+      const reservation = await assistant(host, { label: 'alpha', port: 36_001 });
+      const state = world(reservation);
+      const id = reservation.instance_id;
+      const previousCommit = 'e'.repeat(40);
+      await keepRollbackPoint(host.paths, reservation, previousCommit, MANIFEST, '1.42.0');
+      const observers = {
+        ...healthyObservers(state),
+        schema: () => {
+          if (moved === null) throw new GwsEaError('unreadable_schema', 'Cannot read live schema');
+          return moved ? { ...MANIFEST, central_migrations: [...MANIFEST.central_migrations, 'new'] } : MANIFEST;
+        },
+      };
+
+      const { status } = await statusJson(host, state, id, observers);
+      expect(status.rollback).toEqual({
+        available: true,
+        previous_commit: previousCommit,
+        schema_moved: moved,
+        onecli_database: 'snapshot',
+        reason: moved === null ? expect.stringContaining('Cannot read live schema') : null,
+      });
+      const { runtime, output } = command(host, state, observers);
+      expect(await runStatusCommand(runtime, { instanceId: id, json: false, details: true })).toBe(0);
+      const text = output.stdout.join('\n');
+      expect(text).toContain('pre-upgrade OneCLI database');
+      expect(text).toContain('credentials and grants may revert');
+      expect(text).not.toContain('keeping every change');
+      if (moved === false) expect(text).toContain('keeps current conversations and memory');
+      if (moved === true) expect(text).toContain('restores the pre-update snapshot');
+      if (moved === null) expect(text).toContain('whether the assistant schema changed');
+    },
+  );
+
+  it.each(['missing target', 'malformed current', 'malformed target'])(
+    'reports unknown OneCLI rollback effects with a %s pin',
+    async (flaw) => {
+      const host = await machine();
+      const reservation = await assistant(host, { label: 'alpha', port: 36_001 });
+      const state = world(reservation);
+      const id = reservation.instance_id;
+      const previousCommit = 'e'.repeat(40);
+      await keepRollbackPoint(host.paths, reservation, previousCommit, MANIFEST, '1.42.0');
+      if (flaw === 'missing target') await rm(host.paths.releasePreflightFile(id, previousCommit));
+      else {
+        const commit = flaw === 'malformed current' ? reservation.deployed_commit : previousCommit;
+        await keepReleaseReceipt(host.paths, id, commit, 'latest');
+      }
+
+      const { status } = await statusJson(host, state, id);
+      expect(status.rollback).toEqual({
+        available: true,
+        previous_commit: previousCommit,
+        schema_moved: false,
+        onecli_database: null,
+        reason: expect.stringContaining('OneCLI'),
+      });
+      const { runtime, output } = command(host, state);
+      expect(await runStatusCommand(runtime, { instanceId: id, json: false, details: true })).toBe(0);
+      const text = output.stdout.join('\n');
+      expect(text).toContain('whether rollback restores the OneCLI database');
+      expect(text).not.toContain('keeping every change');
+    },
+  );
 
   it.each([
     ['that names another assistant', 'other', /is not its own/u],
@@ -1833,6 +2008,7 @@ describe('status', () => {
       available: false,
       previous_commit: null,
       schema_moved: null,
+      onecli_database: null,
       reason: expect.stringMatching(why),
     });
   });

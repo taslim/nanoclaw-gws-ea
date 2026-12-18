@@ -38,7 +38,7 @@ import {
   openCutoverHost,
   reconcileMainSkills,
   releaseFollowUps,
-  serveLeftRelease,
+  releasePins,
   startRelease,
   switchTo,
   verifyServingRelease,
@@ -51,6 +51,7 @@ import { resolveModelSecretId } from './identity.js';
 import { loadCreatedRuntime, type InstanceOperation } from './journal.js';
 import { keptReleaseFiles, writeKeptServiceDefinition } from './kept-release.js';
 import { prepareReleaseGatewayImage, type GatewayImageChange } from './onecli.js';
+import { readOnecliBackup } from './onecli-backup.js';
 import {
   advanceOperation,
   assertNotCommitted,
@@ -60,12 +61,14 @@ import {
   discardOperation,
   operationNextSteps,
   planFollowUps,
+  readContinuingOperation,
   readOperationRecord,
   recordOperationFacts,
   reservationAt,
   revertClause,
   supersedable,
   targetMayHaveStarted,
+  type OperationFacts,
   type OperationNodePathChange,
   type OperationRecord,
   type SnapshotManifest,
@@ -91,7 +94,14 @@ import type { ReleasePreflightRuntime } from './release-preflight.js';
 import { stageRelease } from './release-stage.js';
 import { resolveReleaseTarget, type ToolProviderSetup, type UpdateReleaseTarget } from './release-target.js';
 import { resolveReleaseSource, type ReleaseSource } from './release-tracks.js';
-import { describeRollback, localTimezone, revertUpdate } from './rollback.js';
+import {
+  describeRollback,
+  localTimezone,
+  restoreUpdateGateway,
+  revertUpdate,
+  serveBeforeUpdate,
+  verifyGatewayBackup,
+} from './rollback.js';
 import { readOwnerOnlyFile, readOwnerOnlyJson } from './secrets.js';
 import {
   bindInstanceHostPolicies,
@@ -777,9 +787,9 @@ export function updatePreviewLines(preview: UpdatePreview): string[] {
           `Until rebuilt, ${groups} run the previous agent-runner dependencies, so their first turns may fail and retry.`,
         ]
       : []),
-    ...(gateway.currentVersion !== gateway.releaseVersion
+    ...(!onecliUsesAgentGrants(gateway.currentVersion) && onecliUsesAgentGrants(gateway.releaseVersion)
       ? [
-          `This release upgrades OneCLI (${gateway.currentVersion} → ${gateway.releaseVersion}), migrating its database and converting agents to explicit grants; rolling back restores the pre-upgrade OneCLI database backup.`,
+          'This release migrates the OneCLI database, converting agents to explicit grants. Rolling back restores the pre-upgrade database, undoing later credential and grant changes.',
         ]
       : []),
     ...(preview.migrations.length > 0 || preview.sessionSchemaChanged
@@ -839,10 +849,12 @@ async function recoverUpdate(
     try {
       rolledBack = describeRollback(await revertUpdate(operation, dependencies), localTimezone());
     } catch (error) {
+      const pending = await readOperationRecord(operation.paths, id);
+      const continueWith = pending ? operationNextSteps(pending).continueWith : `gws-ea update --id ${id}`;
       throw new GwsEaError(
         'update_recovery_failed',
         `${failure}, and rolling it back failed too: ${safeErrorMessage(error)}`,
-        { cause, details: { ...details, continueWith: `gws-ea update --id ${id}` } },
+        { cause, details: { ...details, continueWith } },
       );
     }
     throw new GwsEaError('update_rolled_back', `${failure}, so it was rolled back: ${rolledBack}`, {
@@ -861,13 +873,7 @@ async function recoverUpdate(
   }
   try {
     const host = await openCutoverHost(operation, dependencies);
-    const [fromPins, toPins] = await Promise.all([releasePins(host, record.from), releasePins(host, record.to)]);
-    const backup = host.layout.onecliSnapshotBackup(operationName(record.started_at));
-    const restoreOnecli =
-      !onecliUsesAgentGrants(fromPins.gateway) && onecliUsesAgentGrants(toPins.gateway) && (await exists(backup))
-        ? () => cutoverOnecli(host).restoreDatabase(host.onecli, backup)
-        : undefined;
-    await serveLeftRelease(host, record, restoreOnecli);
+    await serveBeforeUpdate(host, record);
     await discardOperation(operation);
   } catch (error) {
     throw new GwsEaError(
@@ -899,33 +905,27 @@ function assertMigrationsUnchanged(record: OperationRecord, manifest: SnapshotMa
   );
 }
 
-/** The OneCLI version a release's receipt records; an update never changes it. */
-async function releasePins(host: CutoverHost, release: ReleaseCoordinates): Promise<{ readonly gateway: string }> {
-  const { onecli } = await readDeployedSetup(host.operation.paths, reservationAt(host.reservation, release));
-  return { gateway: onecli.gateway };
-}
-
 /** Where an operation resumed is fenced, its live link absent or naming a release not yet started. */
 const RESUMED_FENCED: ReadonlySet<OperationRecord['phase']> = new Set(['fenced', 'snapshotted', 'switched']);
 
-/**
- * Re-establish the fence of an update resumed while fenced: whatever
- * started since (a reboot, a login) is stopped and the instance proven quiet
- * again before anything goes on, and the stop is recorded afresh. Once the
- * update took its snapshot, a fence in force that ended the release the
- * update left means that release was served again since (a return that
- * refused the update and was cut short) and may have recorded more, so the
- * snapshot is taken again under this fence before the update goes on; one
- * this fence already took is kept. A fence that ended the update's own
- * release leaves the snapshot as the release it left wrote it.
- */
-async function snapshotGatewayIfChanging(host: CutoverHost, record: OperationRecord): Promise<void> {
+/** Only a fresh snapshot may capture Postgres. A resumed switch may already have migrated it. */
+async function snapshotUpdate(host: CutoverHost, record: OperationRecord): Promise<OperationFacts> {
   const [fromPins, toPins] = await Promise.all([releasePins(host, record.from), releasePins(host, record.to)]);
-  if (fromPins.gateway === toPins.gateway) return;
-  const backup = host.layout.onecliSnapshotBackup(operationName(record.started_at));
-  await runStep(host.reporter, { id: 'snapshot_gateway', label: "Backing up OneCLI's database…" }, () =>
-    cutoverOnecli(host).backupDatabase(host.onecli, backup),
+  const op = operationName(record.started_at);
+  const changing = fromPins.gateway !== toPins.gateway;
+  // A missing snapshot after migration is data loss, never permission to re-dump the upgraded database.
+  if (changing && record.phase !== 'fenced' && record.onecli_upgrade !== 'restored') {
+    await verifyGatewayBackup(host, op);
+    return {};
+  }
+  const backup = (file: string) => cutoverOnecli(host).backupDatabase(host.onecli, file);
+  const label = changing ? "Taking a snapshot of its state and OneCLI's database…" : 'Taking a snapshot of its state…';
+  await runStep(host.reporter, { id: 'snapshot_state', label }, () =>
+    takeSnapshot(host.layout, op, releaseName(record.from.deployed_commit), changing ? backup : undefined),
   );
+  if (!changing) return {};
+  await readOnecliBackup(host.layout.onecliSnapshotBackup(op), host.onecli.instanceId);
+  return { onecli_upgrade: 'captured' };
 }
 
 async function recordUpgradedProviderCredentials(host: CutoverHost, record: OperationRecord): Promise<void> {
@@ -943,21 +943,25 @@ async function recordUpgradedProviderCredentials(host: CutoverHost, record: Oper
     host.runtime.selected_provider,
     fromSetup.providerCredential,
   );
-  if (modelId !== undefined) {
-    await recordProviderCredentials(path.join(host.layout.state, 'data'), host.runtime.selected_provider, [modelId]);
+  if (modelId === undefined) {
+    throw new GwsEaError(
+      'onecli_model_credential_missing',
+      `OneCLI holds no model credential for provider ${host.runtime.selected_provider}`,
+    );
   }
+  await recordProviderCredentials(path.join(host.layout.state, 'data'), host.runtime.selected_provider, [modelId]);
 }
 
+/** Only a fence that ended the original release may refresh the snapshot. The same fence keeps it. */
 async function refence(host: CutoverHost, record: OperationRecord): Promise<OperationRecord> {
   const stop = await fenceInstance(host, 'Making sure the assistant is still stopped…');
   const left = releaseName(record.from.deployed_commit);
-  if (record.phase !== 'fenced' && (await fenceEnded(host.layout)) === left) {
-    await runStep(host.reporter, { id: 'snapshot_state', label: 'Taking a snapshot of its state…' }, () =>
-      takeSnapshot(host.layout, operationName(record.started_at), left),
-    );
-    await snapshotGatewayIfChanging(host, record);
-  }
-  return recordOperationFacts(host.operation, { stop });
+  const current = record.onecli_upgrade === 'restoring' ? await restoreUpdateGateway(host, record) : record;
+  const refreshed =
+    current.phase !== 'fenced' && (current.onecli_upgrade || (await fenceEnded(host.layout)) === left)
+      ? await snapshotUpdate(host, current)
+      : {};
+  return recordOperationFacts(host.operation, { stop, ...refreshed });
 }
 
 /**
@@ -990,11 +994,7 @@ async function runUpdate(host: CutoverHost, start: OperationRecord): Promise<str
         break;
       }
       case 'fenced':
-        await runStep(reporter, { id: 'snapshot_state', label: 'Taking a snapshot of its state…' }, () =>
-          takeSnapshot(layout, operationName(record.started_at), releaseName(record.from.deployed_commit)),
-        );
-        await snapshotGatewayIfChanging(host, record);
-        record = await advanceOperation(operation, 'snapshotted');
+        record = await advanceOperation(operation, 'snapshotted', await snapshotUpdate(host, record));
         break;
       case 'snapshotted':
         definitionChanged = await switchTo(
@@ -1071,8 +1071,8 @@ export async function continueUpdate(
   dependencies: UpdateDependencies,
 ): Promise<UpdatedAssistant> {
   operation.assertActive();
-  const { paths, instanceId } = operation;
-  const record = await readOperationRecord(paths, instanceId);
+  const { instanceId } = operation;
+  const record = await readContinuingOperation(operation);
   if (!record || record.kind !== 'update' || record.closed) {
     throw new GwsEaError('operation_missing', `Assistant ${instanceId} has no update under way.`);
   }
@@ -1084,7 +1084,7 @@ export async function continueUpdate(
     } catch (error) {
       return recoverUpdate(
         operation,
-        { record: (await readOperationRecord(paths, instanceId)) ?? record, cause: error },
+        { record: (await readContinuingOperation(operation)) ?? record, cause: error },
         dependencies,
       );
     }

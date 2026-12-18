@@ -62,6 +62,13 @@ export function useFakeGateway(secrets: readonly FakeGatewaySecret[] = [MODEL_SE
       if (url.origin !== GATEWAY_URL) return passThrough(input, init);
       const body: unknown = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
       if (url.pathname === '/v1/secrets') return Response.json(secrets);
+      if (url.pathname === '/v1/container-config' && agents.has(url.searchParams.get('agent') ?? '')) {
+        return Response.json({
+          env: { HTTPS_PROXY: 'http://host.docker.internal:15001' },
+          caCertificate: 'fixture-ca',
+          caCertificateContainerPath: '/tmp/onecli-ca.pem',
+        });
+      }
       if (url.pathname === '/v1/agents' && init?.method === 'POST') {
         const { identifier, name } = body as { identifier: string; name: string };
         if (agents.has(identifier)) return Response.json({ error: 'exists' }, { status: 409 });

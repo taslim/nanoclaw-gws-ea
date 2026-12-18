@@ -19,8 +19,10 @@
  *
  * `cli_scope` stays the only authority for `ncl`.
  */
-import { getContainerConfig } from './db/container-configs.js';
+import { getDb } from './db/connection.js';
+import { getContainerConfig, updateContainerConfigJson } from './db/container-configs.js';
 import { log } from './log.js';
+import type { ContainerConfigRow } from './types.js';
 
 export type CapabilityDefault = 'on' | 'off';
 
@@ -190,15 +192,78 @@ export async function grantCapabilities(resolved: readonly string[], agentGroupI
   return listCapabilityKeys().filter((key) => held.has(key));
 }
 
-/** Read the way a spawn reads them. */
+async function selectedCapabilities(
+  agentGroupId: string,
+  selection: CapabilitySelection,
+): Promise<ReadonlySet<string>> {
+  return new Set(await grantCapabilities(resolveCapabilities(selection, agentGroupId), agentGroupId));
+}
+
+/** A missing row means there is no live configuration to authorize an external grant. */
+export async function getConfiguredGroupCapabilities(agentGroupId: string): Promise<ReadonlySet<string> | undefined> {
+  const row = await getContainerConfig(agentGroupId);
+  if (!row) return undefined;
+  return selectedCapabilities(agentGroupId, parseStoredCapabilities(row.capabilities, agentGroupId));
+}
+
+/** Read the way a spawn reads them, including defaults for groups awaiting config backfill. */
 export async function getGroupCapabilities(agentGroupId: string): Promise<ReadonlySet<string>> {
-  const stored = (await getContainerConfig(agentGroupId))?.capabilities;
-  return new Set(
-    await grantCapabilities(
-      resolveCapabilities(parseStoredCapabilities(stored, agentGroupId), agentGroupId),
-      agentGroupId,
-    ),
-  );
+  return (await getConfiguredGroupCapabilities(agentGroupId)) ?? selectedCapabilities(agentGroupId, 'all');
+}
+
+const capabilityUpdates = new Map<string, Promise<unknown>>();
+
+/** Serialize an edit with readers that enforce the selection outside the DB, including session admission. */
+export async function withGroupCapabilityLock<T>(agentGroupId: string, work: () => Promise<T>): Promise<T> {
+  const previous = capabilityUpdates.get(agentGroupId) ?? Promise.resolve();
+  const run = previous.then(work, work);
+  capabilityUpdates.set(agentGroupId, run);
+  try {
+    return await run;
+  } finally {
+    if (capabilityUpdates.get(agentGroupId) === run) capabilityUpdates.delete(agentGroupId);
+  }
+}
+
+type AfterCommit = () => Promise<void>;
+type CapabilityChange = (agentGroupId: string, next: ReadonlySet<string>) => Promise<AfterCommit | undefined>;
+const capabilityChanges: CapabilityChange[] = [];
+
+/** Revoke obsolete access before the write. Return a callback to grant new access after commit. */
+export function onGroupCapabilityChange(prepare: CapabilityChange): void {
+  capabilityChanges.push(prepare);
+}
+
+/** Live edits run on the host. Only the config writes may hold the database lock. */
+export async function updateGroupCapabilities(
+  agentGroupId: string,
+  selection: CapabilitySelection,
+  saveRelatedConfig: (current: ContainerConfigRow) => Promise<void>,
+): Promise<void> {
+  await withGroupCapabilityLock(agentGroupId, async () => {
+    // A deletion may have won the lock since dispatch. Check before any external work.
+    if (!(await getContainerConfig(agentGroupId))) throw new Error(`No container config for group: ${agentGroupId}`);
+    const next = await selectedCapabilities(agentGroupId, selection);
+    const afterCommit: AfterCommit[] = [];
+    for (const prepare of capabilityChanges) {
+      try {
+        const apply = await prepare(agentGroupId, next);
+        if (apply) afterCommit.push(apply);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : 'The host could not verify access.';
+        throw new Error(`Capabilities unchanged. ${reason}`, { cause: error });
+      }
+    }
+    await getDb().transaction(async () => {
+      const row = await getContainerConfig(agentGroupId);
+      if (!row) throw new Error(`No container config for group: ${agentGroupId}`);
+      await saveRelatedConfig(row);
+      if (row.capabilities !== JSON.stringify(selection)) {
+        await updateContainerConfigJson(agentGroupId, 'capabilities', selection);
+      }
+    });
+    for (const apply of afterCommit) await apply();
+  });
 }
 
 /** A document no registered key names is left out: its tools have no key, so no agent can call them. */

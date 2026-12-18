@@ -59,7 +59,7 @@ interface OnecliEndpoint {
 }
 
 interface OnecliCall {
-  readonly method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
+  readonly method: 'GET' | 'POST' | 'PUT' | 'DELETE';
   readonly route: string;
   readonly label: string;
   readonly body?: unknown;
@@ -89,9 +89,18 @@ async function send(endpoint: OnecliEndpoint, call: OnecliCall): Promise<Respons
     throw new GwsEaError(FAILED, `OneCLI did not answer ${call.label}`);
   }
   if (!response.ok && response.status !== call.accepted) {
+    await discard(response);
     throw new GwsEaError(FAILED, `OneCLI refused ${call.label} (HTTP ${response.status})`);
   }
   return response;
+}
+
+async function discard(response: Response): Promise<void> {
+  await response.body?.cancel().catch(() => undefined);
+}
+
+async function write(endpoint: OnecliEndpoint, call: OnecliCall): Promise<void> {
+  await discard(await send(endpoint, call));
 }
 
 async function read(endpoint: OnecliEndpoint, call: OnecliCall): Promise<unknown> {
@@ -193,7 +202,7 @@ export function createOnecliAdmin(
       return records(agents, 'agent list').map(parseAgent);
     },
     async createAgent(agent) {
-      await send(endpoint, {
+      await write(endpoint, {
         method: 'POST',
         route: '/v1/agents',
         label: `agent ${agent.identifier}`,
@@ -228,14 +237,14 @@ export function createOnecliAdmin(
       return ids;
     },
     async attachAgentSecretGrant(agentId, secretId) {
-      await send(endpoint, {
+      await write(endpoint, {
         method: 'PUT',
         route: `/v1/agents/${encodeURIComponent(agentId)}/grants/secrets/${encodeURIComponent(secretId)}`,
         label: `attaching secret ${secretId} to agent ${agentId}`,
       });
     },
     async detachAgentSecretGrant(agentId, secretId) {
-      await send(endpoint, {
+      await write(endpoint, {
         method: 'DELETE',
         route: `/v1/agents/${encodeURIComponent(agentId)}/grants/secrets/${encodeURIComponent(secretId)}`,
         label: `detaching secret ${secretId} from agent ${agentId}`,

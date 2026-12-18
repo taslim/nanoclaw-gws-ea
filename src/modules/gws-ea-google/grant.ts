@@ -55,11 +55,6 @@ export const AGENT_GOOGLE_SERVICES = {
 
 export type AgentGoogleServiceId = keyof typeof AGENT_GOOGLE_SERVICES;
 
-/**
- * One per host, since the gateway matches a credential by exact host
- * (`src/gateway-providers/credential-connection.ts`); its token carries the
- * scopes of every service served there.
- */
 export interface AgentGoogleCredential {
   readonly host: string;
   readonly secretName: string;
@@ -68,7 +63,7 @@ export interface AgentGoogleCredential {
 }
 
 /**
- * One credential per Google host. Drive v3 has no host of its own, so it
+ * Main's credentials. Drive v3 has no host of its own, so it
  * rides with Calendar on `www.googleapis.com`, whose credential keeps the
  * vault name it had before: renaming it would need removal logic the
  * credential seam does not have, and would break a rollback.
@@ -84,6 +79,16 @@ export const AGENT_GOOGLE_CREDENTIALS: readonly AgentGoogleCredential[] = [
 ];
 
 export const AGENT_GOOGLE_HOSTS: readonly string[] = AGENT_GOOGLE_CREDENTIALS.map((credential) => credential.host);
+
+/** The shared Google API host needs a different token when Drive is withheld. */
+export const CALENDAR_ONLY_CREDENTIAL: AgentGoogleCredential = {
+  host: googleCredentialFor('calendar').host,
+  secretName: 'google-calendar-only',
+  services: ['calendar'],
+};
+
+/** Only a gateway with per-agent grants can safely publish both tokens on the same host. */
+export const ONECLI_GOOGLE_CREDENTIALS = [...AGENT_GOOGLE_CREDENTIALS, CALENDAR_ONLY_CREDENTIAL] as const;
 
 export function googleCredentialFor(service: AgentGoogleServiceId): AgentGoogleCredential {
   const credential = AGENT_GOOGLE_CREDENTIALS.find((candidate) => candidate.services.includes(service));

@@ -368,6 +368,9 @@ describe("the Google services' skills", () => {
   it('ships the Workspace rules main relies on', () => {
     const rules = fs.readFileSync(path.join(SKILLS_DIR, 'gworkspace', 'SKILL.md'), 'utf8');
     for (const rule of REQUIRED_WORKSPACE_RULES) expect(rules).toContain(rule);
+    for (const text of [rules, fs.readFileSync(path.join(SKILLS_DIR, 'gworkspace', 'instructions.md'), 'utf8')]) {
+      expect(text).toMatch(/GOG_ENABLE_COMMANDS_EXACT.*drive\.get.*Drive is unavailable/u);
+    }
   });
 
   it("puts a service's rules in the document of a group that selects its skill and holds its key, and in no other", async () => {
@@ -566,8 +569,17 @@ describe("gog's settings at spawn", () => {
     expect(gogSettingsAtSpawn(['shell', 'google-calendar'], 'ag-main').GOG_ENABLE_COMMANDS_EXACT).toBe(
       GOG_COMMANDS['google-calendar'].join(','),
     );
-    expect(gogSettingsAtSpawn(['shell', 'google-workspace'], 'ag-main').GOG_ENABLE_COMMANDS_EXACT).toBe(
-      WORKSPACE_GOG_COMMANDS.join(','),
+  });
+
+  it('only advertises Drive commands and discovery methods when main can use the shared Calendar token', async () => {
+    await nameMain('ag-main');
+    const workspace = ['shell', 'google-workspace'];
+    const commands = gogSettingsAtSpawn(workspace, 'ag-main').GOG_ENABLE_COMMANDS_EXACT.split(',');
+    expect(commands).toEqual(
+      WORKSPACE_GOG_COMMANDS.filter((command) => !command.startsWith('drive.') && !command.startsWith('api.drive.')),
+    );
+    expect(gogSettingsAtSpawn([...workspace, 'google-calendar'], 'ag-main').GOG_ENABLE_COMMANDS_EXACT).toBe(
+      [...GOG_COMMANDS['google-calendar'], ...WORKSPACE_GOG_COMMANDS].join(','),
     );
   });
 

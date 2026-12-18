@@ -23,6 +23,7 @@ import {
   completeFollowUp,
   readOperationRecord,
   readRollbackPoint,
+  reservationAt,
   type OperationFollowUp,
   type OperationNodePathChange,
   type OperationStop,
@@ -31,7 +32,7 @@ import { canonicalPath, isWithinDirectory, type ControlPlanePaths } from './path
 import type { Observation } from './phases.js';
 import { pollUntil } from './poll.js';
 import { buildToolEnvironment, runSanitizedCommand, type SanitizedCommandRunner } from './process.js';
-import { instanceOnecliLayout } from './provision.js';
+import { instanceOnecliLayout, readDeployedSetup } from './provision.js';
 import { redact, safeErrorMessage } from './redact.js';
 import { getInstanceReservation } from './registry.js';
 import {
@@ -502,6 +503,11 @@ export interface CutoverHost {
   readonly uid: number | undefined;
 }
 
+export async function releasePins(host: CutoverHost, release: ReleaseCoordinates): Promise<OnecliPins> {
+  const { onecli } = await readDeployedSetup(host.operation.paths, reservationAt(host.reservation, release));
+  return { gateway: onecli.gateway };
+}
+
 async function readCutoverRuntime(
   paths: ControlPlanePaths,
   reservation: InstanceReservation,
@@ -683,7 +689,7 @@ export async function startRelease(host: CutoverHost, definitionChanged: boolean
 
 /**
  * Serve `move.from` again after an operation stopped short of `move.to` serving. While the live link still names
- * `move.from`, nothing of its own was touched except any recorded Node.js path change written before `pointCurrent`,
+ * `move.from` and there is no pending restore, nothing of its own was touched except any recorded Node.js path change,
  * so `move.node_path.from` (in `runtime.json` and `move.from`'s kept service definition) is restored when present and
  * its host is started. Otherwise the assistant is fenced again, `beforeSwitch` runs (a rollback puts its state back),
  * and the switch puts `move.from`'s kept files back over what the operation applied.
@@ -697,7 +703,7 @@ export async function serveLeftRelease(
   },
   beforeSwitch?: () => Promise<void>,
 ): Promise<void> {
-  if ((await readCurrent(host.layout)) === releaseName(move.from.deployed_commit)) {
+  if (!beforeSwitch && (await readCurrent(host.layout)) === releaseName(move.from.deployed_commit)) {
     let definitionChanged = false;
     if (move.node_path) {
       const restored = await updateInstanceRuntimeNodePath(host.runtime, move.node_path.from);

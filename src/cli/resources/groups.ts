@@ -1,7 +1,13 @@
 import { connectGatewayAccount } from '../../gateway-connections.js';
 import { randomUUID } from 'crypto';
 
-import { parseCapabilitiesArg, parseStoredCapabilities, type CapabilitySelection } from '../../capabilities.js';
+import {
+  parseCapabilitiesArg,
+  parseStoredCapabilities,
+  updateGroupCapabilities,
+  withGroupCapabilityLock,
+  type CapabilitySelection,
+} from '../../capabilities.js';
 import {
   mcpServerPluginOwner,
   parseMcpServerConfig,
@@ -282,11 +288,6 @@ registerResource({
         if (!id) throw new Error('--id is required');
         const db = getDb();
 
-        // Verify the group exists before doing anything — preserves the
-        // genericDelete behaviour of throwing "not found" for unknown IDs.
-        const exists = await db.get('SELECT 1 FROM agent_groups WHERE id = ? LIMIT 1', id);
-        if (!exists) throw new Error(`group not found: ${id}`);
-
         const hasAgentDestinations = await hasTable(db, 'agent_destinations');
         const hasPendingApprovals = await hasTable(db, 'pending_approvals');
         let destinationOwners: string[] = [];
@@ -296,7 +297,10 @@ registerResource({
         // we missed), so the central DB stays consistent. The `removed` counts
         // are sourced from each DELETE's `changes` so they describe exactly
         // what the transaction did, not a separate pre-flight snapshot.
-        const removed = await db.transaction(async () => {
+        const deleteRows = async () => {
+          const exists = await db.get('SELECT 1 FROM agent_groups WHERE id = ? LIMIT 1', id);
+          if (!exists) throw new Error(`group not found: ${id}`);
+
           const counts = {
             sessions: 0,
             pending_questions: 0,
@@ -376,7 +380,9 @@ registerResource({
           ).changes;
           await db.run('DELETE FROM agent_groups WHERE id = ?', id);
           return counts;
-        });
+        };
+        // A grant edit may be waiting on the gateway. Wait for it before opening a transaction.
+        const removed = await withGroupCapabilityLock(id, () => db.transaction(deleteRows));
 
         // Like `destinations remove`: drop the group from live session mailboxes now, not at next spawn.
         for (const agentGroupId of destinationOwners) await projectDestinationsToSessions(agentGroupId);
@@ -465,7 +471,7 @@ registerResource({
     'config update': {
       access: 'approval',
       description:
-        'Update container config scalar fields. Changes are saved but do NOT take effect until you run `ncl groups restart`. ' +
+        'Update container config fields. Host capability checks apply immediately. Run `ncl groups restart` to reload the container configuration. ' +
         'Use --id <group-id> and any of: --provider, --model, --effort, --speed, --image-tag, --assistant-name, --max-messages-per-prompt, --cli-scope, --capabilities, ' +
         '--capabilities is "all" or comma-separated keys and decides the agent\'s tools and reach (an agent may change only its own, with approval). ' +
         '--speed must be one of the speed tiers the group\'s provider declares (Claude: "standard", "fast"), or "" to follow the install default; a provider that declares none accepts only "". ' +
@@ -522,8 +528,9 @@ registerResource({
           );
         }
 
-        await updateContainerConfigScalars(id, updates);
-        if (capabilities !== undefined) await updateContainerConfigJson(id, 'capabilities', capabilities);
+        const saveScalars = () => updateContainerConfigScalars(id, updates);
+        if (capabilities !== undefined) await updateGroupCapabilities(id, capabilities, saveScalars);
+        else await saveScalars();
 
         const updated = (await getContainerConfig(id))!;
         return presentConfig(updated);

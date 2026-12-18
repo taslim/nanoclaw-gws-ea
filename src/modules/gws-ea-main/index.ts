@@ -12,6 +12,7 @@ import {
   registerCapability,
   resolveCapabilities,
   SHELL_CAPABILITY,
+  updateGroupCapabilities,
   withholdCapabilityInstructions,
   type CapabilitySelection,
 } from '../../capabilities.js';
@@ -99,22 +100,13 @@ interface MainConfiguration {
 }
 
 async function reconcileMainConfiguration(agentGroupId: string): Promise<MainConfiguration> {
-  const row = await getContainerConfig(agentGroupId);
-  if (!row) throw new Error(`No container config for group: ${agentGroupId}`);
-  const current = parseSkillSelection(row.skills, agentGroupId);
-  const wanted = [...MAIN_SHARED_SKILLS];
-  if (current === 'all' || current.length !== wanted.length || current.some((skill, i) => skill !== wanted[i])) {
-    await updateContainerConfigJson(agentGroupId, 'skills', wanted);
-  }
-  const currentCapabilities = parseStoredCapabilities(row.capabilities, agentGroupId);
-  const capabilities = mainCapabilitySelection();
-  if (
-    currentCapabilities === 'all' ||
-    currentCapabilities.length !== capabilities.length ||
-    currentCapabilities.some((key, i) => key !== capabilities[i])
-  ) {
-    await updateContainerConfigJson(agentGroupId, 'capabilities', capabilities);
-  }
+  await updateGroupCapabilities(agentGroupId, mainCapabilitySelection(), async (row) => {
+    const current = parseSkillSelection(row.skills, agentGroupId);
+    const wanted = [...MAIN_SHARED_SKILLS];
+    if (current === 'all' || current.length !== wanted.length || current.some((skill, i) => skill !== wanted[i])) {
+      await updateContainerConfigJson(agentGroupId, 'skills', wanted);
+    }
+  });
   const updated = await getContainerConfig(agentGroupId);
   return {
     agent_group_id: agentGroupId,

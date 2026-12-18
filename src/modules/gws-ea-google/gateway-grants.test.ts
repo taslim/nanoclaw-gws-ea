@@ -7,7 +7,8 @@ import {
   reconcileAllGoogleGrants,
   reconcileGroupGoogleGrants,
 } from './gateway-grants.js';
-import { AGENT_GOOGLE_CREDENTIALS } from './grant.js';
+import { AGENT_GOOGLE_CREDENTIALS, ONECLI_GOOGLE_CREDENTIALS } from './grant.js';
+import { googleSecretMetadata } from './testing/onecli.js';
 
 interface FakeVault {
   readonly secrets: Array<{ id: string; name: string; hostPattern: string }>;
@@ -23,11 +24,7 @@ function fakeVault(
 ): FakeVault {
   const secrets = [
     ...extraSecrets,
-    ...AGENT_GOOGLE_CREDENTIALS.map((credential) => ({
-      id: `sec-${credential.secretName}`,
-      name: credential.secretName,
-      hostPattern: credential.host,
-    })),
+    ...ONECLI_GOOGLE_CREDENTIALS.map((credential) => googleSecretMetadata(credential, `sec-${credential.secretName}`)),
   ];
   const agents = new Map<
     string,
@@ -93,7 +90,7 @@ describe('entitledGoogleSecretNames', () => {
 
   it('withholds main-only google-workspace credentials from non-main groups even when they hold all capabilities', () => {
     expect([...entitledGoogleSecretNames(allGoogleCaps, false)].sort()).toEqual([
-      'google-calendar',
+      'google-calendar-only',
       'google-directory',
       'google-gmail-read',
     ]);
@@ -106,6 +103,62 @@ describe('entitledGoogleSecretNames', () => {
 });
 
 describe('reconcileGroupGoogleGrants', () => {
+  it.each([
+    { pathPattern: '/drive/v3/*' },
+    { valueSource: 'onepassword' },
+    { scope: 'organization' },
+    { opRef: 'op://external/item/key' },
+    { type: 'openai' },
+    { injectionConfig: { headerName: 'X-Token', valueFormat: '{value}' } },
+  ])('refuses a Calendar-only namesake with different metadata %j without changing any grants', async (changes) => {
+    const vault = fakeVault();
+    const entry = vault.secrets.find((secret) => secret.name === 'google-calendar-only')!;
+    Object.assign(entry, changes);
+    await vault.admin.createAgent({ identifier: 'peer', name: 'peer' });
+    const agent = vault.agents.get('peer')!;
+    agent.grants = ['sec-model', 'sec-operator', 'sec-google-calendar'];
+    const attach = vi.spyOn(vault.admin, 'attachAgentSecretGrant');
+    const detach = vi.spyOn(vault.admin, 'detachAgentSecretGrant');
+    await expect(
+      reconcileGroupGoogleGrants('peer', {
+        admin: vault.admin,
+        getCapabilities: async () => new Set(['google-calendar']),
+        mainGroupId: () => 'owner',
+      }),
+    ).rejects.toThrow(/google-calendar-only.*unexpected metadata/);
+    expect(attach).not.toHaveBeenCalled();
+    expect(detach).not.toHaveBeenCalled();
+    expect(agent.grants).toEqual(['sec-model', 'sec-operator', 'sec-google-calendar']);
+  });
+
+  it('refuses to count a conflicting or ambiguous Main credential as published', () => {
+    const { secrets } = fakeVault();
+    const entry = secrets.find((secret) => secret.name === 'google-calendar')!;
+    expect(() =>
+      publishedGoogleSecretIds([...secrets, { ...entry, id: 'duplicate', hostPattern: 'other.example' }]),
+    ).toThrow(/Multiple google-calendar/);
+    expect(() => publishedGoogleSecretIds([{ ...entry, valueSource: 'external' }])).toThrow(/valueSource/);
+    expect(() => publishedGoogleSecretIds([{ ...entry, pathPattern: '/drive/v3/*' }])).toThrow(/pathPattern/);
+    expect(() => publishedGoogleSecretIds([{ ...entry, hostPattern: 'other.example' }])).toThrow(/hostPattern/);
+  });
+
+  it('revokes the converted Calendar and Drive grant even before a narrower token is published', async () => {
+    const vault = fakeVault();
+    vault.secrets.splice(
+      vault.secrets.findIndex((secret) => secret.name === 'google-calendar-only'),
+      1,
+    );
+    await vault.admin.createAgent({ name: 'helper', identifier: 'ag-helper' });
+    const agent = vault.agents.get('ag-helper')!;
+    agent.grants = ['sec-google-calendar', 'sec-model'];
+    await reconcileGroupGoogleGrants('ag-helper', {
+      admin: vault.admin,
+      getCapabilities: async () => new Set(['google-calendar']),
+      mainGroupId: () => 'ag-main',
+    });
+    expect(agent.grants).toEqual(['sec-model']);
+  });
+
   it('attaches all 7 Google grants to main while preserving model and operator MCP grants', async () => {
     const vault = fakeVault();
     vault.agents.set('ag-main', {
@@ -118,8 +171,9 @@ describe('reconcileGroupGoogleGrants', () => {
 
     await reconcileGroupGoogleGrants('ag-main', {
       admin: vault.admin,
-      capabilities: new Set(['google-calendar', 'google-mail-read', 'google-directory', 'google-workspace']),
-      isMain: true,
+      getCapabilities: async () =>
+        new Set(['google-calendar', 'google-mail-read', 'google-directory', 'google-workspace']),
+      mainGroupId: () => 'ag-main',
     });
 
     expect(vault.agents.get('ag-main')!.grants.slice().sort()).toEqual(
@@ -134,17 +188,17 @@ describe('reconcileGroupGoogleGrants', () => {
       identifier: 'ag-custom',
       name: 'research',
       secretMode: 'selective',
-      grants: ['sec-model', 'sec-operator', 'sec-google-docs', 'sec-google-gmail-read'],
+      grants: ['sec-model', 'sec-operator', 'sec-google-docs', 'sec-google-gmail-read', 'sec-google-calendar'],
     });
 
     await reconcileGroupGoogleGrants('ag-custom', {
       admin: vault.admin,
-      capabilities: new Set(['google-calendar']),
-      isMain: false,
+      getCapabilities: async () => new Set(['google-calendar']),
+      mainGroupId: () => 'ag-main',
     });
 
     expect(vault.agents.get('ag-custom')!.grants.slice().sort()).toEqual([
-      'sec-google-calendar',
+      'sec-google-calendar-only',
       'sec-model',
       'sec-operator',
     ]);
@@ -155,8 +209,8 @@ describe('reconcileGroupGoogleGrants', () => {
 
     await reconcileGroupGoogleGrants('ag-no-google', {
       admin: vault.admin,
-      capabilities: new Set(['reply']),
-      isMain: false,
+      getCapabilities: async () => new Set(['reply']),
+      mainGroupId: () => 'ag-main',
       groupName: 'no-google',
       createMissingAgent: true,
     });
@@ -164,16 +218,52 @@ describe('reconcileGroupGoogleGrants', () => {
 
     await reconcileGroupGoogleGrants('ag-cal', {
       admin: vault.admin,
-      capabilities: new Set(['google-calendar']),
-      isMain: false,
+      getCapabilities: async () => new Set(['google-calendar']),
+      mainGroupId: () => 'ag-main',
       groupName: 'calendar-helper',
       createMissingAgent: true,
     });
-    expect(vault.agents.get('ag-cal')?.grants).toEqual(['sec-google-calendar']);
+    expect(vault.agents.get('ag-cal')?.grants).toEqual(['sec-google-calendar-only']);
   });
 });
 
 describe('reconcileAllGoogleGrants', () => {
+  it('repairs other groups when one identity fails and still reports that the pass needs a retry', async () => {
+    const vault = fakeVault();
+    const groups = ['blocked', 'peer'].map((id) => ({ id, name: id }));
+    for (const group of groups) await vault.admin.createAgent({ name: group.name, identifier: group.id });
+    vi.spyOn(vault.admin, 'listAgentSecretGrants').mockRejectedValueOnce(new Error('temporary refusal'));
+    await expect(
+      reconcileAllGoogleGrants(vault.admin, {
+        listGroups: async () => groups,
+        mainGroupId: () => 'owner',
+        isProtected: async () => false,
+        getCapabilities: async () => new Set(['google-mail-read']),
+      }),
+    ).rejects.toThrow('temporary refusal');
+    expect(vault.agents.get('peer')!.grants).toEqual(['sec-google-gmail-read']);
+  });
+
+  it('uses the profile published while reading the group, preserving verified main grants', async () => {
+    const vault = fakeVault();
+    const grants = AGENT_GOOGLE_CREDENTIALS.map((credential) => `sec-${credential.secretName}`);
+    await vault.admin.createAgent({ identifier: 'ag-owner', name: 'renamed' });
+    vault.agents.get('ag-owner')!.grants = [...grants];
+    const detach = vi.spyOn(vault.admin, 'detachAgentSecretGrant');
+    let main: string | null = null;
+    await reconcileAllGoogleGrants(vault.admin, {
+      listGroups: async () => [{ id: 'ag-owner', name: 'renamed' }],
+      mainGroupId: () => main,
+      isProtected: async () => false,
+      getCapabilities: async () => {
+        main = 'ag-owner';
+        return new Set(['google-calendar', 'google-mail-read', 'google-directory', 'google-workspace']);
+      },
+    });
+    expect(detach).not.toHaveBeenCalled();
+    expect(vault.agents.get('ag-owner')!.grants).toEqual(grants);
+  });
+
   it('reconciles non-protected groups and skips host-owned sealed groups completely', async () => {
     const vault = fakeVault();
     vault.agents.set('ag-main', {
@@ -216,7 +306,7 @@ describe('reconcileAllGoogleGrants', () => {
 
     expect(vault.agents.get('ag-main')!.grants).toHaveLength(1 + AGENT_GOOGLE_CREDENTIALS.length);
     // Non-main custom group gets google-calendar only (google-workspace stays main-only).
-    expect(vault.agents.get('ag-custom')!.grants.slice().sort()).toEqual(['sec-google-calendar', 'sec-model']);
+    expect(vault.agents.get('ag-custom')!.grants.slice().sort()).toEqual(['sec-google-calendar-only', 'sec-model']);
     // Protected sealed browser group is untouched so sealed-gateway admission catches any drift.
     expect(vault.agents.get('ag-browser')!.grants).toEqual(['sec-model', 'sec-google-calendar']);
     expect(publishedGoogleSecretIds(vault.secrets).size).toBe(AGENT_GOOGLE_CREDENTIALS.length);

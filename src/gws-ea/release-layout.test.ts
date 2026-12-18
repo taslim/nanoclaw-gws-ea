@@ -538,6 +538,16 @@ describe('snapshots', STAGING, () => {
     expect(inode(path.join(snapshot, 'data', 'v2.db'))).toBe(copied);
   });
 
+  it('never replaces the pre-upgrade dump if its published snapshot has lost its fence record', async () => {
+    const { layout, a } = await fencedForUpdate();
+    const snapshot = await takeSnapshot(layout, UPDATE, a, (file) => writeFile(file, 'pre-upgrade'));
+    await rm(path.join(snapshot, 'snapshot.json'));
+    const backup = vi.fn(async (file: string) => writeFile(file, 'upgraded'));
+    await expect(takeSnapshot(layout, UPDATE, a, backup)).rejects.toMatchObject({ code: 'unsafe_release_layout' });
+    expect(backup).not.toHaveBeenCalled();
+    expect(await readFile(layout.onecliSnapshotBackup(UPDATE), 'utf8')).toBe('pre-upgrade');
+  });
+
   it('retakes a snapshot an earlier fence took, since the release that fence ended may have run since', async () => {
     const { layout, a } = await fencedForUpdate();
     await takeSnapshot(layout, UPDATE, a);

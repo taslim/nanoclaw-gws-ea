@@ -4,7 +4,12 @@ import type {
   GatewayCredentialTarget,
   GatewayRuntimeCredentialConnection,
 } from '../../gateway-providers/credential-connection.js';
-import { AGENT_GOOGLE_SERVICES, GOOGLE_SIGN_IN_CONSENTS, type GoogleGrant } from './grant.js';
+import {
+  AGENT_GOOGLE_SERVICES,
+  GOOGLE_SIGN_IN_CONSENTS,
+  ONECLI_GOOGLE_CREDENTIALS,
+  type GoogleGrant,
+} from './grant.js';
 import { createGoogleTokenRefresher } from './refresher.js';
 import { GOOGLE_TOKEN_ENDPOINT, RENEW_BEFORE_EXPIRY_MS } from './tokens.js';
 
@@ -385,6 +390,63 @@ describe('the Google token refresher', () => {
     expect(logged).not.toContain('ya29.');
     for (const consent of GRANT.consents) expect(logged).not.toContain(consent.refresh_token);
     expect(logged).not.toContain(GRANT.client_secret);
+  });
+
+  it('publishes and renews a distinct Calendar-only token for OneCLI, never granting Drive by association', async () => {
+    const w = world();
+    const clock = { now: 0 };
+    const r = createGoogleTokenRefresher({
+      readGrant: async () => GRANT,
+      connection: w.connection,
+      fetch: w.fetch,
+      now: () => clock.now,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      credentials: ONECLI_GOOGLE_CREDENTIALS,
+    });
+    await r.tick();
+    expect(w.asked()).toEqual([...FULL_SCOPES, CALENDAR]);
+    const limited = w.vault.get('google-calendar-only');
+    expect(limited?.host).toBe('www.googleapis.com');
+    expect(limited?.value).not.toBe(w.vault.get('google-calendar')?.value);
+    clock.now = renewalAfter(0);
+    await r.tick();
+    expect(w.asked().slice(-2)).toEqual([FULL_SCOPES.at(-1), CALENDAR]);
+    expect(w.vault.get('google-calendar-only')?.value).not.toBe(limited?.value);
+  });
+
+  it('never publishes a Calendar-only credential if Google returns extra Drive access', async () => {
+    const w = world((scope) => (scope === CALENDAR ? { scope: CALENDAR + ' ' + DRIVE } : {}));
+    const r = createGoogleTokenRefresher({
+      readGrant: async () => GRANT,
+      connection: w.connection,
+      fetch: w.fetch,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      credentials: ONECLI_GOOGLE_CREDENTIALS,
+    });
+    await r.tick();
+    expect(w.asked()).toContain(CALENDAR);
+    expect(w.vault.has('google-calendar')).toBe(true);
+    expect(w.vault.has('google-calendar-only')).toBe(false);
+  });
+
+  it('recovers grants on startup and remembers a repair requested during a pass, even without a fresh token', async () => {
+    const w = world();
+    const onPublished = vi.fn(async () => {});
+    const r = createGoogleTokenRefresher({
+      readGrant: async () => undefined,
+      connection: w.connection,
+      fetch: w.fetch,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      onPublished,
+    });
+    onPublished.mockImplementationOnce(async () => r.requestGrantSync());
+    await r.tick();
+    expect(onPublished).toHaveBeenCalledTimes(1);
+    await r.tick();
+    expect(onPublished).toHaveBeenCalledTimes(2);
+    await r.tick();
+    expect(onPublished).toHaveBeenCalledTimes(2);
+    expect(w.fetch).not.toHaveBeenCalled();
   });
 
   it('invokes onPublished after publishing secrets and retries on the next tick when grant sync fails', async () => {

@@ -423,9 +423,23 @@ and track. A busy target stops the rollout; results name completed, skipped,
 busy, and unattempted targets.
 
 Repeat `update` or `rollback` for their recorded continuation or receipt
-follow-ups. Rollback keeps post-update data unless changed schemas or an explicit
-`--snapshot` require restoration; the preview describes what is discarded and
-what is retained. Repeat `remove` to continue its teardown journal. External
+follow-ups. Rollback keeps the assistant's messages and memory unless changed
+schemas or an explicit `--snapshot` require restoration. The preview explains
+what the assistant retains.
+
+The OneCLI upgrade from 1.42.0 to 1.45.0 converts access to per-agent grants.
+Rolling back across this upgrade always restores the pre-upgrade OneCLI
+database. Credential and grant changes made after the upgrade no longer apply,
+even on a code-only rollback. Treat the database dump in the assistant's
+private snapshot as sensitive.
+
+Main keeps its model and seven standard Google credentials. On OneCLI 1.45.0,
+a helper with Calendar access receives a separate Calendar-only token on
+`www.googleapis.com`. The shared Calendar and Drive credential is reserved
+for Main with both capabilities. Existing operator grants stay in place.
+The assistant's host continues to hold principal-added app credentials.
+
+Repeat `remove` to continue its teardown journal. External
 resource abandonment needs the command's explicit `--abandon` selection.
 Busy results name the blocked command and offer read-only inspection.
 

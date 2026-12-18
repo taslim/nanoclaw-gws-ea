@@ -11,6 +11,13 @@ import type { SupervisedHandle, SupervisedSnapshot } from '../../drivers/session
 
 const TEST_ROOT = '/tmp/nanoclaw-gws-ea-external-email-admission-test';
 
+// The installed OneCLI adapter captures its management endpoint at import time.
+await vi.hoisted(async () => {
+  const { GATEWAY_URL } = await import('../gws-ea-sealed-gateway/testing/fake-gateway.js');
+  vi.stubEnv('ONECLI_URL', GATEWAY_URL);
+  vi.stubEnv('ONECLI_API_KEY', 'unused');
+});
+
 vi.mock('../../config.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../config.js')>()),
   GROUPS_DIR: '/tmp/nanoclaw-gws-ea-external-email-admission-test/groups',
@@ -23,8 +30,9 @@ vi.mock('../../log.js', () => ({
 }));
 
 const snapshots: SupervisedSnapshot[] = [];
+const prepare = vi.fn<() => Promise<SupervisedHandle>>();
 vi.mock('../../drivers/index.js', () => ({
-  getSessionDriver: () => ({ listSessions: async () => snapshots, capabilities: () => ({}) }),
+  getSessionDriver: () => ({ listSessions: async () => snapshots, capabilities: () => ({}), prepare }),
   isSessionEventsDriver: () => false,
 }));
 
@@ -34,12 +42,14 @@ import {
   assertSessionAdmitted,
   isContainerRunning,
   killContainer,
+  wakeContainer,
 } from '../../container-runner.js';
 import {
   ensureContainerConfig,
   updateContainerConfigJson,
   updateContainerConfigScalars,
 } from '../../db/container-configs.js';
+import { getSessionClaim } from '../../db/coordination.js';
 import {
   closeDb,
   createAgentGroup,
@@ -49,9 +59,13 @@ import {
   initTestDb,
   runMigrations,
 } from '../../db/index.js';
-import { resetGatewayProvider } from '../../gateway-providers/index.js';
+import { getGatewayProviderRegistration, resetGatewayProvider } from '../../gateway-providers/index.js';
+import {
+  readProviderCredentials,
+  recordProviderCredentials,
+} from '../../gateway-providers/onecli-provider-credentials.js';
 import { getHostStartCallbacks } from '../../host-lifecycle.js';
-import type { AgentGroup } from '../../types.js';
+import type { AgentGroup, Session } from '../../types.js';
 import { EXTERNAL_EMAIL_CAPABILITIES, externalEmailHealth, getExternalEmailAgentGroupId } from './index.js';
 import '../gws-ea-profile/index.js';
 import {
@@ -88,6 +102,22 @@ function admit(agentGroupId: string): Promise<void> {
     disposition: 'create',
     key: { installSlug: 'test-install', agentGroupId, sessionId: SESSION },
   });
+}
+
+async function sessionFor(agentGroupId: string): Promise<Session> {
+  const session: Session = {
+    id: SESSION,
+    agent_group_id: agentGroupId,
+    messaging_group_id: null,
+    thread_id: null,
+    agent_provider: null,
+    status: 'active',
+    container_status: 'running',
+    last_active: new Date().toISOString(),
+    created_at: new Date().toISOString(),
+  };
+  await createSession(session);
+  return session;
 }
 
 function fakeHandle(agentGroupId: string): { handle: SupervisedHandle; stopped: string[] } {
@@ -199,6 +229,7 @@ beforeEach(async () => {
   fs.mkdirSync(TEST_ROOT, { recursive: true });
   snapshots.length = 0;
   ensure.mockClear();
+  prepare.mockReset();
   _resetAdoptionRetryStateForTesting();
   resetGatewayProvider({
     kind: 'admission-fixture',
@@ -225,6 +256,47 @@ describe('the session admission external-email registers', () => {
   it('admits external-email as the host stamped it', async () => {
     await expect(admit((await externalEmail()).id)).resolves.toBeUndefined();
     expect((await externalEmailHealth()).problems).toEqual([]);
+  });
+
+  it.each(['sealed', 'ordinary'])('applies only the allowed OneCLI grants at a %s session start', async (kind) => {
+    const group = kind === 'sealed' ? (await externalEmail()).id : 'ag-other';
+    if (kind === 'ordinary') {
+      await createAgentGroup({ id: group, name: 'other', folder: 'other', agent_provider: null, created_at: '' });
+      await ensureContainerConfig(group);
+    }
+    await recordProviderCredentials(DATA_DIR, 'claude', [MODEL_SECRET.id]);
+    await recordProviderCredentials(DATA_DIR, 'claude', [APP_SECRET.id]);
+    resetGatewayProvider(getGatewayProviderRegistration('onecli')!);
+    const { handle } = fakeHandle(group);
+    const grantsAtStart: string[] = [];
+    handle.start = async () => {
+      grantsAtStart.push(...gateway.agents.get(group)!.secrets);
+    };
+    prepare.mockResolvedValue(handle);
+
+    vi.mocked(fetch).mockClear();
+    expect(await wakeContainer(await sessionFor(group))).toBe(true);
+    expect(grantsAtStart).toEqual(kind === 'sealed' ? [MODEL_SECRET.id] : [MODEL_SECRET.id, APP_SECRET.id]);
+    if (kind === 'sealed') {
+      expect(vi.mocked(fetch).mock.calls.every(([, init]) => (init?.method ?? 'GET') === 'GET')).toBe(true);
+    }
+    expect(readProviderCredentials(DATA_DIR).providers.claude).toEqual([MODEL_SECRET.id, APP_SECRET.id]);
+  });
+
+  it('refuses to start if the sealed grants drift during driver preparation', async () => {
+    const { id } = await externalEmail();
+    const { handle, stopped } = fakeHandle(id);
+    const start = vi.spyOn(handle, 'start');
+    prepare.mockImplementation(async () => {
+      gateway.agents.get(id)!.secrets.push(APP_SECRET.id);
+      return handle;
+    });
+
+    expect(await wakeContainer(await sessionFor(id))).toBe(false);
+    expect(start).not.toHaveBeenCalled();
+    expect(stopped).toContain('start-failed');
+    expect(isContainerRunning(SESSION)).toBe(false);
+    expect(await getSessionClaim(SESSION)).toMatchObject({ claimed_by: null, container_ref: null });
   });
 
   it('gives it a gateway identity holding only the model credential at each start, and leaves main grants untouched', async () => {
@@ -274,17 +346,7 @@ describe('the session admission external-email registers', () => {
 
   it('stops a drifted running external-email at adoption without asking the gateway, and adopts one as stamped', async () => {
     const ee = await externalEmail();
-    await createSession({
-      id: SESSION,
-      agent_group_id: ee.id,
-      messaging_group_id: null,
-      thread_id: null,
-      agent_provider: null,
-      status: 'active',
-      container_status: 'running',
-      last_active: new Date().toISOString(),
-      created_at: new Date().toISOString(),
-    });
+    await sessionFor(ee.id);
     await updateContainerConfigJson(ee.id, 'packages_apt', ['curl']);
     const drifted = fakeHandle(ee.id);
     snapshots.push({ handle: drifted.handle, phase: 'running' } as SupervisedSnapshot);

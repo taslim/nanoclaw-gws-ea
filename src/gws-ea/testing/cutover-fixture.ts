@@ -22,6 +22,7 @@ import path from 'node:path';
 
 import Database from 'better-sqlite3';
 import { expect } from 'vitest';
+import { parse as parseYaml } from 'yaml';
 
 import { AGENT_IMAGE_KEY_LABEL } from '../agent-image.js';
 import { releaseImageKey, releaseImageTag } from '../agent-image-release.js';
@@ -29,6 +30,7 @@ import { runCli, type CliRuntime } from '../cli.js';
 import { deriveGcpClaims } from '../gcp-identity.js';
 import { acquireInstanceOperation, recordStepCompleted, reserveInstance } from '../journal.js';
 import { readKeptRelease } from '../kept-release.js';
+import { readOnecliBackup, writeOnecliBackup } from '../onecli-backup.js';
 import { createOnecliRuntimeLayout, renderOnecliCompose, type OnecliRuntimeLayout } from '../onecli-compose.js';
 import { resolveWrapperGatewayImage, wrapperImageTag } from '../onecli-gateway-image.js';
 import { CONTROL_PLANE_ROOT, resolveControlPlanePaths, type ControlPlanePaths } from '../paths.js';
@@ -505,7 +507,7 @@ export function applying(...names: readonly string[]): Migrate {
  * isolation probe of the OneCLI project a switch brought up, `verify` the
  * wait for the started host, and `rebuild` an agent group's image rebuild.
  */
-export type HangPoint = 'build' | 'migrate' | 'stop' | 'stamp' | 'probe' | 'verify' | 'rebuild';
+export type HangPoint = 'build' | 'migrate' | 'stop' | 'stamp' | 'probe' | 'verify' | 'rebuild' | 'restore-onecli';
 
 /** What every faked boundary holds, and what reached it. */
 export interface World {
@@ -540,6 +542,9 @@ export interface World {
   readonly onecliRestores: string[];
   /** Force verifyOnecliGrantConversion to see a failed conversion line. */
   failGrantConversion?: boolean;
+  /** Failure after recreating the database, before the import commits. */
+  failOnecliImport?: boolean;
+  missingModelCredential?: boolean;
   /** The serving runtime's re-verification before the fence fails. */
   reverifyFails?: boolean;
   readonly reverified: string[];
@@ -762,22 +767,19 @@ async function docker(state: World, spec: SanitizedCommand): Promise<{ stdout: s
     const project = flagValues(spec.args, '--filter')[0]!.replace('label=com.docker.compose.project=', '');
     return { stdout: projectContainers(state, project), stderr: '' };
   }
-  if (
-    first === 'container' &&
-    second === 'inspect' &&
-    spec.args[2] === '--format' &&
-    spec.args[3] === '{{.State.StartedAt}}'
-  ) {
-    return { stdout: '2026-11-26T12:00:00Z\n', stderr: '' };
-  }
   if (first === 'container' && second === 'inspect' && spec.args.some((arg) => arg.startsWith('postgres-'))) {
     const project = spec.args.find((arg) => arg.startsWith('postgres-'))!.slice('postgres-'.length);
     const instanceId = `${project.slice(7, 15)}-${project.slice(15, 19)}-${project.slice(19, 23)}-${project.slice(23, 27)}-${project.slice(27)}`;
+    const compose = parseYaml(state.gateways.get(project) ?? '{}') as {
+      services?: { app: { image: string; ports: string[] } };
+    };
+    const app = compose.services?.app;
     const entries = spec.args.slice(2).map((id) => {
       const service = id.startsWith('postgres-') ? 'postgres' : id.startsWith('app-') ? 'app' : 'gateway';
       return {
         Id: id,
         Config: {
+          Image: service === 'app' ? app?.image : undefined,
           Labels: {
             'com.docker.compose.project': project,
             'com.docker.compose.service': service,
@@ -785,8 +787,13 @@ async function docker(state: World, spec: SanitizedCommand): Promise<{ stdout: s
             'dev.gws-ea.instance-id': instanceId,
           },
         },
-        State: { Running: true, Status: 'running', Health: { Status: 'healthy' } },
-        NetworkSettings: { Ports: {} },
+        State: { Running: true, StartedAt: '2026-11-26T12:00:00Z', Status: 'running', Health: { Status: 'healthy' } },
+        NetworkSettings: {
+          Ports:
+            service === 'app' && app
+              ? { '10254/tcp': [{ HostIp: '127.0.0.1', HostPort: app.ports[0]!.split(':')[1] }] }
+              : {},
+        },
       };
     });
     return { stdout: JSON.stringify(entries), stderr: '' };
@@ -1144,13 +1151,19 @@ export function dependencies(state: World, release: Release, runtime: InstanceRu
         if (state.reverifyFails) throw new GwsEaError('unhealthy_onecli', 'The OneCLI runtime is not serving.');
       },
       observe: async () => state.onecliObservation ?? { status: 'present' },
-      backupDatabase: async (_layout: OnecliRuntimeLayout, backupFile: string) => {
+      backupDatabase: async (layout: OnecliRuntimeLayout, backupFile: string) => {
         state.onecliBackups.push(backupFile);
-        await mkdir(path.dirname(backupFile), { recursive: true, mode: 0o700 });
-        await writeFile(backupFile, `${state.onecliDbState}\n-- PostgreSQL database dump complete\n`, { mode: 0o600 });
+        await writeOnecliBackup(
+          backupFile,
+          layout.instanceId,
+          `${state.onecliDbState}\n-- PostgreSQL database dump complete\n`,
+        );
       },
-      restoreDatabase: async (_layout: OnecliRuntimeLayout, backupFile: string) => {
-        const dump = await readFile(backupFile, 'utf8');
+      restoreDatabase: async (layout: OnecliRuntimeLayout, backupFile: string) => {
+        const dump = await readOnecliBackup(backupFile, layout.instanceId);
+        state.onecliDbState = 'incomplete-import';
+        await hang(state, 'restore-onecli');
+        if (state.failOnecliImport) throw new GwsEaError('onecli_restore_failed', 'psql import interrupted');
         state.onecliDbState = dump.split('\n')[0] ?? '';
         state.onecliRestores.push(backupFile);
       },
@@ -1165,6 +1178,7 @@ export function dependencies(state: World, release: Release, runtime: InstanceRu
         return Response.json({ secrets: [{ secretId: 'sec-anthropic' }] });
       }
       if (url.pathname === '/v1/secrets') {
+        if (state.missingModelCredential) return Response.json([]);
         return Response.json([
           {
             id: 'sec-anthropic',

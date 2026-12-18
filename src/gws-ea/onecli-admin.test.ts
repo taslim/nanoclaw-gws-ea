@@ -80,6 +80,15 @@ describe('the OneCLI API key', () => {
 });
 
 describe('OneCLI administration', () => {
+  it.each([200, 403])('releases unused grant response bodies on HTTP %i', async (status) => {
+    const response = json({ message: 'unused' }, status);
+    const { fetch } = oneCli(() => response);
+    const grant = createOnecliAdmin(APP_URL, API_KEY, { fetch }).attachAgentSecretGrant('agent', 'secret');
+    if (status === 200) await expect(grant).resolves.toBeUndefined();
+    else await expect(grant).rejects.toMatchObject({ code: 'onecli_request_failed' });
+    expect(response.bodyUsed).toBe(true);
+  });
+
   it('reads, attaches, and detaches only the named agent secret grants using the OneCLI 1.44+ grants API', async () => {
     const { fetch, requests } = oneCli((request) =>
       request.method === 'GET' ? json({ secrets: [{ secretId: 'model-secret' }] }) : json({ success: true }),

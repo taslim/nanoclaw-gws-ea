@@ -29,6 +29,7 @@ const object = (
 });
 const release = object({ source_remote: text, release_track: text, deployed_commit: text });
 const effect = nullable(bool);
+const onecliDatabase = choices('current', 'snapshot');
 const phase = {
   oneOf: [
     object({ state: { const: 'live' }, release: text }),
@@ -390,7 +391,13 @@ export const STATUS_DATA_SCHEMA = object({
   operation,
   removal_in_progress: bool,
   release: releaseView,
-  rollback: object({ available: bool, previous_commit: nullable(text), schema_moved: effect, reason: nullable(text) }),
+  rollback: object({
+    available: bool,
+    previous_commit: nullable(text),
+    schema_moved: effect,
+    onecli_database: nullable(onecliDatabase),
+    reason: nullable(text),
+  }),
   schema: object({
     central_fingerprint: nullable(text),
     session_fingerprint: nullable(text),
@@ -525,7 +532,7 @@ const updatePreview = object({
   from: release,
   to: release,
   migrations: array(text),
-  gateway: object({ current: text, release: text }),
+  gateway: object({ current: text, release: text, currentVersion: text, releaseVersion: text }),
   groupImages: array(object({ id: text, name: text })),
   agentRunnerLockChanged: bool,
   sessionSchemaChanged: bool,
@@ -557,6 +564,7 @@ const targets = array({
 const discardedRows = object({ count, ids: array(text) });
 const rollbackPreview = object({
   instanceId: text,
+  onecliDatabase,
   from: release,
   to: release,
   snapshotAt: time,
@@ -575,6 +583,7 @@ const rollbackPreview = object({
 });
 const rollbackFacts = {
   kind: { const: 'rolled_back' },
+  onecliDatabase,
   from: release,
   to: release,
   snapshotAt: time,

@@ -2,6 +2,7 @@
  * The gateway identity of a host-owned sealed group: fail-closed agent grants holding strictly and only its
  * provider's model credential. Every other secret in the gateway stays off sealed groups.
  */
+import type { ExistingGatewayIdentity } from '../../container-runner.js';
 import { getContainerConfig } from '../../db/container-configs.js';
 import { getAgentGroup } from '../../db/agent-groups.js';
 import { readEnvFile } from '../../env.js';
@@ -87,4 +88,14 @@ export async function sealedGatewayDrift(group: string, label: string): Promise<
   if (current.secretMode === 'all') return ['its gateway secret mode is all'];
   const [secret, granted] = await Promise.all([model, client.listAgentSecretGrants(current.id)]);
   return granted.length === 1 && granted[0] === secret ? [] : ['its gateway secret grants are not model-only'];
+}
+
+/** Keep the host's exact grants through gateway setup and verify them again before launch. */
+export function sealedGatewayAdmission(group: string, label: string): ExistingGatewayIdentity {
+  return {
+    async verifyGatewayIdentity() {
+      const problems = await sealedGatewayDrift(group, label);
+      if (problems.length) throw new Error(`${label} may not start: ${problems.join('; ')}`);
+    },
+  };
 }

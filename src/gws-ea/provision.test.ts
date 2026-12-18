@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { providerCredentialFile, readProviderCredentials } from '../gateway-providers/onecli-provider-credentials.js';
 import type { NanoclawServiceHelpers } from './service-control.js';
 import * as connectorProvisioning from './connector-provisioning.js';
 
@@ -15,6 +16,7 @@ import {
   OBSERVATION_WAITS_SECONDS,
   PRESENT,
   runProvisionSteps,
+  runStepOutsideJournal,
   type ProvisionHumanPause,
   type ProvisionResult,
   type ProvisionStep,
@@ -47,7 +49,7 @@ import { ONECLI_GATEWAY_VERSION, ONECLI_SDK_VERSION } from './pins.js';
 import type { OnecliRuntimeReceipt } from './onecli.js';
 import { findPortHolder } from './ports.js';
 import type { SanitizedCommand } from './process.js';
-import { linkReleaseState } from './release-layout.js';
+import { createState, linkReleaseState } from './release-layout.js';
 import { stageRelease, type ReleaseStageRequest } from './release-stage.js';
 import { startRunLog, type RunLog } from './run-log.js';
 import { writeOwnerOnlyFileExclusive } from './secrets.js';
@@ -1160,7 +1162,7 @@ interface ProbeIdentityState {
 function probeIdentityDependencies(
   context: ProductionProvisionContext,
   state: ProbeIdentityState,
-): MainIdentityDependencies {
+): Pick<MainIdentityDependencies, 'runNcl' | 'onecliAdmin'> {
   return {
     runNcl: async (_runtime, args) => {
       const principal = state.principal ?? { name: 'Principal', timezone: 'America/Los_Angeles' };
@@ -1405,6 +1407,12 @@ describe('production provision step composition', () => {
       };
       const phase = createProductionProvisionSteps(context).start_nanoclaw.resources[1]!;
 
+      // Neither checking nor publishing main can infer this instance's version from the launcher.
+      await expect(phase.observe(context)).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(phase.apply(context)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(state.onecliCalls).toEqual([]);
+
+      await writeReleaseReceipt(paths, reserved, { gateway: '1.45.0', sdk: ONECLI_SDK_VERSION });
       await expect(phase.observe(context)).resolves.toEqual(PRESENT);
       expect(state.onecliCalls).toEqual(['GET /v1/agents', 'GET /v1/secrets', 'GET /v1/agents/oc-main/grants']);
 
@@ -1424,6 +1432,62 @@ describe('production provision step composition', () => {
       await writeReleaseReceipt(paths, reserved, { gateway: '1.42.0', sdk: '2.2.1' });
       state.onecliCalls.length = 0;
       await expect(phase.observe(context)).resolves.toEqual(PRESENT);
+      state.agents = [{ id: 'oc-main', identifier: 'ag-main', name: 'main', secretMode: 'selective' }];
+      await expect(phase.observe(context)).resolves.toEqual(ABSENT);
+      expect(state.onecliCalls).toEqual(['GET /v1/agents', 'GET /v1/agents']);
+    });
+  });
+
+  it('resumes an unpublished 1.42 profile using only the legacy agent list to verify main', async () => {
+    const paths = await testPaths();
+    const reserved = await reserveInstance(paths, reservation());
+    await writeReleaseReceipt(paths, reserved, { gateway: '1.42.0', sdk: '2.2.1' });
+
+    await withInstanceOperation(paths, reserved.instance_id, async (operation) => {
+      const base = productionContext(operation, reserved);
+      const state: ProbeIdentityState = {
+        agents: [{ id: 'oc-main', identifier: 'ag-main', name: 'main', secretMode: 'all' }],
+        onecliCalls: [],
+      };
+      const probe = probeIdentityDependencies(base, state);
+      const manifest = paths.bootstrapFile(reserved.instance_id);
+      await writeOwnerOnlyFileExclusive(manifest, JSON.stringify(bootstrapManifest(paths)));
+      let publications = 0;
+      const context: ProductionProvisionContext = {
+        ...base,
+        input: {
+          ...base.input,
+          bootstrapManifestFile: manifest,
+          identityDependencies: {
+            ...probe,
+            runNcl: async (runtime, args) => {
+              if (args[0] === 'gws-ea-profile' && args[1] === 'get' && !publications) return null;
+              if (args[0] === 'groups' && args[1] === 'create') return { id: 'ag-main', name: 'main' };
+              if (args[0] === 'groups' && args[1] === 'config' && args[2] === 'update') {
+                return { agent_group_id: 'ag-main', provider: runtime.selected_provider };
+              }
+              if (args[0] === 'gws-ea-main' && args[1] === 'reconcile') {
+                return { agent_group_id: 'ag-main', skills: ['agent-browser'] };
+              }
+              if (args[0] === 'gws-ea-profile' && args[1] === 'reconcile') {
+                publications += 1;
+                return { main_agent_group_id: 'ag-main', principal_emails: ['principal@example.test'] };
+              }
+              return probe.runNcl!(runtime, args);
+            },
+          },
+        },
+      };
+      const step = createProductionProvisionSteps(context).start_nanoclaw;
+
+      await expect(runAlone(operation, context, 'start_nanoclaw', step)).resolves.toEqual({ status: 'ready' });
+      expect(context.state.mainAgentGroupId).toBe('ag-main');
+      expect(publications).toBe(1);
+      await expect(lstat(manifest)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(state.onecliCalls).toEqual(['GET /v1/agents', 'GET /v1/agents']);
+      state.onecliCalls.length = 0;
+      await expect(runAlone(operation, context, 'start_nanoclaw', step)).resolves.toEqual({ status: 'ready' });
+      expect(publications).toBe(1);
       expect(state.onecliCalls).toEqual(['GET /v1/agents']);
     });
   });
@@ -1431,6 +1495,7 @@ describe('production provision step composition', () => {
   it("observes main's identity from the profile alone: the principal's own changes stand, and main runs in the profile's timezone", async () => {
     const paths = await testPaths();
     const reserved = await reserveInstance(paths, reservation());
+    await writeReleaseReceipt(paths, reserved, { gateway: ONECLI_GATEWAY_VERSION, sdk: ONECLI_SDK_VERSION });
 
     await withInstanceOperation(paths, reserved.instance_id, async (operation) => {
       const base = productionContext(operation, reserved);
@@ -1608,6 +1673,87 @@ describe('production provision step composition', () => {
     expect(requestProviderCredential).toHaveBeenCalledOnce();
     expect(verifyOnecliRuntime).not.toHaveBeenCalled();
     expect(importProviderCredential).toHaveBeenCalledWith(receipt, collected, undefined);
+  });
+
+  it('repairs a missing provider record on resume after import without a second prompt or import', async () => {
+    const paths = await testPaths();
+    const reserved = await reserveInstance(paths, reservation());
+    const layout = paths.instanceLayout(reserved.instance_id);
+    await createState(layout);
+    const data = path.join(layout.state, 'data');
+    const file = providerCredentialFile(data);
+    // An unreadable record prevents the first run from persisting its imported ID.
+    await mkdir(file, { recursive: true });
+
+    await withInstanceOperation(paths, reserved.instance_id, async (operation) => {
+      const base = productionContext(operation, reserved);
+      const state: ProbeIdentityState = { agents: [], secrets: [], onecliCalls: [] };
+      const model = { name: 'Anthropic', type: 'anthropic', hostPattern: 'api.anthropic.com' };
+      const requestProviderCredential = vi.fn(async () => ({ ...model, value: 'prompted-secret' }));
+      const input = {
+        ...base.input,
+        providerCredentialMetadata: model,
+        requestProviderCredential,
+        identityDependencies: probeIdentityDependencies(base, state),
+      };
+      const importProviderCredential = vi.fn(async () => {
+        state.secrets = [{ id: 'sec-anthropic', ...model }];
+        return { id: 'sec-anthropic', created: true };
+      });
+      const overrides = { importProviderCredential, persistOnecliApiKeyFiles: async () => undefined };
+      const context = { operation, input, state: { onecliReceipt: Object.freeze({}) as OnecliRuntimeReceipt } };
+      const initial = createProductionProvisionSteps(context, overrides).configure_provider;
+      await expect(runAlone(operation, context, 'configure_provider', initial)).rejects.toMatchObject({
+        code: 'EISDIR',
+      });
+      expect(importProviderCredential).toHaveBeenCalledOnce();
+      expect(
+        (await readProvisionJournal(paths, reserved.instance_id)).steps.configure_provider?.completed_at,
+      ).toBeUndefined();
+
+      await rm(file, { recursive: true });
+      for (const resource of initial.resources) await resource.observe(context);
+      await expect(lstat(file)).rejects.toMatchObject({ code: 'ENOENT' });
+
+      const resumed: ProductionProvisionContext = { operation, input, state: {} };
+      const step = createProductionProvisionSteps(resumed, overrides).configure_provider;
+      await expect(runAlone(operation, resumed, 'configure_provider', step)).resolves.toEqual({ status: 'ready' });
+      expect(readProviderCredentials(data)).toEqual({ providers: { claude: ['sec-anthropic'] }, matched: [] });
+      expect(requestProviderCredential).toHaveBeenCalledOnce();
+      expect(importProviderCredential).toHaveBeenCalledOnce();
+    });
+  });
+
+  it('adds the verified ID to the existing provider record once and keeps prior IDs and name matches', async () => {
+    const paths = await testPaths();
+    const reserved = await reserveInstance(paths, reservation());
+    const layout = paths.instanceLayout(reserved.instance_id);
+    await createState(layout);
+    const data = path.join(layout.state, 'data');
+    const file = providerCredentialFile(data);
+    const prior = { providers: { claude: ['existing-model'], codex: ['other-model'] }, matched: ['claude'] };
+    await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+    await writeFile(file, JSON.stringify(prior), { mode: 0o600 });
+
+    await withInstanceOperation(paths, reserved.instance_id, async (operation) => {
+      const base = productionContext(operation, reserved);
+      const probe = probeIdentityDependencies(base, { agents: [], onecliCalls: [] });
+      const context = {
+        ...base,
+        input: { ...base.input, requestProviderCredential: undefined, identityDependencies: probe },
+      };
+      const step = createProductionProvisionSteps(context).configure_provider;
+      await expect(runStepOutsideJournal('configure_provider', step, context)).resolves.toEqual({ status: 'ready' });
+      expect(readProviderCredentials(data)).toEqual({
+        providers: { claude: ['existing-model', 'sec-anthropic'], codex: ['other-model'] },
+        matched: ['claude'],
+      });
+      const before = await lstat(file);
+      await expect(runStepOutsideJournal('configure_provider', step, { ...context, state: {} })).resolves.toEqual({
+        status: 'ready',
+      });
+      expect((await lstat(file)).ino).toBe(before.ino);
+    });
   });
 
   it('rejects a credential that does not match the selected provider definition', async () => {
@@ -1804,6 +1950,7 @@ describe('production provision step composition', () => {
   it('continues main identity setup when this checkout’s host already serves, without restarting it', async () => {
     const paths = await testPaths();
     const reserved = await reserveInstance(paths, reservation());
+    await writeReleaseReceipt(paths, reserved, { gateway: ONECLI_GATEWAY_VERSION, sdk: ONECLI_SDK_VERSION });
 
     await withInstanceOperation(paths, reserved.instance_id, async (operation) => {
       const base = productionContext(operation, reserved);
@@ -1927,6 +2074,7 @@ describe('production provision step composition', () => {
   it('waits on a starting host, and restarts a stopped one at once without restamping its matching main identity', async () => {
     const paths = await testPaths();
     const reserved = await reserveInstance(paths, reservation());
+    await writeReleaseReceipt(paths, reserved, { gateway: ONECLI_GATEWAY_VERSION, sdk: ONECLI_SDK_VERSION });
     let host: 'serving' | 'stopped' | number = 'serving';
 
     await withInstanceOperation(paths, reserved.instance_id, async (operation) => {

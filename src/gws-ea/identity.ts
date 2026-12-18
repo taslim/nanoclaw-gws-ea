@@ -2,6 +2,8 @@ import { instanceOnecliAdmin, validateRuntimeConfig, type InstanceRuntimeConfig 
 import { runInstanceNclJson } from './ncl.js';
 import { findCredentialSecret } from './onecli.js';
 import type { OnecliAdmin, OnecliAgent } from './onecli-admin.js';
+import type { OnecliPins } from './onecli-compose.js';
+import { onecliUsesAgentGrants } from './pins.js';
 import { GwsEaError } from './types.js';
 import {
   EMAIL_PATTERN,
@@ -47,6 +49,7 @@ export interface MainIdentityResult {
 }
 
 export interface MainIdentityDependencies {
+  readonly onecliPins: OnecliPins;
   readonly runNcl?: (config: InstanceRuntimeConfig, args: readonly string[]) => Promise<unknown>;
   readonly onecliAdmin?: (config: InstanceRuntimeConfig) => Promise<OnecliAdmin>;
   readonly providerCredential?: ProviderCredentialMetadata;
@@ -183,7 +186,7 @@ export function resolveModelSecretId(
   );
   if (hosts.size === 0) return undefined;
   const candidates = secrets.filter(
-    (secret) =>
+    (secret): secret is Record<string, unknown> & { id: string } =>
       typeof secret.id === 'string' &&
       secret.id.length > 0 &&
       typeof secret.hostPattern === 'string' &&
@@ -192,19 +195,19 @@ export function resolveModelSecretId(
   if (candidates.length > 1) {
     throw new GwsEaError('ambiguous_onecli_secret', `More than one OneCLI secret matches provider ${provider}`);
   }
-  return candidates.length === 1 ? (candidates[0]!.id as string) : undefined;
+  return candidates[0]?.id;
 }
 
 /**
- * Reconcile canonical main's OneCLI identity under OneCLI 1.44+ explicit
- * grants: ensure the agent exists, attach its model credential and any
- * already-published Google credentials, and preserve every other grant
- * (such as operator-attached MCP server credentials).
+ * A resume can still target a legacy release whose main has all-secret access.
+ * On grants-based releases, attach the model and published Google credentials
+ * while preserving any other grants the operator made.
  */
-async function reconcileMainGatewayGrants(
+async function reconcileMainGatewayAccess(
   admin: OnecliAdmin,
   agentGroupId: string,
   provider: string,
+  pins: OnecliPins,
   providerCredential?: ProviderCredentialMetadata,
 ): Promise<string> {
   let agent = exactAgent(await admin.listAgents(), agentGroupId);
@@ -212,6 +215,12 @@ async function reconcileMainGatewayGrants(
     await admin.createAgent({ name: MAIN_GROUP_NAME, identifier: agentGroupId });
     agent = exactAgent(await admin.listAgents(), agentGroupId);
     if (!agent) throw new GwsEaError('onecli_agent_missing', 'OneCLI did not create canonical main');
+  }
+  if (!onecliUsesAgentGrants(pins.gateway)) {
+    if (agent.secretMode !== 'all') {
+      throw new GwsEaError('onecli_secret_mode_mismatch', 'Canonical main lacks all-secret access on legacy OneCLI');
+    }
+    return agent.id;
   }
   if (agent.secretMode === 'all') {
     throw new GwsEaError(
@@ -247,9 +256,9 @@ async function reconcileMainGatewayGrants(
 
 /**
  * The profile pointer is published last, so principal binding cannot observe a
- * canonical main until its provider, its shared skills, and instance-vault-wide
- * OneCLI access have been verified. Main's container runs in the principal's
- * timezone, which the host derives from the profile in the same transaction
+ * canonical main until its provider, shared skills, and OneCLI access have
+ * been verified. Main's container runs in the principal's timezone, which
+ * the host derives from the profile in the same transaction
  * that publishes or reconciles it, so nothing here sets it. The principal
  * seeds the profile only with main's first publication: after it, a reconcile
  * writes none of the principal's profile. Main is stamped from its template
@@ -259,7 +268,7 @@ async function reconcileMainGatewayGrants(
 export async function reconcileMainIdentity(
   configInput: InstanceRuntimeConfig,
   inputValue: MainIdentityInput,
-  dependencies: MainIdentityDependencies = {},
+  dependencies: MainIdentityDependencies,
 ): Promise<MainIdentityResult> {
   const config = validateRuntimeConfig(configInput);
   const input = validateInput(inputValue);
@@ -293,10 +302,11 @@ export async function reconcileMainIdentity(
     throw new GwsEaError('main_group_mismatch', "Canonical main's skills did not reconcile to the release's list");
   }
 
-  const onecliAgentId = await reconcileMainGatewayGrants(
+  const onecliAgentId = await reconcileMainGatewayAccess(
     await onecliAdmin(config),
     group.id,
     config.selected_provider,
+    dependencies.onecliPins,
     dependencies.providerCredential,
   );
   const { principal } = input;

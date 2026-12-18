@@ -73,6 +73,7 @@ const COMMIT = /^[0-9a-f]{40}$/u;
 const OPERATION_NAME = /^\d{8}T\d{9}Z$/u;
 const RECEIPT = 'release-preflight.json';
 const SNAPSHOT_RECORD = 'snapshot.json';
+const ONECLI_DUMP = 'onecli-db.sql';
 const RETURNED = '-returned';
 
 export interface InstanceLayout {
@@ -91,7 +92,6 @@ export interface InstanceLayout {
   onecliSnapshotBackup(op: string): string;
   /** Current OneCLI PostgreSQL dump quarantined beside `quarantine/<op>/` before restoring a snapshot DB. */
   onecliQuarantineBackup(op: string): string;
-  /** Where the rollback target's OneCLI dump is moved aside when a failed rollback returns. */
   onecliReturnedBackup(op: string): string;
 }
 
@@ -107,7 +107,7 @@ export function instanceLayout(root: string): InstanceLayout {
     receipt: (name) => path.join(keptRoot(resolved), requireReleaseName(name), RECEIPT),
     snapshot: (op) => path.join(snapshotsRoot(resolved), requireOperationName(op)),
     quarantine: (op) => path.join(quarantineRoot(resolved), requireOperationName(op)),
-    onecliSnapshotBackup: (op) => path.join(snapshotsRoot(resolved), requireOperationName(op), 'onecli-db.sql'),
+    onecliSnapshotBackup: (op) => path.join(snapshotsRoot(resolved), requireOperationName(op), ONECLI_DUMP),
     onecliQuarantineBackup: (op) => path.join(quarantineRoot(resolved), `${requireOperationName(op)}-onecli-db.sql`),
     onecliReturnedBackup: (op) =>
       path.join(quarantineRoot(resolved), `${requireOperationName(op)}-onecli-db-returned.sql`),
@@ -378,7 +378,7 @@ async function copyTree(source: string, destination: string): Promise<void> {
  * Copy `from`'s state roots into `to`, which does not exist: built aside and
  * renamed into place whole, so a copy cut short is never mistaken for one.
  */
-async function copyState(from: string, to: string, record?: Readonly<Record<string, string>>): Promise<void> {
+async function copyState(from: string, to: string, complete?: (building: string) => Promise<void>): Promise<void> {
   const building = `${to}.building`;
   await rm(building, { recursive: true, force: true });
   await mkdir(building, { mode: 0o700 });
@@ -386,7 +386,7 @@ async function copyState(from: string, to: string, record?: Readonly<Record<stri
     const source = path.join(from, root);
     if (await lstatIfPresent(source)) await copyTree(source, path.join(building, root));
   }
-  if (record) await writePrivate(path.join(building, SNAPSHOT_RECORD), record);
+  await complete?.(building);
   await rename(building, to);
   await syncDirectory(path.dirname(to));
 }
@@ -396,16 +396,30 @@ async function copyState(from: string, to: string, record?: Readonly<Record<stri
  * release it was taken from and the fence it was taken under. A snapshot `op`
  * already took under this fence is kept; one from an earlier fence is taken
  * again, since the release that fence ended may have written the state since.
+ * An upgrade's PostgreSQL dump and the state become visible in the same
+ * rename. Re-entering the fence after migration cannot replace either one.
  * The caller has proven nothing holds the state.
  */
-export async function takeSnapshot(layout: InstanceLayout, op: string, release: string): Promise<string> {
+export async function takeSnapshot(
+  layout: InstanceLayout,
+  op: string,
+  release: string,
+  backupOnecli?: (file: string) => Promise<void>,
+): Promise<string> {
   requireReleaseName(release);
   const snapshot = layout.snapshot(op);
   const epoch = await assertFenced(layout, 'no snapshot is taken');
-  if ((await readEpoch(path.join(snapshot, SNAPSHOT_RECORD))) === epoch) return snapshot;
+  if (await lstatIfPresent(snapshot)) {
+    const previous = await readEpoch(path.join(snapshot, SNAPSHOT_RECORD));
+    if (!previous) throw unsafe(`Snapshot ${op} has no valid fence record and cannot be replaced safely.`);
+    if (previous === epoch) return snapshot;
+  }
   await mkdir(snapshotsRoot(layout.root), { recursive: true, mode: 0o700 });
   await rm(snapshot, { recursive: true, force: true });
-  await copyState(layout.state, snapshot, { release, epoch, taken_at: new Date().toISOString() });
+  await copyState(layout.state, snapshot, async (building) => {
+    await backupOnecli?.(path.join(building, ONECLI_DUMP));
+    await writePrivate(path.join(building, SNAPSHOT_RECORD), { release, epoch, taken_at: new Date().toISOString() });
+  });
   return snapshot;
 }
 

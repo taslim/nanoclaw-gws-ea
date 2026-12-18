@@ -63,7 +63,10 @@ import {
 } from './service-control.js';
 import { instanceServicePlatform } from './service-coordinates.js';
 import { runInstanceNclJson } from './ncl.js';
-import { recordProviderCredentials } from '../gateway-providers/onecli-provider-credentials.js';
+import {
+  readProviderCredentials,
+  recordProviderCredentials,
+} from '../gateway-providers/onecli-provider-credentials.js';
 import { publishedGoogleSecretIds } from '../modules/gws-ea-google/gateway-grants.js';
 import {
   reconcileMainIdentity,
@@ -94,8 +97,8 @@ import { readOwnerOnlyFile, readOwnerOnlyJson, removePrivateFile, writePrivateTe
 import { assertInstanceId, getInstanceReservation, writeInstanceMarker } from './registry.js';
 import { isErrno } from '../community-portal/errors.js';
 import { preparePrivateDirectory, type ControlPlanePaths } from './paths.js';
-import { LAUNCHER_PINS, onecliUsesAgentGrants } from './pins.js';
-import { createState, exists, pointCurrent, readCurrent, releaseName } from './release-layout.js';
+import { onecliUsesAgentGrants } from './pins.js';
+import { createState, pointCurrent, readCurrent, releaseName } from './release-layout.js';
 import { pollUntil } from './poll.js';
 import type { NextAction } from './result.js';
 import { GwsEaError, type InstanceReservation, type ProvisionStepId } from './types.js';
@@ -161,7 +164,7 @@ export interface ProductionProvisionInput {
   readonly bootstrapManifestFile?: string;
   readonly serviceDependencies: InstanceRuntimeDependencies;
   readonly onecliDependencies?: OnecliRuntimeDependencies;
-  readonly identityDependencies?: MainIdentityDependencies;
+  readonly identityDependencies?: Omit<MainIdentityDependencies, 'onecliPins'>;
   readonly principalDependencies?: PrincipalBindingDependencies;
   readonly hostStatus: HostStatusHelpers;
   /** The assistant's Google sign-in (`sign_in_google`), and agents' access to it (`connect_google`). */
@@ -303,7 +306,7 @@ async function defaultObserveOnecli(context: ProductionProvisionContext): Promis
 async function defaultObserveProvider(context: ProductionProvisionContext): Promise<Observation> {
   const credential = context.input.providerCredentialMetadata;
   try {
-    const secrets = await (await instanceOnecliAdmin(context.input.runtime)).listSecrets();
+    const secrets = await (await onecliAdminFor(context)).listSecrets();
     if (context.state.providerSecretId) {
       const match = secrets.find((candidate) => candidate.id === context.state.providerSecretId);
       if (!match) return ABSENT;
@@ -326,6 +329,14 @@ async function defaultObserveProvider(context: ProductionProvisionContext): Prom
     if (error instanceof GwsEaError && error.code === 'onecli_request_failed') return ABSENT;
     throw error;
   }
+}
+
+/** The preceding vault observation verifies the ID even on a fresh resume. */
+function providerRecordTarget(context: ProductionProvisionContext) {
+  const { state_root, selected_provider } = context.input.runtime;
+  const id = context.state.providerSecretId;
+  if (!id) throw new GwsEaError('invalid_child_output', 'OneCLI provider secret has no verified ID');
+  return { dataDir: path.join(state_root, 'data'), provider: selected_provider, id };
 }
 
 async function runNanoclawProbeNcl(context: ProductionProvisionContext, args: readonly string[]): Promise<unknown> {
@@ -450,13 +461,7 @@ async function defaultObserveMainIdentity(context: ProductionProvisionContext): 
     ) {
       return ABSENT;
     }
-    const [admin, pins] = await Promise.all([
-      onecliAdminFor(context),
-      instanceOnecliPins(context).catch((error: unknown) => {
-        if (isErrno(error, 'ENOENT')) return { gateway: LAUNCHER_PINS.onecliGateway };
-        throw error;
-      }),
-    ]);
+    const [admin, pins] = await Promise.all([onecliAdminFor(context), instanceOnecliPins(context)]);
     const matching = (await admin.listAgents()).filter((agent) => agent.identifier === mainAgentGroupId);
     const agent = matching[0];
     if (matching.length !== 1 || agent?.name !== 'main') return ABSENT;
@@ -845,13 +850,18 @@ export function createProductionProvisionSteps(
               value.input.onecliDependencies,
             );
             value.state.providerSecretId = imported.id;
-            if (await exists(value.input.runtime.state_root)) {
-              await recordProviderCredentials(
-                path.join(value.input.runtime.state_root, 'data'),
-                value.input.runtime.selected_provider,
-                [imported.id],
-              );
-            }
+            return undefined;
+          },
+        },
+        {
+          name: 'the provider credential record',
+          observe: async (value) => {
+            const { dataDir, provider, id } = providerRecordTarget(value);
+            return readProviderCredentials(dataDir).providers[provider]?.includes(id) ? PRESENT : ABSENT;
+          },
+          apply: async (value) => {
+            const { dataDir, provider, id } = providerRecordTarget(value);
+            await recordProviderCredentials(dataDir, provider, [id]);
             return undefined;
           },
         },
@@ -898,6 +908,7 @@ export function createProductionProvisionSteps(
           apply: async (value) => {
             const main = await dependencies.reconcileMainIdentity(value.input.runtime, value.input.identity, {
               ...value.input.identityDependencies,
+              onecliPins: await instanceOnecliPins(value),
               ...(value.input.providerCredentialMetadata
                 ? { providerCredential: value.input.providerCredentialMetadata }
                 : {}),

@@ -29,7 +29,7 @@ import {
   swapInstanceRelease,
   validateReleaseCoordinates,
 } from './registry.js';
-import { operationName } from './release-layout.js';
+import { operationName, readCurrent, releaseName } from './release-layout.js';
 import { readOwnerOnlyJson, removePrivateFile } from './secrets.js';
 import {
   GwsEaError,
@@ -72,6 +72,7 @@ export type OperationCommitPoint = (typeof COMMIT_POINTS)[number];
  * the state it replaces in `quarantine/<op>/`.
  */
 const ROLLBACK_MODES = ['code_only', 'snapshot'] as const;
+const ONECLI_UPGRADE_STATES = ['captured', 'restoring', 'restored'] as const;
 export type RollbackMode = (typeof ROLLBACK_MODES)[number];
 
 export interface OperationStop {
@@ -122,6 +123,8 @@ export interface OperationRecord {
   readonly node_path?: OperationNodePathChange;
   /** A rollback's mode, decided while fenced; required from `snapshotted` on. */
   readonly mode?: RollbackMode;
+  /** The update's PostgreSQL snapshot is protected until an import completes before the old release can serve. */
+  readonly onecli_upgrade?: (typeof ONECLI_UPGRADE_STATES)[number];
   /** Planned by `verified`; what is left of it once committed. */
   readonly follow_ups: readonly OperationFollowUp[];
   /** An update with no release to return to: once its target started, a failure closes it. */
@@ -133,7 +136,9 @@ export interface OperationRecord {
 }
 
 /** Each fact given replaces what the record held. */
-export type OperationFacts = Partial<Pick<OperationRecord, 'stop' | 'manifest' | 'mode' | 'follow_ups'>>;
+export type OperationFacts = Partial<
+  Pick<OperationRecord, 'stop' | 'manifest' | 'mode' | 'onecli_upgrade' | 'follow_ups'>
+>;
 
 export type OperationStart = Pick<OperationRecord, 'kind' | 'from' | 'to'> &
   Partial<Pick<OperationRecord, 'manifest' | 'node_path' | 'no_rollback_target'>>;
@@ -314,6 +319,16 @@ function parseOperationRecord(value: unknown, instanceId: string): OperationReco
     throw invalid(`Operation record at ${phase} must record its stop`);
   }
   const mode = value.mode === undefined ? undefined : oneOf(ROLLBACK_MODES, value.mode, 'rollback mode');
+  const upgrade =
+    value.onecli_upgrade === undefined
+      ? undefined
+      : oneOf(ONECLI_UPGRADE_STATES, value.onecli_upgrade, 'OneCLI upgrade state');
+  if (
+    upgrade &&
+    (kind !== 'update' || rank(phase) < rank('snapshotted') || (phase !== 'snapshotted' && upgrade !== 'captured'))
+  ) {
+    throw invalid('OneCLI upgrade state is inconsistent with this operation');
+  }
   const noRollbackTarget = flag(value.no_rollback_target, 'rollback target');
   const returning = flag(value.returning, 'return');
   if (value.closed !== undefined && value.closed !== 'failed') throw invalid('Operation record closing is invalid');
@@ -339,6 +354,7 @@ function parseOperationRecord(value: unknown, instanceId: string): OperationReco
     ...(value.manifest === undefined ? {} : { manifest: parseManifest(value.manifest) }),
     ...(value.node_path === undefined ? {} : { node_path: parseNodePathChange(value.node_path) }),
     ...(mode ? { mode } : {}),
+    ...(upgrade ? { onecli_upgrade: upgrade } : {}),
     follow_ups: list(value.follow_ups, 'follow-ups', parseFollowUp),
     ...(noRollbackTarget ? { no_rollback_target: true as const } : {}),
     ...(returning ? { returning: true as const } : {}),
@@ -642,6 +658,20 @@ async function currentRecord(operation: InstanceOperation): Promise<OperationRec
   const record = await readOperationRecord(operation.paths, operation.instanceId);
   if (!record) throw new GwsEaError('operation_missing', 'This assistant has no update or rollback under way');
   return record;
+}
+
+/**
+ * pointCurrent publishes the link before the journal advances. After a crash the
+ * target may already have served, so record the switch before removing that
+ * evidence, replaying a restore, or deciding an update can simply be discarded.
+ */
+export async function readContinuingOperation(operation: InstanceOperation): Promise<OperationRecord | undefined> {
+  operation.assertActive();
+  const { paths, instanceId } = operation;
+  const record = await readOperationRecord(paths, instanceId);
+  if (record?.phase !== 'snapshotted' || record.returning || record.closed) return record;
+  if ((await readCurrent(paths.instanceLayout(instanceId))) !== releaseName(record.to.deployed_commit)) return record;
+  return advanceOperation(operation, 'switched');
 }
 
 /**

@@ -27,34 +27,23 @@ sandbox is outside gws-ea's egress identity.
 ## Gateway version
 
 GWS-EA pins its own OneCLI gateway in `src/gws-ea/versions.json`, independently
-of the `add-onecli` skill's pin. `1.42.0` includes the gateway-side
-host-enforcement fix: never import a real credential into a `1.41.0` runtime.
-GWS-EA's pin is never older than add-onecli's unless GWS-EA reviewed that pin
-and recorded here why it stays behind; `onecli-gateway-image.test.ts` fails
-otherwise.
+of the `add-onecli` skill's pin. Both currently use `1.45.0`. The wrapper test
+checks that the GWS-EA pin keeps pace with the skill.
 
-add-onecli moved to `1.45.0` for OneCLI's agent grants. GWS-EA reviewed that pin
-on 2026-11-10 (`REVIEWED_ADD_ONECLI_GATEWAY`) and stays on `1.42.0`:
+On the supported `1.42.0` to `1.45.0` upgrade, the host stops the assistant
+and OneCLI writers and saves an owner-only Postgres dump in the same snapshot
+as the assistant's state. It verifies the dump's size, SHA-256 and instance
+identity before a restore. The new app must report a successful conversion
+and serve explicit grants during the same boot before the assistant starts.
+Rolling back across the conversion restores the old database, even when the
+assistant keeps its current messages and memory.
 
-- The move carries no fix GWS-EA's gateway needs. OneCLI 1.43's OAuth callback
-  fixes reach only the app's OAuth flow, which GWS-EA leaves unconfigured on a
-  loopback-only port, and its `/token` intercept fix concerns secrets on
-  `oauth2.googleapis.com` and app connections, neither of which GWS-EA has.
-- GWS-EA's own administration relies on what 1.43 and 1.44 remove: main's `all`
-  secret mode (`src/gws-ea/identity.ts`, checked by provisioning and status) and
-  each chat agent's `selective` mode holding only the model secret
-  (`src/modules/gws-ea-chat-agents/gateway.ts`), set through the per-agent
-  secret-mode and assignment routes.
-- A 1.44 or later gateway converts every agent's mode into grants on its first
-  start and migrates its database one way; a 1.42 gateway cannot run on it
-  again without a restored backup.
-- The add-onecli payload's model-credential grant step attaches nothing here:
-  1.42 answers its grants route as an unknown route.
-
-Moving to grants is a change of its own: the admin client on the grants routes,
-main's and the chat agents' access expressed as grants, and a way for live
-assistants to cross the conversion, since an update keeps the OneCLI version an
-assistant runs.
+Main receives the model and the seven standard Google credentials. Explicit
+operator grants survive reconciliation. OneCLI can hold two tokens for
+`www.googleapis.com`, so a Calendar helper gets `google-calendar-only`
+without the Drive scope carried by Main's `google-calendar` token. The host
+revokes the wider grant before approving a narrower selection, including for
+running sessions. Principal-added apps keep their credentials on the host.
 
 GWS-EA administers OneCLI over its REST API alone (`src/gws-ea/onecli-admin.ts`),
 so the pin moves only after `onecli-admin.contract.test.ts` passes against the

@@ -15,6 +15,7 @@ import {
   onecliSecretMatchesCredentialMetadata,
   persistOnecliApiKeyFiles,
   prepareReleaseGatewayImage,
+  readOnecliAppBoot,
   reconcileOnecliRuntime,
   removeOnecliRuntime,
   stopOnecliRuntime,
@@ -25,12 +26,14 @@ import {
 } from './onecli.js';
 import {
   createOnecliRuntimeLayout,
+  parseOnecliComposeImages,
   ONECLI_WAIT_TIMEOUT_SECONDS,
   renderOnecliCompose,
   type OnecliPins,
   type OnecliRuntimeLayout,
 } from './onecli-compose.js';
 import { computeWrapperImageHash, wrapperImageTag } from './onecli-gateway-image.js';
+import { readOwnerOnlyFile } from './secrets.js';
 import { GwsEaError } from './types.js';
 
 const INSTANCE_ID = '12345678-1234-4123-8123-123456789abc';
@@ -226,6 +229,8 @@ const SERVICES = ['postgres', 'app', 'gateway'] as const;
 /** One service's container: each one Compose (re)creates has a new ID and the config hash it was created from. */
 interface FakeContainer {
   readonly id: string;
+  readonly image?: string;
+  readonly startedAt?: string;
   readonly running: boolean;
   readonly health: Health;
   readonly configHash: string;
@@ -286,6 +291,7 @@ function containerJson(layout: OnecliRuntimeLayout, service: ServiceName, contai
   return {
     Id: container.id,
     Config: {
+      Image: container.image,
       Labels: {
         'com.docker.compose.project': layout.project,
         'com.docker.compose.service': service,
@@ -294,6 +300,7 @@ function containerJson(layout: OnecliRuntimeLayout, service: ServiceName, contai
       },
     },
     State: {
+      StartedAt: container.startedAt,
       Running: container.running,
       Status: container.running ? 'running' : 'exited',
       Health: { Status: container.health },
@@ -328,13 +335,21 @@ function dockerWorld(
     ],
   };
   let created = 0;
-  const create = (service: ServiceName, health: Health, configHash: string): FakeContainer => {
+  const create = (service: ServiceName, health: Health, configHash: string, image: string): FakeContainer => {
     created += 1;
-    return { id: `id-${service}-${created}`, running: true, health, configHash };
+    return {
+      id: `id-${service}-${created}`,
+      image,
+      startedAt: '2026-11-26T12:00:00.000000000Z',
+      running: true,
+      health,
+      configHash,
+    };
   };
   const seeded = composeHashes(deployed);
+  const images = parseOnecliComposeImages(deployed);
   for (const [service, state] of Object.entries(initial) as Array<[ServiceName, Health | 'stopped']>) {
-    const container = create(service, state === 'stopped' ? 'unhealthy' : state, seeded[service]);
+    const container = create(service, state === 'stopped' ? 'unhealthy' : state, seeded[service], images[service]);
     world.services.set(service, state === 'stopped' ? { ...container, running: false } : container);
   }
   const fileHashes = async () => composeHashes(await readFile(layout.composeFile, 'utf8'));
@@ -404,12 +419,13 @@ function dockerWorld(
     if (args[0] === 'compose' && args.includes('up')) {
       if (world.failUp) throw world.failUp;
       const hashes = await fileHashes();
+      const currentImages = parseOnecliComposeImages(await readFile(layout.composeFile, 'utf8'));
       const named = SERVICES.filter((service) => args.slice(args.indexOf('up') + 1).includes(service));
       for (const service of named.length > 0 ? named : SERVICES) {
         const current = world.services.get(service);
         // Compose recreates a container whose service's config hash changed, and only starts a stopped one.
         if (!current || args.includes('--force-recreate') || current.configHash !== hashes[service]) {
-          world.services.set(service, create(service, world.startsAs, hashes[service]));
+          world.services.set(service, create(service, world.startsAs, hashes[service], currentImages[service]));
         } else if (!current.running) {
           world.services.set(service, { ...current, running: true, health: world.startsAs });
         }
@@ -1522,6 +1538,22 @@ describe('OneCLI 1.42 -> 1.45 upgrade, backup, restore, and grant conversion', (
   const TO_PINS: OnecliPins = { gateway: '1.45.0' };
   const VALID_DUMP = `-- PostgreSQL database dump\nCREATE TABLE agents (id text);\n-- PostgreSQL database dump complete\n`;
 
+  function expectPostgresOnly(world: DockerWorld): void {
+    expect(world.services.get('app')?.running).toBe(false);
+    expect(world.services.get('gateway')?.running).toBe(false);
+    expect(world.services.get('postgres')?.running).toBe(true);
+  }
+
+  async function makeBackup(layout: OnecliRuntimeLayout, sql: string): Promise<string> {
+    const file = path.join(layout.rootDirectory, 'saved.sql');
+    const { runner } = dockerWorld(layout, { postgres: 'healthy', app: 'healthy', gateway: 'healthy' });
+    await backupOnecliDatabase(layout, file, {
+      dockerCommandRunner: async (command) =>
+        command.args.includes('exec') ? { stdout: sql, stderr: '' } : runner(command),
+    });
+    return file;
+  }
+
   it('pulls the target base image and builds the target wrapper when upgrading 1.42.0 -> 1.45.0', async () => {
     const layout = await layoutFixture();
     const fromHash = await computeWrapperImageHash(FROM_PINS);
@@ -1585,6 +1617,7 @@ describe('OneCLI 1.42 -> 1.45 upgrade, backup, restore, and grant conversion', (
     const execCalls: OnecliCommand[] = [];
     const runner: OnecliCommandRunner = async (command) => {
       if (command.args[0] === 'compose' && command.args.includes('exec')) {
+        expectPostgresOnly(world);
         execCalls.push(command);
         return { stdout: dumpOutput, stderr: '' };
       }
@@ -1594,14 +1627,11 @@ describe('OneCLI 1.42 -> 1.45 upgrade, backup, restore, and grant conversion', (
     const backupFile = path.join(layout.rootDirectory, 'backups', 'onecli-db.sql');
     await backupOnecliDatabase(layout, backupFile, { dockerCommandRunner: runner });
 
-    // App and gateway were stopped before pg_dump; postgres stayed running.
-    expect(world.services.get('app')?.running).toBe(false);
-    expect(world.services.get('gateway')?.running).toBe(false);
-    expect(world.services.get('postgres')?.running).toBe(true);
+    expectPostgresOnly(world);
     expect(execCalls).toHaveLength(1);
     expect(execCalls[0]?.privateOutput).toBe(true);
     expect(execCalls[0]?.args.join(' ')).toContain('pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"');
-    expect(await readFile(backupFile, 'utf8')).toBe(VALID_DUMP);
+    expect(await readFile(backupFile, 'utf8')).toContain(VALID_DUMP);
     expect((await stat(backupFile)).mode & 0o777).toBe(0o600);
 
     // Truncated dump without completion marker is refused without writing the target file.
@@ -1611,6 +1641,64 @@ describe('OneCLI 1.42 -> 1.45 upgrade, backup, restore, and grant conversion', (
       code: 'onecli_backup_failed',
     });
     await expect(stat(badFile)).rejects.toMatchObject({ code: 'ENOENT' });
+    dumpOutput = "-- PostgreSQL database dump\nINSERT INTO log VALUES ('-- PostgreSQL database dump complete');\n";
+    await expect(backupOnecliDatabase(layout, badFile, { dockerCommandRunner: runner })).rejects.toMatchObject({
+      code: 'onecli_backup_failed',
+    });
+    await expect(stat(badFile)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it.each(['altered', 'truncated', 'unverified'] as const)(
+    'rejects %s SQL even with its completion marker before any Docker command',
+    async (damage) => {
+      const layout = await layoutFixture();
+      await writeInstanceCompose(layout);
+      const file = await makeBackup(layout, VALID_DUMP);
+      const original = await readFile(file, 'utf8');
+      await writeFile(
+        file,
+        damage === 'altered'
+          ? original.replace('agents', 'events')
+          : damage === 'truncated'
+            ? original.replace('CREATE TABLE agents (id text);\n', '')
+            : VALID_DUMP,
+      );
+      const runner = vi.fn<OnecliCommandRunner>();
+      await expect(restoreOnecliDatabase(layout, file, { dockerCommandRunner: runner })).rejects.toMatchObject({
+        code: 'onecli_restore_failed',
+      });
+      expect(runner).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects a complete verified dump from another assistant before stopping either writer', async () => {
+    const layout = await layoutFixture();
+    await writeInstanceCompose(layout);
+    const file = await makeBackup(layout, VALID_DUMP);
+    const runner = vi.fn<OnecliCommandRunner>();
+    const other = { ...layout, instanceId: 'ddc2252f-7819-49da-bbe4-d18460984104' };
+    await expect(restoreOnecliDatabase(other, file, { dockerCommandRunner: runner })).rejects.toMatchObject({
+      code: 'onecli_restore_failed',
+    });
+    expect(runner).not.toHaveBeenCalled();
+  });
+
+  it('round trips a dump over 1 MiB with a PostgreSQL 18 trailer without raising the ordinary private file limit', async () => {
+    const layout = await layoutFixture();
+    await writeInstanceCompose(layout);
+    const sql = `-- ${'é'.repeat(550_000)}\n${VALID_DUMP}--\n\n\\unrestrict Pg18Test123\n\n`;
+    const file = await makeBackup(layout, sql);
+    await expect(readOwnerOnlyFile(file)).rejects.toMatchObject({ code: 'unsafe_secret' });
+    const { runner } = dockerWorld(layout, { postgres: 'healthy', app: 'healthy', gateway: 'healthy' });
+    const input: string[] = [];
+    await restoreOnecliDatabase(layout, file, {
+      dockerCommandRunner: async (command) => {
+        if (!command.args.includes('exec')) return runner(command);
+        if (command.input) input.push(command.input);
+        return { stdout: '', stderr: '' };
+      },
+    });
+    expect(input).toEqual([sql]);
   });
 
   it('validates the backup file before touching Postgres, then drops, recreates, and restores via private stdin', async () => {
@@ -1624,6 +1712,7 @@ describe('OneCLI 1.42 -> 1.45 upgrade, backup, restore, and grant conversion', (
     const execCalls: OnecliCommand[] = [];
     const runner: OnecliCommandRunner = async (command) => {
       if (command.args[0] === 'compose' && command.args.includes('exec')) {
+        expectPostgresOnly(world);
         execCalls.push(command);
         return { stdout: '', stderr: '' };
       }
@@ -1640,13 +1729,10 @@ describe('OneCLI 1.42 -> 1.45 upgrade, backup, restore, and grant conversion', (
     expect(execCalls).toEqual([]);
 
     // Complete backup stops app+gateway, drops & recreates DB, and pipes SQL to psql.
-    const backup = path.join(layout.rootDirectory, 'valid.sql');
-    await writeFile(backup, VALID_DUMP, { mode: 0o600 });
+    const backup = await makeBackup(layout, VALID_DUMP);
     await restoreOnecliDatabase(layout, backup, { dockerCommandRunner: runner });
 
-    expect(world.services.get('app')?.running).toBe(false);
-    expect(world.services.get('gateway')?.running).toBe(false);
-    expect(world.services.get('postgres')?.running).toBe(true);
+    expectPostgresOnly(world);
     expect(execCalls).toHaveLength(2);
     expect(execCalls[0]?.args.join(' ')).toContain('dropdb --if-exists --force');
     expect(execCalls[0]?.args.join(' ')).toContain('createdb');
@@ -1655,13 +1741,106 @@ describe('OneCLI 1.42 -> 1.45 upgrade, backup, restore, and grant conversion', (
     expect(execCalls[1]?.privateOutput).toBe(true);
   });
 
+  it('identifies one live app boot by its owned container, start timestamp and running image', async () => {
+    const layout = await layoutFixture();
+    const { world, runner } = dockerWorld(layout, { app: 'healthy' });
+    const app = world.services.get('app')!;
+    const inspect = () => readOnecliAppBoot(layout, { dockerCommandRunner: runner });
+    await expect(inspect()).resolves.toEqual({ id: app.id, startedAt: app.startedAt, version: PINS.gateway });
+    world.strays.set('extra', containerJson(layout, 'app', { ...app, id: 'extra' }));
+    await expect(inspect()).rejects.toThrow();
+    world.strays.clear();
+    world.services.set('app', { ...app, image: 'ghcr.io/onecli/onecli:latest' });
+    await expect(inspect()).rejects.toThrow();
+    world.services.set('app', { ...app, startedAt: '' });
+    await expect(inspect()).rejects.toThrow();
+    world.services.set('app', { ...app, running: false });
+    await expect(inspect()).rejects.toThrow();
+  });
+
+  it('charges slow Docker probes against the conversion deadline and caps the last sleep', async () => {
+    const layout = await layoutFixture();
+    const { runner } = dockerWorld(layout, { app: 'healthy' }, renderOnecliCompose(layout, TO_PINS, GATEWAY_IMAGE));
+    let now = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const timeouts: number[] = [];
+    const sleeps: number[] = [];
+    const probe: OnecliCommandRunner = async (command) => {
+      if (command.args[1] === 'logs') {
+        timeouts.push(command.timeoutMs!);
+        now += 14_250;
+        return { stdout: '', stderr: '' };
+      }
+      return runner(command);
+    };
+    const sleep = async (ms: number) => {
+      sleeps.push(ms);
+      now += ms;
+    };
+    await expect(verifyOnecliGrantConversion(layout, { dockerCommandRunner: probe, sleep })).rejects.toMatchObject({
+      code: 'onecli_grant_conversion_failed',
+    });
+    expect(timeouts).toEqual([30_000, 14_750]);
+    expect(sleeps).toEqual([1000, 500]);
+    expect(now).toBe(30_000);
+  });
+
+  it.each(['restarted', 'replaced', 'exceeded the deadline'] as const)(
+    'rejects a clean summary if the app %s during the grant read',
+    async (change) => {
+      const layout = await layoutFixture();
+      const { world, runner } = dockerWorld(
+        layout,
+        { app: 'healthy' },
+        renderOnecliCompose(layout, TO_PINS, GATEWAY_IMAGE),
+      );
+      const probe: OnecliCommandRunner = async (command) => {
+        if (command.args[1] === 'logs') {
+          return {
+            stdout: '[grant-conversion] Converted 1 agent(s), 0 failed, 0 skipped, 0 preempted, 0 verify-failed\n',
+            stderr: '',
+          };
+        }
+        return runner(command);
+      };
+      let now = 0;
+      vi.spyOn(performance, 'now').mockImplementation(() => now);
+      const fetch = vi.fn(async (input: string | URL | Request) => {
+        const route = new URL(String(input)).pathname;
+        if (route === '/v1/user/api-key') return Response.json({ apiKey: ONECLI_API_KEY });
+        if (route === '/v1/agents') return Response.json([{ id: 'agent', identifier: 'ag-main', name: 'main' }]);
+        expect(route).toBe('/v1/agents/agent/grants');
+        if (change === 'exceeded the deadline') {
+          now += 30_001;
+          return Response.json({ secrets: [] });
+        }
+        const app = world.services.get('app')!;
+        world.services.set(
+          'app',
+          change === 'restarted'
+            ? { ...app, startedAt: '2026-11-26T12:00:01.000000000Z' }
+            : { ...app, id: 'replacement' },
+        );
+        return Response.json({ secrets: [] });
+      });
+      await expect(verifyOnecliGrantConversion(layout, { dockerCommandRunner: probe, fetch })).rejects.toMatchObject({
+        code: 'onecli_grant_conversion_failed',
+      });
+      expect(fetch).toHaveBeenCalledTimes(3);
+    },
+  );
+
   it('verifies [grant-conversion] logs and API state, rejecting non-zero failures or lingering all-mode agents', async () => {
     const layout = await layoutFixture();
-    const { world, runner: baseRunner } = dockerWorld(layout, {
-      postgres: 'healthy',
-      app: 'healthy',
-      gateway: 'healthy',
-    });
+    const { world, runner: baseRunner } = dockerWorld(
+      layout,
+      {
+        postgres: 'healthy',
+        app: 'healthy',
+        gateway: 'healthy',
+      },
+      renderOnecliCompose(layout, TO_PINS, GATEWAY_IMAGE),
+    );
     const appId = world.services.get('app')!.id;
     let logOutput =
       '[grant-conversion] Converted 2 agent(s), 0 failed, 0 skipped, 0 preempted, 0 verify-failed in 12ms\n';
@@ -1670,9 +1849,6 @@ describe('OneCLI 1.42 -> 1.45 upgrade, backup, restore, and grant conversion', (
     ];
 
     const runner: OnecliCommandRunner = async (command) => {
-      if (command.args[0] === 'container' && command.args[1] === 'inspect' && command.args[2] === '--format') {
-        return { stdout: '2026-11-26T12:00:00.000000000Z\n', stderr: '' };
-      }
       if (command.args[0] === 'container' && command.args[1] === 'logs') {
         expect(command.args).toEqual(['container', 'logs', '--since', '2026-11-26T12:00:00.000000000Z', appId]);
         return { stdout: logOutput, stderr: '' };
@@ -1728,9 +1904,6 @@ describe('OneCLI 1.42 -> 1.45 upgrade, backup, restore, and grant conversion', (
     );
     let logsChecked = false;
     const runner: OnecliCommandRunner = async (command) => {
-      if (command.args[0] === 'container' && command.args[1] === 'inspect' && command.args[2] === '--format') {
-        return { stdout: '2026-11-26T12:00:00Z\n', stderr: '' };
-      }
       if (command.args[0] === 'container' && command.args[1] === 'logs') {
         logsChecked = true;
         return {

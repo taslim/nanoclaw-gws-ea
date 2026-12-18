@@ -29,7 +29,7 @@ import { resolveTimezone } from '../../timezone.js';
 import { getGwsEaProfile, getExternalEmailAgentGroupId as readExternalEmailPointer } from '../gws-ea-profile/db.js';
 import { registerGuidance } from '../gws-ea-profile/guidance.js';
 import { escapeMarkdownInline } from '../gws-ea-profile/markdown.js';
-import { reconcileSealedGateway } from '../gws-ea-sealed-gateway/gateway.js';
+import { reconcileSealedGateway, sealedGatewayAdmission } from '../gws-ea-sealed-gateway/gateway.js';
 import { BRIDGE_ACTIONS } from './bridge.js';
 import { destinationViolations } from './destination-policy.js';
 import { EXTERNAL_EMAIL_NAME, ensureExternalEmailGroup, externalEmailDrift } from './group.js';
@@ -65,6 +65,7 @@ registerSessionAdmissionPolicy('gws-ea-external-email:stamped-reach', async ({ k
   const session = await getSession(key.sessionId);
   const problems = await externalEmailDrift(agentGroupId, { sessionProvider: session?.agent_provider ?? null });
   if (problems.length > 0) throw new Error(`external-email may not start: ${problems.join('; ')}`);
+  return sealedGatewayAdmission(agentGroupId, EXTERNAL_EMAIL_NAME);
 });
 
 // Whom it works for, once, rather than on every email it reads: the

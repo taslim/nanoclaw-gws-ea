@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" />
 /**
  * The OneCLI admin client against a real OneCLI. It runs Docker, so
  * it is opt-in: with `GWS_EA_ONECLI_CONTRACT=1` it brings up a throwaway
@@ -15,18 +16,20 @@
  * until it is.
  */
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest';
 
 import {
   createProviderCredentialConnection,
   listOneCliCredentialsForHost,
   removeOneCliCredentialsById,
 } from '../gateway-providers/onecli-credentials.js';
+import { reconcileGroupGoogleGrants } from '../modules/gws-ea-google/gateway-grants.js';
+import { CALENDAR_ONLY_CREDENTIAL } from '../modules/gws-ea-google/grant.js';
 import {
   backupOnecliDatabase,
   findCredentialSecret,
@@ -216,19 +219,22 @@ describe.runIf(CONTRACT)(`the OneCLI admin client against OneCLI ${ONECLI_GATEWA
 
       expect(await admin.listAgentSecretGrants(agent!.id)).toEqual([]);
 
-      const secrets = await admin.listSecrets();
-      const [firstSecret, secondSecret] = secrets.map((s) => s.id as string);
-      expect(firstSecret).toBeTruthy();
-      expect(secondSecret).toBeTruthy();
+      const createGrant = (name: string) =>
+        admin.createSecret({
+          name: `Contract grants ${name}`,
+          type: 'generic',
+          value: `contract-${name}-value`,
+          hostPattern: `${name}.grants.example.test`,
+          headerName: 'x-api-key',
+        });
+      const firstSecret = await createGrant('first');
+      const secondSecret = await createGrant('second');
+      await admin.attachAgentSecretGrant(agent!.id, firstSecret);
+      await admin.attachAgentSecretGrant(agent!.id, secondSecret);
+      expect((await admin.listAgentSecretGrants(agent!.id)).slice().sort()).toEqual([firstSecret, secondSecret].sort());
 
-      await admin.attachAgentSecretGrant(agent!.id, firstSecret!);
-      await admin.attachAgentSecretGrant(agent!.id, secondSecret!);
-      expect((await admin.listAgentSecretGrants(agent!.id)).slice().sort()).toEqual(
-        [firstSecret!, secondSecret!].sort(),
-      );
-
-      await admin.detachAgentSecretGrant(agent!.id, secondSecret!);
-      expect(await admin.listAgentSecretGrants(agent!.id)).toEqual([firstSecret!]);
+      await admin.detachAgentSecretGrant(agent!.id, secondSecret);
+      expect(await admin.listAgentSecretGrants(agent!.id)).toEqual([firstSecret]);
 
       const legacy = await fetch(new URL(`/v1/agents/${encodeURIComponent(agent!.id)}/secret-mode`, layout!.appUrl), {
         method: 'PATCH',
@@ -296,13 +302,32 @@ describe.runIf(CONTRACT)(`the OneCLI admin client against OneCLI ${ONECLI_GATEWA
   );
 });
 
+async function upgradeWorkspace() {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'gws-ea-onecli-upgrade-contract-'));
+  const cleanup = new AsyncDisposableStack();
+  cleanup.defer(() => rm(root, { recursive: true, force: true }));
+  // Vitest preserves the test's own failure if disposal also fails.
+  onTestFinished(() => cleanup.disposeAsync(), TEARDOWN_TIMEOUT_MS);
+  return { root, cleanup };
+}
+
+it('removes the upgrade workspace and its SQL dump even when Docker teardown fails', async () => {
+  const { root, cleanup } = await upgradeWorkspace();
+  await writeFile(path.join(root, 'onecli-db-142.sql'), 'private dump');
+  cleanup.defer(async () => {
+    throw new Error('Docker did not respond');
+  });
+  await expect(cleanup.disposeAsync()).rejects.toThrow('Docker did not respond');
+  await expect(stat(root)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
 describe.runIf(CONTRACT)('OneCLI 1.42.0 -> 1.45.0 -> 1.42.0 upgrade and rollback contract', () => {
   it(
     'backs up 1.42.0 Postgres, upgrades to 1.45.0 with verified grant conversion, and rolls back cleanly to 1.42.0',
     async () => {
       const fromPins = { gateway: '1.42.0' } as const;
       const toPins = { gateway: ONECLI_GATEWAY_VERSION } as const;
-      const upgradeRoot = await mkdtemp(path.join(os.tmpdir(), 'gws-ea-onecli-upgrade-contract-'));
+      const { root: upgradeRoot, cleanup } = await upgradeWorkspace();
       const dockerEndpoint = await resolveDockerEndpoint();
       const [appPort, gatewayPort] = await freePorts();
       const upgradeLayout = createOnecliRuntimeLayout({
@@ -323,122 +348,142 @@ describe.runIf(CONTRACT)('OneCLI 1.42.0 -> 1.45.0 -> 1.42.0 upgrade and rollback
         });
       const wrapper142 = await resolveWrapperGatewayImage(fromPins);
       const wrapper145 = await resolveWrapperGatewayImage(toPins);
-      const built142 = (await docker(['image', 'ls', '--quiet', wrapper142.image])).stdout.trim() === '';
-      const built145 = (await docker(['image', 'ls', '--quiet', wrapper145.image])).stdout.trim() === '';
-
-      try {
-        // 1. Bring up a real 1.42.0 OneCLI stack with main (all) and browser (selective, model-only).
-        const receipt142 = await reconcileOnecliRuntime(upgradeLayout, fromPins);
-        const key142 = await fetchOnecliApiKey(upgradeLayout.appUrl);
-        const admin142 = createOnecliAdmin(upgradeLayout.appUrl, key142);
-
-        const model = await importProviderCredential(receipt142, {
-          name: 'Anthropic',
-          type: 'anthropic',
-          value: `sk-ant-api03-upgrade-${'0'.repeat(80)}`,
-          hostPattern: 'api.anthropic.com',
-        });
-        const gcal = await admin142.createSecret({
-          name: 'google-calendar',
-          type: 'generic',
-          value: 'ya29-upgrade-calendar-token',
-          hostPattern: 'www.googleapis.com',
-          headerName: 'Authorization',
-          valueFormat: 'Bearer {value}',
-        });
-        const opMcp = await admin142.createSecret({
-          name: 'Operator MCP',
-          type: 'generic',
-          value: 'op-mcp-secret-value',
-          hostPattern: 'mcp.operator.example.test',
-          headerName: 'Authorization',
-          valueFormat: 'Bearer {value}',
-        });
-
-        const mainGroup = `ag-main-${randomUUID().slice(0, 8)}`;
-        const browserGroup = `ag-browser-${randomUUID().slice(0, 8)}`;
-        await admin142.createAgent({ name: 'main', identifier: mainGroup });
-        await admin142.createAgent({ name: 'browser', identifier: browserGroup });
-        const agents142 = await admin142.listAgents();
-        const mainAgent = agents142.find((agent) => agent.identifier === mainGroup)!;
-        const browserAgent = agents142.find((agent) => agent.identifier === browserGroup)!;
-        expect(mainAgent.secretMode).toBe('all');
-
-        // Configure browser as selective + model-only using legacy 1.42 routes.
-        const setMode = await fetch(
-          new URL(`/v1/agents/${encodeURIComponent(browserAgent.id)}/secret-mode`, upgradeLayout.appUrl),
-          {
-            method: 'PATCH',
-            headers: { authorization: `Bearer ${key142}`, 'content-type': 'application/json' },
-            body: JSON.stringify({ mode: 'selective' }),
-          },
-        );
-        expect(setMode.ok).toBe(true);
-        const setSecrets = await fetch(
-          new URL(`/v1/agents/${encodeURIComponent(browserAgent.id)}/secrets`, upgradeLayout.appUrl),
-          {
-            method: 'PUT',
-            headers: { authorization: `Bearer ${key142}`, 'content-type': 'application/json' },
-            body: JSON.stringify({ secretIds: [model.id] }),
-          },
-        );
-        expect(setSecrets.ok).toBe(true);
-
-        // 2. Stage the 1.45.0 image while 1.42.0 serves, then take a fenced Postgres backup.
-        const change = await prepareReleaseGatewayImage(upgradeLayout, { from: fromPins, to: toPins });
-        expect(change).toEqual({
-          current: wrapper142.image,
-          release: wrapper145.image,
-          currentVersion: fromPins.gateway,
-          releaseVersion: toPins.gateway,
-        });
-        const backupFile = path.join(upgradeRoot, 'onecli-db-142.sql');
-        await backupOnecliDatabase(upgradeLayout, backupFile);
-
-        // 3. Upgrade to 1.45.0 via restoreReleaseGateway (isolation + [grant-conversion] gate).
-        const compose142 = renderOnecliCompose(upgradeLayout, fromPins, wrapper142.image);
-        const compose145 = renderOnecliCompose(upgradeLayout, toPins, wrapper145.image);
-        await restoreReleaseGateway(upgradeLayout, toPins, { compose: compose145, left: compose142 });
-        await verifyOnecliGrantConversion(upgradeLayout);
-
-        const admin145 = createOnecliAdmin(upgradeLayout.appUrl, key142);
-        const agents145 = await admin145.listAgents();
-        expect(agents145.every((agent) => agent.secretMode !== 'all')).toBe(true);
-        expect((await admin145.listAgentSecretGrants(mainAgent.id)).slice().sort()).toEqual(
-          [model.id, gcal, opMcp].sort(),
-        );
-        expect(await admin145.listAgentSecretGrants(browserAgent.id)).toEqual([model.id]);
-
-        // Mutate 1.45.0 so rollback visibly restores pre-upgrade state.
-        const postUpgradeSecret = await admin145.createSecret({
-          name: 'Post-upgrade secret',
-          type: 'generic',
-          value: 'post-upgrade-value',
-          hostPattern: 'post.upgrade.example.test',
-          headerName: 'x-api-key',
-        });
-        await admin145.attachAgentSecretGrant(mainAgent.id, postUpgradeSecret);
-
-        // 4. Roll back Postgres from the 1.42.0 backup and restore 1.42.0 Compose.
-        await restoreOnecliDatabase(upgradeLayout, backupFile);
-        await restoreReleaseGateway(upgradeLayout, fromPins, { compose: compose142, left: compose145 });
-
-        const secretsBack = await admin142.listSecrets();
-        expect(secretsBack.map((secret) => secret.id)).toEqual(expect.arrayContaining([model.id, gcal, opMcp]));
-        expect(secretsBack.some((secret) => secret.id === postUpgradeSecret)).toBe(false);
-        const agentsBack = await admin142.listAgents();
-        expect(agentsBack.find((agent) => agent.id === mainAgent.id)?.secretMode).toBe('all');
-        expect(agentsBack.find((agent) => agent.id === browserAgent.id)?.secretMode).toBe('selective');
-      } finally {
-        await removeOnecliRuntime(upgradeLayout);
-        if (built142 && (await docker(['image', 'ls', '--quiet', wrapper142.image])).stdout.trim() !== '') {
-          await docker(['image', 'rm', wrapper142.image]);
-        }
-        if (built145 && (await docker(['image', 'ls', '--quiet', wrapper145.image])).stdout.trim() !== '') {
-          await docker(['image', 'rm', wrapper145.image]);
-        }
-        await rm(upgradeRoot, { recursive: true, force: true });
+      for (const { image } of [wrapper142, wrapper145]) {
+        const exists = async () => (await docker(['image', 'ls', '--quiet', image])).stdout.trim() !== '';
+        if (!(await exists()))
+          cleanup.defer(async () => {
+            if (await exists()) await docker(['image', 'rm', image]);
+          });
       }
+      cleanup.defer(() => removeOnecliRuntime(upgradeLayout));
+
+      // 1. Bring up a real 1.42.0 OneCLI stack with main (all) and browser (selective, model-only).
+      const receipt142 = await reconcileOnecliRuntime(upgradeLayout, fromPins);
+      const key142 = await fetchOnecliApiKey(upgradeLayout.appUrl);
+      const admin142 = createOnecliAdmin(upgradeLayout.appUrl, key142);
+
+      const model = await importProviderCredential(receipt142, {
+        name: 'Anthropic',
+        type: 'anthropic',
+        value: `sk-ant-api03-upgrade-${'0'.repeat(80)}`,
+        hostPattern: 'api.anthropic.com',
+      });
+      const gcal = await admin142.createSecret({
+        name: 'google-calendar',
+        type: 'generic',
+        value: 'ya29-upgrade-calendar-token',
+        hostPattern: 'www.googleapis.com',
+        headerName: 'Authorization',
+        valueFormat: 'Bearer {value}',
+      });
+      const opMcp = await admin142.createSecret({
+        name: 'Operator MCP',
+        type: 'generic',
+        value: 'op-mcp-secret-value',
+        hostPattern: 'mcp.operator.example.test',
+        headerName: 'Authorization',
+        valueFormat: 'Bearer {value}',
+      });
+
+      const mainGroup = `ag-main-${randomUUID().slice(0, 8)}`;
+      const browserGroup = `ag-browser-${randomUUID().slice(0, 8)}`;
+      await admin142.createAgent({ name: 'main', identifier: mainGroup });
+      await admin142.createAgent({ name: 'browser', identifier: browserGroup });
+      const agents142 = await admin142.listAgents();
+      const mainAgent = agents142.find((agent) => agent.identifier === mainGroup)!;
+      const browserAgent = agents142.find((agent) => agent.identifier === browserGroup)!;
+      expect(mainAgent.secretMode).toBe('all');
+
+      // Configure browser as selective + model-only using legacy 1.42 routes.
+      const setMode = await fetch(
+        new URL(`/v1/agents/${encodeURIComponent(browserAgent.id)}/secret-mode`, upgradeLayout.appUrl),
+        {
+          method: 'PATCH',
+          headers: { authorization: `Bearer ${key142}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ mode: 'selective' }),
+        },
+      );
+      expect(setMode.ok).toBe(true);
+      const setSecrets = await fetch(
+        new URL(`/v1/agents/${encodeURIComponent(browserAgent.id)}/secrets`, upgradeLayout.appUrl),
+        {
+          method: 'PUT',
+          headers: { authorization: `Bearer ${key142}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ secretIds: [model.id] }),
+        },
+      );
+      expect(setSecrets.ok).toBe(true);
+
+      // 2. Stage the 1.45.0 image while 1.42.0 serves, then take a fenced Postgres backup.
+      const change = await prepareReleaseGatewayImage(upgradeLayout, { from: fromPins, to: toPins });
+      expect(change).toEqual({
+        current: wrapper142.image,
+        release: wrapper145.image,
+        currentVersion: fromPins.gateway,
+        releaseVersion: toPins.gateway,
+      });
+      const backupFile = path.join(upgradeRoot, 'onecli-db-142.sql');
+      await backupOnecliDatabase(upgradeLayout, backupFile);
+
+      // 3. Upgrade to 1.45.0 via restoreReleaseGateway (isolation + [grant-conversion] gate).
+      const compose142 = renderOnecliCompose(upgradeLayout, fromPins, wrapper142.image);
+      const compose145 = renderOnecliCompose(upgradeLayout, toPins, wrapper145.image);
+      await restoreReleaseGateway(upgradeLayout, toPins, { compose: compose145, left: compose142 });
+      await verifyOnecliGrantConversion(upgradeLayout);
+
+      const admin145 = createOnecliAdmin(upgradeLayout.appUrl, key142);
+      const agents145 = await admin145.listAgents();
+      expect(agents145.every((agent) => agent.secretMode !== 'all')).toBe(true);
+      expect((await admin145.listAgentSecretGrants(mainAgent.id)).slice().sort()).toEqual(
+        [model.id, gcal, opMcp].sort(),
+      );
+      expect(await admin145.listAgentSecretGrants(browserAgent.id)).toEqual([model.id]);
+
+      // Two tokens share a host. Only main keeps the token that also permits Drive.
+      const calendarOnly = await admin145.createSecret({
+        name: CALENDAR_ONLY_CREDENTIAL.secretName,
+        type: 'generic',
+        value: 'ya29-calendar-only-token',
+        hostPattern: CALENDAR_ONLY_CREDENTIAL.host,
+        headerName: 'Authorization',
+        valueFormat: 'Bearer {value}',
+      });
+      const helperGroup = `ag-helper-${randomUUID().slice(0, 8)}`;
+      await admin145.createAgent({ name: 'helper', identifier: helperGroup });
+      const helper = (await admin145.listAgents()).find((agent) => agent.identifier === helperGroup)!;
+      await admin145.attachAgentSecretGrant(helper.id, gcal);
+      await reconcileGroupGoogleGrants(helperGroup, {
+        admin: admin145,
+        mainGroupId: () => mainGroup,
+        getCapabilities: async () => new Set(['google-calendar']),
+      });
+      expect(await admin145.listAgentSecretGrants(helper.id)).toEqual([calendarOnly]);
+      expect((await admin145.listAgentSecretGrants(mainAgent.id)).slice().sort()).toEqual(
+        [model.id, gcal, opMcp].sort(),
+      );
+
+      // 4. Roll back Postgres from the 1.42.0 backup and restore 1.42.0 Compose.
+      const quarantineFile = path.join(upgradeRoot, 'onecli-db-145.sql');
+      await backupOnecliDatabase(upgradeLayout, quarantineFile);
+      await restoreOnecliDatabase(upgradeLayout, backupFile);
+      await restoreReleaseGateway(upgradeLayout, fromPins, { compose: compose142, left: compose145 });
+
+      const secretsBack = await admin142.listSecrets();
+      expect(secretsBack.map((secret) => secret.id)).toEqual(expect.arrayContaining([model.id, gcal, opMcp]));
+      expect(secretsBack.some((secret) => secret.id === calendarOnly)).toBe(false);
+      const agentsBack = await admin142.listAgents();
+      expect(agentsBack.some((agent) => agent.identifier === helperGroup)).toBe(false);
+      expect(agentsBack.find((agent) => agent.id === mainAgent.id)?.secretMode).toBe('all');
+      expect(agentsBack.find((agent) => agent.id === browserAgent.id)?.secretMode).toBe('selective');
+
+      // 5. A failed rollback has to bring back an already converted database, including post-update grants.
+      await restoreOnecliDatabase(upgradeLayout, quarantineFile);
+      await restoreReleaseGateway(upgradeLayout, toPins, { compose: compose145, left: compose142 });
+      expect(await admin145.listAgentSecretGrants(helper.id)).toEqual([calendarOnly]);
+      expect(await admin145.listAgentSecretGrants(browserAgent.id)).toEqual([model.id]);
+      expect((await admin145.listAgentSecretGrants(mainAgent.id)).slice().sort()).toEqual(
+        [model.id, gcal, opMcp].sort(),
+      );
     },
     START_TIMEOUT_MS,
   );
