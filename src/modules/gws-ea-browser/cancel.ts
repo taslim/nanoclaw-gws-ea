@@ -567,7 +567,6 @@ async function finishBrowserJobCancellationInternal(
       if (firstError !== undefined) throw firstError;
     })(),
     (async () => {
-      if (result.status === 'cancelled') await retireClosedDecisionCards(result.job.id);
       if (!result.withdrawnCards?.length) return;
       await finishDetachedWatchCardWithdrawals(
         db,
@@ -630,6 +629,12 @@ async function finishBrowserJobCancellationInternal(
         remainingWaiters = queue ? latestWaiters.filter((waiter) => !wokenWaiters.has(waiter)) : [];
       }
       finalWaitingJobs = [...new Set([...allWaitingJobs, ...wokenWaiters])];
+    })(),
+    (async () => {
+      if (result.status !== 'cancelled') return;
+      await retireClosedDecisionCards(result.job.id).catch(() => {
+        log.warn('Browser decision card cleanup deferred after cancellation', { errandId: result.job.id });
+      });
     })(),
   ]);
   const paymentFailed = cleanup[0].status === 'rejected';

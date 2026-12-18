@@ -34,6 +34,7 @@ import { upsertUser } from '../permissions/db/users.js';
 import { upsertUserDm } from '../permissions/db/user-dms.js';
 import './index.js';
 import * as credentialOps from './credential-operations.js';
+import * as decisionApproval from './decision-approval.js';
 import {
   SETTLE_HOLD_APPROVAL_ACTION,
   applyPrincipalHoldSettlement,
@@ -274,6 +275,38 @@ it('derives awaiting and watching state and cancels watches before a later tick 
   expect(await getDb().get('SELECT status FROM gws_ea_browser_watches WHERE id=?', 'watch')).toEqual({
     status: 'cancelled',
   });
+});
+
+it('finishes detached watch cards when decision card retirement fails during cancellation', async () => {
+  const job = (await readBrowserJob(session.thread_id!))!.job;
+  const at = new Date().toISOString();
+  await getDb().run(
+    `INSERT INTO gws_ea_browser_watches(id,job_id,site,address,bounds_json,status,created_at,updated_at,next_check_at)
+     VALUES('watch',?,'shop.example','https://shop.example/stock','{}','awaiting_principal',?,?,?)`,
+    job.id,
+    at,
+    at,
+    at,
+  );
+  await createPendingApproval({
+    approval_id: 'watch-card',
+    request_id: 'watch-setup',
+    action: 'browser_watch_setup',
+    payload: JSON.stringify({ watchId: 'watch' }),
+    created_at: at,
+    title: 'Watch for stock?',
+    options_json: '[]',
+  });
+  const retire = vi.spyOn(decisionApproval, 'retireClosedDecisionCards').mockRejectedValueOnce(new Error('busy'));
+
+  await expect(cancelBrowserJob(job.id)).resolves.toMatchObject({ status: 'cancelled' });
+  expect(retire).toHaveBeenCalledWith(job.id);
+  expect(
+    await getDb().get(
+      'SELECT status, approval_finished_at FROM gws_ea_browser_watches WHERE approval_id = ?',
+      'watch-card',
+    ),
+  ).toEqual({ status: 'cancelled', approval_finished_at: expect.any(String) });
 });
 
 describe('cancelling a job with credential attempts', () => {

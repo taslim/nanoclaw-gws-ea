@@ -1029,6 +1029,7 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
     let evaluateCount = 0;
     const fakeHandle = {
       ownerFrame: vi.fn(async () => ({
+        page: () => pageWithRef,
         isDetached: () => false,
         url: () => 'https://shop.example/checkout',
       })),

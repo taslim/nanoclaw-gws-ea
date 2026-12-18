@@ -158,16 +158,19 @@ export function decisionDeadline(
   row: Pick<BrowserDecisionRow, 'kind' | 'binding_json' | 'expires_at' | 'created_at'>,
 ): string | null {
   if (row.kind !== 'judge_confirm' || row.binding_json === null) return row.expires_at;
+  // A malformed grant expires on creation. Its stored wall-clock deadline
+  // can precede the logical creation time when the clock moved backwards.
+  const invalidDeadline = row.expires_at !== null && row.expires_at < row.created_at ? row.expires_at : row.created_at;
   let binding: unknown;
   try {
     binding = JSON.parse(row.binding_json);
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
-    return row.created_at;
+    return invalidDeadline;
   }
   const bound = isRecord(binding) && typeof binding.expires_at === 'string' ? Date.parse(binding.expires_at) : NaN;
   const deadline = row.expires_at === null ? bound : Math.min(bound, Date.parse(row.expires_at));
-  return Number.isFinite(deadline) ? new Date(deadline).toISOString() : row.created_at;
+  return Number.isFinite(deadline) ? new Date(deadline).toISOString() : invalidDeadline;
 }
 
 export function decisionExpired(row: BrowserDecisionRow, nowMs: number): boolean {
@@ -308,6 +311,7 @@ export interface OpenDecisionInput {
   readonly id?: string;
   readonly errandId: string;
   readonly expectedEpoch: number;
+  readonly expectedMandateRevision?: number;
   readonly kind: BrowserDecisionKind;
   readonly approvalId?: string | null;
   readonly prompt: Record<string, unknown>;
@@ -1289,6 +1293,9 @@ export class ErrandControlCoordinator {
       if (!errand) return { ok: false, reason: 'not_found' };
       if (errand.control_epoch !== input.expectedEpoch) return { ok: false, reason: 'stale_epoch' };
       if (errand.controller !== 'agent') return { ok: false, reason: 'invalid_state' };
+      if (input.expectedMandateRevision !== undefined && input.expectedMandateRevision !== errand.mandate_revision) {
+        return { ok: false, reason: 'invalid_state' };
+      }
       if (
         input.kind === 'judge_confirm' &&
         input.binding?.mandate_revision !== undefined &&
@@ -1296,16 +1303,17 @@ export class ErrandControlCoordinator {
       )
         return { ok: false, reason: 'invalid_state' };
       if (await this.getOpenDecision(input.errandId)) return { ok: false, reason: 'decision_already_open' };
+      // Keep confirmation creation order strictly increasing across tied or
+      // regressing clocks. Deadlines and event times still use the wall clock.
+      const prior = input.kind === 'judge_confirm' ? await this.latestJudgeConfirmation(errand.id) : undefined;
+      const createdAt = prior && prior.created_at >= at ? new Date(Date.parse(prior.created_at) + 1).toISOString() : at;
       // A replacement (even a stop-only decision) permanently revokes the
       // prior grant. Keep denials and their undelivered notifications intact.
-      if (input.kind === 'judge_confirm') {
-        const prior = await this.latestJudgeConfirmation(errand.id);
-        if (prior?.status === 'answered' && approvedDecisionAnswer(prior.answer_json)) {
-          await this.db.run(
-            "UPDATE gws_ea_browser_decisions SET status = 'superseded' WHERE id = ? AND status = 'answered'",
-            prior.id,
-          );
-        }
+      if (prior?.status === 'answered' && approvedDecisionAnswer(prior.answer_json)) {
+        await this.db.run(
+          "UPDATE gws_ea_browser_decisions SET status = 'superseded' WHERE id = ? AND status = 'answered'",
+          prior.id,
+        );
       }
       await this.db.run(
         `INSERT INTO gws_ea_browser_decisions (id, errand_id, control_epoch, mandate_revision, kind, status, approval_id, prompt_json, binding_json, expires_at, created_at)
@@ -1319,7 +1327,7 @@ export class ErrandControlCoordinator {
         JSON.stringify(input.prompt),
         bindingJson,
         deadline,
-        at,
+        createdAt,
       );
       await this.db.run(
         "UPDATE gws_ea_browser_errands SET controller = 'awaiting_decision', updated_at = ? WHERE id = ? AND control_epoch = ? AND controller = 'agent'",
@@ -2067,8 +2075,8 @@ export class ErrandControlCoordinator {
   }
 
   async latestJudgeConfirmation(errandId: string): Promise<BrowserDecisionRow | undefined> {
-    // Include denials and unbound decisions in the ordering, including rows
-    // created before replacement revoked the previous grant.
+    // Include denials and unbound decisions. Only legacy rows can tie on
+    // created_at since openDecision now orders confirmations on insertion.
     return this.db.get<BrowserDecisionRow>(
       `SELECT * FROM gws_ea_browser_decisions WHERE errand_id = ? AND kind = 'judge_confirm'
        ORDER BY created_at DESC, id DESC LIMIT 1`,

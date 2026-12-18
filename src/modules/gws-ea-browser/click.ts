@@ -20,13 +20,10 @@ interface ClickPoint {
  * must not land on a control nested in it.
  * Points are from the padding edge with whole-pixel borders, which is how Playwright reads `position`.
  */
-const FIND_CLICK_POINT = new Function(
-  'el',
-  'scrollTo',
-  `
+export const FIND_CLICK_POINT_SOURCE = `(el, scrollTo) => {
   if (!el.isConnected) return null;
   if (scrollTo === 'nearest') el.scrollIntoViewIfNeeded();
-  else el.scrollIntoView({ block: scrollTo, inline: scrollTo, behavior: 'instant' });
+  else if (scrollTo) el.scrollIntoView({ block: scrollTo, inline: scrollTo, behavior: 'instant' });
   const nested = 'a[href], button, input, select, textarea, summary, [role=button], [role=link], [role=checkbox], [role=radio], [role=switch], [role=tab], [role=option], [role^=menuitem], [role=combobox], [role=listbox], [role=textbox], [role=searchbox], [role=spinbutton], [role=slider], [contenteditable]:not([contenteditable=false])';
   const owner = el.matches('input, textarea, select') || el.isContentEditable ? el : el.closest('button, [role=button], a, [role=link]') || el;
   const lands = (x, y, centre) => {
@@ -58,8 +55,12 @@ const FIND_CLICK_POINT = new Function(
         const y = rect.y + rect.height * down;
         if (x > left && y > top && lands(x, y, false)) return { x: x - left, y: y - top };
       }
-  return null;`,
-) as (el: unknown, scrollTo: ScrollTo) => 'center' | ClickPoint | null;
+  return null;
+}`;
+const FIND_CLICK_POINT = new Function('el', 'scrollTo', `return (${FIND_CLICK_POINT_SOURCE})(el, scrollTo)`) as (
+  el: unknown,
+  scrollTo: ScrollTo,
+) => 'center' | ClickPoint | null;
 
 /**
  * Playwright's own click, with its hit-target check, aimed at a part of the control nothing else covers: booking

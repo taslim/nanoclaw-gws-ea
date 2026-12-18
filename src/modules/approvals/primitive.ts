@@ -50,8 +50,7 @@ import { ensureUserDm } from '../permissions/user-dm.js';
 import { isVerifiedPrincipalUser, principalContact } from '../gws-ea-profile/db.js';
 import { combineDetails, recordRequestOutcome, recordRequestPosted, type RequestDetails } from './request-context.js';
 import { requestOrigin } from './request-text.js';
-import { detachApproval, finishApprovalWithdrawal } from './lifecycle.js';
-import { editApprovalCard } from './terminal-card.js';
+import { detachApproval, finishApprovalWithdrawal, retireApprovalCard } from './lifecycle.js';
 
 // A linked decision can close elsewhere at any time. Only standalone
 // approvals may hold the next DM to capture a reason for declining.
@@ -364,6 +363,8 @@ export interface RequestApprovalOptions {
   details?: RequestDetails;
   /** Deliver the card to this specific user instead of all of the session group's admins. */
   approverUserId?: string;
+  /** ID reserved atomically with a linked decision before delivery begins. */
+  linkedApprovalId?: string;
   /** ISO-8601 UTC deadline for answering this request. */
   expiresAt?: string;
   /** Host-authored context replacing the inferred conversation origin. */
@@ -428,7 +429,10 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<str
 
   const asking = await requestOrigin(session.agent_group_id, origin, target.messagingGroup, opts.originLine);
   const question = asking ? `${opts.question}\n\n${asking.line}` : opts.question;
-  const approvalId = `appr-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const approvalId =
+    linked && opts.linkedApprovalId
+      ? opts.linkedApprovalId
+      : `appr-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const rawOptions = opts.options ? [...opts.options] : linked ? BINARY_APPROVAL_OPTIONS : APPROVAL_OPTIONS;
   const normalizedOptions = normalizeOptions(rawOptions);
   const approver = target.userId;
@@ -529,9 +533,8 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<str
       // A web reply or expiry can win while the post is in flight. Only a
       // missed update leaves us responsible for closing the late card.
       if (linked && !bound) {
-        await editApprovalCard(adapter, { ...approval, platform_message_id: messageId }, 'This request is closed.', {
-          recordOutcome: false,
-        });
+        const receipt = { ...approval, platform_message_id: messageId, status: 'retiring' as const };
+        if (await createPendingApproval(receipt)) await retireApprovalCard(receipt, 'This request is closed.');
         return approvalId;
       }
     }

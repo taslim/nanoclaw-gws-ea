@@ -931,6 +931,113 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
     },
   );
 
+  it.each([
+    { first: 'Approve', second: 'Approve', offsetMs: 0 },
+    { first: 'Approve', second: 'Deny', offsetMs: 0 },
+    { first: 'Deny', second: 'Approve', offsetMs: -1000 },
+  ])(
+    'orders confirmations by insertion when the clock stalls or reverses ($first then $second)',
+    async ({ first, second, offsetMs }) => {
+      const main = await seedGroupsAndSession('confirmation-order', { groupId: 'main' });
+      const created = await coordinator.createErrand(baseCreate(main));
+      if (!created.ok) throw new Error(created.message);
+      const errandId = created.errand.id;
+      const at = new Date('2026-12-17T18:08:48.626Z');
+      const next = new Date(at.getTime() + offsetMs);
+      const expiresAt = new Date(at.getTime() + 600_000).toISOString();
+      const confirm = async (id: string, choice: string, now: Date) => {
+        const opened = await coordinator.openDecision({
+          id,
+          errandId,
+          expectedEpoch: 1,
+          kind: 'judge_confirm',
+          prompt: { title: 'Reserve Tickets' },
+          binding: { expires_at: expiresAt },
+          now,
+        });
+        if (!opened.ok) throw new Error(opened.reason);
+        const answered = await coordinator.answerDecision({
+          errandId,
+          decisionId: id,
+          expectedEpoch: 1,
+          answer: { choice },
+          now,
+        });
+        if (!answered.ok) throw new Error(answered.reason);
+      };
+      await confirm('dec-z', first, at);
+      await confirm('dec-a', second, next);
+
+      expect(await coordinator.latestJudgeConfirmation(errandId)).toMatchObject({ id: 'dec-a', expires_at: expiresAt });
+      expect((await coordinator.getDecision('dec-z'))?.status).toBe(first === 'Approve' ? 'superseded' : 'answered');
+      expect(await coordinator.consumeAnsweredJudgeConfirmDecision('dec-z', next)).toBe(false);
+      expect(await coordinator.consumeAnsweredJudgeConfirmDecision('dec-a', next)).toBe(second === 'Approve');
+      expect(await coordinator.consumeAnsweredJudgeConfirmDecision('dec-a', next)).toBe(false);
+    },
+  );
+
+  it('does not extend a malformed grant to the logical creation time after a clock reversal', async () => {
+    const main = await seedGroupsAndSession('invalid-replacement', { groupId: 'main' });
+    const created = await coordinator.createErrand(baseCreate(main));
+    if (!created.ok) throw new Error(created.message);
+    const request = { errandId: created.errand.id, expectedEpoch: 1 };
+    const confirmation = { ...request, kind: 'judge_confirm', prompt: { title: 'Reserve Tickets' } } as const;
+    const at = new Date('2026-12-17T18:08:48.626Z');
+    const opened = await coordinator.openDecision({ ...confirmation, now: at });
+    if (!opened.ok) throw new Error(opened.reason);
+    const denied = await coordinator.answerDecision({
+      ...request,
+      decisionId: opened.decision.id,
+      answer: { choice: 'Deny' },
+      now: at,
+    });
+    if (!denied.ok) throw new Error(denied.reason);
+    const now = new Date(at.getTime() - 1000);
+    const invalid = await coordinator.openDecision({ ...confirmation, now, binding: { expires_at: 'invalid' } });
+    if (!invalid.ok) throw new Error(invalid.reason);
+    expect(await coordinator.expireOpenDecisions(now)).toHaveLength(1);
+    expect((await coordinator.getDecision(invalid.decision.id))?.status).toBe('expired');
+  });
+
+  it('rejects stale stop-only and bound decisions after a mandate edit in the same epoch', async () => {
+    const main = await seedGroupsAndSession('stale-stop', { groupId: 'main' });
+    const created = await coordinator.createErrand(baseCreate(main));
+    if (!created.ok) throw new Error(created.message);
+    const errandId = created.errand.id;
+    const amended = await coordinator.amendMandate({
+      errandId,
+      callerAgentGroupId: main.groupId,
+      isMainDelegator: true,
+      goal: 'Check availability only',
+    });
+    if (!amended.ok) throw new Error(amended.message);
+    const decision = {
+      errandId,
+      expectedEpoch: created.errand.control_epoch,
+      kind: 'judge_confirm',
+      prompt: { title: 'Reserve Tickets' },
+    } as const;
+    const stale = created.errand.mandate_revision;
+    const current = amended.errand.mandate_revision;
+    const binding = { expires_at: new Date(Date.now() + 600_000).toISOString() };
+    for (const revisions of [
+      { expectedMandateRevision: stale },
+      { expectedMandateRevision: stale, binding: { ...binding, mandate_revision: current } },
+      { expectedMandateRevision: current, binding: { ...binding, mandate_revision: stale } },
+    ]) {
+      expect(await coordinator.openDecision({ ...decision, ...revisions })).toEqual({
+        ok: false,
+        reason: 'invalid_state',
+      });
+    }
+    expect(await coordinator.getOpenDecision(errandId)).toBeUndefined();
+    expect((await coordinator.getErrand(errandId))?.controller).toBe('agent');
+    expect(await coordinator.openDecision({ ...decision, expectedMandateRevision: current })).toMatchObject({
+      ok: true,
+      decision: { mandate_revision: current, binding_json: null },
+    });
+  });
+
   it('will not consume a confirmation after its binding expires during page verification', async () => {
     const main = await seedGroupsAndSession('consumption', { groupId: 'main' });
     const created = await coordinator.createErrand(baseCreate(main));

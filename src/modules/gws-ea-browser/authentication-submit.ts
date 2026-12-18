@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { selectors, type BrowserContext, type CDPSession, type ElementHandle, type Frame } from 'playwright-core';
 
+import { FIND_CLICK_POINT_SOURCE } from './click.js';
 import { attachFrameTarget, frameTreeFrames } from './page-targets.js';
 
 /**
@@ -544,9 +545,21 @@ export function inspectNativeCredentialControl(
   return inspectNativeNode<NativeCredentialFacts>(element, frame, 'readCredentialNode');
 }
 
-// The page cannot supply the name or hide payment fields by overriding DOM
-// accessors. Only the boolean payment signal leaves this isolated world.
+// Both readers use the same precedence, but run independently in the page
+// and in the isolated world. Never trust a name supplied by page overrides.
+export const ACTION_LABEL_SOURCE = String.raw`node => {
+  const labelled = (node.getAttribute('aria-labelledby') || '').split(/\s+/u)
+    .map(id => id && node.getRootNode().getElementById(id)?.textContent?.trim()).filter(Boolean).join(' ');
+  const visible = node instanceof HTMLInputElement
+    ? (node.type === 'submit' || node.type === 'button' ? node.value : '')
+    : (node.innerText || node.textContent);
+  return [node.getAttribute('aria-label'), labelled, visible, node.getAttribute('title')]
+    .map(value => (value || '').replace(/\s+/gu, ' ').trim()).find(Boolean) || '';
+}`;
+
 interface NativeActionFacts {
+  /** Rendered terms live only for this inspection. Only the digest is persisted. */
+  readonly document: string;
   readonly origin: string;
   readonly label: string;
   readonly tag: string;
@@ -562,33 +575,90 @@ interface NativeActionFacts {
 
 const readActionNode = String.raw`node => {
   const facts = readCredentialNode(node);
-  if (!facts || facts.disabled) return null;
-  const labelled = (node.getAttribute('aria-labelledby') || '').split(/\s+/u)
-    .map(id => id && node.getRootNode().getElementById(id)?.textContent?.trim()).filter(Boolean).join(' ');
-  const label = (node.getAttribute('aria-label') || labelled || facts.label || node.title || '').replace(/\s+/gu, ' ').trim();
+  if (!facts || facts.disabled || node.getAttribute('aria-disabled') === 'true' || !(node instanceof HTMLElement)) return null;
+  const label = (${ACTION_LABEL_SOURCE})(node);
   const hasPaymentField = root => {
     if (root.querySelector('input[autocomplete*="cc-" i],select[autocomplete*="cc-" i],iframe[title*="payment" i],iframe[title*="card number" i]')) return true;
     const cardField = /(?:card|cc)[_ -]?num|cvc|cvv/iu;
     return Array.from(root.querySelectorAll('input')).some(input => cardField.test(input.name) || cardField.test(input.id));
   };
-  const text = document.body?.innerText || '';
+  // Totals and terms are often outside the form. Bind the rendered document
+  // and its enclosing same-origin documents, including history-only URL changes.
+  // Never read editable field values. A cross-origin boundary fails closed.
+  // A ticking hold must not invalidate every review. Only elide a clock
+  // with a countdown label, never event times, amounts or unlabelled numbers.
+  const countdown = /\b(time (?:remaining|left)|(?:ends?|expires?) in)(\s*:?\s*)\d{1,3}:[0-5]\d(?::[0-5]\d)?(?=\s|$)/giu;
+  const documents = [];
+  let paymentField = false;
+  for (let view = window; ; view = view.parent) {
+    const body = view.document.body;
+    if (!body) return null;
+    paymentField ||= hasPaymentField(view.document);
+    const terms = body.innerText.replace(countdown, '$1$2[countdown]');
+    documents.push([view.location.href, terms, Array.from(body.querySelectorAll('select, input[type=radio], input[type=checkbox]'),
+      field => field.tagName === 'SELECT' ? Array.from(field.selectedOptions, item => item.index) : field.checked)]);
+    if (view === view.top) break;
+  }
+  const text = documents.map(([, rendered]) => rendered).join('\n');
   // A brand name alone is common in presale or sponsorship copy. Look for
   // an actual payment field, an instrument, a charge or a paying action.
   const instrument = /[•*·x]{3,}\s*\d{4}|\b(?:visa|mastercard|amex|card)\s+(?:ending(?: in)?\s+)?\d{4}\b/iu;
   const paymentTerms = /\b(?:payment\s+(?:method|details)|pay\s+(?:now|with)|card\s+(?:ending|number|on file)|charge(?:d)?\s+(?:your|my|the)|credit card|debit card|auto[- ]?renew)\b/iu;
   const chargeAction = /\b(?:pay|paypal|purchase|subscribe|donate|buy now|place (?:your )?order|confirm (?:and )?payment)\b/iu;
   const root = node.getRootNode();
-  const payment = hasPaymentField(document) || (root !== document && hasPaymentField(root)) ||
-    instrument.test(text) || paymentTerms.test(text) || chargeAction.test(label);
-  return {origin: globalThis.origin, label, tag: facts.tag.toLowerCase(), id: facts.id, name: facts.name,
+  const payment = paymentField || (root !== document && hasPaymentField(root)) ||
+    instrument.test(text) || paymentTerms.test(text) || chargeAction.test(label) || chargeAction.test(facts.label) ||
+    chargeAction.test(node.innerText || '');
+  return {document: JSON.stringify(documents), origin: globalThis.origin, label, tag: facts.tag.toLowerCase(), id: facts.id, name: facts.name,
     type: facts.type, href: facts.href, action: facts.override?.action || facts.form?.action || '',
     method: facts.override?.method || facts.form?.method || '', target: facts.override?.target || facts.form?.target || '', payment};
 }`;
 
 /** Inspect a potential one-use click with the same exact node handoff as a credential action. */
-export async function inspectNativeActionControl(
-  element: ElementHandle,
-): Promise<NativeBinding<NativeActionFacts> | undefined> {
+export async function inspectNativeActionControl(element: ElementHandle): Promise<NativeActionBinding | undefined> {
   const frame = await element.ownerFrame().catch(() => null);
   return frame ? inspectNativeNode<NativeActionFacts>(element, frame, readActionNode) : undefined;
+}
+
+export type NativeActionBinding = NativeBinding<NativeActionFacts>;
+
+/**
+ * Playwright has already completed the actionability trial. No further waits,
+ * page-script getters or pointer events between the last checks and activation.
+ * A lost protocol reply is never grounds to activate the control a second time.
+ */
+export async function activateNativeActionControl(
+  handle: ElementHandle,
+  binding: NativeActionBinding,
+  deadline: number,
+  stillAuthorized: () => Promise<boolean>,
+): Promise<'activated' | 'changed' | 'uncertain'> {
+  const frame = await handle.ownerFrame().catch(() => null);
+  if (!frame || binding.facts.payment) return 'changed';
+  const nodes = [binding.controlBackendNodeId];
+  if (binding.formBackendNodeId !== null) nodes.push(binding.formBackendNodeId);
+  return withBoundNodes(frame, binding, nodes, 'changed', async (session, [control, form]) => {
+    if (!(await stillAuthorized()) || !(Date.now() < deadline)) return 'changed';
+    try {
+      const result = await session.send('Runtime.callFunctionOn', {
+        objectId: control,
+        returnByValue: true,
+        arguments: [{ value: binding.facts }, form ? { objectId: form } : { value: null }, { value: deadline }],
+        functionDeclaration: `function (expected, form, deadline) {
+          ${readControlSource}
+          const current = (${readActionNode})(this);
+          if (!current || current.payment || formFor(this) !== form ||
+              JSON.stringify(current) !== JSON.stringify(expected) ||
+              !(${FIND_CLICK_POINT_SOURCE})(this, null) || !(Date.now() < deadline)) return 'changed';
+          HTMLElement.prototype.click.call(this);
+          return 'activated';
+        }`,
+      });
+      const value: unknown = result.result.value;
+      return !result.exceptionDetails && (value === 'activated' || value === 'changed') ? value : 'uncertain';
+      // eslint-disable-next-line no-catch-all/no-catch-all -- A lost reply may follow a successful click. Never replay.
+    } catch (_error) {
+      return 'uncertain';
+    }
+  });
 }

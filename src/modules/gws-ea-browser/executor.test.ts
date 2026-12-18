@@ -430,6 +430,19 @@ describe('one decision shared by the browser page and principal chat', () => {
     await recoverBrowserErrandsOnStartup();
     await recoverBrowserErrandsOnStartup();
     expect(await getPendingApproval(approvalId)).toBeUndefined();
+    expect(wake).not.toHaveBeenCalled();
+    await recoverPendingErrandDecisionWakes();
+    await recoverPendingErrandDecisionWakes();
+    expect(wake).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ id: errand.id }),
+      'decision_delivery_unavailable',
+      expect.objectContaining({
+        decision_id: decision.id,
+        chat_approval: 'unavailable',
+        expires_at: decision.expires_at,
+      }),
+      `errand-card-unavailable-${decision.id}`,
+    );
     expect(await coordinator.getOpenDecision(errand.id)).toMatchObject({ id: decision.id, approval_id: null });
     const main = (await resolveSystemSession('main', 'system:test:read')).session;
     expect(await handleManageBrowserErrand({ errand_id: errand.id, operation: 'read' }, main)).toMatchObject({
@@ -438,6 +451,42 @@ describe('one decision shared by the browser page and principal chat', () => {
     expect(await reply()).toBe(false);
     expect(deliver).toHaveBeenCalledOnce();
     expect((await web()).ok).toBe(true);
+  });
+
+  it('retries the same fallback wake after a crash, then still delivers the later decision', async () => {
+    const { decision, approvalId, web } = await posted();
+    await getDb().run('UPDATE pending_approvals SET platform_message_id = NULL WHERE approval_id = ?', approvalId);
+    wake.mockRejectedValueOnce(new Error('worker not ready'));
+    await recoverBrowserErrandsOnStartup();
+    await recoverPendingErrandDecisionWakes();
+    await recoverBrowserErrandsOnStartup();
+    await recoverPendingErrandDecisionWakes();
+    expect(wake).toHaveBeenCalledTimes(2);
+    expect(wake.mock.calls[0]).toEqual(wake.mock.calls[1]);
+    expect((await web()).ok).toBe(true);
+    await recoverPendingErrandDecisionWakes();
+    expect(wake).toHaveBeenCalledTimes(3);
+    expect(wake).toHaveBeenLastCalledWith(
+      expect.anything(),
+      'decision_answered',
+      expect.anything(),
+      `errand-decision-${decision.id}`,
+    );
+    expect(deliver).toHaveBeenCalledOnce();
+  });
+
+  it('skips a queued fallback when the principal already answered on the web', async () => {
+    const { approvalId, web } = await posted();
+    await getDb().run('UPDATE pending_approvals SET platform_message_id = NULL WHERE approval_id = ?', approvalId);
+    await recoverBrowserErrandsOnStartup();
+    expect((await web()).ok).toBe(true);
+    await recoverPendingErrandDecisionWakes();
+    expect(wake).toHaveBeenCalledExactlyOnceWith(
+      expect.anything(),
+      'decision_answered',
+      expect.anything(),
+      expect.any(String),
+    );
   });
 
   it('hides expired confirmations from main even before the sweep', async () => {
@@ -590,6 +639,33 @@ describe('one decision shared by the browser page and principal chat', () => {
     },
   );
 
+  it.each(['cancel', 'web', 'expiry'] as const)(
+    'retries a failed terminal edit after %s without another notification or usable grant',
+    async (outcome) => {
+      const { coordinator, errand, decision, approvalId, reply, web } = await posted();
+      deliver.mockRejectedValueOnce(new Error('adapter down'));
+      if (outcome === 'cancel') {
+        expect((await coordinator.cancelErrand({ errandId: errand.id, callerAgentGroupId: 'main' })).ok).toBe(true);
+        await recoverPendingErrandDecisionWakes();
+      } else if (outcome === 'web') {
+        expect((await web()).ok).toBe(true);
+      } else {
+        await expireApproval(approvalId, decision.expires_at!);
+      }
+      expect(deliver).toHaveBeenCalledTimes(2);
+      expect(await reply()).not.toBe('accepted');
+      const count = wake.mock.calls.length;
+      await recoverBrowserErrandsOnStartup();
+      await recoverPendingErrandDecisionWakes();
+      await recoverPendingErrandDecisionWakes();
+      expect(deliver).toHaveBeenCalledTimes(3);
+      expect(deliver.mock.calls.at(-1)?.[4]).toContain('"operation":"edit"');
+      expect(deliver.mock.calls.at(-1)?.[4]).toContain('"messageId":"posted-card"');
+      expect(wake).toHaveBeenCalledTimes(count);
+      expect(await getPendingApproval(approvalId)).toBeUndefined();
+    },
+  );
+
   it('settles card and decision expiry once even when both sweepers run', async () => {
     const { coordinator, decision, approvalId, reply } = await posted();
     const deadline = new Date(decision.expires_at!);
@@ -630,6 +706,21 @@ describe('one decision shared by the browser page and principal chat', () => {
       'errand-decision-dec-ticket',
     );
     expect(await coordinator.consumeAnsweredJudgeConfirmDecision(decision.id, deadline)).toBe(false);
+  });
+
+  it('checks the clock again at recovery delivery when approval expires after the sweep began', async () => {
+    const { decision, approvalId } = await posted();
+    wake.mockRejectedValueOnce(new Error('offline'));
+    expect(await handleApprovalsResponse(decisionReply(approvalId, 'approve'))).toBe('accepted');
+    const sweepStart = new Date();
+    vi.spyOn(Date, 'now').mockReturnValue(Date.parse(decision.expires_at!));
+    expect(await recoverPendingErrandDecisionWakes(sweepStart)).toEqual([decision.id]);
+    expect(wake).toHaveBeenLastCalledWith(
+      expect.anything(),
+      'decision_expired',
+      expect.anything(),
+      `errand-decision-${decision.id}`,
+    );
   });
 
   it('recovers a durable chat answer with the same delivery ID if the first wake failed', async () => {
@@ -1274,6 +1365,7 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       const main = (await resolveSystemSession('main', 'system:test:slow')).session;
       const status = () => handleManageBrowserErrand({ errand_id: errand.id, operation: 'read' }, main);
       const duringOpen: Promise<Record<string, unknown>>[] = [];
+      let reserved: string | null = null;
       let finish!: () => void;
       const delay = new Promise<void>((resolve) => {
         finish = resolve;
@@ -1288,7 +1380,10 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       const ref = /button "Reserve Tickets"[^\n]*\[ref=((?:f\d+)?e\d+)\]/u.exec(obs.observation!.snapshot)![1]!;
       configureErrandControlHooks({
         onDecisionChange: (_id, decision) => {
-          if (decision) duringOpen.push(status());
+          if (decision) {
+            reserved = decision.approval_id;
+            duringOpen.push(status());
+          }
         },
       });
       const batch = executeBrowserBatch(
@@ -1312,6 +1407,9 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       );
       try {
         await vi.waitFor(() => expect(deliver).toHaveBeenCalledOnce());
+        expect(reserved).toBeTruthy();
+        expect((await coordinator.getOpenDecision(errand.id))?.approval_id).toBe(reserved);
+        await recoverPendingErrandDecisionWakes();
         expect(await duringOpen[0]).toMatchObject({ open_decision: { chat_approval: 'sending' } });
         expect(await status()).toMatchObject({ open_decision: { chat_approval: 'sending' } });
         if (outcome === 'taken over') {
@@ -1346,6 +1444,16 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
   it.each([
     ['choose', 'approve'],
     ['book', 'approve'],
+    ['book', 'title and text'],
+    ['choose', 'coordinates'],
+    ['book', 'coordinates'],
+    ['book', 'total changes during click'],
+    ['book', 'page changes during click'],
+    ['book', 'seat changes during click'],
+    ['book', 'countdown changes'],
+    ['book', 'expires during click'],
+    ['book', 'temporary overlay'],
+    ['book', 'total changes during review'],
     ['book', 'changed total'],
     ['choose', 'changed total'],
     ['book', 'veto'],
@@ -1377,6 +1485,15 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
     });
     await page.goto(`${baseUrl}/event?ref=PRIVATE_QUERY#PRIVATE_FRAGMENT`);
     await page.setContent('<button onclick="this.dataset.clicked = 1">Reserve Tickets</button>');
+    if (scenario === 'title and text')
+      await page.locator('button').evaluate((button) => button.setAttribute('title', 'Reserve a seat'));
+    if (scenario.includes('during') || scenario === 'temporary overlay')
+      await page.setContent(`<p>Total $75.00</p>
+        <button onclick="this.dataset.clicked = 1" onpointerdown="this.dataset.down = 1">Reserve Tickets</button>`);
+    if (scenario === 'countdown changes')
+      await page.setContent(
+        '<div>Time remaining: 02:05</div><p>Total $75.00</p><button onclick="this.dataset.clicked = 1">Reserve Tickets</button>',
+      );
     const addPayment = async () =>
       page.locator('button').evaluate((button) => {
         const form = button.ownerDocument.createElement('form');
@@ -1409,6 +1526,10 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
     let total = '75.00';
     let offline = false;
     const evaluateJudge = vi.fn(async () => {
+      if (scenario === 'total changes during review')
+        await page.locator('p').evaluate((p) => {
+          p.textContent = 'Total $85.00';
+        });
       if (scenario === 'target changed')
         await page.locator('button').evaluate((button) => {
           button.textContent = 'Pay now';
@@ -1442,6 +1563,14 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       };
     });
     async function reserve() {
+      if (scenario === 'coordinates') {
+        const box = (await page.locator('button').boundingBox())!;
+        return executeBrowserBatch(
+          context,
+          { actions: [{ kind: 'click', x: box.x + 10, y: box.y + 10, effect }] },
+          { page, evaluateJudge },
+        );
+      }
       const obs = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
       const ref = /button "Reserve Tickets"[^\n]*\[ref=((?:f\d+)?e\d+)\]/u.exec(obs.observation!.snapshot)![1]!;
       return executeBrowserBatch(
@@ -1478,6 +1607,8 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
         'recurring',
         'spoofed label',
         'embedded origin',
+        'coordinates',
+        'total changes during review',
       ].includes(scenario)
     ) {
       expect(stopped.chat_approval).toBe('unavailable');
@@ -1511,6 +1642,58 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
     expect(await coordinator.getOpenDecision(errand.id)).toBeUndefined();
     expect(await page.locator('button').getAttribute('data-clicked')).toBeNull();
     if (scenario === 'same total') total = '75';
+    if (scenario === 'countdown changes')
+      await page.locator('div').evaluate((clock) => {
+        clock.textContent = 'Time remaining: 01:59';
+      });
+    if (scenario.endsWith('during click') || scenario === 'temporary overlay') {
+      // Install the overlay only after redemption, so the original judge trial succeeds.
+      const expiresAt = scenario === 'expires during click' ? Date.now() + 1600 : 0;
+      if (expiresAt)
+        await getDb().run(
+          'UPDATE gws_ea_browser_decisions SET expires_at = ? WHERE id = ?',
+          new Date(expiresAt).toISOString(),
+          decision!.id,
+        );
+      const consume = coordinator.consumeAnsweredJudgeConfirmDecision.bind(coordinator);
+      const claim = vi
+        .spyOn(ErrandControlCoordinator.prototype, 'consumeAnsweredJudgeConfirmDecision')
+        .mockImplementation(async (id) => {
+          const result = await consume(id);
+          expect(result).toBe(true);
+          await page.locator('button').evaluate(
+            (button, { change, expiresAt }) => {
+              const doc = button.ownerDocument;
+              const cover = doc.body.appendChild(doc.createElement('div'));
+              cover.style.cssText = 'position:fixed;inset:0;z-index:9999';
+              // The first click-point lookup signals the start of the actual wait.
+              Object.assign(button, {
+                scrollIntoViewIfNeeded: () => {
+                  if (change === 'total changes during click') doc.querySelector('p')!.textContent = 'Total $85.00';
+                  if (change === 'page changes during click')
+                    doc.defaultView!.history.replaceState({}, '', '/replacement');
+                  if (change === 'seat changes during click')
+                    doc.querySelector('p')!.textContent = 'Different seat, total $75.00';
+                  setTimeout(() => cover.remove(), expiresAt ? Math.max(0, expiresAt - Date.now() + 50) : 80);
+                },
+              });
+            },
+            { change: scenario, expiresAt },
+          );
+          return result;
+        });
+      const result = await reserve();
+      expect(claim).toHaveBeenCalledOnce();
+      expect((await coordinator.getDecision(decision!.id))?.status).toBe('superseded');
+      if (scenario === 'temporary overlay') {
+        expect(result.status).toBe('completed');
+        expect(await page.locator('button').getAttribute('data-clicked')).toBe('1');
+      } else {
+        expect(await page.locator('[data-clicked], [data-down]').count()).toBe(0);
+        expect(result).toMatchObject({ status: 'stopped', reason: 'needs_principal' });
+      }
+      return;
+    }
     if (scenario === 'payment added' || scenario === 'different button') {
       if (scenario === 'payment added') await addPayment();
       else

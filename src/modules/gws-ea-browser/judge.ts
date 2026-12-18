@@ -16,7 +16,7 @@ import { resolveSystemSession, writeSessionMessage } from '../../session-manager
 import type { Session } from '../../types.js';
 import { getSessionsByAgentGroup } from '../../db/sessions.js';
 import { getBrowserJudgeAgentGroupId } from '../gws-ea-profile/db.js';
-import { inspectNativeActionControl } from './authentication-submit.js';
+import { ACTION_LABEL_SOURCE, inspectNativeActionControl, type NativeActionBinding } from './authentication-submit.js';
 import { clickControl } from './click.js';
 import {
   ErrandControlCoordinator,
@@ -340,10 +340,8 @@ const READ_HANDLE_FACTS_FN = new Function(
   `if(!el||!el.isConnected)return{connected:false,tag:'',role:'',accessibleName:'',href:'',formAction:'',textContent:''};
 const tag=String(el.tagName||'').toLowerCase(),er=el.getAttribute('role')||'';
 const role=er||(tag==='button'?'button':tag==='a'&&el.hasAttribute('href')?'link':tag==='select'?'combobox':tag==='input'?'input:'+String(el.getAttribute('type')||'text').toLowerCase():tag);
-const lb=String(el.getAttribute('aria-labelledby')||'').split(/\\s+/u).map(i=>i?String(document.getElementById(i)?.textContent||'').trim():'').filter(Boolean).join(' ');
 const text=String(el.textContent||'').replace(/\\s+/gu,' ').trim().slice(0,240);
-const val=tag==='input'&&(el.type==='submit'||el.type==='button')?String(el.value||'').trim():'';
-const accessibleName=String(el.getAttribute('aria-label')||lb||val||el.getAttribute('title')||text).trim().slice(0,200);
+const accessibleName=(${ACTION_LABEL_SOURCE})(el).slice(0,200);
 const href=tag==='a'?String(el.href||''):String(el.getAttribute('href')||'');
 const formEl=tag==='button'||tag==='input'?el.form:el.closest('form');
 const formAction=String((tag==='button'||tag==='input'?el.getAttribute('formaction'):null)||(formEl?formEl.getAttribute('action'):'')||'');
@@ -407,7 +405,7 @@ export interface ConfirmationControl {
 export async function confirmationControl(
   witness: PinnedHandleWitness,
   origin: string,
-): Promise<ConfirmationControl | undefined> {
+): Promise<(ConfirmationControl & { readonly binding: NativeActionBinding }) | undefined> {
   const control = await inspectNativeActionControl(witness.handle);
   if (!control || control.facts.payment || control.facts.origin !== origin || origin === 'null') return undefined;
   const { label, tag, href } = control.facts;
@@ -418,7 +416,7 @@ export async function confirmationControl(
     (tag === 'a' && href !== snapshot.href)
   )
     return undefined;
-  return { label, digest: sha256Hex(JSON.stringify(control)) };
+  return { label, digest: sha256Hex(JSON.stringify(control)), binding: control };
 }
 
 function wrapWitness(ref: string | null, handle: ElementHandle, snapshot: PinnedHandleSnapshot): PinnedHandleWitness {
@@ -1444,6 +1442,7 @@ export type VerifyActionAlignmentOutcome =
       readonly errand: BrowserErrandRow;
       readonly mandate: BrowserErrandMandate;
       readonly witness?: PinnedHandleWitness;
+      readonly photographedControlDigest?: string;
       readonly verdict?: BrowserJudgeVerdict;
       readonly rpcOk?: boolean;
     }
@@ -1645,6 +1644,10 @@ export async function verifyBrowserActionAlignment(
     }, 50);
     stateWatch.unref?.();
 
+    // Bind the rendered terms at the time of the judge image, never first
+    // read them from a page that may already have changed during the RPC.
+    const photographed =
+      input.primitive === 'click' && witness ? await confirmationControl(witness, origin) : undefined;
     const rawScreenshot = await input.page.screenshot({ type: 'jpeg', quality: 65, scale: 'css' });
     const header: JudgeCompositeHeader = {
       verifiedUrl,
@@ -1718,13 +1721,14 @@ export async function verifyBrowserActionAlignment(
       input.actor === 'agent' &&
       (rpc.verdict.observed_action === 'pay_or_charge' || rpc.verdict.recurring_terms_visible === true);
     if (policy.decision === 'escalate' || (policy.decision === 'allow' && (!admitted.admitted || requiresPayment))) {
+      const current = rpc.ok && photographed && witness ? await confirmationControl(witness, origin) : undefined;
       return {
         status: 'escalate',
         reason: policy.reason,
         promptInjectionDetected: policy.decision === 'escalate' && policy.promptInjectionDetected,
         escalateOnlyForced: policy.decision === 'allow' || policy.escalateOnlyForced,
-        ...(rpc.ok && input.primitive === 'click' && witness
-          ? { control: await confirmationControl(witness, origin) }
+        ...(current && current.digest === photographed?.digest
+          ? { control: { label: current.label, digest: current.digest } }
           : {}),
         binding: binding(),
         verdict: rpc.verdict,
@@ -1754,6 +1758,7 @@ export async function verifyBrowserActionAlignment(
       errand: finalErrand!,
       mandate,
       ...(witness ? { witness } : {}),
+      photographedControlDigest: photographed?.digest,
       verdict: rpc.verdict,
       rpcOk: rpc.ok,
     };

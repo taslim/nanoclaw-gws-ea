@@ -749,6 +749,7 @@ export async function handleManageBrowserErrand(
       if (!current || current.source_agent_group_id !== errand.source_agent_group_id)
         throw invalidArgs('Browser errand is no longer available.');
       const decision = await coordinator.getOpenDecision(errandId);
+      const chatApproval = decision ? await decisionChatApproval(decision) : undefined;
       const openDecision = decision && !decisionExpired(decision, Date.now()) ? decision : undefined;
       return {
         status: 'ok',
@@ -771,7 +772,7 @@ export async function handleManageBrowserErrand(
               open_decision: {
                 id: openDecision.id,
                 kind: openDecision.kind,
-                chat_approval: await decisionChatApproval(openDecision),
+                chat_approval: chatApproval,
                 expires_at: decisionDeadline(openDecision),
                 prompt: JSON.parse(openDecision.prompt_json) as unknown,
               },
@@ -812,7 +813,9 @@ export async function handleManageBrowserErrand(
       throw amended.code === 'invalid_mandate' ? invalidArgs(amended.message) : forbidden(amended.message);
     if (amended.supersededDecisionIds.length) {
       await refreshErrandDecision(errand.id);
-      await retireClosedDecisionCards(errand.id);
+      await retireClosedDecisionCards(errand.id).catch(() => {
+        log.warn('Browser decision card cleanup deferred after amendment', { errandId: errand.id });
+      });
     }
     const effectiveMandate = parseErrandMandate(amended.errand.mandate_json);
 

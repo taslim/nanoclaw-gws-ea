@@ -21,6 +21,7 @@ import '../gws-ea-profile/index.js';
 import '../gws-ea-matters/index.js';
 import * as mattersDb from '../gws-ea-matters/db.js';
 import { closeMatter, getMatter, openMatter } from '../gws-ea-matters/db.js';
+import * as decisionApproval from './decision-approval.js';
 import {
   SETTLE_HOLD_APPROVAL_ACTION,
   applyPrincipalHoldSettlement,
@@ -122,6 +123,81 @@ describe('browser errand delegation regressions', () => {
     expect(await read()).toMatchObject({ controller: 'principal', current_url: null, takeover_available: true });
     await coordinator.freezeOnDisconnect(id, grant.errand.control_epoch);
     expect(await read()).toMatchObject({ controller: 'principal_frozen', current_url: null, takeover_available: true });
+  });
+
+  async function startWithConfirmation() {
+    const main = (await resolveSystemSession('main', 'system:test:main-confirm')).session;
+    const started = await handleStartBrowserErrand(
+      {
+        title: 'Buy tickets',
+        goal: 'Reserve two seats',
+        identity_context: 'assistant',
+        mandate: { spend: { mode: 'confirm_all' }, effects: ['navigate', 'pay_via_pay_tool'] },
+      },
+      main,
+    );
+    const coordinator = new ErrandControlCoordinator(getDb());
+    const errand = await coordinator.getErrand(String(started.errand_id));
+    if (!errand?.browser_session_id) throw new Error('Expected a browser worker');
+    const deadline = Date.now() + 60_000;
+    const opened = await coordinator.openDecision({
+      errandId: errand.id,
+      expectedEpoch: errand.control_epoch,
+      kind: 'judge_confirm',
+      prompt: { title: 'Reserve seats?' },
+      expiresAt: new Date(deadline).toISOString(),
+    });
+    if (!opened.ok) throw new Error(opened.reason);
+    return { main, errand, decision: opened.decision, deadline };
+  }
+
+  it('omits a confirmation that expires while reading chat delivery state', async () => {
+    const { main, errand, deadline } = await startWithConfirmation();
+    const chat = vi.spyOn(decisionApproval, 'decisionChatApproval').mockImplementationOnce(async () => {
+      vi.spyOn(Date, 'now').mockReturnValue(deadline);
+      return 'unavailable';
+    });
+    const status = await handleManageBrowserErrand({ errand_id: errand.id, operation: 'read' }, main);
+    expect(chat).toHaveBeenCalledOnce();
+    expect(status).not.toHaveProperty('open_decision');
+  });
+
+  it('reconciles revoked payments and wakes the worker when decision card retirement fails after amendment', async () => {
+    const { main, errand, decision } = await startWithConfirmation();
+    const now = new Date().toISOString();
+    await getDb().run(
+      `INSERT INTO gws_ea_browser_payment_intents (
+         id, job_id, request_id, attempt_seq, site, provider_id, approval_mode, instrument_kind,
+         state, cancel_requested, idempotency_key, facts_json, bounds_json, surface_json, created_at, updated_at
+       ) VALUES ('pi-amend', ?, 'req-amend', 1, 'shop.example', 'link', 'host_card', 'card', 'approved_ready', 0, 'idem-amend', '{}', '{}', '{}', ?, ?)`,
+      errand.id,
+      now,
+      now,
+    );
+    const retire = vi.spyOn(decisionApproval, 'retireClosedDecisionCards').mockRejectedValueOnce(new Error('busy'));
+    const reconcile = vi.spyOn(paymentOrchestrator, 'reconcileRemotePaymentCancellation').mockResolvedValue({
+      cancelled: true,
+      alreadySubmitted: false,
+    });
+    const wake = vi.fn(async () => true);
+    configureBrowserDelegateHooks({ wakeSession: wake });
+
+    const result = await handleManageBrowserErrand(
+      { errand_id: errand.id, operation: 'amend', mandate: { spend: { mode: 'none' }, effects: ['navigate'] } },
+      main,
+    );
+    expect(result).toMatchObject({
+      status: 'amended',
+      superseded_decision_ids: [decision.id],
+      revoked_intent_ids: ['pi-amend'],
+    });
+    expect(retire).toHaveBeenCalledWith(errand.id);
+    expect(reconcile).toHaveBeenCalledWith(
+      getDb(),
+      expect.objectContaining({ id: 'pi-amend', state: 'revoking' }),
+      errand.id,
+    );
+    expect(wake).toHaveBeenCalledWith(expect.objectContaining({ id: errand.browser_session_id }));
   });
 
   it('preserves a concurrently narrowed mandate when amend updates title only', async () => {

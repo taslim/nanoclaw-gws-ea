@@ -33,7 +33,7 @@ describe('approvals CLI status enum', () => {
 
   it('accepts exactly the statuses the host writes', () => {
     const column = getResource('approvals')!.columns.find((c) => c.name === 'status')!;
-    expect(column.enum).toEqual(['pending', 'approved', 'rejected', 'expired', 'awaiting_reason']);
+    expect(column.enum).toEqual(['pending', 'approved', 'rejected', 'expired', 'awaiting_reason', 'retiring']);
   });
 
   it('lists a row parked in awaiting_reason by the host', async () => {
@@ -68,6 +68,6 @@ describe('approvals CLI status enum', () => {
   it('help lists awaiting_reason as a status value', async () => {
     const resp = await dispatch({ id: 'req-2', command: 'approvals-help', args: {} }, { caller: 'host' });
     if (!resp.ok) throw new Error(resp.error.message);
-    expect(String(resp.data)).toContain('values: pending | approved | rejected | expired | awaiting_reason');
+    expect(String(resp.data)).toContain('values: pending | approved | rejected | expired | awaiting_reason | retiring');
   });
 });

@@ -10,6 +10,7 @@ import {
   registerApprovalHandler,
   requestApproval,
 } from '../approvals/index.js';
+import { retireApprovalCard } from '../approvals/lifecycle.js';
 import { quoted } from '../approvals/request-text.js';
 import { isVerifiedPrincipalUser, principalApproverUserId } from '../gws-ea-profile/db.js';
 import { getUserDm } from '../permissions/db/user-dms.js';
@@ -98,7 +99,7 @@ registerApprovalHandler(
       if (!isRecord(payload) || typeof payload.decisionId !== 'string') return false;
       const result = await getDb().run(
         `UPDATE gws_ea_browser_decisions SET approval_id = ?
-       WHERE id = ? AND kind = 'judge_confirm' AND status = 'open' AND approval_id IS NULL
+       WHERE id = ? AND kind = 'judge_confirm' AND status = 'open' AND (approval_id IS NULL OR approval_id = ?)
          AND binding_json IS NOT NULL AND expires_at = ? AND expires_at > ?
          AND EXISTS (SELECT 1 FROM gws_ea_browser_errands e JOIN sessions s ON s.id = e.browser_session_id
                      WHERE e.id = gws_ea_browser_decisions.errand_id AND e.controller = 'awaiting_decision'
@@ -107,6 +108,7 @@ registerApprovalHandler(
                        AND s.id = ? AND s.status = 'active')`,
         approval.approval_id,
         payload.decisionId,
+        approval.approval_id,
         approval.expires_at,
         new Date().toISOString(),
         approval.session_id,
@@ -142,24 +144,32 @@ registerApprovalHandler(
 export async function retireClosedDecisionCards(errandId?: string): Promise<void> {
   const db = getDb();
   if (!(await db.hasTable('pending_approvals')) || !(await db.hasTable('gws_ea_browser_decisions'))) return;
-  const cards = await db.all<Pick<BrowserDecisionRow, 'approval_id' | 'status'>>(
-    `SELECT d.approval_id, d.status FROM pending_approvals p
+  const cards = await db.all<PendingApproval & { decision_status: BrowserDecisionRow['status'] }>(
+    `SELECT p.*, d.status AS decision_status FROM pending_approvals p
      JOIN gws_ea_browser_decisions d ON d.approval_id = p.approval_id
-     WHERE p.status = 'pending' AND d.status <> 'open'${errandId ? ' AND d.errand_id = ?' : ''}`,
+     WHERE ((p.action = ? AND p.status = 'retiring') OR (p.status = 'pending' AND d.status <> 'open'))
+     ${errandId ? ' AND d.errand_id = ?' : ''}`,
+    BROWSER_CONFIRMATION,
     ...(errandId ? [errandId] : []),
   );
   for (const card of cards) {
-    if (!card.approval_id) continue;
-    const detached = await detachApproval(card.approval_id);
-    if (!detached) continue;
-    const expired = card.status === 'expired';
-    await finishApprovalWithdrawal(
-      detached,
-      expired ? 'Decision expired.' : 'This request is closed.',
-      expired ? 'expired' : 'withdrawn',
-    ).catch(() => {
-      log.warn('Could not update a closed browser decision card');
-    });
+    const expired = card.decision_status === 'expired';
+    const label = expired
+      ? 'Decision expired.'
+      : card.decision_status === 'answered'
+        ? 'Decision recorded.'
+        : 'This request is closed.';
+    try {
+      if (card.status === 'retiring') {
+        await retireApprovalCard(card, label);
+        continue;
+      }
+      const detached = await detachApproval(card.approval_id);
+      if (detached) await finishApprovalWithdrawal(detached, label, expired ? 'expired' : 'withdrawn');
+      // eslint-disable-next-line no-catch-all/no-catch-all -- Retry the receipt on a later sweep without blocking other cards.
+    } catch {
+      log.warn('Browser decision card cleanup deferred', { approvalId: card.approval_id });
+    }
   }
 }
 
@@ -182,14 +192,22 @@ export async function recoverInterruptedConfirmationPosts(): Promise<void> {
     );
     for (const row of interrupted) {
       if (posting.has(row.id)) continue;
+      // The missing receipt on a still-linked open decision is durable work
+      // for the post-startup sweep. Clear the link only once the worker knows.
       await detachApproval(row.approval_id);
-      await db.run(
-        "UPDATE gws_ea_browser_decisions SET approval_id = NULL WHERE id = ? AND approval_id = ? AND status = 'open'",
-        row.id,
-        row.approval_id,
-      );
     }
   });
+}
+
+export async function interruptedConfirmations(): Promise<BrowserDecisionRow[]> {
+  const db = getDb();
+  if (!(await db.hasTable('pending_approvals'))) return [];
+  const rows = await db.all<BrowserDecisionRow>(
+    `SELECT d.* FROM gws_ea_browser_decisions d
+     WHERE d.kind = 'judge_confirm' AND d.status = 'open' AND d.approval_id IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM pending_approvals p WHERE p.approval_id = d.approval_id)`,
+  );
+  return rows.filter((row) => !posting.has(row.id));
 }
 
 export async function publishConfirmation<T>(
@@ -236,30 +254,7 @@ export async function postBrowserConfirmation(
   decision: BrowserDecisionRow,
   confirmation: BrowserConfirmation,
 ): Promise<BrowserChatApproval> {
-  if (!errand.browser_session_id || !decision.expires_at) return 'unavailable';
-  const session = await getSession(errand.browser_session_id);
-  const approverUserId = await principalApproverUserId();
-  if (!approverUserId || session?.status !== 'active') return 'unavailable';
-  const deadline = formatPrincipalTime(await safePrincipalClock(), decision.expires_at);
-  const { site, control, consequence, total } = confirmation;
-  const lead = containsLink.test(errand.title) ? 'May' : `For ${quoted(errand.title, 120)}, may`;
-  const question = [
-    `${lead} I select ${quoted(control, 100)} on ${site}?`,
-    consequence,
-    ...(total ? [`The page shows ${total}.`] : []),
-    `This allows one action until ${deadline}. Any payment needs separate authorization.`,
-  ].join('\n');
-  const id = await requestApproval({
-    session,
-    approverUserId,
-    agentName: 'Browser',
-    action: BROWSER_CONFIRMATION,
-    payload: { decisionId: decision.id },
-    title: 'Confirm a browser action',
-    question,
-    expiresAt: decision.expires_at,
-    originLine: ERRAND_PAYMENT_ORIGIN_LINE,
-  }).catch((error: unknown) => {
+  const id = await sendConfirmation(errand, decision, confirmation).catch((error: unknown) => {
     log.warn('Unable to post browser confirmation', { decisionId: decision.id, error });
     return null;
   });
@@ -271,4 +266,36 @@ export async function postBrowserConfirmation(
     decision.id,
   );
   return 'unavailable';
+}
+
+async function sendConfirmation(
+  errand: BrowserErrandRow,
+  decision: BrowserDecisionRow,
+  confirmation: BrowserConfirmation,
+): Promise<string | null> {
+  if (!errand.browser_session_id || !decision.expires_at) return null;
+  const session = await getSession(errand.browser_session_id);
+  const approverUserId = await principalApproverUserId();
+  if (!approverUserId || session?.status !== 'active') return null;
+  const deadline = formatPrincipalTime(await safePrincipalClock(), decision.expires_at);
+  const { site, control, consequence, total } = confirmation;
+  const lead = containsLink.test(errand.title) ? 'May' : `For ${quoted(errand.title, 120)}, may`;
+  const question = [
+    `${lead} I select ${quoted(control, 100)} on ${site}?`,
+    consequence,
+    ...(total ? [`The page shows ${total}.`] : []),
+    `This allows one action until ${deadline}. Any payment needs separate authorization.`,
+  ].join('\n');
+  return requestApproval({
+    session,
+    linkedApprovalId: decision.approval_id ?? undefined,
+    approverUserId,
+    agentName: 'Browser',
+    action: BROWSER_CONFIRMATION,
+    payload: { decisionId: decision.id },
+    title: 'Confirm a browser action',
+    question,
+    expiresAt: decision.expires_at,
+    originLine: ERRAND_PAYMENT_ORIGIN_LINE,
+  });
 }
