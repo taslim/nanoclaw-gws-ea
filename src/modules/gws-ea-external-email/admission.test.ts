@@ -65,6 +65,7 @@ import {
   recordProviderCredentials,
 } from '../../gateway-providers/onecli-provider-credentials.js';
 import { getHostStartCallbacks } from '../../host-lifecycle.js';
+import { log } from '../../log.js';
 import type { AgentGroup, Session } from '../../types.js';
 import { EXTERNAL_EMAIL_CAPABILITIES, externalEmailHealth, getExternalEmailAgentGroupId } from './index.js';
 import '../gws-ea-profile/index.js';
@@ -359,22 +360,46 @@ describe('the session admission external-email registers', () => {
     await expect(admit(other.id)).resolves.toBeUndefined();
   });
 
-  it('stops a surviving sealed session if an app grant appears while acquiring its lease', async () => {
-    const { id } = await externalEmail();
-    const { handle, stopped } = fakeHandle(id);
-    await sessionFor(id);
-    snapshots.push({ handle, phase: 'running' } as SupervisedSnapshot);
-    const release = vi.fn(async () => undefined);
-    ensure.mockImplementationOnce(async () => {
-      gateway.agents.get(id)!.connections.push('late-connection');
-      return { contribution: { networkAccess: { endpoint: 'localhost', target: { kind: 'host' as const } } }, release };
-    });
-    expect(await adoptRunningSessions()).toEqual({ adopted: 0, stopped: 1 });
-    expect(release).toHaveBeenCalledOnce();
-    expect(stopped).toEqual(['gateway-adoption-failed']);
-    expect(isContainerRunning(SESSION)).toBe(false);
-    expect(await getSessionClaim(SESSION)).toMatchObject({ claimed_by: null, container_ref: null });
-  });
+  it.each(['success', 'failure'])(
+    'stops a surviving session on identity drift and reports it after lease cleanup (%s)',
+    async (cleanup) => {
+      const { id } = await externalEmail();
+      const { handle, stopped } = fakeHandle(id);
+      await sessionFor(id);
+      snapshots.push({ handle, phase: 'running' } as SupervisedSnapshot);
+      vi.mocked(log.error).mockClear();
+      vi.mocked(log.warn).mockClear();
+      const releaseError = new Error('lease release failed');
+      const release = vi.fn(async () => {
+        if (cleanup === 'failure') throw releaseError;
+      });
+      ensure.mockImplementationOnce(async () => {
+        gateway.agents.get(id)!.connections.push('late-connection');
+        return {
+          contribution: { networkAccess: { endpoint: 'localhost', target: { kind: 'host' as const } } },
+          release,
+        };
+      });
+      expect(await adoptRunningSessions()).toEqual({ adopted: 0, stopped: 1 });
+      expect(release).toHaveBeenCalledOnce();
+      expect(log.error).toHaveBeenCalledWith(
+        expect.stringContaining('could not adopt'),
+        expect.objectContaining({
+          sessionId: SESSION,
+          err: expect.objectContaining({ message: expect.stringContaining('app connection grants') }),
+        }),
+      );
+      if (cleanup === 'failure') {
+        expect(log.warn).toHaveBeenCalledWith(
+          expect.stringContaining('lease'),
+          expect.objectContaining({ sessionId: SESSION, err: releaseError }),
+        );
+      }
+      expect(stopped).toEqual(['gateway-adoption-failed']);
+      expect(isContainerRunning(SESSION)).toBe(false);
+      expect(await getSessionClaim(SESSION)).toMatchObject({ claimed_by: null, container_ref: null });
+    },
+  );
 
   it('stops a drifted running external-email at adoption without asking the gateway, and adopts one as stamped', async () => {
     const ee = await externalEmail();

@@ -1,9 +1,9 @@
 import { getConfiguredGroupCapabilities, withGroupCapabilityLock } from '../../capabilities.js';
 import { protectedGroupReason } from '../../cli/guard.js';
 import { getAllAgentGroups } from '../../db/agent-groups.js';
-import { readEnvFile } from '../../env.js';
 import { findOneCliCredential } from '../../gateway-providers/onecli-credentials.js';
-import { createOnecliAdmin, type OnecliAdmin, type OnecliAgent } from '../../gws-ea/onecli-admin.js';
+import type { OnecliAdmin, OnecliAgent } from '../../gws-ea/onecli-admin.js';
+import { createHostOnecliAdmin } from '../../gws-ea/onecli-host-admin.js';
 import { readMainAgentGroupId } from '../gws-ea-profile/db.js';
 import {
   AGENT_GOOGLE_CREDENTIALS,
@@ -73,12 +73,7 @@ export function publishedGoogleSecretIds(
 
 /** Managed OneCLI instances must be able to check and revoke published grants. */
 export function hostOnecliAdmin(): OnecliAdmin {
-  const stored =
-    process.env.ONECLI_URL && process.env.ONECLI_API_KEY ? undefined : readEnvFile(['ONECLI_URL', 'ONECLI_API_KEY']);
-  const url = process.env.ONECLI_URL || stored?.ONECLI_URL;
-  const key = process.env.ONECLI_API_KEY || stored?.ONECLI_API_KEY;
-  if (!url || !key) throw new Error('OneCLI credentials are required to reconcile Google access');
-  return createOnecliAdmin(url, key, { gatewayUrl: process.env.ONECLI_GATEWAY_URL });
+  return createHostOnecliAdmin('OneCLI credentials are required to reconcile Google access');
 }
 
 interface GrantPolicy {

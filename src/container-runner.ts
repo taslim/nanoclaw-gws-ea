@@ -920,7 +920,13 @@ async function ensureGatewaySession(
       try {
         for (const check of identityChecks) await check.verifyGatewayIdentity();
       } catch (error) {
-        await releaseGatewaySession(session, { kind: 'host-detached', reason: 'gateway-adoption-failed' });
+        await releaseGatewaySession(session, { kind: 'host-detached', reason: 'gateway-adoption-failed' }).catch(
+          (err: unknown) =>
+            log.warn('Failed to release gateway lease after identity rejection', {
+              sessionId: input.key.sessionId,
+              err,
+            }),
+        );
         throw error;
       }
     }

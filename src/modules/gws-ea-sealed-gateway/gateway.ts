@@ -6,19 +6,15 @@ import { DATA_DIR } from '../../config.js';
 import type { ExistingGatewayIdentity } from '../../container-runner.js';
 import { getContainerConfig } from '../../db/container-configs.js';
 import { getAgentGroup } from '../../db/agent-groups.js';
-import { readEnvFile } from '../../env.js';
 import { readProviderCredentials } from '../../gateway-providers/onecli-provider-credentials.js';
-import { createOnecliAdmin, type OnecliAdmin, type OnecliAgent } from '../../gws-ea/onecli-admin.js';
+import type { OnecliAdmin, OnecliAgent } from '../../gws-ea/onecli-admin.js';
+import { createHostOnecliAdmin } from '../../gws-ea/onecli-host-admin.js';
 import { getProviderHostContract } from '../../provider-contracts/index.js';
 import { resolveProviderName } from '../../providers/provider-name.js';
 
 /** `label` names the group in errors, as an operator reads it. */
 export function sealedGatewayAdmin(label: string): OnecliAdmin {
-  const stored = readEnvFile(['ONECLI_URL', 'ONECLI_API_KEY']);
-  const url = process.env.ONECLI_URL || stored.ONECLI_URL;
-  const key = process.env.ONECLI_API_KEY || stored.ONECLI_API_KEY;
-  if (!url || !key) throw new Error(`${label} gateway administration is not configured`);
-  return createOnecliAdmin(url, key, { gatewayUrl: process.env.ONECLI_GATEWAY_URL });
+  return createHostOnecliAdmin(`${label} gateway administration is not configured`);
 }
 
 export async function sealedGatewayIdentity(
