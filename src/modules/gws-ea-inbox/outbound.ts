@@ -81,7 +81,7 @@ import {
 import { GoogleApiError } from './gmail-api.js';
 import { buildMime, encodeRaw, normalizeAddress, parseGmailMessage, type ParsedMail } from './mime.js';
 import { replyAll, threadRecipients, type Recipients } from './recipients.js';
-import { quotedBy, renderEmail, type QuotedMessage } from './render.js';
+import { quotedBy, renderEmail, renderQuoteHtml, type QuotedMessage } from './render.js';
 import {
   assistantAddresses,
   EMAIL_CHANNEL_TYPE,
@@ -308,8 +308,9 @@ async function carriedOver(
     );
   }
   if (quote === undefined) return undefined;
-  if (!(await checkOutbound([quotedBy(quote), quote.text], audience)).allowed) return undefined;
-  if (audience === 'others' && quote.html && (await privateValuesGivenAwayInHtml(quote.html, quotedBy(quote))).length)
+  const attribution = quotedBy(quote);
+  if (!(await checkOutbound([attribution, quote.text], audience)).allowed) return undefined;
+  if (audience === 'others' && (await privateValuesGivenAwayInHtml(renderQuoteHtml(quote), attribution)).length)
     return undefined;
   return quote;
 }

@@ -87,7 +87,7 @@ import '../permissions/index.js';
 import { upsertUserDm } from '../permissions/db/user-dms.js';
 import { upsertUser } from '../permissions/db/users.js';
 import '../gws-ea-profile/index.js';
-import { addPrincipalAddress, bindVerifiedPrincipalUser } from '../gws-ea-profile/db.js';
+import { addPrincipalAddress, bindVerifiedPrincipalUser, removePrincipalAddress } from '../gws-ea-profile/db.js';
 import { addPrivateValue } from '../gws-ea-privacy/db.js';
 import {
   createInbox,
@@ -935,12 +935,16 @@ describe('email_send from external-email', () => {
     expect(gmail.sent).toEqual([]);
   });
 
-  it('does not disclose a private detail found only in the HTML of a quote to a new reader', async () => {
+  it.each([
+    '<div>12 Elm <b>Road</b>, Springfield</div>',
+    '<div>12 Elm <span hidden>noise</span>Road, Springfield</div>',
+    '<div>12 Elm <img alt="Road">, Springfield</div>',
+  ])('omits a quote that would reveal a private value to a new reader after rendering %s', async (html) => {
     const { key, session } = await arrives({
       threadId: 'g-html',
       from: SAM,
       body: 'Innocent',
-      html: '<div>12 Elm <b>Road</b>, Springfield</div>',
+      html,
     });
     await recordThreadAddresses(key, [JANE], 'main', now());
     expect(await emailSend(session, { to: [SAM, JANE], text: 'Here you go.' })).toMatchObject({ ok: true });
@@ -1158,6 +1162,30 @@ describe('email_forward', () => {
     expect(await threadMessages(await threadOf(sent.threadId), 'principal')).toHaveLength(1);
   });
 
+  it('checks the recipient again if an address is revoked during the attachment download', async () => {
+    await addPrincipalAddress(JANE);
+    const id = source(HOME);
+    vi.mocked(gmail.getAttachment).mockImplementationOnce(async () => {
+      await removePrincipalAddress(JANE);
+      return b64('file');
+    });
+    expect(refusalOf(await forward({ message_id: id, to: [JANE] }))).toMatch(/recipient/iu);
+    expect(gmail.sent).toEqual([]);
+  });
+
+  it('keeps text after an attachment together with the earlier plain and HTML alternatives', async () => {
+    const id = source('<b>Original</b>');
+    const message = gmail.messages.get(id)!;
+    const parts = [...message.payload!.parts!, { mimeType: 'text/plain', body: { data: b64('Last <line>') } }];
+    gmail.messages.set(id, { ...message, payload: { ...message.payload, parts } });
+    expect(await forward({ message_id: id, to: [JANE] })).toMatchObject({ ok: true });
+    const [sent] = gmail.sent;
+    expect(sent.text).toContain('Original text\n\nLast <line>');
+    expect(sent.html).toContain('<b>Original</b>');
+    expect(sent.html).toContain('Last &lt;line&gt;');
+    expect(sent.files.map((file) => file.name)).toEqual(['ticket.pdf', 'info.txt']);
+  });
+
   it('keeps Gmail selection with main and rejects self, missing recipients, private routing fields and reserved messages', async () => {
     const { session } = await handedOver([SAM]);
     const id = gmail.receive({ from: SAM });
@@ -1312,6 +1340,7 @@ describe('email_forward', () => {
     gmail.sendFailures.push({ accepted: true, status: 503 });
     expect(await forward(fields, main, 'act-forward-replay')).toMatchObject({ ok: true });
     gmail.messages.delete(id);
+    await addPrincipalAddress(JANE);
     loseAnswer('act-forward-replay');
     expect(await forward(fields, main, 'act-forward-replay')).toMatchObject({ ok: true });
     expect(gmail.sent).toHaveLength(1);

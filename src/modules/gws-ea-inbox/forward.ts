@@ -17,8 +17,8 @@ import { getDb } from '../../db/connection.js';
 import { assertOutboundAllowed, OutboundRefusedError } from '../../delivery.js';
 import { ALLOW, DENY, defineGuardedAction } from '../../guard/index.js';
 import { identityMatchKey } from '../../gws-ea/validation.js';
-import { audienceForAddresses, checkOutbound, privateValuesGivenAwayInHtml } from '../gws-ea-privacy/index.js';
-import { getMainAgentGroupId } from '../gws-ea-profile/db.js';
+import { checkOutbound, privateValuesGivenAwayInHtml } from '../gws-ea-privacy/index.js';
+import { getMainAgentGroupId, loadPrincipalRecognizer } from '../gws-ea-profile/db.js';
 import { checkLinksOpenable, LinkCheckUnavailableError, LINKS_UNCHECKED } from '../gws-ea-workspace/link-access.js';
 import { forwardSource, checkForwardSource } from './forward-source.js';
 import { buildMime, encodeRaw, htmlLinks, htmlToText } from './mime.js';
@@ -62,7 +62,8 @@ const emailForward: ActionAnswer = async (content, session, requestId) => {
     const fields = forwardFields(content);
     const { id, to, cc, note } = fields;
     const recipients = [...to, ...cc];
-    const audience = await audienceForAddresses(recipients);
+    const principal = await loadPrincipalRecognizer();
+    const audience = recipients.every((address) => principal.has(address)) ? 'principal' : 'others';
     const side = audience === 'principal' ? 'principal' : 'outside';
     const threadKey =
       'mail-' +
@@ -78,11 +79,13 @@ const emailForward: ActionAnswer = async (content, session, requestId) => {
       if (recipients.some((address) => self.has(identityMatchKey(`email:${address}`)))) {
         throw forbidden('The assistant cannot forward mail to itself.');
       }
-      const { mail, files, inline } = await forwardSource(runtime, id);
+      const source = await forwardSource(runtime, id);
+      const { mail, files } = source;
       const subject = /^fwd?:/iu.test(mail.subject) ? mail.subject : `Fwd: ${mail.subject}`.trimEnd();
-      const body = renderForward(mail, note, TIMEZONE, inline);
+      const body = renderForward(source, note, TIMEZONE);
+      const referenced = new Set(Array.from(body.html.matchAll(/src="cid:([^"]+)"/gu), (match) => match[1]));
       const attachments = files.map((file) => {
-        if (!file.inlineId || body.html.includes(`src="cid:${file.inlineId}"`)) return file;
+        if (!file.inlineId || referenced.has(file.inlineId)) return file;
         return { filename: file.filename, mimeType: file.mimeType, data: file.data };
       });
       // Like email_send, this is a host-built email after a guarded tool request.
@@ -130,6 +133,10 @@ const emailForward: ActionAnswer = async (content, session, requestId) => {
           getDb().transaction(async () => {
             if (await getThread(threadKey)) return false;
             await checkForwardSource(mail, runtime.now());
+            const current = await loadPrincipalRecognizer();
+            if (recipients.some((address) => current.has(address) !== principal.has(address))) {
+              throw forbidden('A recipient’s principal status changed. Check the recipients again.');
+            }
             await createThread(null, at, threadKey);
             await recordThreadAddresses(threadKey, recipients, side === 'principal' ? 'message' : 'main', at);
             await insertPendingSend(send, at);

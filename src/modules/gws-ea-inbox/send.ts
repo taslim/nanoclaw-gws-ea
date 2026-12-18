@@ -229,7 +229,14 @@ export async function sendForwardOnce(
     throw new Error(uncertain, { cause });
   }
   async function reconcile(): Promise<void> {
-    const existing = await findSend(scope, contentHash);
+    // A request has one dedicated thread. A change to the principal's addresses
+    // after the send must not hide its receipt on the originally claimed side.
+    const existing =
+      (await findSend(scope, contentHash)) ??
+      (await findSend(
+        { threadKey: scope.threadKey, side: scope.side === 'principal' ? 'outside' : 'principal' },
+        contentHash,
+      ));
     if (!existing) throw new Error('This request already belongs to a different forward.');
     if (existing.state === 'sent') return;
     const found = await findSent(runtime.gmail, existing.rfcMessageId, null).catch(unconfirmed);

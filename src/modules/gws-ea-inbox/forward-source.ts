@@ -23,8 +23,17 @@ export async function checkForwardSource(mail: ParsedMail, at: Date): Promise<vo
 
 export interface ForwardSource {
   readonly mail: ParsedMail;
+  readonly segments: readonly Pick<ParsedMail, 'text' | 'html'>[];
   readonly files: MailFile[];
   readonly inline: ReadonlyMap<string, string>;
+}
+
+// Mixed mail can resume after a file. Keep each alternative group together so
+// its plain and HTML versions represent one segment, not two copies.
+function bodySegments(part: GmailMessagePart): GmailMessagePart[] {
+  if (part.filename) return [];
+  if (partMimeType(part) === 'multipart/alternative' || !part.parts?.length) return [part];
+  return part.parts.flatMap(bodySegments);
 }
 
 export async function forwardSource(runtime: InboxRuntime, id: string): Promise<ForwardSource> {
@@ -72,8 +81,11 @@ export async function forwardSource(runtime: InboxRuntime, id: string): Promise<
       ...(attachment && !part.filename ? { filename: `attachment-${++count}` } : {}),
     };
   }
-  const mail = parseGmailMessage({ ...message, payload: await hydrate(message.payload) });
+  const payload = await hydrate(message.payload);
+  const mail = parseGmailMessage({ ...message, payload });
   if (mail.dsn?.structured) throw forbidden('A delivery status report cannot be forwarded intact.');
+  const parts = bodySegments(payload);
+  const segments = parts.length > 1 ? parts.map((part) => parseGmailMessage({ ...message, payload: part })) : [mail];
   const inline = new Map<string, string>();
   const files = mail.attachments.map((file): MailFile => {
     if (file.data === undefined) throw forbidden('An attachment is missing. Nothing was forwarded.');
@@ -84,5 +96,5 @@ export async function forwardSource(runtime: InboxRuntime, id: string): Promise<
     inline.set(file.contentId, inlineId);
     return { ...copy, inlineId };
   });
-  return { mail, files, inline };
+  return { mail, segments, files, inline };
 }

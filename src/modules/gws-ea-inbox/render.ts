@@ -22,8 +22,9 @@ import { compile, parse, postprocess, preprocess } from 'micromark';
 import { gfm, gfmHtml } from 'micromark-extension-gfm';
 import { normalizeUri } from 'micromark-util-sanitize-uri';
 
-import { resolveTimezone } from '../../timezone.js';
-import { headerValue, oneLine, type Mailbox, type ParsedMail } from './mime.js';
+import { formatLocalTime } from '../../timezone.js';
+import type { ForwardSource } from './forward-source.js';
+import { headerValue, oneLine, type Mailbox } from './mime.js';
 import { BLOCKQUOTE, escapeHtml, originalHtml, plainToHtml } from './quoted-html.js';
 
 export interface QuotedMessage {
@@ -230,21 +231,17 @@ function writer(mailbox: Mailbox, html = false): string {
   return name === '' ? link : `${escapeHtml(name)} &lt;${link}&gt;`;
 }
 
-function mailTime(date: Date, timezone: string): string {
-  const timeZone = resolveTimezone(timezone);
-  const day = date.toLocaleDateString('en-US', {
-    timeZone,
-    weekday: 'short',
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-  });
-  const time = date.toLocaleTimeString('en-US', { timeZone, hour: 'numeric', minute: '2-digit', hour12: true });
-  return `${day} at ${time}`;
+export function quotedBy(quote: QuotedMessage, html = false): string {
+  const when = formatLocalTime(quote.sentAt.toISOString(), quote.timezone, 'email');
+  return `On ${when}, ${writer(quote.from, html)} wrote:`;
 }
 
-export function quotedBy(quote: QuotedMessage, html = false): string {
-  return `On ${mailTime(quote.sentAt, quote.timezone)}, ${writer(quote.from, html)} wrote:`;
+export function renderQuoteHtml(quote: QuotedMessage): string {
+  const body = originalHtml(quote.html) ?? plainToHtml(quotedLines(quote.text));
+  return (
+    `<div class="gmail_quote gmail_quote_container"><div dir="ltr" class="gmail_attr">${quotedBy(quote, true)}<br></div>` +
+    `${BLOCKQUOTE}${body}</blockquote></div>`
+  );
 }
 
 export function renderEmail(content: EmailContent): RenderedEmail {
@@ -256,19 +253,16 @@ export function renderEmail(content: EmailContent): RenderedEmail {
   if (quote !== undefined) {
     const lines = quotedLines(quote.text);
     text += `\n\n${quotedBy(quote)}\n\n${lines.map((line) => (line === '' ? '>' : `> ${line}`)).join('\n')}`;
-    html +=
-      `\n<br>\n<div class="gmail_quote gmail_quote_container"><div dir="ltr" class="gmail_attr">${quotedBy(quote, true)}<br></div>` +
-      `${BLOCKQUOTE}${originalHtml(quote.html) ?? plainToHtml(lines)}</blockquote></div>`;
+    html += `\n<br>\n${renderQuoteHtml(quote)}`;
   }
   return { text, html };
 }
 
 /** Only visible message headers belong in a forward. None participates in the new envelope. */
 export function renderForward(
-  mail: ParsedMail,
+  { mail, segments, inline }: ForwardSource,
   note: string,
   timezone: string,
-  inline: ReadonlyMap<string, string>,
 ): RenderedEmail {
   const intro = note ? renderEmail({ markdown: note }) : undefined;
   const date = Date.parse(headerValue(mail.headers, 'Date') ?? '');
@@ -276,17 +270,17 @@ export function renderForward(
   const fields = [
     '---------- Forwarded message ---------',
     ...(mail.from ? [`From: ${writer(mail.from)}`] : []),
-    ...(sentAt ? [`Date: ${mailTime(sentAt, timezone)}`] : []),
+    ...(sentAt ? [`Date: ${formatLocalTime(sentAt.toISOString(), timezone, 'email')}`] : []),
     `Subject: ${oneLine(mail.subject)}`,
     ...(mail.to.length ? [`To: ${mail.to.map((m) => writer(m)).join(', ')}`] : []),
     ...(mail.cc.length ? [`Cc: ${mail.cc.map((m) => writer(m)).join(', ')}`] : []),
   ];
   return {
-    text: [intro?.text, fields.join('\n'), mail.text].filter(Boolean).join('\n\n'),
+    text: [intro?.text, fields.join('\n'), ...segments.map((part) => part.text)].filter(Boolean).join('\n\n'),
     html:
       (intro ? intro.html + '<br>' : '') +
       `<div class="gmail_quote"><div dir="ltr" class="gmail_attr">${fields.map(escapeHtml).join('<br>')}<br><br></div>` +
-      (originalHtml(mail.html, inline) ?? plainToHtml(quotedLines(mail.text))) +
+      segments.map((part) => originalHtml(part.html, inline) ?? plainToHtml(quotedLines(part.text))).join('<br><br>') +
       '</div>',
   };
 }

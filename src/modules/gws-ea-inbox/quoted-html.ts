@@ -135,8 +135,8 @@ export function originalHtml(source: string | undefined, inline?: ReadonlyMap<st
     if (tag === 'br' || tag === 'hr') return `<${tag}>`;
     if (tag === 'a') {
       const href = attr('href')?.trim() ?? '';
-      if (!/^(?:https?:\/\/|mailto:)/iu.test(href) || !URL.canParse(href)) return children();
-      return `<a href="${escapeHtml(new URL(href).href)}">${children()}</a>`;
+      const url = /^(?:https?:\/\/|mailto:)/iu.test(href) && URL.parse(href);
+      return url ? `<a href="${escapeHtml(url.href)}">${children()}</a>` : children();
     }
     if (tag === 'blockquote') return BLOCKQUOTE + children() + '</blockquote>';
     let attrs = '';
