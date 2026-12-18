@@ -595,6 +595,18 @@ Completing a challenge in another browser does not sign this browser in.
 
 ### Watching and taking control
 
+For an eligible action such as reserving tickets, you can answer the approval
+card in chat. The card and browser page share one decision. Answering either
+closes both, even if the chat card takes time to update. The assistant shares
+the browser link when you ask for access or need to act on the page.
+
+An approval covers one attempt. If the page changes, check the new details
+before approving again. After an upgrade, the assistant asks again if it
+cannot tell which earlier approval is current. If an interrupted click or
+keypress might have submitted a booking, the assistant pauses retries until
+the outcome is verified. Check the receipt or account history before asking
+it to try again.
+
 Open the assistant’s **Browser** page or follow its authenticated `/browser/<id>`
 link. **Needs you** includes decisions and paused sessions. **Live tabs** shows
 open pages. **Pending** and **Watches** can contain work without a live page.
@@ -726,14 +738,26 @@ an unavailable recording cannot block ordinary actions or a later permitted
 navigation. A successful watch region mark includes a fresh observation: use its
 refs for the next action. After an error, observe again before acting.
 
-Use the existing exact-commit managed update after deployment is authorized;
-never start a second NanoClaw install in this tool checkout. Check the staged
-preview for unchanged central migrations and session schemas. The default
-code-only rollback preserves the live database and browser profile, including
-attempts created between service start and health verification. Restoring a
-snapshot cannot undo a website action. An older binary cannot safely save a
-recording whose trace reservation failed but whose new request ledger records
-unavailable coverage; fix that storage failure forward.
+Use the exact-commit managed update after deployment is authorized. Never
+start a second NanoClaw install in this checkout. Before upgrading, finish or
+pause browser work and record outstanding approvals and unresolved attempts.
+Check the staged preview for the central migration
+`module:gws-ea-browser:current-confirmation` and unchanged session schemas.
+The updater takes a snapshot after it stops the old release. At startup the
+host keeps the open confirmation or the sole confirmation for the current
+mandate and control epoch. Ambiguous histories require fresh approval.
+
+**Rollback across this migration restores a snapshot.** This can also happen
+automatically if startup fails after migration. A website may have accepted
+a booking even if restoring the snapshot removes its hold or makes an old
+approval appear unused. Keep new bookings paused until host and browser
+health checks pass. Prefer a forward fix if any inputs may have gone through.
+After a restore, preserve the displaced state under `quarantine/<operation>/`
+before another restore can replace it. Compare attempts since the snapshot
+against site receipts and invalidate stale approvals before resuming. Never
+retry a reservation on the strength of the restored ledger alone. An older
+release also cannot safely save a recording when trace storage failed.
+Fix that storage failure forward.
 
 Real OpenTable, Resy and Tock results, sign-in and confirmed-result checks, active
 operator focus/Spaces, cross-install isolation and the elapsed watch soak remain

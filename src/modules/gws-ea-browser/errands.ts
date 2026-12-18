@@ -4,6 +4,7 @@ import type { DbDriver } from '../../db/driver.js';
 import { isUniqueViolation } from '../../db/errors.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import type { PendingApproval } from '../../types.js';
+import type { InputOutcome } from './approved-input.js';
 
 export type BrowserIdentityContext = 'guest' | 'assistant' | 'principal';
 export type PersistentIdentityContext = 'assistant' | 'principal';
@@ -74,6 +75,7 @@ export interface BrowserErrandRow {
   readonly principal_touched: number;
   readonly principal_touch_id: string | null;
   readonly pending_handback_epoch: number | null;
+  readonly latest_confirmation_id: string | null;
   readonly reconciliation_required: number;
   readonly judge_in_flight: number;
   readonly input_draining: number;
@@ -123,6 +125,57 @@ export interface BrowserDecisionRow {
   readonly created_at: string;
   readonly decided_at: string | null;
   readonly wake_delivered_at: string | null;
+}
+
+const APPROVED_DECISION_CHOICES = new Set([
+  'approve',
+  'approved',
+  'confirm',
+  'confirmed',
+  'allow',
+  'allowed',
+  'yes',
+  'accept',
+  'accepted',
+  'proceed',
+]);
+
+export function approvedDecisionAnswer(answerJson: string | null): Record<string, unknown> | undefined {
+  if (!answerJson) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(answerJson);
+    if (!isRecord(parsed) || typeof parsed.consumed_at === 'string') return undefined;
+    if (typeof parsed.customText === 'string' && parsed.customText.trim().length > 0) return undefined;
+    if (typeof parsed.choice !== 'string') return undefined;
+    return APPROVED_DECISION_CHOICES.has(parsed.choice.trim().toLowerCase()) ? parsed : undefined;
+  } catch (error) {
+    if (error instanceof SyntaxError) return undefined;
+    throw error;
+  }
+}
+
+// Older confirmations stored a deadline only inside the one-use grant. Neither
+// an absent row deadline nor a later one can extend that grant's lifetime.
+export function decisionDeadline(
+  row: Pick<BrowserDecisionRow, 'kind' | 'binding_json' | 'expires_at' | 'created_at'>,
+): string | null {
+  if (row.kind !== 'judge_confirm' || row.binding_json === null) return row.expires_at;
+  const invalidDeadline = row.expires_at !== null && row.expires_at < row.created_at ? row.expires_at : row.created_at;
+  let binding: unknown;
+  try {
+    binding = JSON.parse(row.binding_json);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return invalidDeadline;
+  }
+  const bound = isRecord(binding) && typeof binding.expires_at === 'string' ? Date.parse(binding.expires_at) : NaN;
+  const deadline = row.expires_at === null ? bound : Math.min(bound, Date.parse(row.expires_at));
+  return Number.isFinite(deadline) ? new Date(deadline).toISOString() : invalidDeadline;
+}
+
+export function decisionExpired(row: BrowserDecisionRow, nowMs: number): boolean {
+  const deadline = decisionDeadline(row);
+  return deadline !== null && !(Date.parse(deadline) > nowMs);
 }
 
 export type ValidationErrorCode =
@@ -196,6 +249,18 @@ export type AmendMandateResult =
 export type AdmitActor = 'agent' | 'watch' | 'principal' | 'payment_commit';
 export type AdmitEffect = BrowserActionEffect | 'observe' | 'wake';
 
+export interface ApprovedInputRequest {
+  readonly errandId: string;
+  readonly expectedEpoch: number;
+  readonly mandateRevision: number;
+  readonly decisionId: string;
+  readonly effect: BrowserActionEffect;
+}
+
+// The host owns the live dispatch. A restart drops only this exclusion,
+// leaving the durable unknown attempt available for explicit settlement.
+const dispatchingInputs = new Set<string>();
+
 export interface AdmitRequest {
   readonly errandId: string;
   readonly expectedEpoch: number;
@@ -221,7 +286,14 @@ export type AdmitResult =
   | { readonly admitted: true; readonly errand: BrowserErrandRow; readonly mandate: BrowserErrandMandate }
   | {
       readonly admitted: false;
-      readonly reason: AdmitDenialReason;
+      readonly reason: 'principal_confirmation_required';
+      readonly errand: BrowserErrandRow;
+      readonly mandate: BrowserErrandMandate;
+      readonly controller: BrowserErrandController;
+    }
+  | {
+      readonly admitted: false;
+      readonly reason: Exclude<AdmitDenialReason, 'principal_confirmation_required'>;
       readonly currentEpoch?: number;
       readonly controller?: BrowserErrandController;
       readonly leaseHolderErrandId?: string;
@@ -251,6 +323,7 @@ export interface OpenDecisionInput {
   readonly id?: string;
   readonly errandId: string;
   readonly expectedEpoch: number;
+  readonly expectedMandateRevision?: number;
   readonly kind: BrowserDecisionKind;
   readonly approvalId?: string | null;
   readonly prompt: Record<string, unknown>;
@@ -560,13 +633,15 @@ async function hasUnknownOutcomePaymentIntent(
 async function hasUnresolvedPaymentIntent(
   db: DbDriver,
   errand: Pick<BrowserErrandRow, 'id' | 'thread_id'>,
+  scope: 'unresolved' | 'all_active' = 'unresolved',
 ): Promise<boolean> {
   if (!(await db.hasTable('gws_ea_browser_payment_intents'))) return false;
   const jobIds = await resolveErrandJobIds(db, errand);
   const placeholders = jobIds.map(() => '?').join(', ');
+  const states = scope === 'all_active' ? REVOCABLE_PRE_PRESS_PAYMENT_INTENT_STATES_SQL : "'revoking'";
   const row = await db.get<{ id: string }>(
     `SELECT id FROM gws_ea_browser_payment_intents
-     WHERE job_id IN (${placeholders}) AND state IN ('committing', 'revoking', 'unconfirmed')
+     WHERE job_id IN (${placeholders}) AND state IN ('committing', 'unconfirmed', ${states})
      LIMIT 1`,
     ...jobIds,
   );
@@ -738,6 +813,10 @@ function shouldCancelWatchForMandate(
 
 export class ErrandControlCoordinator {
   constructor(readonly db: DbDriver = getDb()) {}
+
+  isDispatchingInput(attemptId: string | null): boolean {
+    return attemptId !== null && dispatchingInputs.has(attemptId);
+  }
 
   getErrand(id: string): Promise<BrowserErrandRow | undefined> {
     return this.db.get<BrowserErrandRow>('SELECT * FROM gws_ea_browser_errands WHERE id = ?', id);
@@ -938,12 +1017,25 @@ export class ErrandControlCoordinator {
   async expireOpenDecisions(now: Date = new Date()): Promise<ExpiredDecisionResult[]> {
     const nowMs = now.getTime();
     const at = now.toISOString();
-    const candidates = await this.db.all<BrowserDecisionRow>(
-      "SELECT * FROM gws_ea_browser_decisions WHERE status = 'open' AND expires_at IS NOT NULL ORDER BY created_at ASC, id ASC",
+    const candidates = await this.db.all<
+      Pick<BrowserDecisionRow, 'id' | 'kind' | 'binding_json' | 'expires_at' | 'created_at'>
+    >(
+      `SELECT id, kind, binding_json, expires_at, created_at FROM gws_ea_browser_decisions
+       WHERE status = 'open' AND (expires_at IS NOT NULL OR kind = 'judge_confirm')
+       ORDER BY created_at ASC, id ASC`,
     );
     const expired: ExpiredDecisionResult[] = [];
     for (const candidate of candidates) {
-      if (candidate.expires_at === null || Date.parse(candidate.expires_at) > nowMs) continue;
+      const deadline = decisionDeadline(candidate);
+      if (deadline === null) continue;
+      if (deadline !== candidate.expires_at) {
+        await this.db.run(
+          "UPDATE gws_ea_browser_decisions SET expires_at = ? WHERE id = ? AND status = 'open'",
+          deadline,
+          candidate.id,
+        );
+      }
+      if (Date.parse(deadline) > nowMs) continue;
       const result = await this.expireSingleOpenDecision(candidate.id, nowMs, at, true);
       if (result) expired.push(result);
     }
@@ -974,7 +1066,7 @@ export class ErrandControlCoordinator {
         decisionId,
       );
       if (!decision) return undefined;
-      if (requireDeadlinePassed && (decision.expires_at === null || Date.parse(decision.expires_at) > nowMs)) {
+      if (requireDeadlinePassed && !decisionExpired(decision, nowMs)) {
         return undefined;
       }
       const errand = await this.getErrand(decision.errand_id);
@@ -1111,7 +1203,14 @@ export class ErrandControlCoordinator {
     });
   }
 
-  async admit(request: AdmitRequest): Promise<AdmitResult> {
+  admit(request: AdmitRequest): Promise<AdmitResult> {
+    return this.checkAdmission(request);
+  }
+
+  private checkAdmission(
+    request: AdmitRequest,
+    input?: { phase: 'reserving' } | { phase: 'dispatching'; attemptId: string },
+  ): Promise<AdmitResult> {
     return this.db.transaction(async () => {
       const errand = await this.getErrand(request.errandId);
       if (!errand) return { admitted: false, reason: 'not_found' };
@@ -1156,16 +1255,18 @@ export class ErrandControlCoordinator {
         }
       }
       if (
-        errand.effect_state === 'unknown' &&
-        request.actor === 'agent' &&
-        request.effect !== 'observe' &&
-        request.effect !== 'wake'
+        input?.phase === 'dispatching' &&
+        (errand.effect_state !== 'unknown' || errand.effect_attempt_id !== input.attemptId)
       ) {
+        return { admitted: false, reason: 'effect_outcome_unknown' };
+      }
+      const unresolved = errand.effect_state === 'unknown' && input?.phase !== 'dispatching';
+      if (unresolved && request.actor === 'agent' && request.effect !== 'observe' && request.effect !== 'wake') {
         return { admitted: false, reason: 'effect_outcome_unknown' };
       }
       if (
         (request.actor === 'payment_commit' || UNKNOWN_BLOCKED_EFFECTS.has(request.effect)) &&
-        (errand.effect_state === 'unknown' ||
+        (unresolved ||
           (await hasUnresolvedWatchClaim(this.db, errand)) ||
           (await hasUnknownOutcomePaymentIntent(this.db, errand)))
       ) {
@@ -1181,8 +1282,8 @@ export class ErrandControlCoordinator {
         return { admitted: false, reason: 'effect_forbidden' };
       }
       if (
-        (request.actor === 'payment_commit' || UNKNOWN_BLOCKED_EFFECTS.has(request.effect)) &&
-        (await hasUnresolvedPaymentIntent(this.db, errand))
+        (input || request.actor === 'payment_commit' || UNKNOWN_BLOCKED_EFFECTS.has(request.effect)) &&
+        (await hasUnresolvedPaymentIntent(this.db, errand, input ? 'all_active' : 'unresolved'))
       ) {
         return { admitted: false, reason: 'effect_outcome_unknown' };
       }
@@ -1192,7 +1293,13 @@ export class ErrandControlCoordinator {
         PRINCIPAL_COMMIT_EFFECTS.has(request.effect) &&
         request.confirmedByPrincipal !== true
       ) {
-        return { admitted: false, reason: 'principal_confirmation_required' };
+        return {
+          admitted: false,
+          reason: 'principal_confirmation_required',
+          errand,
+          mandate,
+          controller: errand.controller,
+        };
       }
       return { admitted: true, errand, mandate };
     });
@@ -1201,12 +1308,40 @@ export class ErrandControlCoordinator {
   async openDecision(input: OpenDecisionInput): Promise<OpenDecisionResult> {
     const at = (input.now ?? new Date()).toISOString();
     const id = input.id ?? `dec-${randomUUID()}`;
+    const bindingJson = input.binding ? JSON.stringify(input.binding) : null;
+    const deadline = decisionDeadline({
+      kind: input.kind,
+      binding_json: bindingJson,
+      expires_at: input.expiresAt ?? null,
+      created_at: at,
+    });
     return this.db.transaction(async () => {
       const errand = await this.getErrand(input.errandId);
       if (!errand) return { ok: false, reason: 'not_found' };
       if (errand.control_epoch !== input.expectedEpoch) return { ok: false, reason: 'stale_epoch' };
       if (errand.controller !== 'agent') return { ok: false, reason: 'invalid_state' };
+      if (input.expectedMandateRevision !== undefined && input.expectedMandateRevision !== errand.mandate_revision) {
+        return { ok: false, reason: 'invalid_state' };
+      }
+      if (input.kind === 'judge_confirm' && errand.effect_state === 'unknown') {
+        return { ok: false, reason: 'invalid_state' };
+      }
+      if (
+        input.kind === 'judge_confirm' &&
+        input.binding?.mandate_revision !== undefined &&
+        input.binding.mandate_revision !== errand.mandate_revision
+      )
+        return { ok: false, reason: 'invalid_state' };
       if (await this.getOpenDecision(input.errandId)) return { ok: false, reason: 'decision_already_open' };
+      const prior = input.kind === 'judge_confirm' ? await this.latestJudgeConfirmation(errand.id) : undefined;
+      // A replacement (even a stop-only decision) permanently revokes the
+      // prior grant. Keep denials and their undelivered notifications intact.
+      if (prior?.status === 'answered' && approvedDecisionAnswer(prior.answer_json)) {
+        await this.db.run(
+          "UPDATE gws_ea_browser_decisions SET status = 'superseded' WHERE id = ? AND status = 'answered'",
+          prior.id,
+        );
+      }
       await this.db.run(
         `INSERT INTO gws_ea_browser_decisions (id, errand_id, control_epoch, mandate_revision, kind, status, approval_id, prompt_json, binding_json, expires_at, created_at)
          VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?)`,
@@ -1217,13 +1352,16 @@ export class ErrandControlCoordinator {
         input.kind,
         input.approvalId ?? null,
         JSON.stringify(input.prompt),
-        input.binding ? JSON.stringify(input.binding) : null,
-        input.expiresAt ?? null,
+        bindingJson,
+        deadline,
         at,
       );
       await this.db.run(
-        "UPDATE gws_ea_browser_errands SET controller = 'awaiting_decision', updated_at = ? WHERE id = ? AND control_epoch = ? AND controller = 'agent'",
+        `UPDATE gws_ea_browser_errands SET controller = 'awaiting_decision', updated_at = ?,
+           latest_confirmation_id = COALESCE(?, latest_confirmation_id)
+         WHERE id = ? AND control_epoch = ? AND controller = 'agent'`,
         at,
+        input.kind === 'judge_confirm' ? id : null,
         errand.id,
         input.expectedEpoch,
       );
@@ -1235,9 +1373,6 @@ export class ErrandControlCoordinator {
   }
 
   async answerDecision(input: AnswerDecisionInput): Promise<AnswerDecisionResult> {
-    const now = input.now ?? new Date();
-    const nowMs = now.getTime();
-    const at = now.toISOString();
     const answerJson = JSON.stringify(input.answer);
     return this.db.transaction(async () => {
       const errand = await this.getErrand(input.errandId);
@@ -1271,31 +1406,10 @@ export class ErrandControlCoordinator {
       if (!decision || decision.control_epoch !== input.expectedEpoch) {
         return { ok: false, reason: 'decision_not_open' };
       }
-      if (decision.expires_at !== null && !(Date.parse(decision.expires_at) > nowMs)) {
-        await this.db.run(
-          `UPDATE gws_ea_browser_decisions
-           SET status = 'expired', decided_at = ?, wake_delivered_at = NULL
-           WHERE id = ? AND status = 'open'`,
-          at,
-          decision.id,
-        );
-        await this.db.run(
-          `UPDATE gws_ea_browser_errands
-           SET controller = 'agent', updated_at = ?
-           WHERE id = ? AND control_epoch = ? AND controller = 'awaiting_decision'`,
-          at,
-          errand.id,
-          input.expectedEpoch,
-        );
-        await appendEvent(
-          this.db,
-          errand.id,
-          errand.control_epoch,
-          'decision_expired',
-          'host',
-          { decision_id: decision.id },
-          at,
-        );
+      const now = input.now ?? new Date();
+      const at = now.toISOString();
+      if (decisionExpired(decision, now.getTime())) {
+        await this.expireSingleOpenDecision(decision.id, now.getTime(), at, true);
         return { ok: false, reason: 'decision_not_open' };
       }
 
@@ -1424,23 +1538,8 @@ export class ErrandControlCoordinator {
         const openDecision = await this.getOpenDecision(errand.id);
         if (!openDecision) {
           returnTo = 'agent';
-        } else if (openDecision.expires_at !== null && !(Date.parse(openDecision.expires_at) > nowMs)) {
-          await this.db.run(
-            `UPDATE gws_ea_browser_decisions
-             SET status = 'expired', decided_at = ?, wake_delivered_at = NULL
-             WHERE id = ? AND status = 'open'`,
-            at,
-            openDecision.id,
-          );
-          await appendEvent(
-            this.db,
-            errand.id,
-            expectedEpoch,
-            'decision_expired',
-            'host',
-            { decision_id: openDecision.id },
-            at,
-          );
+        } else if (decisionExpired(openDecision, nowMs)) {
+          await this.expireSingleOpenDecision(openDecision.id, nowMs, at, true);
           returnTo = 'agent';
         } else {
           openDecisionToRebind = openDecision;
@@ -1933,7 +2032,11 @@ export class ErrandControlCoordinator {
               confirmedProof.attemptId === undefined ||
               confirmedProof.attemptId === detailAttemptId));
       let attemptId = errand.effect_attempt_id;
-      if (!sameConfirmedSubmission) {
+      // An interrupted native input has no separate payment row. Keep it
+      // first until settled. disposeUnknownEffect then surfaces each pending
+      // payment by id, even after a restart.
+      const inputHold = detailIntentId && errand.effect_state === 'unknown' && attemptId?.startsWith('input-');
+      if (!sameConfirmedSubmission && !inputHold) {
         attemptId = detailIntentId ?? detailAttemptId ?? `eff-${randomUUID()}`;
         await this.db.run(
           "UPDATE gws_ea_browser_errands SET effect_state = 'unknown', effect_attempt_id = ?, effect_proof_json = NULL, updated_at = ? WHERE id = ?",
@@ -2005,38 +2108,119 @@ export class ErrandControlCoordinator {
     });
   }
 
-  async listAnsweredJudgeConfirmDecisions(errandId: string): Promise<BrowserDecisionRow[]> {
-    return this.db.all<BrowserDecisionRow>(
-      "SELECT * FROM gws_ea_browser_decisions WHERE errand_id = ? AND kind = 'judge_confirm' AND status = 'answered' AND binding_json IS NOT NULL ORDER BY decided_at DESC, created_at DESC LIMIT 10",
+  async latestJudgeConfirmation(errandId: string): Promise<BrowserDecisionRow | undefined> {
+    return this.db.get<BrowserDecisionRow>(
+      `SELECT d.* FROM gws_ea_browser_errands e JOIN gws_ea_browser_decisions d
+         ON d.errand_id = e.id AND d.id = e.latest_confirmation_id
+       WHERE e.id = ? AND d.kind = 'judge_confirm'`,
       errandId,
     );
   }
 
-  async consumeAnsweredJudgeConfirmDecision(decisionId: string, now: Date = new Date()): Promise<boolean> {
-    const at = now.toISOString();
+  /** Revocation grants no authority. It must work even when an unrelated
+   * effect or a takeover prevents the worker from redeeming this answer. */
+  async retireJudgeConfirmation(decisionId: string): Promise<void> {
+    await this.db.run(
+      "UPDATE gws_ea_browser_decisions SET status = 'superseded' WHERE id = ? AND status = 'answered' AND kind = 'judge_confirm'",
+      decisionId,
+    );
+  }
+
+  async consumeAnsweredJudgeConfirmDecision(decisionId: string, now?: Date): Promise<boolean> {
     return this.db.transaction(async () => {
       const row = await this.db.get<BrowserDecisionRow>(
-        "SELECT * FROM gws_ea_browser_decisions WHERE id = ? AND kind = 'judge_confirm' AND status = 'answered'",
+        `SELECT d.* FROM gws_ea_browser_decisions d JOIN gws_ea_browser_errands e ON e.id = d.errand_id
+         WHERE d.id = ? AND d.kind = 'judge_confirm' AND d.status = 'answered' AND d.binding_json IS NOT NULL
+           AND e.controller = 'agent' AND e.control_epoch = d.control_epoch AND e.mandate_revision = d.mandate_revision
+           AND e.latest_confirmation_id = d.id AND e.effect_state <> 'unknown'`,
         decisionId,
       );
       if (!row) return false;
-      let answer: Record<string, unknown> = {};
-      if (row.answer_json) {
-        try {
-          const parsed: unknown = JSON.parse(row.answer_json);
-          if (isRecord(parsed)) answer = { ...parsed };
-        } catch (error) {
-          if (!(error instanceof SyntaxError)) throw error;
-        }
-      }
-      if (typeof answer.consumed_at === 'string') return false;
+      const when = now ?? new Date();
+      if (decisionExpired(row, when.getTime())) return false;
+      const answer = approvedDecisionAnswer(row.answer_json);
+      if (!answer) return false;
       const updated = await this.db.run(
         "UPDATE gws_ea_browser_decisions SET status = 'superseded', answer_json = ? WHERE id = ? AND status = 'answered'",
-        JSON.stringify({ ...answer, consumed_at: at }),
+        JSON.stringify({ ...answer, consumed_at: when.toISOString() }),
         decisionId,
       );
       return updated.changes > 0;
     });
+  }
+
+  /** Consume the approval and reserve its possible effect in one commit.
+   * No transaction spans Chrome I/O. A crash, partial press or missing receipt
+   * leaves the hold in place, even if a fresh request asks for another card. */
+  async runApprovedInput(
+    input: ApprovedInputRequest,
+    dispatch: (authorized: () => Promise<boolean>) => Promise<InputOutcome>,
+  ): Promise<InputOutcome> {
+    const request: AdmitRequest = {
+      errandId: input.errandId,
+      expectedEpoch: input.expectedEpoch,
+      actor: 'agent',
+      effect: input.effect,
+      confirmedByPrincipal: true,
+    };
+    const admission = async (owner?: string) => {
+      const result = await this.checkAdmission(
+        request,
+        owner ? { phase: 'dispatching', attemptId: owner } : { phase: 'reserving' },
+      );
+      return result.admitted &&
+        result.errand.mandate_revision === input.mandateRevision &&
+        result.errand.latest_confirmation_id === input.decisionId
+        ? result.errand
+        : undefined;
+    };
+    const attemptId = `input-${randomUUID()}`;
+    dispatchingInputs.add(attemptId);
+    try {
+      const prior = await this.db.transaction(async () => {
+        const errand = await admission();
+        if (!errand || !(await this.consumeAnsweredJudgeConfirmDecision(input.decisionId))) return undefined;
+        await this.markEffectUnknown(input.errandId, 'approved_input', { attemptId, decisionId: input.decisionId });
+        return errand;
+      });
+      if (!prior) return 'changed';
+      const outcome = await dispatch(
+        async () => (await admission(attemptId)) !== undefined && dispatchingInputs.has(attemptId),
+      );
+      if (outcome === 'uncertain') return outcome;
+      // A full input receipt proves delivery only. Restore the previous
+      // evidence, never fabricate a booking confirmation or erase newer work.
+      return await this.db.transaction(async () => {
+        const at = new Date().toISOString();
+        if (await hasUnresolvedPaymentIntent(this.db, prior)) return 'uncertain';
+        const restored = await this.db.run(
+          `UPDATE gws_ea_browser_errands
+         SET effect_state = ?, effect_attempt_id = ?, effect_proof_json = ?, updated_at = ?
+         WHERE id = ? AND effect_state = 'unknown' AND effect_attempt_id = ?
+           AND control_epoch = ? AND controller = 'agent' AND principal_touched = 0`,
+          prior.effect_state,
+          prior.effect_attempt_id,
+          prior.effect_proof_json,
+          at,
+          prior.id,
+          attemptId,
+          prior.control_epoch,
+        );
+        if (restored.changes !== 1) return 'uncertain';
+        await appendEvent(
+          this.db,
+          prior.id,
+          prior.control_epoch,
+          'approved_input_finished',
+          'host',
+          { effect_attempt_id: attemptId, decision_id: input.decisionId, outcome },
+          at,
+        );
+        return outcome;
+      });
+    } finally {
+      dispatchingInputs.delete(attemptId);
+    }
   }
 
   async recordIndependentEffectProof(
@@ -2061,6 +2245,9 @@ export class ErrandControlCoordinator {
     return this.db.transaction(async () => {
       const errand = await this.getErrand(errandId);
       if (!errand) return { ok: false, reason: 'not_found' };
+      if (this.isDispatchingInput(errand.effect_attempt_id)) {
+        return { ok: false, reason: 'invalid_state' };
+      }
       if (options?.expectedEpoch !== undefined && errand.control_epoch !== options.expectedEpoch) {
         return { ok: false, reason: 'stale_epoch' };
       }
@@ -2158,6 +2345,9 @@ export class ErrandControlCoordinator {
     return this.db.transaction(async () => {
       const errand = await this.getErrand(errandId);
       if (!errand) return { ok: false, reason: 'not_found' };
+      if (this.isDispatchingInput(errand.effect_attempt_id)) {
+        return { ok: false, reason: 'invalid_state' };
+      }
       if (TERMINAL_CONTROLLERS.has(errand.controller) && errand.effect_state !== 'unknown') {
         return { ok: false, reason: 'invalid_state' };
       }
@@ -2507,7 +2697,9 @@ export class ErrandControlCoordinator {
         revokedIntentIds = await revokePrePressIntents(this.db, jobIds, 'mandate_narrowed', at);
       }
 
-      if (tightened) {
+      // A one-use confirmation names this exact revision, even when the
+      // amendment broadens authority or only changes the goal.
+      if (tightened || (await this.getOpenDecision(errand.id))?.kind === 'judge_confirm') {
         supersededDecisionIds = await closeOpenDecisions(this.db, errand.id, 'superseded', at);
         if (supersededDecisionIds.length > 0) {
           if (errand.controller === 'awaiting_decision') {
@@ -2524,6 +2716,8 @@ export class ErrandControlCoordinator {
             );
           }
         }
+      }
+      if (tightened) {
         if (await this.db.hasTable('gws_ea_browser_watches')) {
           const activeWatches = await this.db.all<{ id: string; bounds_json: string; on_match?: string }>(
             `SELECT * FROM gws_ea_browser_watches WHERE job_id IN (${jobPlaceholders}) AND status IN ('awaiting_principal','armed','checking','triggered','preparing')`,

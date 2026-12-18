@@ -595,6 +595,7 @@ async function resolveExistingHeldState(
           reason: 'rejected',
           text: 'The principal declined this app tool call; nothing was sent.',
         };
+      case 'retiring':
       case 'expired':
         return {
           status: 'unsent',

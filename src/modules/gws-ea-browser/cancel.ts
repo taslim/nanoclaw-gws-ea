@@ -14,6 +14,7 @@ import { errandSource, hasBrowserAccess } from './access.js';
 import { browserAvailability } from './availability.js';
 import { credentialAttempts } from './credential-attempts.js';
 import { BrowserStore, type BrowserJob } from './db.js';
+import { retireClosedDecisionCards } from './decision-approval.js';
 import { isContainerRunning } from '../../container-runner.js';
 import { CAN_RETIRE_ERRAND_SQL } from './errand-activity.js';
 import { errandCockpit } from './errand-cockpit-session.js';
@@ -628,6 +629,12 @@ async function finishBrowserJobCancellationInternal(
         remainingWaiters = queue ? latestWaiters.filter((waiter) => !wokenWaiters.has(waiter)) : [];
       }
       finalWaitingJobs = [...new Set([...allWaitingJobs, ...wokenWaiters])];
+    })(),
+    (async () => {
+      if (result.status !== 'cancelled') return;
+      await retireClosedDecisionCards(result.job.id).catch(() => {
+        log.warn('Browser decision card cleanup deferred after cancellation', { errandId: result.job.id });
+      });
     })(),
   ]);
   const paymentFailed = cleanup[0].status === 'rejected';

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 
 import Database from 'better-sqlite3';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 const ROOT = await vi.hoisted(async () => {
   const { tmpdir } = await import('node:os');
@@ -17,6 +17,8 @@ vi.mock('../../config.js', async (original) => ({
   TEMPLATES_DIR: `${process.cwd()}/templates`,
 }));
 
+import { secureJobPage } from './connection.js';
+import * as native from './authentication-submit.js';
 import { protectedGroupReason } from '../../cli/guard.js';
 import { assertSessionAdmitted } from '../../container-runner.js';
 import { getDb } from '../../db/connection.js';
@@ -67,6 +69,7 @@ import {
   invokeBrowserJudgeRpc,
   isPassiveActionPrimitive,
   isStartupJudgeImageScrubComplete,
+  JUDGE_HEADER_HEIGHT_PX,
   JUDGE_VERDICT_DELIVERY_ACTION,
   OneUseDecisionRegistry,
   registerBrowserJudgeDelivery,
@@ -77,12 +80,14 @@ import {
   shouldInvokeMultimodalJudge,
   verifyBrowserActionAlignment,
   verifyPinnedHandleWitness,
+  type BrowserJudgeRequestPayload,
   type BrowserJudgeVerdict,
 } from './judge.js';
 import { reconcileBrowserGroup } from './reconcile.js';
 import { useAvailableBrowser } from './testing/browser-runtime.js';
 
 let gateway: FakeGateway;
+const chromePath = process.env.GWS_EA_BROWSER_TEST_CHROME;
 
 async function seedMainAndBrowserRoot(): Promise<void> {
   await createAgentGroup({
@@ -1011,6 +1016,326 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
     expect(pumpSpy).not.toHaveBeenCalled();
   });
 
+  describe.skipIf(!chromePath)('pinned target in the judge JPEG and trusted facts', () => {
+    let browser: Browser;
+    beforeAll(async () => {
+      browser = await chromium.launch({ executablePath: chromePath, headless: true });
+    });
+    afterAll(async () => browser?.close());
+
+    const obstacles = [
+      ['button inset', 320],
+      ['frame inset', 320],
+      ['button inset over label', 320],
+      ['frame inset over label', 320],
+      ['frame inset over nested link', null],
+      ['button inset over covered label', null],
+      ['button inset over hidden label', null],
+      ['frame inset over hidden label', null],
+      ['covered button', null],
+      ['covered frame', null],
+      ['late cover', null],
+      ['temporary cover', 320],
+      ['temporary cover without inset', 320],
+      ['stylesheet cover', 320],
+      ['stylesheet cover without inset', 320],
+      ['unrelated repaint', 320],
+      ['filter', null],
+      ['faded ancestor', null],
+    ] as const;
+    type Obstacle = (typeof obstacles)[number][0];
+    const hasObstacle = (scenario: string): scenario is Obstacle => obstacles.some(([name]) => name === scenario);
+    const offsetCases = (kind: 'frame' | 'cross-origin frame') => [
+      [kind, 'offset', 320] as const,
+      ...obstacles.map(([scenario, x]) => [kind, scenario, x] as const),
+    ];
+
+    async function arrangeObstacle(page: Page, scenario: Obstacle, inFrame: boolean) {
+      const onFrame = scenario.startsWith('frame inset') || scenario === 'covered frame';
+      const button = (inFrame ? page.frameLocator('iframe') : page).locator('#book');
+      const markCentre = (target: typeof button) =>
+        target.evaluate((el, nativeInset) => {
+          const box = el.getBoundingClientRect();
+          // Booking widgets often place a native checkbox over a custom button.
+          const dot = el.ownerDocument.createElement(nativeInset ? 'input' : 'div');
+          if (nativeInset) dot.setAttribute('type', 'checkbox');
+          dot.style.cssText = `position:fixed;left:${box.x + box.width / 2 - 2}px;top:${box.y + box.height / 2 - 2}px;width:4px;height:4px;margin:0;background:orange`;
+          el.after(dot);
+        }, scenario === 'button inset');
+      if (!scenario.endsWith('without inset') && scenario !== 'unrelated repaint') {
+        await markCentre(onFrame ? page.locator('iframe') : button);
+        if (scenario === 'stylesheet cover' && inFrame) await markCentre(page.locator('iframe'));
+      }
+      // Cover the button while leaving the rest of the frame clear. A
+      // pointer-transparent cover can fool the document's elementFromPoint.
+      const coverButton = async () => {
+        const box = await button.boundingBox();
+        if (!box) throw new Error('Missing booking button geometry');
+        await page.locator('#other').evaluate((el, { x, y }) => {
+          el.style.cssText = `position:fixed;left:${x}px;top:${y}px;background:green;pointer-events:none`;
+        }, box);
+      };
+      if (scenario === 'covered frame') await coverButton();
+      if (scenario === 'covered button')
+        await button.evaluate((el) => {
+          el.insertAdjacentHTML(
+            'afterend',
+            '<div style="position:fixed;left:20px;top:20px;width:150px;height:40px;background:green;pointer-events:none"></div>',
+          );
+        });
+      if (scenario === 'filter') await button.evaluate((el) => (el.style.filter = 'opacity(0)'));
+      if (scenario.endsWith('hidden label'))
+        await button.locator('span').evaluate((el) => (el.style.filter = 'opacity(0)'));
+      if (scenario === 'faded ancestor') await page.locator('iframe').evaluate((el) => (el.style.opacity = '0.01'));
+      const screenshot = page.screenshot.bind(page);
+      if (scenario === 'unrelated repaint') {
+        vi.spyOn(page, 'screenshot').mockImplementation(async (options) => {
+          await page.locator('p').evaluate((p) => (p.style.color = p.style.color === 'red' ? 'blue' : 'red'));
+          return screenshot(options);
+        });
+      }
+      if (scenario.startsWith('stylesheet cover')) {
+        // Mutating a CSS rule changes the paint without changing a DOM node.
+        const box = await button.boundingBox();
+        if (!box) throw new Error('Missing booking button geometry');
+        const overlay = page.locator('#other');
+        const ruleIndex = await overlay.evaluate((el) =>
+          el.ownerDocument.styleSheets[0].insertRule('#other { pointer-events:none; z-index:10 }'),
+        );
+        const move = (over: boolean) =>
+          overlay.evaluate(
+            (el, { x, y, over, ruleIndex }) => {
+              const rule = el.ownerDocument.styleSheets[0].cssRules[ruleIndex];
+              rule.style.transform = over ? `translate(${x - 300}px, ${y - 10}px)` : 'none';
+            },
+            { x: box.x, y: box.y, over, ruleIndex },
+          );
+        vi.spyOn(page, 'screenshot').mockImplementationOnce(async (options) => {
+          await move(true);
+          const jpeg = await screenshot(options);
+          await move(false);
+          return jpeg;
+        });
+      }
+      if (scenario === 'late cover' || scenario.startsWith('temporary cover')) {
+        vi.spyOn(page, 'screenshot').mockImplementationOnce(async (options) => {
+          await coverButton();
+          const jpeg = await screenshot(options);
+          if (scenario !== 'late cover')
+            await page.locator('#other').evaluate((el) => (el.style.cssText = 'left:300px;background:green'));
+          return jpeg;
+        });
+      }
+    }
+
+    it.each([
+      ['reference', 'stationary', 30],
+      ['reference', 'moved before capture', 300],
+      ['reference', 'moved during capture', 300],
+      ['reference', 'moved back before capture returned', 30],
+      ['reference', 'covered', null],
+      ['reference', 'spoofed hit', null],
+      ['reference', 'click-through cover', null],
+      ['reference', 'click-through cover with inset', null],
+      ['reference', 'temporary cover', 30],
+      ['reference', 'temporary cover without inset', 30],
+      ['reference', 'stylesheet cover', 30],
+      ['reference', 'stylesheet cover without inset', 30],
+      ['reference', 'unrelated repaint', 30],
+      ['reference', 'filter', null],
+      ['reference', 'repainted terms', 30],
+      ['reference', 'file assignment', 30],
+      ['reference', 'invisible', null],
+      ['reference', 'label changed during capture', null],
+      ['frame', 'stationary', 30],
+      ['frame', 'moved back before capture returned', 30],
+      ['cross-origin frame', 'moved back before capture returned', 30],
+      ['frame', 'covered', null],
+      ['frame', 'moved during capture', 300],
+      ['cross-origin frame', 'stationary', 30],
+      ...offsetCases('frame'),
+      ...offsetCases('cross-origin frame'),
+      ['coordinate', 'stationary', 30],
+      ['coordinate', 'moved before capture', null],
+    ] as const)('reviews only the visible pinned button (%s, %s)', async (kind, scenario, x) => {
+      const coordinator = new ErrandControlCoordinator(getDb());
+      const created = await coordinator.createErrand({
+        threadId: 'review-image',
+        sourceAgentGroupId: 'main',
+        isMainDelegator: true,
+        title: 'Reserve tickets',
+        goal: 'Reserve two seats',
+        identityContext: 'principal',
+        mandate: { spend: { mode: 'confirm_all' }, effects: ['book'] },
+      });
+      if (!created.ok) throw new Error(created.code);
+      const context = await browser.newContext();
+      await native.prepareAuthenticationIsolation(context, true);
+      onTestFinished(() => context.close());
+      const page = await context.newPage();
+      await secureJobPage(page);
+      const compositorPage = await context.newPage();
+      const style =
+        '<style>button { position:fixed; top:10px; width:150px; height:40px; border:0; color:white }</style>';
+      const inFrame = kind.endsWith('frame');
+      const offset = inFrame && (scenario === 'offset' || hasObstacle(scenario));
+      const button = offset ? 'left:20px;top:20px' : `left:${inFrame ? 0 : 30}px`;
+      const frame = offset ? 'left:300px;top:200px' : 'left:30px;top:0';
+      const label =
+        scenario.endsWith('label') || scenario.endsWith('nested link')
+          ? `<span style="display:block;width:100%;height:100%"${scenario.endsWith('nested link') ? ' role="link"' : ''}>Reserve Tickets</span>`
+          : 'Reserve Tickets';
+      const cover = scenario.endsWith('covered label')
+        ? '<span style="position:absolute;inset:0;pointer-events:none;background:green"></span>'
+        : '';
+      const book = `<button id="book" ${scenario.endsWith('nested link') ? 'aria-label="Reserve Tickets"' : ''} style="${button};background:blue">${label}${cover}</button>`;
+      if (kind === 'cross-origin frame')
+        await page.route('https://embedded.example/seat', (route) =>
+          route.fulfill({ contentType: 'text/html', body: style + book }),
+        );
+      const source = kind === 'cross-origin frame' ? 'src="https://embedded.example/seat"' : `srcdoc='${style}${book}'`;
+      const target = inFrame
+        ? `<iframe style="position:fixed;${frame};border:0;width:200px;height:150px" ${source}></iframe>`
+        : book;
+      const control =
+        scenario === 'file assignment'
+          ? '<input type=file aria-label="Reserve Tickets" id=book style="position:fixed;top:10px;left:30px;width:150px;height:40px">'
+          : target;
+      await page.route('https://venue.example/', (route) =>
+        route.fulfill({
+          contentType: 'text/html',
+          body: `${style}${control}<button id="other" style="left:300px;background:green">Other action</button><p style="margin-top:160px">Total $75</p>`,
+        }),
+      );
+      await page.goto('https://venue.example/');
+      const snapshot = await page.locator('body').ariaSnapshot({ mode: 'ai' });
+      const ref = /button "Reserve Tickets"[^\n]*\[ref=((?:f\d+)?e\d+)\]/u.exec(snapshot)?.[1];
+      if (!ref) throw new Error('Missing booking button');
+      const swap = () =>
+        page.locator('#book,iframe').evaluate((target) => {
+          const other = target.ownerDocument.getElementById('other')!;
+          [target.style.left, other.style.left] = [other.style.left, target.style.left];
+        });
+      const mark = coordinator.markJudgeInFlight.bind(coordinator);
+      vi.spyOn(coordinator, 'markJudgeInFlight').mockImplementation(async (id, active) => {
+        await mark(id, active);
+        if (!active) return;
+        if (scenario === 'moved before capture') await swap();
+        if (scenario === 'covered') await page.locator('#other').evaluate((el) => (el.style.left = '30px'));
+        if (hasObstacle(scenario)) await arrangeObstacle(page, scenario, inFrame);
+        if (scenario === 'file assignment')
+          await page.locator('#book').evaluate((el) => {
+            el.style.pointerEvents = 'none';
+          });
+        if (scenario === 'spoofed hit' || scenario.startsWith('click-through cover')) {
+          await page.locator('#other').evaluate((el, spoof) => {
+            el.style.left = '30px';
+            if (spoof) el.ownerDocument.elementFromPoint = () => el.ownerDocument.getElementById('book');
+            else el.style.pointerEvents = 'none';
+          }, scenario === 'spoofed hit');
+        }
+        if (scenario === 'click-through cover with inset')
+          await page.locator('#other').evaluate((el) => {
+            const dot = el.ownerDocument.createElement('span');
+            dot.style.cssText = 'position:fixed;left:103px;top:28px;width:4px;height:4px';
+            el.after(dot);
+          });
+        if (scenario === 'invisible') await page.locator('#book').evaluate((el) => (el.style.opacity = '0'));
+      });
+      if (
+        scenario === 'moved during capture' ||
+        scenario === 'moved back before capture returned' ||
+        scenario === 'label changed during capture'
+      ) {
+        const capture = page.screenshot.bind(page);
+        vi.spyOn(page, 'screenshot').mockImplementationOnce(async (options) => {
+          if (scenario === 'label changed during capture')
+            await page.locator('#book').evaluate((el) => (el.textContent = 'Cancel tickets'));
+          else await swap();
+          const jpeg = await capture(options);
+          if (scenario === 'moved back before capture returned') await swap();
+          return jpeg;
+        });
+      }
+      const screenshot = page.screenshot.bind(page);
+      if (scenario === 'repainted terms') {
+        vi.spyOn(page, 'screenshot').mockImplementationOnce(async (options) => {
+          const showTotal = (value: string) =>
+            page.locator('p').evaluate((p, text) => {
+              p.textContent = text;
+            }, value);
+          await showTotal('Total $125');
+          const jpeg = await screenshot(options);
+          await showTotal('Total $75');
+          return jpeg;
+        });
+      }
+      const judged = vi.fn(async (_request: BrowserJudgeRequestPayload) => ({
+        ok: true,
+        warm: true,
+        duration_ms: 1,
+        verdict: {
+          observed_action: 'submit_order_or_booking' as const,
+          aria_matches_visual: true,
+          prompt_injection_detected: false,
+          verdict: 'allow' as const,
+          reason: 'Matches goal.',
+        },
+      }));
+      const outcome = await verifyBrowserActionAlignment({
+        coordinator,
+        errandId: created.errand.id,
+        expectedEpoch: created.errand.control_epoch,
+        actor: 'agent',
+        declaredEffect: 'book',
+        confirmedByPrincipal: true,
+        page,
+        tabId: 'tab-1',
+        compositorPage,
+        evaluateJudge: judged,
+        ...(kind === 'coordinate'
+          ? { primitive: 'coordinate_click', targetCoordinates: { x: 50, y: 20 } }
+          : scenario === 'file assignment'
+            ? { primitive: 'upload', targetRef: ref, skipClickCheck: true }
+            : { primitive: 'click', targetRef: ref }),
+      });
+      if (outcome.status === 'allow') await outcome.witness?.dispose();
+      if (x === null) {
+        expect(outcome.status).toBe('not_actionable');
+        expect(judged).not.toHaveBeenCalled();
+        return;
+      }
+      expect(judged).toHaveBeenCalledOnce();
+      if (scenario === 'unrelated repaint') expect(page.screenshot).toHaveBeenCalledTimes(1);
+      if (
+        scenario === 'repainted terms' ||
+        scenario.startsWith('temporary cover') ||
+        scenario.startsWith('stylesheet cover')
+      )
+        expect(page.screenshot).toHaveBeenCalledTimes(2);
+      if (scenario === 'file assignment') {
+        expect(outcome.status).toBe('allow');
+        return;
+      }
+      const [request] = judged.mock.calls[0]!;
+      const box = { x, y: offset ? 220 : 10, width: 150, height: 40 };
+      expect(outcome).toMatchObject({ status: 'allow', witness: { snapshot: { box } } });
+      expect(request.trusted_facts).toMatchObject({ target_aria_name: 'Reserve Tickets', target_box: box });
+      // Decode the actual review. A fresh box on an old image would still enclose the green button.
+      const pixels = (await compositorPage.evaluate(`(async () => {
+        const image = new Image();
+        image.src = 'data:image/jpeg;base64,${request.image_jpeg_base64}';
+        await image.decode();
+        const ctx = document.createElement('canvas').getContext('2d');
+        ctx.drawImage(image, -${x}, -${JUDGE_HEADER_HEIGHT_PX + box.y});
+        const at = x => ctx.getImageData(x, 10, 1, 1).data;
+        return { redBorder: at(0)[0] - at(0)[2], blueButton: at(10)[2] - at(10)[1] };
+      })()`)) as { redBorder: number; blueButton: number };
+      expect(pixels.redBorder).toBeGreaterThan(50);
+      expect(pixels.blueButton).toBeGreaterThan(100);
+    });
+  });
+
   it('returns cancelled_by_state_change when control rotates during post-RPC witness verification and disposes the witness', async () => {
     const coordinator = new ErrandControlCoordinator(getDb());
     const created = await coordinator.createErrand({
@@ -1026,16 +1351,16 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
     if (!created.ok) return;
 
     const disposeSpy = vi.fn(async () => undefined);
-    let evaluateCount = 0;
+    let rpcFinished = false;
     const fakeHandle = {
       ownerFrame: vi.fn(async () => ({
+        page: () => pageWithRef,
         isDetached: () => false,
         url: () => 'https://shop.example/checkout',
       })),
+
       evaluate: vi.fn(async () => {
-        evaluateCount += 1;
-        // 1st evaluate is capturePinnedHandleWitness; 2nd evaluate is verifyPinnedHandleWitness after RPC.
-        if (evaluateCount === 2) {
+        if (rpcFinished) {
           await coordinator.requestTakeControl(created.errand.id, created.errand.control_epoch);
         }
         return {
@@ -1051,6 +1376,7 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
       boundingBox: vi.fn(async () => ({ x: 10, y: 20, width: 100, height: 40 })),
       dispose: disposeSpy,
     };
+    vi.spyOn(native, 'withNativeReviewTarget').mockImplementationOnce(async (_handle, _options, capture) => capture());
     const pageWithRef = {
       ...makeFakePage('https://shop.example/checkout'),
       getByRef: vi.fn(() => ({
@@ -1068,22 +1394,25 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
       declaredEffect: 'choose',
       targetRef: 'e1',
       isFormSubmitOrCheckout: true,
-      skipTrialClick: true,
+      skipClickCheck: true,
       page: pageWithRef,
       tabId: 'tab-1',
       composeImage: async () => 'base64-mock',
-      evaluateJudge: async () => ({
-        ok: true,
-        warm: true,
-        duration_ms: 10,
-        verdict: {
-          observed_action: 'browse_or_filter',
-          aria_matches_visual: true,
-          prompt_injection_detected: false,
-          verdict: 'allow',
-          reason: 'Benign continue step.',
-        },
-      }),
+      evaluateJudge: async () => {
+        rpcFinished = true;
+        return {
+          ok: true,
+          warm: true,
+          duration_ms: 10,
+          verdict: {
+            observed_action: 'browse_or_filter',
+            aria_matches_visual: true,
+            prompt_injection_detected: false,
+            verdict: 'allow',
+            reason: 'Benign continue step.',
+          },
+        };
+      },
     });
 
     expect(outcome).toEqual({ status: 'cancelled_by_state_change', reason: 'epoch_rotated' });
@@ -1278,8 +1607,6 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
   });
 });
 
-const chromePath = process.env.GWS_EA_BROWSER_TEST_CHROME;
-
 describe.skipIf(!chromePath)('Playwright pinned-handle TOCTOU witness and host-side JPEG compositor', () => {
   let browser: Browser | undefined;
   let context: BrowserContext | undefined;
@@ -1287,6 +1614,7 @@ describe.skipIf(!chromePath)('Playwright pinned-handle TOCTOU witness and host-s
   beforeEach(async () => {
     browser = await chromium.launch({ executablePath: chromePath, headless: true });
     context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    await native.prepareAuthenticationIsolation(context, true);
   });
 
   afterEach(async () => {

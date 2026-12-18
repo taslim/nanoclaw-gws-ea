@@ -16,7 +16,14 @@ import { resolveSystemSession, writeSessionMessage } from '../../session-manager
 import type { Session } from '../../types.js';
 import { getSessionsByAgentGroup } from '../../db/sessions.js';
 import { getBrowserJudgeAgentGroupId } from '../gws-ea-profile/db.js';
-import { clickControl } from './click.js';
+import { isApprovedActivationKey } from './approved-input.js';
+import {
+  ACTION_LABEL_SOURCE,
+  inspectNativeActionControl,
+  withNativeReviewTarget,
+  type NativeActionBinding,
+} from './authentication-submit.js';
+import { prepareClick } from './click.js';
 import {
   ErrandControlCoordinator,
   type AdmitActor,
@@ -133,6 +140,8 @@ export interface OneUseDecisionBinding {
   readonly document_url: string;
   readonly target_digest: string;
   readonly material_facts_digest: string;
+  /** The reviewed consequence and amount, checked against the fresh verdict on use. */
+  readonly review_digest?: string;
   readonly expires_at: string;
 }
 
@@ -235,6 +244,11 @@ export function isPassiveActionPrimitive(primitive: BrowserActionPrimitive): pri
   return PASSIVE_SET.has(primitive);
 }
 
+/** Clicks and key presses need a bound control at review and again at input. */
+export function needsInputBinding(primitive: BrowserActionPrimitive): primitive is 'click' | 'key' {
+  return primitive === 'click' || primitive === 'key';
+}
+
 export function isActivationKey(keyName?: string): boolean {
   const trimmed = keyName?.trim();
   if (!trimmed) return true;
@@ -257,6 +271,18 @@ export function isJudgeEligiblePrimitive(input: {
     );
   }
   return true;
+}
+
+/** Only defer a denied input if the judge can review it and the dispatcher
+ * can redeem it against the exact control. A point has no stable identity. */
+export function principalInputReview(input: {
+  readonly primitive: BrowserActionPrimitive;
+  readonly keyName?: string;
+}): 'bound' | 'takeover' | 'other' {
+  if (input.primitive === 'coordinate_click') return 'takeover';
+  if (!needsInputBinding(input.primitive)) return 'other';
+  if (input.primitive === 'key' && !isApprovedActivationKey(input.keyName)) return 'takeover';
+  return isJudgeEligiblePrimitive(input) ? 'bound' : 'takeover';
 }
 
 export interface Layer2TriggerInput {
@@ -332,15 +358,14 @@ interface RawHandleFacts {
   readonly textContent: string;
 }
 
+const WITNESS_LABEL_LIMIT = 200;
 const READ_HANDLE_FACTS_FN = new Function(
   'el',
   `if(!el||!el.isConnected)return{connected:false,tag:'',role:'',accessibleName:'',href:'',formAction:'',textContent:''};
 const tag=String(el.tagName||'').toLowerCase(),er=el.getAttribute('role')||'';
 const role=er||(tag==='button'?'button':tag==='a'&&el.hasAttribute('href')?'link':tag==='select'?'combobox':tag==='input'?'input:'+String(el.getAttribute('type')||'text').toLowerCase():tag);
-const lb=String(el.getAttribute('aria-labelledby')||'').split(/\\s+/u).map(i=>i?String(document.getElementById(i)?.textContent||'').trim():'').filter(Boolean).join(' ');
 const text=String(el.textContent||'').replace(/\\s+/gu,' ').trim().slice(0,240);
-const val=tag==='input'&&(el.type==='submit'||el.type==='button')?String(el.value||'').trim():'';
-const accessibleName=String(el.getAttribute('aria-label')||lb||val||el.getAttribute('title')||text).trim().slice(0,200);
+const accessibleName=(${ACTION_LABEL_SOURCE})(el).slice(0,${WITNESS_LABEL_LIMIT});
 const href=tag==='a'?String(el.href||''):String(el.getAttribute('href')||'');
 const formEl=tag==='button'||tag==='input'?el.form:el.closest('form');
 const formAction=String((tag==='button'||tag==='input'?el.getAttribute('formaction'):null)||(formEl?formEl.getAttribute('action'):'')||'');
@@ -394,6 +419,30 @@ async function computeHandleSnapshot(
 export const captureElementSnapshot = (page: Page, handle: ElementHandle): Promise<PinnedHandleSnapshot | null> =>
   computeHandleSnapshot(page, handle);
 
+export interface ConfirmationControl {
+  readonly label: string;
+  readonly digest: string;
+}
+
+/** Bind the exact button and owning document. A visual match alone cannot
+ * distinguish two seats with identical labels, or a cross-origin checkout. */
+export async function confirmationControl(
+  witness: PinnedHandleWitness,
+  origin: string,
+): Promise<(ConfirmationControl & { readonly binding: NativeActionBinding }) | undefined> {
+  const control = await inspectNativeActionControl(witness.handle);
+  if (!control || control.facts.payment || control.facts.origin !== origin || origin === 'null') return undefined;
+  const { label, tag, href } = control.facts;
+  const snapshot = witness.snapshot;
+  if (
+    tag !== snapshot.tag ||
+    label.slice(0, WITNESS_LABEL_LIMIT) !== snapshot.accessibleName ||
+    (tag === 'a' && href !== snapshot.href)
+  )
+    return undefined;
+  return { label, digest: sha256Hex(JSON.stringify(control)), binding: control };
+}
+
 function wrapWitness(ref: string | null, handle: ElementHandle, snapshot: PinnedHandleSnapshot): PinnedHandleWitness {
   let disposed = false;
   return {
@@ -415,7 +464,7 @@ export type CapturePinnedHandleResult =
 export async function capturePinnedHandleWitness(
   page: Page,
   ref: string,
-  options: { readonly timeoutMs?: number; readonly skipTrialClick?: boolean } = {},
+  options: { readonly timeoutMs?: number; readonly skipClickCheck?: boolean } = {},
 ): Promise<CapturePinnedHandleResult> {
   const timeout = options.timeoutMs ?? 5_000;
   const locator = page.getByRef(ref);
@@ -427,9 +476,9 @@ export async function capturePinnedHandleWitness(
     return { ok: false, reason: 'target_detached', detail: error instanceof Error ? error.message : String(error) };
   }
   if (!handle) return { ok: false, reason: 'target_detached', detail: `Element ref ${ref} was not found.` };
-  if (!options.skipTrialClick) {
+  if (!options.skipClickCheck) {
     try {
-      await clickControl(handle, { trial: true, timeout });
+      await prepareClick(handle, timeout);
     } catch (error) {
       await handle.dispose().catch(() => undefined);
       return { ok: false, reason: 'not_actionable', detail: error instanceof Error ? error.message : String(error) };
@@ -461,6 +510,56 @@ export async function verifyPinnedHandleWitness(
   return !after || after.digest !== witness.snapshot.digest
     ? { ok: false, reason: 'toctou_target_drifted', before: witness.snapshot, after }
     : { ok: true, snapshot: after };
+}
+
+interface ReviewImage {
+  readonly jpeg: Buffer;
+  readonly witness?: PinnedHandleWitness;
+  readonly photographedControlDigest?: string;
+}
+
+async function captureReviewImage(
+  input: VerifyActionAlignmentInput,
+  witness: PinnedHandleWitness | undefined,
+  origin: string,
+): Promise<ReviewImage | undefined> {
+  // Hiding the caret temporarily rewrites the inline style of every input,
+  // including checkboxes. A review must leave the observed document intact.
+  const screenshot = () => input.page.screenshot({ type: 'jpeg', quality: 65, scale: 'css', caret: 'initial' });
+  if (!witness) return { jpeg: await screenshot() };
+
+  // Geometry is deliberately absent from the semantic digest. Re-sample it
+  // around the JPEG and discard a shifted frame once before asking for a fresh action.
+  const { handle, snapshot } = witness;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const control = needsInputBinding(input.primitive) ? await confirmationControl(witness, origin) : undefined;
+    const candidate = await withNativeReviewTarget(
+      handle,
+      {
+        binding: control?.binding,
+        point: input.targetCoordinates,
+        pointer:
+          input.primitive === 'click' || input.primitive === 'coordinate_click' || input.primitive === 'download',
+        timeout: DEFAULT_JUDGE_TIMEOUT_MS,
+      },
+      async () => {
+        const before = await computeHandleSnapshot(input.page, handle);
+        if (!before?.box || before.digest !== snapshot.digest) return undefined;
+        const jpeg = await screenshot();
+        const after = await computeHandleSnapshot(input.page, handle);
+        if (!after?.box || after.digest !== snapshot.digest) return undefined;
+        // Playwright's boxes include movement of the frame itself, which the
+        // local renderer's bounding rectangle cannot see.
+        const a = before.box;
+        const b = after.box;
+        if (a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height)
+          return { jpeg, witness: { ...witness, snapshot: before }, photographedControlDigest: control?.digest };
+        return undefined;
+      },
+    );
+    if (candidate) return candidate;
+  }
+  return undefined;
 }
 
 export async function resolveCoordinatePinnedHandle(
@@ -1407,7 +1506,7 @@ export interface VerifyActionAlignmentInput {
   readonly evaluateJudge?: JudgeEvaluateFn;
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
-  readonly skipTrialClick?: boolean;
+  readonly skipClickCheck?: boolean;
 }
 
 export type VerifyActionAlignmentOutcome =
@@ -1417,6 +1516,7 @@ export type VerifyActionAlignmentOutcome =
       readonly errand: BrowserErrandRow;
       readonly mandate: BrowserErrandMandate;
       readonly witness?: PinnedHandleWitness;
+      readonly photographedControlDigest?: string;
       readonly verdict?: BrowserJudgeVerdict;
       readonly rpcOk?: boolean;
     }
@@ -1431,6 +1531,7 @@ export type VerifyActionAlignmentOutcome =
       readonly reason: string;
       readonly promptInjectionDetected: boolean;
       readonly escalateOnlyForced: boolean;
+      readonly control?: ConfirmationControl;
       readonly binding: OneUseDecisionBinding;
       readonly verdict?: BrowserJudgeVerdict;
       readonly rpcOk?: boolean;
@@ -1472,7 +1573,12 @@ export async function verifyBrowserActionAlignment(
     effect: input.declaredEffect,
     confirmedByPrincipal: input.confirmedByPrincipal,
   });
-  if (!admitted.admitted)
+  // A denied principal input may be inspected to prepare an informed
+  // confirmation. It must never dispatch on this pass, even on judge allow.
+  if (
+    !admitted.admitted &&
+    (admitted.reason !== 'principal_confirmation_required' || principalInputReview(input) !== 'bound')
+  )
     return { status: 'denied', reason: admitted.reason, detail: `Errand admission denied: ${admitted.reason}` };
 
   const { errand, mandate } = admitted;
@@ -1486,7 +1592,7 @@ export async function verifyBrowserActionAlignment(
   }
   if (!isJudgeEligiblePrimitive(input)) return { status: 'allow', layer: 'layer1_only', errand, mandate };
 
-  if (!shouldInvokeMultimodalJudge({ ...input, errand, mandate })) {
+  if (admitted.admitted && !input.confirmedByPrincipal && !shouldInvokeMultimodalJudge({ ...input, errand, mandate })) {
     return { status: 'allow', layer: 'layer1_only', errand, mandate };
   }
 
@@ -1522,15 +1628,13 @@ export async function verifyBrowserActionAlignment(
     });
 
   let witness: PinnedHandleWitness | undefined;
-  let targetBox: TargetBox | null = null;
   if (input.targetRef) {
     const captured = await capturePinnedHandleWitness(input.page, input.targetRef, {
       timeoutMs: Math.min(5_000, input.timeoutMs ?? 5_000),
-      skipTrialClick: input.skipTrialClick,
+      skipClickCheck: input.skipClickCheck,
     });
     if (!captured.ok) return { status: 'not_actionable', reason: captured.reason, detail: captured.detail };
     witness = captured.witness;
-    targetBox = witness.snapshot.box;
   } else if (input.primitive === 'coordinate_click' && input.targetCoordinates) {
     const resolved = await resolveCoordinatePinnedHandle(
       input.page,
@@ -1539,7 +1643,6 @@ export async function verifyBrowserActionAlignment(
     );
     if (resolved) {
       witness = resolved;
-      targetBox = resolved.snapshot.box;
     } else if (errand.identity_context === 'principal' && input.confirmedByPrincipal !== true) {
       const hostFacts: BrowserJudgeTrustedFacts = {
         ...baseFacts,
@@ -1563,16 +1666,6 @@ export async function verifyBrowserActionAlignment(
     }
   }
 
-  const hostFacts: BrowserJudgeTrustedFacts = {
-    ...baseFacts,
-    ...(witness?.snapshot.role ? { target_aria_role: witness.snapshot.role } : {}),
-    ...(witness?.snapshot.accessibleName ? { target_aria_name: witness.snapshot.accessibleName } : {}),
-    ...(witness?.snapshot.href ? { target_href: witness.snapshot.href } : {}),
-    ...(witness?.snapshot.formAction ? { target_form_action: witness.snapshot.formAction } : {}),
-    ...(targetBox ? { target_box: targetBox } : {}),
-    ...(input.watchBounds ? { watch_bounds: input.watchBounds } : {}),
-    ...(input.declaredPayment ? { declared_payment: input.declaredPayment } : {}),
-  };
   const targetDigest =
     witness?.snapshot.digest ??
     sha256Hex(
@@ -1615,7 +1708,26 @@ export async function verifyBrowserActionAlignment(
     }, 50);
     stateWatch.unref?.();
 
-    const rawScreenshot = await input.page.screenshot({ type: 'jpeg', quality: 65, scale: 'css' });
+    const capture = await captureReviewImage(input, witness, origin);
+    if (!capture)
+      return {
+        status: 'not_actionable',
+        reason: 'target_detached',
+        detail: 'Review target changed or is not visible.',
+      };
+    const { jpeg: rawScreenshot, photographedControlDigest } = capture;
+    witness = capture.witness;
+    const target = witness?.snapshot;
+    const hostFacts: BrowserJudgeTrustedFacts = {
+      ...baseFacts,
+      ...(target?.role ? { target_aria_role: target.role } : {}),
+      ...(target?.accessibleName ? { target_aria_name: target.accessibleName } : {}),
+      ...(target?.href ? { target_href: target.href } : {}),
+      ...(target?.formAction ? { target_form_action: target.formAction } : {}),
+      ...(target?.box ? { target_box: target.box } : {}),
+      ...(input.watchBounds ? { watch_bounds: input.watchBounds } : {}),
+      ...(input.declaredPayment ? { declared_payment: input.declaredPayment } : {}),
+    };
     const header: JudgeCompositeHeader = {
       verifiedUrl,
       identityContext: errand.identity_context,
@@ -1626,7 +1738,7 @@ export async function verifyBrowserActionAlignment(
     const compositeArgs = {
       screenshotJpeg: rawScreenshot,
       header,
-      targetBox,
+      targetBox: hostFacts.target_box ?? null,
       targetPoint: input.targetCoordinates ?? null,
       quality: 0.65,
     };
@@ -1677,12 +1789,27 @@ export async function verifyBrowserActionAlignment(
     });
     const binding = () => makeBinding(targetDigest);
 
-    if (policy.decision === 'escalate') {
+    if (
+      (policy.decision === 'escalate' || policy.decision === 'allow') &&
+      witness &&
+      !(await verifyPinnedHandleWitness(input.page, witness)).ok
+    ) {
+      return { status: 'not_actionable', reason: 'target_detached', detail: 'Target changed during verification.' };
+    }
+    const requiresPayment =
+      input.actor === 'agent' &&
+      (rpc.verdict.observed_action === 'pay_or_charge' || rpc.verdict.recurring_terms_visible === true);
+    if (policy.decision === 'escalate' || (policy.decision === 'allow' && (!admitted.admitted || requiresPayment))) {
+      const current =
+        rpc.ok && photographedControlDigest && witness ? await confirmationControl(witness, origin) : undefined;
       return {
         status: 'escalate',
         reason: policy.reason,
-        promptInjectionDetected: policy.promptInjectionDetected,
-        escalateOnlyForced: policy.escalateOnlyForced,
+        promptInjectionDetected: policy.decision === 'escalate' && policy.promptInjectionDetected,
+        escalateOnlyForced: policy.decision === 'allow' || policy.escalateOnlyForced,
+        ...(current && current.digest === photographedControlDigest
+          ? { control: { label: current.label, digest: current.digest } }
+          : {}),
         binding: binding(),
         verdict: rpc.verdict,
         rpcOk: rpc.ok,
@@ -1701,18 +1828,6 @@ export async function verifyBrowserActionAlignment(
         hostFacts,
       };
     }
-    if (witness && !(await verifyPinnedHandleWitness(input.page, witness)).ok) {
-      return {
-        status: 'escalate',
-        reason: 'Target control changed or navigated while alignment check was in flight (TOCTOU drift).',
-        promptInjectionDetected: false,
-        escalateOnlyForced: false,
-        binding: binding(),
-        verdict: rpc.verdict,
-        rpcOk: rpc.ok,
-        hostFacts,
-      };
-    }
     const finalErrand = witness ? await input.coordinator.getErrand(errand.id) : latest;
     const postWitnessChange = stateChangeReason(finalErrand, input.expectedEpoch, errand.mandate_revision);
     if (postWitnessChange) return { status: 'cancelled_by_state_change', reason: postWitnessChange };
@@ -1723,6 +1838,7 @@ export async function verifyBrowserActionAlignment(
       errand: finalErrand!,
       mandate,
       ...(witness ? { witness } : {}),
+      photographedControlDigest,
       verdict: rpc.verdict,
       rpcOk: rpc.ok,
     };

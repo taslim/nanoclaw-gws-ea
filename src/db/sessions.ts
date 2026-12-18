@@ -434,10 +434,11 @@ export async function getAskQuestionRender(id: string): Promise<
 }
 
 /** Bind the delivered platform card after its approval row is durable. */
-export async function bindPendingApprovalMessage(approvalId: string, messageId: string): Promise<void> {
-  await getDb().run(
+export async function bindPendingApprovalMessage(approvalId: string, messageId: string): Promise<boolean> {
+  const result = await getDb().run(
     'UPDATE pending_approvals SET platform_message_id = ? WHERE approval_id = ?',
     messageId,
     approvalId,
   );
+  return result.changes === 1;
 }

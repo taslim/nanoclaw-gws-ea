@@ -14,7 +14,8 @@
  * core offers a click to each handler in turn, and the first to return an
  * outcome owns it.
  */
-import { REJECT_WITH_REASON_OPTION } from '../../channels/ask-question.js';
+import { APPROVE_OPTION, REJECT_OPTION, REJECT_WITH_REASON_OPTION } from '../../channels/ask-question.js';
+import { getDb } from '../../db/connection.js';
 import { requestWake } from '../../request-wake.js';
 import {
   deletePendingApproval,
@@ -31,6 +32,7 @@ import { hasAdminPrivilege, isGlobalAdmin, isOwner } from '../permissions/db/use
 import { finalizeReject } from './finalize.js';
 import {
   getApprovalHandler,
+  getLinkedApprovalHandler,
   getRestartSafeApprovalActions,
   notifyApprovalResolved,
   requiresPrivateReview,
@@ -76,6 +78,31 @@ async function handleRegisteredApproval(
   if (!session) {
     await deletePendingApproval(approval.approval_id);
     return 'closed';
+  }
+
+  // A second surface can settle this same decision. Claim both records
+  // before acknowledging the click. Never create a separate approved grant.
+  const linked = getLinkedApprovalHandler(approval.action);
+  if (linked) {
+    if (selectedOption !== APPROVE_OPTION && selectedOption !== REJECT_OPTION) return 'refused';
+    const result = await getDb().transaction(async () => {
+      const pending = await getPendingApproval(approval.approval_id);
+      if (!pending || pending.status !== 'pending' || pending.action !== approval.action) return 'ignored';
+      if (
+        (answer.instance && answer.instance !== pending.instance) ||
+        (answer.platformId && answer.platformId !== pending.platform_id) ||
+        (answer.messageId && pending.platform_message_id && answer.messageId !== pending.platform_message_id)
+      )
+        return 'refused';
+      const outcome = await linked.decide(pending, userId, selectedOption);
+      if (outcome === 'accepted') await deletePendingApproval(pending.approval_id);
+      return outcome;
+    });
+    if (result === 'accepted') {
+      answer.accepted?.();
+      await notifyApprovalResolved({ approval, session, userId, outcome: selectedOption });
+    }
+    return result;
   }
 
   // "Decline with a reason" — hold the row and capture the admin's next DM

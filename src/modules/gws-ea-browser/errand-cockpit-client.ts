@@ -69,6 +69,8 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   let unavailableStatus = 0;
   let pendingPaymentAmount = root.dataset.pendingPaymentAmount || '';
   let activeDecisionId = root.dataset.openDecisionId || '';
+  const decisionExpiry = $('cockpit-decision-expiry');
+  let decisionExpiryTimer;
   let currentUrl = '';
   let disposed = false;
   let currentWs;
@@ -694,9 +696,35 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     });
   }
 
+  function scheduleDecisionExpiry(expiresAt, serverNowMs) {
+    if (!activeDecisionId || !expiresAt || !Number.isFinite(serverNowMs)) return;
+    // Only the server's clock determines the time left. Track elapsed time
+    // locally even if the device clock changes while the prompt is open.
+    const deadline = performance.now() + (Date.parse(expiresAt) - serverNowMs);
+    function check() {
+      const remaining = deadline - performance.now();
+      if (!(remaining > 0)) return renderDecision(null);
+      const timer = setTimeout(() => {
+        if (!disposed && decisionExpiryTimer === timer) check();
+      }, Math.min(Math.ceil(remaining), 2147483647));
+      decisionExpiryTimer = timer;
+    }
+    check();
+  }
+
   function renderDecision(decision) {
     if (!decisionBanner) return;
-    if (!decision) { activeDecisionId = ''; decisionBanner.hidden = true; return; }
+    clearTimeout(decisionExpiryTimer);
+    decisionExpiryTimer = undefined;
+    if (!decision) {
+      activeDecisionId = '';
+      decisionBanner.hidden = true;
+      return;
+    }
+    if (decisionExpiry) {
+      decisionExpiry.dateTime = decision.expiresAt || '';
+      decisionExpiry.textContent = decision.expiresLabel ? 'Expires ' + decision.expiresLabel : '';
+    }
     activeDecisionId = decision.id || '';
     const prompt = decision.prompt || {};
     if (decisionTitle) decisionTitle.textContent = (typeof prompt.title === 'string' && prompt.title) || 'Decision needed';
@@ -716,6 +744,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       }
     }
     decisionBanner.hidden = false;
+    scheduleDecisionExpiry(decision.expiresAt, decision.serverNowMs);
   }
 
   async function submitDecision(choice, customText) {
@@ -739,6 +768,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
         }
         showToast('Decision sent.');
       } else {
+        void refreshStatusFromServer();
         showToast((res.data && res.data.error) || 'Could not record that decision.');
       }
     });
@@ -929,9 +959,11 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
           updateModeChrome();
           break;
         case 'decision':
+          invalidateStatusReads();
           renderDecision(msg.decision);
           break;
         case 'decision_cleared':
+          invalidateStatusReads();
           renderDecision(null);
           break;
         case 'dialog_preview': {
@@ -1765,7 +1797,9 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     window.visualViewport.addEventListener('resize', sizeViewport);
     sizeViewport();
   }
+  if (decisionExpiry) scheduleDecisionExpiry(decisionExpiry.dateTime, Number(decisionExpiry.dataset.serverNowMs));
   window.addEventListener('pagehide', () => {
+    clearTimeout(decisionExpiryTimer);
     if (stageResize) stageResize.disconnect();
     if (window.visualViewport) window.visualViewport.removeEventListener('resize', sizeViewport);
     disposed = true;

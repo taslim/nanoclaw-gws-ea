@@ -6,7 +6,9 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { SqliteDriver } from '../../db/drivers/sqlite.js';
+import { ErrandControlCoordinator } from './errands.js';
 import {
+  browserConfirmationMigration,
   browserErrandFkRepointMigration,
   browserErrandsMigration,
   browserHandbackMigration,
@@ -27,6 +29,56 @@ beforeEach(async () => {
 afterEach(async () => {
   await db.close();
   await rm(root, { recursive: true, force: true });
+});
+
+describe('browserConfirmationMigration', () => {
+  it.each(['tied', 'backwards', 'only', 'open'] as const)(
+    'never guesses the order of pre-upgrade grants (%s)',
+    async (history) => {
+      await db.exec(`
+      CREATE TABLE agent_groups (id TEXT PRIMARY KEY);
+      CREATE TABLE sessions (id TEXT PRIMARY KEY);
+      INSERT INTO agent_groups (id) VALUES ('main');
+    `);
+      await browserErrandsMigration.up(db);
+      const at = new Date('2026-12-17T12:00:00Z');
+      const deadline = new Date(at.getTime() + 60_000).toISOString();
+      await db.run(
+        `INSERT INTO gws_ea_browser_errands
+      (id, thread_id, source_agent_group_id, title, goal, identity_context, mandate_json, controller, created_at, updated_at)
+      VALUES('errand','thread','main','Book','Reserve seats','principal','{}',?,?,?)`,
+        history === 'open' ? 'awaiting_decision' : 'agent',
+        at.toISOString(),
+        at.toISOString(),
+      );
+      const insert = (id: string, choice: 'Approve' | 'Deny' | null, date: Date) =>
+        db.run(
+          `INSERT INTO gws_ea_browser_decisions
+         (id, errand_id, control_epoch, mandate_revision, kind, status, prompt_json, binding_json, answer_json, created_at, decided_at)
+         VALUES(?, 'errand', 1, 1, 'judge_confirm', ?, '{}', ?, ?, ?, ?)`,
+          id,
+          choice ? 'answered' : 'open',
+          JSON.stringify({ expires_at: deadline }),
+          choice ? JSON.stringify({ choice }) : null,
+          date.toISOString(),
+          choice ? date.toISOString() : null,
+        );
+      await insert('dec-z', 'Approve', at);
+      if (history !== 'only')
+        await insert(
+          'dec-a',
+          history === 'open' ? null : 'Deny',
+          new Date(at.getTime() - (history === 'backwards' ? 1000 : 0)),
+        );
+      await browserConfirmationMigration.up(db);
+      const coordinator = new ErrandControlCoordinator(db);
+      const latest = await coordinator.latestJudgeConfirmation('errand');
+      expect(latest?.id).toBe(history === 'only' ? 'dec-z' : history === 'open' ? 'dec-a' : undefined);
+      expect(await coordinator.consumeAnsweredJudgeConfirmDecision('dec-z', at)).toBe(history === 'only');
+      if (history === 'tied' || history === 'backwards')
+        expect((await coordinator.getDecision('dec-a'))?.answer_json).toBe('{"choice":"Deny"}');
+    },
+  );
 });
 
 describe('browserHandbackMigration', () => {

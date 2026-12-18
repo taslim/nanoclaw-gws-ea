@@ -14,13 +14,24 @@ vi.mock('../../config.js', async (original) => ({
 }));
 vi.mock('../../request-wake.js', () => ({ requestWake: vi.fn(async () => true) }));
 
-import { closeDb, createAgentGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
-import { resolveSystemSession, withExistingMailboxSession } from '../../session-manager.js';
+import {
+  closeDb,
+  createAgentGroup,
+  createPendingApproval,
+  getDb,
+  getPendingApproval,
+  initTestDb,
+  runMigrations,
+} from '../../db/index.js';
+import * as delivery from '../../delivery.js';
+import { resolveSession, resolveSystemSession, withExistingMailboxSession } from '../../session-manager.js';
 import * as approvalsLifecycle from '../approvals/lifecycle.js';
+import { bindWhatsAppPrincipal } from '../gws-ea-profile/bind.js';
 import '../gws-ea-profile/index.js';
 import '../gws-ea-matters/index.js';
 import * as mattersDb from '../gws-ea-matters/db.js';
 import { closeMatter, getMatter, openMatter } from '../gws-ea-matters/db.js';
+import * as decisionApproval from './decision-approval.js';
 import {
   SETTLE_HOLD_APPROVAL_ACTION,
   applyPrincipalHoldSettlement,
@@ -36,6 +47,7 @@ import './index.js';
 import * as loginStoreModule from './login-store.js';
 import { PaymentIntentStore } from './payment-intent-store.js';
 import * as paymentOrchestrator from './payment-orchestrator.js';
+import * as takeoverApproval from './takeover-approval.js';
 import { configureBrowserAccess } from './testing/browser-access.js';
 import { useAvailableBrowser } from './testing/browser-runtime.js';
 import { testLoginStore } from './testing/login-store.js';
@@ -123,6 +135,265 @@ describe('browser errand delegation regressions', () => {
     await coordinator.freezeOnDisconnect(id, grant.errand.control_epoch);
     expect(await read()).toMatchObject({ controller: 'principal_frozen', current_url: null, takeover_available: true });
   });
+
+  async function startWithConfirmation(approvalId?: string) {
+    const main = (await resolveSystemSession('main', 'system:test:main-confirm')).session;
+    const started = await handleStartBrowserErrand(
+      {
+        title: 'Buy tickets',
+        goal: 'Reserve two seats',
+        identity_context: 'assistant',
+        mandate: { spend: { mode: 'confirm_all' }, effects: ['navigate', 'pay_via_pay_tool'] },
+      },
+      main,
+    );
+    const coordinator = new ErrandControlCoordinator(getDb());
+    const errand = await coordinator.getErrand(String(started.errand_id));
+    if (!errand?.browser_session_id) throw new Error('Expected a browser worker');
+    const deadline = Date.now() + 60_000;
+    const opened = await coordinator.openDecision({
+      errandId: errand.id,
+      expectedEpoch: errand.control_epoch,
+      kind: 'judge_confirm',
+      approvalId,
+      prompt: { title: 'Reserve seats?' },
+      expiresAt: new Date(deadline).toISOString(),
+    });
+    if (!opened.ok) throw new Error(opened.reason);
+    return { main, errand, decision: opened.decision, deadline };
+  }
+
+  it('finishes amendment and retries a stalled edit without replaying the outcome or accepting a late receipt', async () => {
+    const approvalId = 'reserve-seats';
+    const { main, errand, decision } = await startWithConfirmation(approvalId);
+    const { messagingGroupId } = await bindWhatsAppPrincipal(
+      { lid: '12000', phoneJid: '447700900123@s.whatsapp.net' },
+      decision.created_at,
+    );
+    const { session } = await resolveSession('main', messagingGroupId, null, 'agent-shared');
+    const card = {
+      approval_id: approvalId,
+      request_id: approvalId,
+      session_id: errand.browser_session_id,
+      action: decisionApproval.BROWSER_CONFIRMATION,
+      payload: JSON.stringify({ decisionId: decision.id }),
+      created_at: decision.created_at,
+      channel_type: 'whatsapp',
+      platform_id: '12000@lid',
+      platform_message_id: 'posted-card',
+      title: 'Reserve seats?',
+      options_json: '[]',
+    };
+    await createPendingApproval(card);
+    const replies: Array<() => void> = [];
+    const deliver = vi.fn<delivery.ChannelDeliveryAdapter['deliver']>(
+      () => new Promise<string>((resolve) => replies.push(() => resolve('posted-card'))),
+    );
+    vi.spyOn(delivery, 'getDeliveryAdapter').mockReturnValue({ deliver });
+    const wake = vi.fn(async () => true);
+    configureBrowserDelegateHooks({ wakeSession: wake });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const amended = handleManageBrowserErrand({ errand_id: errand.id, operation: 'amend', goal: 'Check dates' }, main);
+    try {
+      await vi.waitFor(() => expect(wake).toHaveBeenCalledOnce());
+      expect(await amended).toMatchObject({ status: 'amended', superseded_decision_ids: [decision.id] });
+      expect(await getPendingApproval(approvalId)).toMatchObject({ status: 'retiring' });
+      expect(deliver).toHaveBeenCalledOnce();
+
+      // An unbound post has no decision link. Recovery must reach its
+      // receipt even while the first edit is still awaiting a reply.
+      await createPendingApproval({
+        ...card,
+        approval_id: 'unbound',
+        request_id: 'unbound',
+        status: 'retiring',
+        platform_message_id: 'late-post',
+      });
+      deliver.mockResolvedValueOnce('late-post');
+      await takeoverApproval.recoverPendingErrandDecisionWakes();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(deliver).toHaveBeenCalledTimes(2);
+      expect(await getPendingApproval('unbound')).toBeUndefined();
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      await takeoverApproval.recoverPendingErrandDecisionWakes();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(deliver).toHaveBeenCalledTimes(3);
+      expect(deliver.mock.calls.at(-1)?.[4]).toContain('"messageId":"posted-card"');
+      replies[0]!();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await getPendingApproval(approvalId)).toMatchObject({ status: 'retiring' });
+      replies[1]!();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await getPendingApproval(approvalId)).toBeUndefined();
+      const notes = await withExistingMailboxSession('main', session.id, (box) => box.getInboundRecords());
+      expect(notes?.filter((row) => row.content.includes(approvalId))).toHaveLength(1);
+    } finally {
+      for (const reply of replies) reply();
+      vi.useRealTimers();
+      await amended;
+    }
+  });
+
+  it('limits unanswered terminal edits and resumes cleanup once the channel responds', async () => {
+    const card = {
+      approval_id: 'stalled',
+      request_id: 'stalled',
+      action: decisionApproval.BROWSER_CONFIRMATION,
+      payload: '{}',
+      created_at: new Date().toISOString(),
+      channel_type: 'whatsapp',
+      platform_id: '12000@lid',
+      platform_message_id: 'posted-card',
+      status: 'retiring' as const,
+      title: 'Reserve seats?',
+      options_json: '[]',
+    };
+    await createPendingApproval(card);
+    const replies: Array<() => void> = [];
+    const deliver = vi.fn<delivery.ChannelDeliveryAdapter['deliver']>(
+      () => new Promise<string>((resolve) => replies.push(() => resolve('posted-card'))),
+    );
+    vi.spyOn(delivery, 'getDeliveryAdapter').mockReturnValue({ deliver });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const sweep = async () => {
+      await decisionApproval.retireClosedDecisionCards();
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    try {
+      for (let i = 0; i < 5; i++) {
+        await sweep();
+        await vi.advanceTimersByTimeAsync(60_000);
+      }
+      expect(deliver).toHaveBeenCalledTimes(2);
+      replies[0]!();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await getPendingApproval(card.approval_id)).toMatchObject({ status: 'retiring' });
+      deliver.mockResolvedValueOnce('posted-card');
+      await sweep();
+      expect(deliver).toHaveBeenCalledTimes(3);
+      expect(await getPendingApproval(card.approval_id)).toBeUndefined();
+    } finally {
+      for (const reply of replies) reply();
+      await vi.advanceTimersByTimeAsync(0);
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['outage', 'repeated errors'] as const)(
+    'bounds cleanup and retries every receipt despite %s',
+    async (failure) => {
+      const total = 20;
+      for (let i = 0; i < total; i++) {
+        await createPendingApproval({
+          approval_id: `outage-${String(i).padStart(2, '0')}`,
+          request_id: `outage-${i}`,
+          action: decisionApproval.BROWSER_CONFIRMATION,
+          payload: '{}',
+          created_at: new Date().toISOString(),
+          channel_type: 'whatsapp',
+          platform_id: '12000@lid',
+          platform_message_id: `posted-${i}`,
+          status: 'retiring',
+          title: 'Reserve seats?',
+          options_json: '[]',
+        });
+      }
+      let release!: () => void;
+      const outage = new Promise<undefined>((resolve) => {
+        release = () => resolve(undefined);
+      });
+      const stalled = vi.fn<delivery.ChannelDeliveryAdapter['deliver']>(
+        async (_channel, _id, _thread, _kind, content) => {
+          if (failure === 'outage') return outage;
+          const message = JSON.parse(content) as { messageId: string };
+          if (Number(message.messageId.split('-')[1]) < 16) throw new Error('Card is unavailable');
+          return message.messageId;
+        },
+      );
+      const adapter = vi.spyOn(delivery, 'getDeliveryAdapter').mockReturnValue({ deliver: stalled });
+      const flush = async () => {
+        await decisionApproval.retireClosedDecisionCards();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      };
+      try {
+        await flush();
+        expect(stalled).toHaveBeenCalledTimes(16);
+        if (failure === 'repeated errors') {
+          await flush();
+          expect(await getDb().all("SELECT approval_id FROM pending_approvals WHERE status = 'retiring'")).toHaveLength(
+            16,
+          );
+          return;
+        }
+        const recovered = vi.fn(async () => 'edited');
+        adapter.mockReturnValue({ deliver: recovered });
+        await flush();
+        await flush();
+        expect(recovered).toHaveBeenCalledTimes(total);
+        expect(await getDb().all("SELECT approval_id FROM pending_approvals WHERE status = 'retiring'")).toEqual([]);
+      } finally {
+        release();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+    },
+  );
+
+  it('omits a confirmation that expires while reading chat delivery state', async () => {
+    const { main, errand, deadline } = await startWithConfirmation();
+    const chat = vi.spyOn(decisionApproval, 'decisionChatApproval').mockImplementationOnce(async () => {
+      vi.spyOn(Date, 'now').mockReturnValue(deadline);
+      return 'unavailable';
+    });
+    const status = await handleManageBrowserErrand({ errand_id: errand.id, operation: 'read' }, main);
+    expect(chat).toHaveBeenCalledOnce();
+    expect(status).not.toHaveProperty('open_decision');
+  });
+
+  it.each(['refresh', 'retirement'] as const)(
+    'reconciles revoked payments and wakes the worker when decision %s fails after amendment',
+    async (failure) => {
+      const { main, errand, decision } = await startWithConfirmation();
+      const now = new Date().toISOString();
+      await getDb().run(
+        `INSERT INTO gws_ea_browser_payment_intents (
+         id, job_id, request_id, attempt_seq, site, provider_id, approval_mode, instrument_kind,
+         state, cancel_requested, idempotency_key, facts_json, bounds_json, surface_json, created_at, updated_at
+       ) VALUES ('pi-amend', ?, 'req-amend', 1, 'shop.example', 'link', 'host_card', 'card', 'approved_ready', 0, 'idem-amend', '{}', '{}', '{}', ?, ?)`,
+        errand.id,
+        now,
+        now,
+      );
+      const refresh = vi.spyOn(takeoverApproval, 'refreshErrandDecision');
+      const retire = vi.spyOn(decisionApproval, 'retireClosedDecisionCards');
+      if (failure === 'refresh') refresh.mockRejectedValueOnce(new Error('refresh failed'));
+      else retire.mockRejectedValueOnce(new Error('busy'));
+      const reconcile = vi.spyOn(paymentOrchestrator, 'reconcileRemotePaymentCancellation').mockResolvedValue({
+        cancelled: true,
+        alreadySubmitted: false,
+      });
+      const wake = vi.fn(async () => true);
+      configureBrowserDelegateHooks({ wakeSession: wake });
+
+      const result = await handleManageBrowserErrand(
+        { errand_id: errand.id, operation: 'amend', mandate: { spend: { mode: 'none' }, effects: ['navigate'] } },
+        main,
+      );
+      expect(result).toMatchObject({
+        status: 'amended',
+        superseded_decision_ids: [decision.id],
+        revoked_intent_ids: ['pi-amend'],
+      });
+      expect(refresh).toHaveBeenCalledWith(errand.id);
+      expect(retire).toHaveBeenCalledWith(errand.id);
+      expect(reconcile).toHaveBeenCalledWith(
+        getDb(),
+        expect.objectContaining({ id: 'pi-amend', state: 'revoking' }),
+        errand.id,
+      );
+      expect(wake).toHaveBeenCalledWith(expect.objectContaining({ id: errand.browser_session_id }));
+    },
+  );
 
   it('preserves a concurrently narrowed mandate when amend updates title only', async () => {
     const mainSession = (await resolveSystemSession('main', 'system:test:main-amend')).session;

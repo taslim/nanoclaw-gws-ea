@@ -63,6 +63,8 @@ export interface OpenDecisionViewData {
   readonly title: string;
   readonly question: string;
   readonly options: readonly { readonly label: string; readonly value: string }[];
+  readonly serverNowMs: number;
+  readonly expiresAt: string | null;
   readonly expiresLabel: string;
 }
 
@@ -408,6 +410,7 @@ function renderErrandCockpit(item: ErrandCockpitViewData): string {
         <div id="cockpit-decision-banner" class="cockpit-decision" role="region" aria-label="Decision needed"${decision ? '' : ' hidden'}>
           <div><strong id="cockpit-decision-title">${escapeHtml(decision?.title ?? 'Decision needed')}</strong></div>
           <div id="cockpit-decision-summary">${escapeHtml(decision?.question ?? '')}</div>
+          <time id="cockpit-decision-expiry" datetime="${escapeHtml(decision?.expiresAt ?? '')}" data-server-now-ms="${decision?.serverNowMs ?? ''}">${decision?.expiresLabel ? `Expires ${escapeHtml(decision.expiresLabel)}` : ''}</time>
           <div id="cockpit-decision-options" class="cockpit-decision-options">${decisionOptionButtons}</div>
           <form id="cockpit-decision-form" class="cockpit-decision-custom">
             <label class="sr-only" for="cockpit-decision-custom">Custom answer</label>

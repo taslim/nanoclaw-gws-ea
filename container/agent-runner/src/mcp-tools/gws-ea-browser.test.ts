@@ -47,7 +47,6 @@ async function call(tool: McpToolDefinition, args: Record<string, unknown>, data
 }
 
 const target = { ref: 'e1', generation: 1 };
-const BROWSER_TOOLS = [browser, fillCredentials, pay, requestPrincipal, watchPage, errandReport];
 
 const cases: ReadonlyArray<readonly [McpToolDefinition, Record<string, unknown>]> = [
   [browser, { actions: [{ kind: 'observe', annotate: true }], budget_ms: 90_000 }],
@@ -95,6 +94,11 @@ describe('the 6 lean browser tools', () => {
       for (const tool of listed) {
         expect(tool.inputSchema.additionalProperties).toBe(false);
       }
+      const action = listed.find((tool) => tool.name === 'browser');
+      expect(action?.description).toContain('While chat_approval is sending or sent, wait for the host');
+      const request = listed.find((tool) => tool.name === 'request_principal');
+      expect(request?.description).toContain('without sending a chat message');
+      expect(request?.description).toContain('use errand_report once with status blocked');
     } finally {
       await client.close();
       await server.close();

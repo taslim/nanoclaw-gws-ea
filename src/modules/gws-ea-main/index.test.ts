@@ -342,6 +342,13 @@ describe("GWS-EA's guidance for main", () => {
     expect(document.match(/For a Google 401 or a 403 about missing scopes/gu)).toHaveLength(1);
     expect(document.match(/Never ask anyone for a password, key or token\./gu)).toHaveLength(1);
     expect(document.match(/Never ask for or accept card details in chat/gu)).toHaveLength(1);
+    expect(document).toContain('Keep browser steps and links out of routine updates.');
+    expect(document).toContain('If `open_decision.chat_approval` is sending or sent, wait for the answer.');
+    expect(document).toContain('Share the link on request even while approval is pending.');
+    expect(document).toContain('Only the principal can confirm a browser action.');
+    expect(document).toContain('If a reply is enough, ask in chat without a link.');
+    expect(document).toContain('when they ask for browser access or need to act on the page');
+    expect(document).toContain("explain the step and include the errand's `browser_url` if available");
     // The persona file is named once, as the operator's, with the memory rules.
     expect(GUIDANCE).not.toContain('instructions.prepend.md');
     expect(document.match(/instructions\.prepend\.md` is your operator's persona file/gu)).toHaveLength(1);

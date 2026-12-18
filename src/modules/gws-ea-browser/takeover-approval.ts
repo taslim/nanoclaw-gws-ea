@@ -4,9 +4,18 @@ import { getDb } from '../../db/connection.js';
 import { log } from '../../log.js';
 import { detachApproval, finishApprovalWithdrawal } from '../approvals/lifecycle.js';
 import { registerApprovalResolvedHandler } from '../approvals/primitive.js';
+import {
+  BROWSER_CONFIRMATION,
+  interruptedConfirmations,
+  recoverInterruptedConfirmationPosts,
+  retireClosedDecisionCards,
+} from './decision-approval.js';
 import { readWebPolicy } from '../gws-ea-web/policy.js';
 import {
   ErrandControlCoordinator,
+  approvedDecisionAnswer,
+  decisionDeadline,
+  decisionExpired,
   PRINCIPAL_HOLD_CONTROLLERS,
   currentPrincipalTouch,
   resolveErrandJobIds,
@@ -151,6 +160,7 @@ export interface ErrandControlHooks {
     reason: string,
     payload?: Record<string, unknown>,
     messageId?: string,
+    supersededMessageId?: string,
   ) => Promise<void> | void;
   readonly onWakeWaitingErrands?: (errandIds: readonly string[]) => Promise<void> | void;
   readonly onSpawnPrincipalErrand?: (sourceErrand: BrowserErrandRow, startUrl: string) => Promise<BrowserErrandRow>;
@@ -404,6 +414,9 @@ async function attachController(
   input: TransferRequest,
 ): Promise<TransferResult> {
   errandControlHooks.onStateChange?.(errand);
+  errandControlHooks.onDecisionChange?.(errand.id, null);
+  // Do not hold the viewer attachment open on channel I/O. The sweep retries missed cleanup.
+  void retireClosedDecisionCards(errand.id).catch(() => log.warn('Browser decision card cleanup deferred'));
   if (!input.viewer || (await input.viewer.attach(errand))) return { ok: true, errand };
   const frozen = await coordinator.freezeOnDisconnect(errand.id, errand.control_epoch, input.now);
   if (frozen.ok) errandControlHooks.onStateChange?.(frozen.errand);
@@ -1134,6 +1147,7 @@ export async function handbackErrand(input: {
 export async function openErrandDecision(input: {
   readonly errandId: string;
   readonly expectedEpoch: number;
+  readonly expectedMandateRevision?: number;
   readonly kind: BrowserDecisionKind;
   readonly prompt: Record<string, unknown>;
   readonly binding?: Record<string, unknown> | null;
@@ -1151,8 +1165,13 @@ export async function openErrandDecision(input: {
 > {
   const coordinator = new ErrandControlCoordinator(getDb());
   const opened = await coordinator.openDecision({
+    id:
+      input.kind === 'judge_confirm' && typeof input.binding?.decision_id === 'string'
+        ? input.binding.decision_id
+        : undefined,
     errandId: input.errandId,
     expectedEpoch: input.expectedEpoch,
+    expectedMandateRevision: input.expectedMandateRevision,
     kind: input.kind,
     prompt: input.prompt,
     binding: input.binding,
@@ -1161,9 +1180,9 @@ export async function openErrandDecision(input: {
     now: input.now,
   });
   if (!opened.ok) return opened;
-  const webUrl = await resolveErrandWebUrl(input.errandId);
   errandControlHooks.onDecisionChange?.(input.errandId, opened.decision);
   errandControlHooks.onStateChange?.(opened.errand);
+  const webUrl = await resolveErrandWebUrl(input.errandId);
   return { ok: true, errand: opened.errand, decision: opened.decision, ...(webUrl ? { webUrl } : {}) };
 }
 
@@ -1188,11 +1207,46 @@ async function deliverDecision(
       const wake = errandControlHooks.onWakeErrandAgent;
       if (!wake || errand.controller !== 'agent') return false;
       const id = `errand-decision-${decision.id}`;
-      if (decision.status === 'expired') {
+      const grant =
+        decision.kind === 'judge_confirm' &&
+        decision.status === 'answered' &&
+        approvedDecisionAnswer(decision.answer_json);
+      const deadline = grant ? decisionDeadline(decision) : null;
+      // A sweep cutoff can precede a slow card edit, lock, or worker wake.
+      const grantExpired = () =>
+        grant &&
+        decisionExpired(
+          decision,
+          source === 'recovery' ? Math.max(now?.getTime() ?? 0, Date.now()) : (now?.getTime() ?? Date.now()),
+        );
+      // An answer can already be durable in the mailbox even if waking its
+      // reader failed. Give the expiry its own ID and retire the unread grant.
+      const supersedeGrant = () =>
+        wake(
+          errand,
+          'decision_expired',
+          { decision_id: decision.id, source: 'expiry' },
+          `errand-decision-expired-${decision.id}`,
+          id,
+        );
+      // Recovery may find an answer whose order was ambiguous at upgrade.
+      // Retire an unread grant instead of advertising an unusable approval.
+      if (grantExpired() || (grant && errand.latest_confirmation_id !== decision.id)) {
+        await supersedeGrant();
+      } else if (decision.status === 'expired') {
         await wake(errand, 'decision_expired', { decision_id: decision.id, source: 'expiry' }, id);
       } else if (decision.status === 'answered') {
         const answer: unknown = JSON.parse(decision.answer_json ?? '{}');
-        await wake(errand, 'decision_answered', { decision_id: decision.id, source, answer }, id);
+        await wake(
+          errand,
+          'decision_answered',
+          { decision_id: decision.id, source, answer, ...(deadline ? { expires_at: deadline } : {}) },
+          id,
+        );
+        // The reader can redeem the grant before its wake completes. Only
+        // an outstanding answer can still need an expiry notification.
+        if (grantExpired() && (await coordinator.getDecision(decision.id))?.status === 'answered')
+          await supersedeGrant();
       } else {
         return false;
       }
@@ -1227,7 +1281,31 @@ async function notifyExpiredDecisionSideEffects(
   if (options?.wakeImmediately !== false) await deliverDecision(coordinator, decision, 'expiry', now);
 }
 
+export async function refreshErrandDecision(errandId: string): Promise<void> {
+  const db = getDb();
+  const coordinator = new ErrandControlCoordinator(db);
+  const { errand, decision } = await db.transaction(async () => ({
+    errand: await coordinator.getErrand(errandId),
+    decision: await coordinator.getOpenDecision(errandId),
+  }));
+  if (!errand) return;
+  errandControlHooks.onDecisionChange?.(errandId, decision ?? null);
+  errandControlHooks.onStateChange?.(errand);
+}
+
 registerApprovalResolvedHandler(async (event) => {
+  if (event.approval.action === BROWSER_CONFIRMATION && (event.outcome === 'approve' || event.outcome === 'reject')) {
+    const db = getDb();
+    const coordinator = new ErrandControlCoordinator(db);
+    const decision = await db.get<BrowserDecisionRow>(
+      "SELECT * FROM gws_ea_browser_decisions WHERE approval_id = ? AND status = 'answered'",
+      event.approval.approval_id,
+    );
+    if (!decision) return;
+    await refreshErrandDecision(decision.errand_id);
+    await deliverDecision(coordinator, decision, 'chat');
+    return;
+  }
   if (event.outcome !== 'expired') return;
   const db = getDb();
   if (!(await db.hasTable('gws_ea_browser_decisions')) || !(await db.hasTable('gws_ea_browser_errands'))) {
@@ -1293,6 +1371,48 @@ export async function answerErrandDecision(input: {
   return answered;
 }
 
+// Startup cannot wake workers until browser recovery is complete. Keep the
+// fallback separate from the eventual answer so neither can suppress the other.
+async function deliverInterruptedConfirmations(coordinator: ErrandControlCoordinator): Promise<void> {
+  const wake = errandControlHooks.onWakeErrandAgent;
+  if (!wake) return;
+  for (const pending of await interruptedConfirmations()) {
+    await withErrandControlLock(pending.errand_id, async () => {
+      const errand = await coordinator.getErrand(pending.errand_id);
+      if (
+        errand?.controller !== 'awaiting_decision' ||
+        errand.control_epoch !== pending.control_epoch ||
+        errand.mandate_revision !== pending.mandate_revision
+      )
+        return;
+      const current = await coordinator.getOpenDecision(errand.id);
+      if (
+        current?.id !== pending.id ||
+        current.approval_id !== pending.approval_id ||
+        decisionExpired(current, Date.now())
+      )
+        return;
+      await wake(
+        errand,
+        'decision_delivery_unavailable',
+        {
+          decision_id: current.id,
+          chat_approval: 'unavailable',
+          expires_at: decisionDeadline(current),
+          instruction:
+            'Report the block to the delegating assistant so they can check the open decision and share the browser link. Do not retry the action.',
+        },
+        `errand-card-unavailable-${current.id}`,
+      );
+      await getDb().run(
+        "UPDATE gws_ea_browser_decisions SET approval_id = NULL WHERE id = ? AND status = 'open' AND approval_id = ?",
+        current.id,
+        current.approval_id,
+      );
+    }).catch(() => log.warn('Browser approval fallback queued for retry', { decisionId: pending.id }));
+  }
+}
+
 const DECISION_WAKE_RECOVERY_PAGE_SIZE = 50;
 
 /** Expires overdue open decisions and retries waking errand agents for answered/expired decisions whose wake was not delivered. */
@@ -1307,6 +1427,8 @@ export async function recoverPendingErrandDecisionWakes(now: Date = new Date()):
     await notifyExpiredDecisionSideEffects(coordinator, entry.errand, entry.decision, now, { wakeImmediately: false });
   }
 
+  await retireClosedDecisionCards().catch(() => log.warn('Browser decision card cleanup deferred'));
+  await deliverInterruptedConfirmations(coordinator).catch(() => log.warn('Browser approval fallback deferred'));
   const delivered: string[] = [];
   let cursor: DecisionWakeCursor | undefined;
   for (;;) {
@@ -1380,28 +1502,12 @@ export async function recoverBrowserErrandsOnStartup(now: Date = new Date()): Pr
   const db = getDb();
   if (!(await db.hasTable('gws_ea_browser_errands'))) return [];
   const coordinator = new ErrandControlCoordinator(db);
-  const { ids, cards } = await db.transaction(async () => {
-    const ids = await coordinator.markInterruptedOnCrash(now);
-    const cards = [];
-    if (await db.hasTable('pending_approvals')) {
-      const pending = await db.all<{ approval_id: string }>(
-        `SELECT p.approval_id FROM pending_approvals p
-         JOIN gws_ea_browser_decisions d ON d.approval_id=p.approval_id
-         JOIN gws_ea_browser_errands e ON d.errand_id=e.id
-         WHERE p.status='pending' AND d.status='superseded' AND e.controller='principal_interrupted'`,
-      );
-      for (const row of pending) {
-        const card = await detachApproval(row.approval_id);
-        if (card) cards.push(card);
-      }
-    }
-    return { ids, cards };
-  });
-  for (const card of cards) {
-    await finishApprovalWithdrawal(card, 'Browser control interrupted. Check the browser page.').catch(() => {
-      log.warn('Could not update the interrupted browser decision card');
-    });
-  }
+  const ids = await coordinator.markInterruptedOnCrash(now);
+  // Repair pre-deadline rows before workers start. The regular sweep delivers
+  // the durable expiry wakes once the browser queue is ready.
+  await coordinator.expireOpenDecisions(now);
+  await recoverInterruptedConfirmationPosts();
+  await retireClosedDecisionCards();
   return ids;
 }
 

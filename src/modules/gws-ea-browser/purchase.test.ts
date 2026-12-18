@@ -38,6 +38,7 @@ import { upsertUserDm } from '../permissions/db/user-dms.js';
 import '../gws-ea-profile/index.js';
 import './index.js';
 import type { BrowserExecutionContext } from './actions.js';
+import { prepareAuthenticationIsolation } from './authentication-submit.js';
 import { BrowserStore, type BrowserJob, type BrowserRequest } from './db.js';
 import { ErrandControlCoordinator } from './errands.js';
 import { createBrowserQueue, getBrowserRuntime } from './index.js';
@@ -1611,6 +1612,7 @@ describe.skipIf(!chromePath)('lean pay tool end-to-end in real Chromium on arbit
       ignoreHTTPSErrors: true,
       viewport: { width: 1280, height: 800 },
     });
+    await prepareAuthenticationIsolation(browserContext, true);
     page = await browserContext.newPage();
   });
 

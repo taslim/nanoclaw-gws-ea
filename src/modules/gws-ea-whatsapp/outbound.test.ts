@@ -395,24 +395,46 @@ describe('WhatsApp questions use native text answers', () => {
     expect(h.setup.onAction).not.toHaveBeenCalled();
   });
 
-  it('refuses plain edits to an open request and keeps the request tracked if an outcome edit fails before sending', async () => {
-    const adapter = await h.start();
-    const id = await adapter.deliver('team@g.us', null, { ...approval, deliveryId: 'open-approval' });
-    expect(id).toBeDefined();
+  it.each(['mailbox', 'host'] as const)(
+    'tracks failed %s request edits and reuses their receipts after restart',
+    async (source) => {
+      const delivery = source === 'mailbox' ? { deliveryId: 'outcome-edit-1' } : {};
+      const adapter = await h.start();
+      const id = await adapter.deliver('team@g.us', null, { ...approval, deliveryId: 'open-approval' });
+      expect(id).toBeDefined();
 
-    await expect(
-      adapter.deliver('team@g.us', null, {
-        kind: 'chat',
-        content: { operation: 'edit', messageId: id, text: 'Reworded decoy' },
-        deliveryId: 'plain-edit',
-      }),
-    ).rejects.toThrow('An open WhatsApp request may only be edited by its outcome handler');
-    expect(h.socket().sends).toHaveLength(1);
+      await expect(
+        adapter.deliver('team@g.us', null, {
+          kind: 'chat',
+          content: { operation: 'edit', messageId: id, text: 'Reworded decoy' },
+          deliveryId: 'plain-edit',
+        }),
+      ).rejects.toThrow('An open WhatsApp request may only be edited by its outcome handler');
+      expect(h.socket().sends).toHaveLength(1);
 
-    // If the socket fails during a host outcome edit, the request remains tracked for retry / answers.
-    h.socket().sendError = new Error('transient socket error');
-    await expect(
-      adapter.deliver('team@g.us', null, {
+      // If the socket fails during a host outcome edit, the request remains tracked for retry / answers.
+      h.socket().sendError = new Error('transient socket error');
+      await expect(
+        adapter.deliver('team@g.us', null, {
+          kind: 'chat-sdk',
+          content: {
+            operation: 'edit',
+            questionId,
+            messageId: id,
+            text: 'Allowed',
+            terminalCard: { title: 'Allow this action?', question: 'Approve the action.', resolution: 'Allowed' },
+          },
+          ...delivery,
+        }),
+      ).rejects.toThrow('transient socket error');
+      const stillOpen = new WhatsAppIndex(h.directory, () => '15550000000@s.whatsapp.net');
+      expect(stillOpen.request(id!)).toMatchObject({ questionId, platformId: 'team@g.us' });
+      stillOpen.close();
+
+      // Once the retry lands, receipt + target update + request cleanup + acceptance commit atomically,
+      // so a restart before completeDelivery still returns the accepted edit id without resending.
+      h.socket().sendError = undefined;
+      const outcomeMessage = {
         kind: 'chat-sdk',
         content: {
           operation: 'edit',
@@ -421,38 +443,20 @@ describe('WhatsApp questions use native text answers', () => {
           text: 'Allowed',
           terminalCard: { title: 'Allow this action?', question: 'Approve the action.', resolution: 'Allowed' },
         },
-        deliveryId: 'outcome-edit-1',
-      }),
-    ).rejects.toThrow('transient socket error');
-    const stillOpen = new WhatsAppIndex(h.directory, () => '15550000000@s.whatsapp.net');
-    expect(stillOpen.request(id!)).toMatchObject({ questionId, platformId: 'team@g.us' });
-    stillOpen.close();
-
-    // Once the retry lands, receipt + target update + request cleanup + acceptance commit atomically,
-    // so a restart before completeDelivery still returns the accepted edit id without resending.
-    h.socket().sendError = undefined;
-    const outcomeMessage = {
-      kind: 'chat-sdk',
-      content: {
-        operation: 'edit',
-        questionId,
-        messageId: id,
-        text: 'Allowed',
-        terminalCard: { title: 'Allow this action?', question: 'Approve the action.', resolution: 'Allowed' },
-      },
-      deliveryId: 'outcome-edit-1',
-    };
-    const editId = await adapter.deliver('team@g.us', null, outcomeMessage);
-    await adapter.teardown();
-    const restarted = await h.start();
-    expect(await restarted.deliver('team@g.us', null, outcomeMessage)).toBe(editId);
-    expect(h.socket().sends).toEqual([]);
-    const forgotten = new WhatsAppIndex(h.directory, () => '15550000000@s.whatsapp.net');
-    expect(forgotten.pending('outcome-edit-1')?.accepted).toBe(true);
-    expect(forgotten.message('team@g.us', id!)?.text).toBe('Allowed');
-    expect(forgotten.request(id!)).toBeUndefined();
-    forgotten.close();
-  });
+        ...delivery,
+      };
+      const editId = await adapter.deliver('team@g.us', null, outcomeMessage);
+      await adapter.teardown();
+      const restarted = await h.start();
+      expect(await restarted.deliver('team@g.us', null, outcomeMessage)).toBe(editId);
+      expect(h.socket().sends).toEqual([]);
+      const forgotten = new WhatsAppIndex(h.directory, () => '15550000000@s.whatsapp.net');
+      if (source === 'mailbox') expect(forgotten.pending('outcome-edit-1')?.accepted).toBe(true);
+      expect(forgotten.message('team@g.us', id!)?.text).toBe('Allowed');
+      expect(forgotten.request(id!)).toBeUndefined();
+      forgotten.close();
+    },
+  );
 
   it('rolls back receipt, text update, and request cleanup together if acceptance fails inside recordEdit', async () => {
     const index = new WhatsAppIndex(h.directory, () => '15550000000@s.whatsapp.net');
