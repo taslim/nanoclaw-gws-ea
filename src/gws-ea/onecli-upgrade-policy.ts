@@ -36,10 +36,17 @@ WITH published AS (
         )
       ) THEN 'scope-based'
     END AS loss,
-    -- 1.42 selects defaults by flag and renumbers priorities when publishing
-    -- generated equipment. Only the relative order of explicit rules matters.
+    -- 1.42 selects defaults separately and renumbers priorities on publish.
+    -- Count earlier rules with a different decision. Adjacent equivalent
+    -- decisions can trade places, but crossing a Block, approval, session
+    -- policy or separate rate counter can change which restriction applies.
     jsonb_build_array(
-      row_number() OVER (PARTITION BY r.project_id, r.status, r.is_default ORDER BY r.priority, r.id),
+      row_number() OVER (PARTITION BY r.project_id, r.status, r.is_default ORDER BY r.priority, r.id)
+        - row_number() OVER (
+          PARTITION BY r.project_id, r.status, r.is_default, r.action, r.require_approval, r.conditions,
+            CASE WHEN r.rate_limit IS NOT NULL THEN r.id END
+          ORDER BY r.priority, r.id
+        ),
       r.is_default, r.source, r.action, r.rate_limit, r.rate_limit_window, r.require_approval, r.conditions,
       ARRAY(
         SELECT jsonb_build_array(i.agent_id, i.agent_group_id, i.user_id, i.group_id)

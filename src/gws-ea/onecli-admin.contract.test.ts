@@ -442,6 +442,26 @@ async function verifyPolicyFence(layout: OnecliRuntimeLayout, file: string): Pro
   `);
   const inspect = async (): Promise<unknown> => JSON.parse((await sql(POLICY_LOSS_QUERY)).stdout);
   expect(await inspect()).toEqual([]);
+  // Moving Allow after a matching Block changes the first decision for this connection.
+  await sql(`UPDATE policy_rules_v2 SET priority=6 WHERE id='${safeDraft}'`);
+  const reordered = await inspect();
+  expect(reordered).toContainEqual([project, 'unpublished', 'published', toolBlock]);
+  expect(reordered).toContainEqual([project, 'unpublished', 'draft', draftToolBlock]);
+  // With two ordinary Allows the same swap is harmless, even with different tool sets.
+  await sql(`
+    UPDATE policy_rules_v2 SET action='allow' WHERE id IN ('${toolBlock}','${draftToolBlock}');
+    UPDATE policy_rule_targets SET app_tools=ARRAY['read'] WHERE rule_id IN ('${toolBlock}','${draftToolBlock}');
+  `);
+  expect(await inspect()).toEqual([]);
+  await sql(`
+    UPDATE policy_rules_v2 SET require_approval=true WHERE id IN ('${toolBlock}','${draftToolBlock}');
+  `);
+  expect(await inspect()).toContainEqual([project, 'unpublished', 'published', toolBlock]);
+  await sql(`
+    UPDATE policy_rules_v2 SET priority=1 WHERE id='${safeDraft}';
+    UPDATE policy_rules_v2 SET action='block',require_approval=false WHERE id IN ('${toolBlock}','${draftToolBlock}');
+    UPDATE policy_rule_targets SET app_tools=ARRAY['read','write'] WHERE rule_id IN ('${toolBlock}','${draftToolBlock}');
+  `);
   // Identical published and draft scopes still change meaning when converted to today's set of IDs.
   const scopeRisks = [
     [project, 'scope-based', 'draft', safeDraft],

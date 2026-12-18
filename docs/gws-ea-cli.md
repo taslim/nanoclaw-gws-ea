@@ -431,8 +431,10 @@ The OneCLI upgrade from 1.42.0 to 1.45.0 converts access to per-agent grants.
 Before the first 1.45 boot, the assistant stops the gateway and its policy
 editor, then checks each project's policies. Conversion publishes the draft.
 If the draft changes access, the upgrade stops. Review the pending edits in
-1.42 and publish or discard them before retrying. Renaming a rule or changing
-the order of tools within a target does not change access.
+1.42 and publish or discard them before retrying. The check ignores renamed
+rules, the order of tools within a target and swaps of adjacent rules that
+make the same decision. Moving an Allow ahead of a Block or an approval
+requirement can change the first matching decision and stops the upgrade.
 
 The upgrade also stops if conversion would drop a request rate limit, a
 network or behavioral rule, a Block or approval requirement on a secret,
