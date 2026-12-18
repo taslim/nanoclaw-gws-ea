@@ -32,6 +32,7 @@ import {
 import {
   assistantImageDocker,
   cutoverOnecli,
+  databaseGateway,
   dockerEnvironment,
   fenceInstance,
   finishFollowUps,
@@ -49,12 +50,16 @@ import {
 import { runStep } from './events.js';
 import { resolveModelSecretId } from './identity.js';
 import { loadCreatedRuntime, type InstanceOperation } from './journal.js';
-import { keptReleaseFiles, writeKeptServiceDefinition } from './kept-release.js';
+import { keptReleaseFiles, readReleaseReceipt, writeKeptServiceDefinition } from './kept-release.js';
 import { prepareReleaseGatewayImage, type GatewayImageChange } from './onecli.js';
 import { readOnecliBackup } from './onecli-backup.js';
 import {
   advanceOperation,
-  assertNotCommitted,
+  operationForRecovery,
+  operationContinuationArgv,
+  OperationRecoveryError,
+  recoveryCommandLine,
+  recoveryUnavailable,
   beginOperation,
   closeOperationFailed,
   commitOperationRelease,
@@ -789,6 +794,7 @@ export function updatePreviewLines(preview: UpdatePreview): string[] {
       : []),
     ...(!onecliUsesAgentGrants(gateway.currentVersion) && onecliUsesAgentGrants(gateway.releaseVersion)
       ? [
+          'The upgrade stops before conversion if OneCLI would discard network rules, behavioral rules or a blocking project default.',
           'This release migrates the OneCLI database, converting agents to explicit grants. Rolling back restores the pre-upgrade database, undoing later credential and grant changes.',
         ]
       : []),
@@ -800,12 +806,6 @@ export function updatePreviewLines(preview: UpdatePreview): string[] {
   ];
 }
 
-interface FailedUpdate {
-  /** The update's record as the failure left it: its phase says how far it got. */
-  readonly record: OperationRecord;
-  readonly cause: unknown;
-}
-
 /** From here on the update's release was started, so one with no release to return to is closed for fix-forward. */
 const STARTED: ReadonlySet<OperationRecord['phase']> = new Set(['started', 'verified']);
 
@@ -813,7 +813,7 @@ const STARTED: ReadonlySet<OperationRecord['phase']> = new Set(['started', 'veri
  * Recovery for an update that failed before its release was committed. The
  * registry is read first: an update it already names was committed, so it
  * stands, and is reported for `update --id` to finish recording (see
- * `assertNotCommitted`). Once its release may have started (from `switched`,
+ * `operationForRecovery`). Once its release may have started (from `switched`,
  * `targetMayHaveStarted`), the update is rolled back by the rollback rules,
  * which its own confirmation covers: code only when neither schema moved,
  * else the snapshot its fence took. One with no rollback target is closed for
@@ -826,12 +826,10 @@ const STARTED: ReadonlySet<OperationRecord['phase']> = new Set(['started', 'veri
  */
 async function recoverUpdate(
   operation: InstanceOperation,
-  failed: FailedUpdate,
+  cause: unknown,
   dependencies: UpdateDependencies,
 ): Promise<never> {
-  operation.assertActive();
-  const { record, cause } = failed;
-  await assertNotCommitted(operation, cause);
+  const record = await operationForRecovery(operation, cause);
   const id = record.instance_id;
   const failure = `${safeErrorMessage(cause)} The update to ${releaseLine(record.to)} stopped at ${record.phase}`;
   const details: GwsEaErrorDetails = { ...(cause instanceof GwsEaError ? cause.details : {}), phase: record.phase };
@@ -849,11 +847,23 @@ async function recoverUpdate(
     try {
       rolledBack = describeRollback(await revertUpdate(operation, dependencies), localTimezone());
     } catch (error) {
-      const pending = await readOperationRecord(operation.paths, id);
-      const continueWith = pending ? operationNextSteps(pending).continueWith : `gws-ea update --id ${id}`;
-      throw new GwsEaError(
+      const primary = error instanceof GwsEaError && error.cause !== undefined ? error.cause : error;
+      const pending = await readOperationRecord(operation.paths, id).catch((readError: unknown) => {
+        throw recoveryUnavailable(
+          id,
+          cause,
+          `${failure}, and rollback failed too: ${safeErrorMessage(primary)}`,
+          readError,
+        );
+      });
+      const next =
+        pending && !pending.closed ? operationContinuationArgv(id, pending) : ['gws-ea', 'update', '--id', id];
+      const continueWith = recoveryCommandLine(next);
+      const message = `${failure}, and rolling it back failed too: ${safeErrorMessage(error)}`;
+      throw new OperationRecoveryError(
         'update_recovery_failed',
-        `${failure}, and rolling it back failed too: ${safeErrorMessage(error)}`,
+        message.includes(continueWith) ? message : `${message} Continue with ${continueWith}.`,
+        next,
         { cause, details: { ...details, continueWith } },
       );
     }
@@ -918,7 +928,13 @@ async function snapshotUpdate(host: CutoverHost, record: OperationRecord): Promi
     await verifyGatewayBackup(host, op);
     return {};
   }
-  const backup = (file: string) => cutoverOnecli(host).backupDatabase(host.onecli, file);
+  const conversion = !onecliUsesAgentGrants(fromPins.gateway) && onecliUsesAgentGrants(toPins.gateway);
+  const backup = async (file: string) =>
+    cutoverOnecli(host).backupDatabase(
+      await databaseGateway(host, record.from),
+      file,
+      conversion ? 'grant_conversion' : 'archive',
+    );
   const label = changing ? "Taking a snapshot of its state and OneCLI's database…" : 'Taking a snapshot of its state…';
   await runStep(host.reporter, { id: 'snapshot_state', label }, () =>
     takeSnapshot(host.layout, op, releaseName(record.from.deployed_commit), changing ? backup : undefined),
@@ -930,7 +946,7 @@ async function snapshotUpdate(host: CutoverHost, record: OperationRecord): Promi
 
 async function recordUpgradedProviderCredentials(host: CutoverHost, record: OperationRecord): Promise<void> {
   const [fromSetup, toPins] = await Promise.all([
-    readDeployedSetup(host.operation.paths, reservationAt(host.reservation, record.from)),
+    readReleaseReceipt(host.operation.paths, host.runtime, record.from.deployed_commit),
     releasePins(host, record.to),
   ]);
   if (onecliUsesAgentGrants(fromSetup.onecli.gateway) || !onecliUsesAgentGrants(toPins.gateway)) return;
@@ -938,11 +954,7 @@ async function recordUpgradedProviderCredentials(host: CutoverHost, record: Oper
     host.runtime,
     host.dependencies.fetch ? { fetch: host.dependencies.fetch } : {},
   );
-  const modelId = resolveModelSecretId(
-    await admin.listSecrets(),
-    host.runtime.selected_provider,
-    fromSetup.providerCredential,
-  );
+  const modelId = resolveModelSecretId(await admin.listSecrets(), fromSetup.providerCredential);
   if (modelId === undefined) {
     throw new GwsEaError(
       'onecli_model_credential_missing',
@@ -1082,11 +1094,7 @@ export async function continueUpdate(
       signInNeeded = await runUpdate(await openCutoverHost(operation, dependencies), record);
       // eslint-disable-next-line no-catch-all/no-catch-all -- Every failure before the commit point goes to recovery, which reports it.
     } catch (error) {
-      return recoverUpdate(
-        operation,
-        { record: (await readContinuingOperation(operation)) ?? record, cause: error },
-        dependencies,
-      );
+      return recoverUpdate(operation, error, dependencies);
     }
   }
   await finishFollowUps(operation, dependencies);

@@ -46,16 +46,10 @@ import {
 } from './google-oauth.js';
 import { runInstanceNclJson } from './ncl.js';
 import { readOnecliAppBoot, type OnecliObservation } from './onecli.js';
-import {
-  observeMainAccess,
-  observeStableOnecli,
-  publishedMainGroupId,
-  type OnecliBootReader,
-} from './onecli-access.js';
+import { observeMainAccess, publishedMainGroupId, type OnecliBootReader } from './onecli-access.js';
 import type { OnecliAdmin } from './onecli-admin.js';
 import { createOnecliRuntimeLayout } from './onecli-compose.js';
 import { ABSENT, PRESENT, type Observation, type ProvisionHumanPause, type StepResource } from './phases.js';
-import { onecliUsesAgentGrants } from './pins.js';
 import { pollUntil } from './poll.js';
 import { removePrivateFile } from './secrets.js';
 import { googleGrantFile, googleOAuthClientFile, instanceOnecliAdmin, type InstanceRuntimeConfig } from './service.js';
@@ -352,37 +346,56 @@ export function googleSignInResources(
   ];
 }
 
+type AccessObservers = Pick<GoogleConnectionDependencies, 'fetch' | 'ncl' | 'onecliAppBoot'>;
+
+/** Setup and status both require usable access for the profile's Main on one live app boot. */
+async function observeGoogleAccess(
+  runtime: InstanceRuntimeConfig,
+  dependencies: AccessObservers,
+  repair?: string,
+): Promise<OnecliObservation> {
+  const mainGroupId = await publishedMainGroupId(runtime, dependencies.ncl ?? runInstanceNclJson);
+  if (!mainGroupId) return { status: 'absent', reason: 'The assistant profile names no main group' };
+  const admin = await instanceOnecliAdmin(runtime, dependencies.fetch ? { fetch: dependencies.fetch } : {});
+  return observeMainAccess({
+    layout: googleOnecliLayout(runtime),
+    readBoot: dependencies.onecliAppBoot ?? readOnecliAppBoot,
+    mainGroupId,
+    listAgents: () => admin.listAgents(),
+    check: async (mode) => {
+      const secrets = await listVaultSecrets(admin);
+      if (repair) {
+        const modify = gmailModifyProblem(secrets);
+        if (modify) return modify;
+      }
+      const credentials = mode.kind === 'legacy' ? AGENT_GOOGLE_CREDENTIALS : ONECLI_GOOGLE_CREDENTIALS;
+      const access = publishedAccess(secrets, credentials);
+      if (access.kind === 'conflict') return access.reason;
+      if (access.kind === 'missing') {
+        if (!repair) return access.reason;
+        const held = access.partial ? 'only part of their' : 'no';
+        return `agents have ${held} Google access: ${access.reason}; ${repair}`;
+      }
+      if (mode.kind === 'legacy') return undefined;
+      const granted = new Set(await admin.listAgentSecretGrants(mode.agentId));
+      const missingGrants = AGENT_GOOGLE_CREDENTIALS.filter(({ secretName }) => {
+        const id = access.ids.get(secretName);
+        return id === undefined || !granted.has(id);
+      }).map((credential) => credential.secretName);
+      return missingGrants.length > 0 ? `main has not been granted ${listed(missingGrants)} yet` : undefined;
+    },
+  });
+}
+
 export function googleAccessResources(
   dependencies: GoogleConnectionDependencies = {},
 ): readonly StepResource<GoogleConnectionContext>[] {
-  const fetchImpl = dependencies.fetch;
   const sleep = dependencies.sleep ?? ((ms: number) => delay(ms));
   const tokenOptions = tokenOptionsOf(dependencies);
   const observeAccess = async (context: GoogleConnectionContext): Promise<OnecliObservation> => {
     await requireGrant(context);
     const runtime = context.input.google.runtime;
-    const mainGroupId = await publishedMainGroupId(runtime, dependencies.ncl ?? runInstanceNclJson);
-    if (!mainGroupId) return { status: 'absent', reason: 'The assistant profile names no main group' };
-    const admin = await instanceOnecliAdmin(runtime, fetchImpl ? { fetch: fetchImpl } : {});
-    return observeMainAccess({
-      layout: googleOnecliLayout(runtime),
-      readBoot: dependencies.onecliAppBoot ?? readOnecliAppBoot,
-      mainGroupId,
-      listAgents: () => admin.listAgents(),
-      check: async (mode) => {
-        const secrets = await listVaultSecrets(admin);
-        const credentials = mode.kind === 'legacy' ? AGENT_GOOGLE_CREDENTIALS : ONECLI_GOOGLE_CREDENTIALS;
-        const access = publishedAccess(secrets, credentials);
-        if (access.kind !== 'ready') return access.reason;
-        if (mode.kind === 'legacy') return undefined;
-        const granted = new Set(await admin.listAgentSecretGrants(mode.agentId));
-        const missingGrants = AGENT_GOOGLE_CREDENTIALS.filter(({ secretName }) => {
-          const id = access.ids.get(secretName);
-          return id === undefined || !granted.has(id);
-        }).map((credential) => credential.secretName);
-        return missingGrants.length > 0 ? `main has not been granted ${listed(missingGrants)} yet` : undefined;
-      },
-    });
+    return observeGoogleAccess(runtime, dependencies);
   };
   return [
     {
@@ -415,7 +428,7 @@ export function googleAccessResources(
         if (!token) throw new GwsEaError('google_not_signed_in', 'Cannot reach Google: the sign-in grants no Calendar');
         if (token.fallback) return { status: 'absent', reason: refusedBesideCalendar(token.fallback) };
         const read = async (url: string): Promise<{ readonly response: Response; readonly body: unknown }> => {
-          const response = await (fetchImpl ?? globalThis.fetch)(url, {
+          const response = await (dependencies.fetch ?? globalThis.fetch)(url, {
             headers: { authorization: `Bearer ${token.accessToken}` },
             signal: AbortSignal.timeout(15_000),
           });
@@ -463,7 +476,7 @@ export type GoogleConnectionReport =
 export async function observeGoogleConnection(
   runtime: InstanceRuntimeConfig,
   declaredEmail: string,
-  dependencies: { readonly fetch?: typeof globalThis.fetch; readonly onecliAppBoot?: OnecliBootReader } = {},
+  dependencies: AccessObservers = {},
 ): Promise<GoogleConnectionReport> {
   const repair = `connect it with gws-ea connect-google --id ${runtime.instance_id}`;
   const grant = await readGoogleGrantFile(googleGrantFile(runtime));
@@ -477,28 +490,9 @@ export async function observeGoogleConnection(
   if (calendar.revoked) return degraded(`Google no longer accepts the sign-in; ${repair}`);
   const scopes = scopeProblem(grant);
   if (scopes) return degraded(`${scopes}; ${repair}`);
-  const observed = await observeStableOnecli(
-    googleOnecliLayout(runtime),
-    dependencies.onecliAppBoot ?? readOnecliAppBoot,
-    async (version) => {
-      const admin = await instanceOnecliAdmin(runtime, dependencies.fetch ? { fetch: dependencies.fetch } : {});
-      const secrets = await listVaultSecrets(admin);
-      const modify = gmailModifyProblem(secrets);
-      if (modify) return modify;
-      const access = publishedAccess(
-        secrets,
-        onecliUsesAgentGrants(version) ? ONECLI_GOOGLE_CREDENTIALS : AGENT_GOOGLE_CREDENTIALS,
-      );
-      if (access.kind === 'conflict') return access.reason;
-      if (access.kind === 'missing') {
-        const held = access.partial ? 'only part of their' : 'no';
-        return `agents have ${held} Google access: ${access.reason}; ${repair}`;
-      }
-      return undefined;
-    },
-  );
+  const observed = await observeGoogleAccess(runtime, dependencies, repair);
   if (observed.status === 'unknown') return degraded(`Cannot verify Google access: ${observed.evidence}`);
-  if (observed.value) return degraded(observed.value);
+  if (observed.status === 'absent') return degraded(observed.reason);
   if (calendar.fallback) {
     return degraded(
       `${refusedBesideCalendar(calendar.fallback)}; check that the Workspace admin allows the app, then ${repair}`,

@@ -502,14 +502,7 @@ registerResource({
         if (timezone !== undefined) updates.timezone = timezone;
         if (args.model !== undefined) updates.model = args.model as string;
         if (args.effort !== undefined) updates.effort = args.effort as string;
-        if (args.speed !== undefined) {
-          const speed = args.speed as string;
-          // Validate against the provider the group will actually run on —
-          // the same rule spawn applies, with a `--provider` in this command
-          // taking precedence over the stored one.
-          if (speed !== '') assertDeclaredSpeedTier(speed, resolveProviderName(updates.provider, row.provider));
-          updates.speed = speed || null;
-        }
+        if (args.speed !== undefined) updates.speed = (args.speed as string) || null;
         if (args.image_tag !== undefined) updates.image_tag = args.image_tag as string;
         if (args.assistant_name !== undefined) updates.assistant_name = args.assistant_name as string;
         if (args.max_messages_per_prompt !== undefined)
@@ -528,9 +521,33 @@ registerResource({
           );
         }
 
-        const saveScalars = () => updateContainerConfigScalars(id, updates);
-        if (capabilities !== undefined) await updateGroupCapabilities(id, capabilities, saveScalars);
-        else await saveScalars();
+        // A queued edit can change either half of this pair. Reject invalid
+        // input before touching grants, then check the row we actually save.
+        const changesTierOrProvider = updates.provider !== undefined || updates.speed !== undefined;
+        const validateSpeed = (current: ContainerConfigRow) => {
+          if (!changesTierOrProvider) return;
+          const speed = updates.speed === undefined ? current.speed : updates.speed;
+          const provider = updates.provider === undefined ? current.provider : updates.provider;
+          if (speed) assertDeclaredSpeedTier(speed, resolveProviderName(null, provider));
+        };
+        const saveScalars = (current: ContainerConfigRow) => {
+          validateSpeed(current);
+          return updateContainerConfigScalars(id, updates);
+        };
+        if (capabilities !== undefined) {
+          validateSpeed(row);
+          await updateGroupCapabilities(id, capabilities, saveScalars);
+        } else if (changesTierOrProvider) {
+          await withGroupCapabilityLock(id, () =>
+            getDb().transaction(async () => {
+              const current = await getContainerConfig(id);
+              if (!current) throw new Error(`No container config for group: ${id}`);
+              await saveScalars(current);
+            }),
+          );
+        } else {
+          await updateContainerConfigScalars(id, updates);
+        }
 
         const updated = (await getContainerConfig(id))!;
         return presentConfig(updated);

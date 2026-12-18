@@ -69,7 +69,7 @@ import {
   reserveInstance,
   type InstanceOperation,
 } from './journal.js';
-import { type OperationIntent, readOperationRecord } from './operation.js';
+import { type OperationIntent, OperationRecoveryError, readOperationRecord } from './operation.js';
 import { resolveControlPlanePaths, type ControlPlanePaths } from './paths.js';
 import { googleConnectionResources } from './google-connection.js';
 import {
@@ -109,6 +109,7 @@ import {
 } from './remove.js';
 import {
   localTimezone,
+  restoredOnecliDetails,
   rollBack,
   rollbackPreviewLines,
   type RollbackOutcome,
@@ -696,6 +697,7 @@ class Cli {
           instruction: 'Inspect the failure and supplied creation inputs before starting a new creation.',
         },
       ];
+    if (error instanceof OperationRecoveryError) return [{ kind: 'command', argv: error.nextCommand }];
     if (isStateRefusal(error))
       return state.instanceId ? [{ kind: 'command', argv: ['gws-ea', 'status', '--id', state.instanceId] }] : [];
     const command = plan.command === 'create' ? 'resume' : plan.command;
@@ -1795,7 +1797,7 @@ class Cli {
         return { status: 'done', exitCode: EXIT_CODES.busy };
       }
       // Retrying cannot help, and this command's own rerun is not the way on.
-      if (isStateRefusal(error)) {
+      if (error instanceof OperationRecoveryError || isStateRefusal(error)) {
         presenter.report({ outcome: 'failed', headline: safeErrorMessage(error), details: log });
         return { status: 'done', exitCode: EXIT_CODES.failed };
       }
@@ -1881,9 +1883,7 @@ function rollbackOutcome(instanceId: string, outcome: RollbackOutcome, timezone:
                 `Its snapshot from ${formatLocalTime(outcome.snapshotAt, timezone)} was restored.`,
                 `What it recorded since on ${releaseLine(outcome.from)} is kept in ${outcome.keptAt} until another snapshot restore replaces it, or the assistant is removed.`,
               ]),
-          ...(outcome.onecliDatabase === 'snapshot'
-            ? ['OneCLI credentials and grants were restored to their pre-upgrade state.']
-            : []),
+          ...restoredOnecliDetails(outcome),
           ...signInDetails(outcome.signInNeeded),
         ],
       };

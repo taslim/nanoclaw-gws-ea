@@ -42,12 +42,16 @@ Main receives the model and the seven standard Google credentials. Explicit
 operator grants survive reconciliation. OneCLI can hold two tokens for
 `www.googleapis.com`, so a Calendar helper gets `google-calendar-only`
 without the Drive scope carried by Main's `google-calendar` token. The host
-revokes the wider grant before approving a narrower selection, including for
-running sessions. Principal-added apps keep their credentials on the host.
+revokes the wider grant, reads it back and requires the gateway to confirm
+cache invalidation before committing a narrower capability selection.
+This cannot recall requests already in flight. Principal-added apps keep
+their credentials on the host.
 
-GWS-EA administers OneCLI over its REST API alone (`src/gws-ea/onecli-admin.ts`),
-so the pin moves only after `onecli-admin.contract.test.ts` passes against the
-new version, which then becomes the test's recorded verified version.
+GWS-EA manages credentials and grants through the REST API
+(`src/gws-ea/onecli-admin.ts`). The 1.42 upgrade also inspects PostgreSQL
+policies read-only with both OneCLI services stopped, then backs up the
+database before booting 1.45. The pin moves only after the live
+`onecli-admin.contract.test.ts` passes against the new version.
 Instance provisioning builds and starts the gateway itself. Its generated,
 instance-owned runtime is re-verified by Compose's own config hash plus the
 wrapper's provenance label, the owner labels and the isolated network topology,

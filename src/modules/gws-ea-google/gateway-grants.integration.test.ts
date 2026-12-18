@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { updateGroupCapabilities } from '../../capabilities.js';
 import { dispatch } from '../../cli/dispatch.js';
 import { registerProtectedGroupPolicy } from '../../cli/guard.js';
 import '../../cli/resources/groups.js';
@@ -66,6 +67,27 @@ function deferred() {
   return { promise, resolve };
 }
 
+async function startGrantRefresher() {
+  // Start the real module but drive its ticks manually, without timers or a live Google sign-in.
+  const create = vi.spyOn(tokens, 'createGoogleTokenRefresher');
+  resetGatewayProvider({
+    ...getGatewayProvider(),
+    credentials: {
+      connection: () => {
+        throw new Error('No new Google tokens expected');
+      },
+    },
+  });
+  for (const start of getHostStartCallbacks()) {
+    await start({ db: getDb(), deliveryAdapter: { deliver: async () => undefined }, signal: AbortSignal.abort() });
+  }
+  const result = create.mock.results.at(0);
+  if (result?.type !== 'return') throw new Error('The Google refresher did not start');
+  const active = result.value;
+  await active.tick();
+  return active;
+}
+
 beforeEach(async () => {
   resetGatewayProvider({ ...getGatewayProvider(), kind: 'onecli' });
   await runMigrations(await initTestDb());
@@ -96,7 +118,8 @@ describe('Google grants on the running host', () => {
       },
     });
     expect(agent.secrets).toEqual([]);
-    expect(vi.mocked(fetch).mock.calls.every(([, init]) => init?.method === 'GET')).toBe(true);
+    const writes = vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method !== 'GET');
+    expect(writes.map(([url]) => new URL(String(url)).pathname)).toEqual(['/v1/cache/invalidate']);
   });
 
   it.each(['create', 'adopt'] as const)('refuses %s without a live config before touching OneCLI', async (source) => {
@@ -143,6 +166,7 @@ describe('Google grants on the running host', () => {
       'GET',
       'DELETE',
       'GET',
+      'POST',
     ]);
   });
 
@@ -186,6 +210,30 @@ describe('Google grants on the running host', () => {
     expect(agent.secrets).toEqual([mail, 'duplicate']);
   });
 
+  it('does not commit a narrower grant without cache acknowledgement, including after an already-applied delete', async () => {
+    await publishMain();
+    const agent = useFakeGateway(google).createDefault(peerId, 'peer');
+    agent.secrets = [mail];
+    const gateway = fetch;
+    const invalidation = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ invalidated: false }))
+      .mockResolvedValueOnce(Response.json({ invalidated: true }));
+    vi.stubGlobal('fetch', async (url: URL, options: RequestInit) => {
+      if (url.pathname === '/v1/cache/invalidate') {
+        expect((await getContainerConfig(peerId))?.capabilities).toBe('["google-mail-read"]');
+        expect(agent.secrets).toEqual([]);
+        return invalidation();
+      }
+      return gateway(url, options);
+    });
+    expect(await setCapabilities('reply')).toMatchObject({ ok: false });
+    expect((await getContainerConfig(peerId))?.capabilities).toBe('["google-mail-read"]');
+    expect(await setCapabilities('reply')).toMatchObject({ ok: true });
+    expect((await getContainerConfig(peerId))?.capabilities).toBe('["reply"]');
+    expect(invalidation).toHaveBeenCalledTimes(2);
+  });
+
   it('revokes before saving and grants only once saved, without another spawn', async () => {
     await publishMain();
     const agent = useFakeGateway([...google, MODEL_SECRET, APP_SECRET]).createDefault(peerId, 'peer');
@@ -201,7 +249,9 @@ describe('Google grants on the running host', () => {
     expect(await setCapabilities('google-directory')).toMatchObject({ ok: true });
     expect(writes).toEqual([
       ['DELETE', '["google-mail-read"]'],
+      ['POST', '["google-mail-read"]'],
       ['PUT', '["google-directory"]'],
+      ['POST', '["google-directory"]'],
     ]);
     expect(agent.secrets).toEqual([...other, directory]);
   });
@@ -285,27 +335,28 @@ describe('Google grants on the running host', () => {
     },
   );
 
+  it('repairs the old grants when the config transaction rolls back after revocation', async () => {
+    await publishMain();
+    const agent = useFakeGateway(google).createDefault(peerId, 'peer');
+    agent.secrets = [mail];
+    const active = await startGrantRefresher();
+    await expect(
+      updateGroupCapabilities(peerId, ['google-directory'], async () => {
+        expect(agent.secrets).toEqual([]);
+        throw new Error('refused config write');
+      }),
+    ).rejects.toThrow('refused config write');
+    expect(agent.secrets).toEqual([]);
+    expect((await getContainerConfig(peerId))?.capabilities).toBe('["google-mail-read"]');
+    await active.tick();
+    expect(agent.secrets).toEqual([mail]);
+  });
+
   it('surfaces failed additions and repairs them from the committed selection', async () => {
     await publishMain();
     const agent = useFakeGateway(google).createDefault(peerId, 'peer');
     agent.secrets = [mail];
-    // Start the real module but drive its ticks manually, without timers or a live Google sign-in.
-    const create = vi.spyOn(tokens, 'createGoogleTokenRefresher');
-    resetGatewayProvider({
-      ...getGatewayProvider(),
-      credentials: {
-        connection: () => {
-          throw new Error('No new Google tokens expected');
-        },
-      },
-    });
-    for (const start of getHostStartCallbacks()) {
-      await start({ db: getDb(), deliveryAdapter: { deliver: async () => undefined }, signal: AbortSignal.abort() });
-    }
-    const result = create.mock.results.at(0);
-    if (result?.type !== 'return') throw new Error('The Google refresher did not start');
-    const active = result.value;
-    await active.tick();
+    const active = await startGrantRefresher();
     const gateway = fetch;
     vi.stubGlobal('fetch', async (url: URL, options: RequestInit) =>
       options.method === 'PUT' ? new Response(null, { status: 503 }) : gateway(url, options),

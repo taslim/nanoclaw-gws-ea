@@ -31,7 +31,12 @@ import { deriveGcpClaims } from '../gcp-identity.js';
 import { acquireInstanceOperation, recordStepCompleted, reserveInstance } from '../journal.js';
 import { readKeptRelease } from '../kept-release.js';
 import { readOnecliBackup, writeOnecliBackup } from '../onecli-backup.js';
-import { createOnecliRuntimeLayout, renderOnecliCompose, type OnecliRuntimeLayout } from '../onecli-compose.js';
+import {
+  createOnecliRuntimeLayout,
+  parseOnecliComposeImages,
+  renderOnecliCompose,
+  type OnecliRuntimeLayout,
+} from '../onecli-compose.js';
 import { resolveWrapperGatewayImage, wrapperImageTag } from '../onecli-gateway-image.js';
 import { CONTROL_PLANE_ROOT, resolveControlPlanePaths, type ControlPlanePaths } from '../paths.js';
 import type { Observation } from '../phases.js';
@@ -542,6 +547,8 @@ export interface World {
   readonly onecliRestores: string[];
   /** Force verifyOnecliGrantConversion to see a failed conversion line. */
   failGrantConversion?: boolean;
+  /** Active OneCLI project rule that the new version cannot enforce. */
+  incompatiblePolicy?: string;
   /** Failure after recreating the database, before the import commits. */
   failOnecliImport?: boolean;
   missingModelCredential?: boolean;
@@ -753,11 +760,9 @@ async function docker(state: World, spec: SanitizedCommand): Promise<{ stdout: s
     if (spec.args.includes('up')) {
       const compose = await readFile(flagValues(spec.args, '--file')[0]!, 'utf8');
       state.gateways.set(project, compose);
-      if (
-        compose.includes(`ghcr.io/onecli/onecli:${LAUNCHER_PINS.onecliGateway}`) &&
-        state.onecliDbState === '1.42-initial'
-      ) {
-        state.onecliDbState = 'migrated-1.45';
+      if (compose.includes(`ghcr.io/onecli/onecli:${LAUNCHER_PINS.onecliGateway}`)) {
+        if (state.onecliDbState === '1.42-initial') state.onecliDbState = 'migrated-1.45';
+        if (state.onecliDbState === '1.42-later-writes') state.onecliDbState = 'migrated-1.45-later-writes';
       }
       return { stdout: '', stderr: '' };
     }
@@ -1151,7 +1156,15 @@ export function dependencies(state: World, release: Release, runtime: InstanceRu
         if (state.reverifyFails) throw new GwsEaError('unhealthy_onecli', 'The OneCLI runtime is not serving.');
       },
       observe: async () => state.onecliObservation ?? { status: 'present' },
-      backupDatabase: async (layout: OnecliRuntimeLayout, backupFile: string) => {
+      backupDatabase: async (
+        layout: OnecliRuntimeLayout,
+        backupFile: string,
+        purpose: 'grant_conversion' | 'archive',
+      ) => {
+        if (purpose === 'grant_conversion' && state.incompatiblePolicy) {
+          throw new GwsEaError('onecli_policy_loss', `Replace rule ${state.incompatiblePolicy} before upgrading.`);
+        }
+        parseOnecliComposeImages(await readFile(layout.composeFile, 'utf8'));
         state.onecliBackups.push(backupFile);
         await writeOnecliBackup(
           backupFile,
@@ -1160,6 +1173,7 @@ export function dependencies(state: World, release: Release, runtime: InstanceRu
         );
       },
       restoreDatabase: async (layout: OnecliRuntimeLayout, backupFile: string) => {
+        parseOnecliComposeImages(await readFile(layout.composeFile, 'utf8'));
         const dump = await readOnecliBackup(backupFile, layout.instanceId);
         state.onecliDbState = 'incomplete-import';
         await hang(state, 'restore-onecli');

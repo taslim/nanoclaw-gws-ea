@@ -18,12 +18,13 @@ export interface FakeGatewayAgent {
   readonly name: string;
   secretMode?: string;
   secrets: string[];
+  connections: string[];
 }
 
 export interface FakeGateway {
   /** Keyed by identifier, the agent group's ID. */
   readonly agents: Map<string, FakeGatewayAgent>;
-  /** What the gateway's own create at a spawn leaves: an identity with zero secret grants. */
+  /** What the gateway's own create at a spawn leaves: an identity with zero grants. */
   createDefault(identifier: string, name: string): FakeGatewayAgent;
   /** The secret IDs the gateway would inject into a request `identifier` sends to `host`. */
   injected(identifier: string, host: string): string[];
@@ -37,6 +38,15 @@ export const APP_SECRET: FakeGatewaySecret = {
   hostPattern: 'app.ledgerly.example.test',
 };
 
+export function agentGrantsResponse(agent: Pick<FakeGatewayAgent, 'id' | 'secrets' | 'connections'>): Response {
+  return Response.json({
+    agentId: agent.id,
+    mode: 'grants',
+    secrets: agent.secrets.map((secretId) => ({ secretId })),
+    connections: agent.connections.map((connectionId) => ({ connectionId })),
+  });
+}
+
 export function useFakeGateway(secrets: readonly FakeGatewaySecret[] = [MODEL_SECRET, APP_SECRET]): FakeGateway {
   const agents = new Map<string, FakeGatewayAgent>();
   const createDefault = (identifier: string, name: string): FakeGatewayAgent => {
@@ -48,17 +58,21 @@ export function useFakeGateway(secrets: readonly FakeGatewaySecret[] = [MODEL_SE
       name,
       secretMode: 'selective',
       secrets: [],
+      connections: [],
     };
     agents.set(identifier, agent);
     return agent;
   };
   const passThrough = globalThis.fetch;
   vi.stubEnv('ONECLI_URL', GATEWAY_URL);
+  vi.stubEnv('ONECLI_GATEWAY_URL', 'http://127.0.0.1:15001');
   vi.stubEnv('ONECLI_API_KEY', `oc_${'k'.repeat(32)}`);
   vi.stubGlobal(
     'fetch',
     vi.fn(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
       const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.href === 'http://127.0.0.1:15001/v1/cache/invalidate' && init?.method === 'POST')
+        return Response.json({ invalidated: true });
       if (url.origin !== GATEWAY_URL) return passThrough(input, init);
       const body: unknown = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
       if (url.pathname === '/v1/secrets') return Response.json(secrets);
@@ -83,21 +97,22 @@ export function useFakeGateway(secrets: readonly FakeGatewaySecret[] = [MODEL_SE
       if (grantsMatch && (init?.method ?? 'GET') === 'GET') {
         const agent = [...agents.values()].find((entry) => entry.id === decodeURIComponent(grantsMatch[1]!));
         if (!agent) return Response.json({ error: 'not found' }, { status: 404 });
-        return Response.json({ secrets: agent.secrets.map((secretId) => ({ secretId })) });
+        return agentGrantsResponse(agent);
       }
-      const secretGrantMatch = /^\/v1\/agents\/([^/]+)\/grants\/secrets\/([^/]+)$/u.exec(url.pathname);
-      if (secretGrantMatch) {
-        const agentId = decodeURIComponent(secretGrantMatch[1]!);
-        const secretId = decodeURIComponent(secretGrantMatch[2]!);
+      const grantMatch = /^\/v1\/agents\/([^/]+)\/grants\/(secrets|connections)\/([^/]+)$/u.exec(url.pathname);
+      if (grantMatch) {
+        const agentId = decodeURIComponent(grantMatch[1]!);
+        const kind = grantMatch[2] === 'connections' ? 'connections' : 'secrets';
+        const targetId = decodeURIComponent(grantMatch[3]!);
         const agent = [...agents.values()].find((entry) => entry.id === agentId);
         if (!agent) return Response.json({ error: 'not found' }, { status: 404 });
-        if (init?.method === 'PUT') {
-          if (!agent.secrets.includes(secretId)) agent.secrets.push(secretId);
-          return Response.json({ success: true });
+        if (init?.method === 'PUT' && kind === 'secrets') {
+          if (!agent.secrets.includes(targetId)) agent.secrets.push(targetId);
+          return agentGrantsResponse(agent);
         }
         if (init?.method === 'DELETE') {
-          agent.secrets = agent.secrets.filter((id) => id !== secretId);
-          return Response.json({ success: true });
+          agent[kind] = agent[kind].filter((id) => id !== targetId);
+          return new Response(null, { status: 204 });
         }
       }
       return Response.json({ error: 'not found' }, { status: 404 });

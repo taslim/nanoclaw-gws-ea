@@ -60,6 +60,7 @@ import {
   reconcileGwsEaProfile,
 } from '../gws-ea-profile/db.js';
 import { recordWebAlias } from '../gws-ea-profile/testing/web-alias.js';
+import { agentGrantsResponse } from '../gws-ea-sealed-gateway/testing/fake-gateway.js';
 import { ensureExternalChatGroup, reconcileChatAgents, chatAgentHealth } from './index.js';
 import { createJobAgent, activateJobAgent, getJobAgentForChat, listJobAgents } from './jobs.js';
 import { EXTERNAL_CHAT_CAPABILITIES } from './shape.js';
@@ -83,6 +84,7 @@ beforeEach(async () => {
   agents.clear();
   nextId = 0;
   vi.stubEnv('ONECLI_URL', 'http://gateway.test');
+  vi.stubEnv('ONECLI_GATEWAY_URL', 'http://127.0.0.1:15001');
   vi.stubEnv('ONECLI_API_KEY', `oc_${'k'.repeat(32)}`);
   vi.stubEnv('NANOCLAW_INSTALL_ID', '11111111111141118111111111111111');
   vi.stubEnv('GWS_EA_BROWSER_ROOT', BROWSER_ROOT);
@@ -91,6 +93,8 @@ beforeEach(async () => {
     vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(String(input));
       const body: unknown = init?.body ? JSON.parse(String(init.body)) : undefined;
+      if (url.href === 'http://127.0.0.1:15001/v1/cache/invalidate' && init?.method === 'POST')
+        return Response.json({ invalidated: true });
       if (url.pathname === '/v1/secrets')
         return Response.json([
           { id: 'model', name: 'Anthropic', type: 'anthropic', hostPattern: 'api.anthropic.com' },
@@ -106,7 +110,7 @@ beforeEach(async () => {
       if (grantsMatch && (init?.method ?? 'GET') === 'GET') {
         const agent = [...agents.values()].find((entry) => entry.id === decodeURIComponent(grantsMatch[1]!));
         if (!agent) throw new Error(`Unexpected OneCLI request ${url.pathname}`);
-        return Response.json({ secrets: agent.secrets.map((secretId) => ({ secretId })) });
+        return agentGrantsResponse({ ...agent, connections: [] });
       }
       const secretGrantMatch = /^\/v1\/agents\/([^/]+)\/grants\/secrets\/([^/]+)$/u.exec(url.pathname);
       if (secretGrantMatch) {

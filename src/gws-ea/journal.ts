@@ -273,11 +273,7 @@ function journalCreated(journal: ProvisionJournal): boolean {
 /** Read from the assistant's own physical `state/`, so it is there while no release is live. */
 export async function loadCreatedRuntime(paths: ControlPlanePaths, instanceId: string): Promise<InstanceRuntimeConfig> {
   await assertInstanceCreated(paths, instanceId);
-  const runtime = await loadInstanceRuntimeConfig(paths.runtimeFile(instanceId));
-  if (runtime.instance_id !== instanceId) {
-    throw new GwsEaError('runtime_mismatch', "The assistant's runtime record belongs to another instance");
-  }
-  return runtime;
+  return loadInstanceRuntimeConfig(paths.runtimeFile(instanceId), instanceId);
 }
 
 export async function readProvisionJournal(paths: ControlPlanePaths, instanceId: string): Promise<ProvisionJournal> {

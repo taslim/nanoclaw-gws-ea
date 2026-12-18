@@ -16,6 +16,7 @@ import { managedResult, resultJson, type NextAction } from './result.js';
  * they observed, whatever the health; an unknown assistant ID exits 1.
  */
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 
 import { errorCode, isErrno } from '../community-portal/errors.js';
 import { getInstallScopedNames } from '../install-slug.js';
@@ -54,7 +55,6 @@ import {
   operationContinuationArgv,
   readRollbackPoint,
   recoveryCommandLine,
-  reservationAt,
   type OperationFollowUp,
   type OperationInspection,
   type OperationKind,
@@ -69,7 +69,8 @@ import { buildToolEnvironment, runSanitizedCommand, type SanitizedCommandRunner 
 import { instanceOnecliLayout, readDeployedSetup } from './provision.js';
 import { redact, safeErrorMessage } from './redact.js';
 import { assertInstanceId, readRegistry } from './registry.js';
-import { readCurrent } from './release-layout.js';
+import { readReleaseReceipt } from './kept-release.js';
+import { readCurrent, releaseName } from './release-layout.js';
 import { sameSchema, type RollbackPreview } from './rollback.js';
 import {
   hostLogFiles,
@@ -576,7 +577,7 @@ function resolveObservers(overrides: Partial<StatusObservers> = {}): StatusObser
     google:
       overrides.google ??
       ((runtime, declaredEmail) =>
-        observeGoogleConnection(runtime, declaredEmail, { fetch: overrides.fetch, onecliAppBoot })),
+        observeGoogleConnection(runtime, declaredEmail, { fetch: overrides.fetch, onecliAppBoot, ncl: overrides.ncl })),
     schema: overrides.schema ?? readSchemaManifest,
     delivery: overrides.delivery ?? readLatestDelivery,
     mainTurn: overrides.mainTurn ?? readLatestProviderTurn,
@@ -593,7 +594,7 @@ const MISSING_RUNTIME = 'The assistant has no runtime record: its host has never
 async function readRuntimeRecord(paths: ControlPlanePaths, reservation: InstanceReservation): Promise<RuntimeRecord> {
   try {
     const file = paths.runtimeFile(reservation.instance_id);
-    return { state: 'recorded', config: await loadInstanceRuntimeConfig(file) };
+    return { state: 'recorded', config: await loadInstanceRuntimeConfig(file, reservation.instance_id) };
     // eslint-disable-next-line no-catch-all/no-catch-all -- An unreadable runtime is reported by each probe that needs it.
   } catch (error) {
     return isErrno(error, 'ENOENT') ? { state: 'missing', why: MISSING_RUNTIME } : { state: 'unreadable', error };
@@ -872,10 +873,9 @@ async function mainIdentityProbe(subject: Subject): Promise<ProbeResult & MainId
     reason,
     agent_group_id: agentGroupId,
   });
-  const [group, config, setup] = await Promise.all([
+  const [group, config] = await Promise.all([
     ncl(runtime, ['groups', 'get', '--id', agentGroupId]).then(unwrapData),
     ncl(runtime, ['groups', 'config', 'get', '--id', agentGroupId]).then(unwrapData),
-    subject.deployedSetup(),
   ]);
   if (!isRecord(group) || group.name !== MAIN_GROUP_NAME) {
     return degraded(`Agent group ${agentGroupId}, which the profile names as main, is not the main group.`);
@@ -899,12 +899,13 @@ async function mainIdentityProbe(subject: Subject): Promise<ProbeResult & MainId
     listAgents: () => subject.observers.onecliAgents(runtime),
     check: async (mode) => {
       if (mode.kind === 'legacy') return undefined;
-      const [secrets, granted] = await Promise.all([
+      const [setup, secrets, granted] = await Promise.all([
+        subject.deployedSetup(),
         subject.observers.onecliSecrets(runtime),
         subject.observers.onecliAgentSecretGrants(runtime, mode.agentId),
       ]);
       const grantedSet = new Set(granted);
-      const modelId = resolveModelSecretId(secrets, runtime.selected_provider, setup.providerCredential);
+      const modelId = resolveModelSecretId(secrets, setup.providerCredential);
       if (modelId === undefined) return `OneCLI holds no ${runtime.selected_provider} model credential for main.`;
       if (!grantedSet.has(modelId)) {
         return `Main's OneCLI agent is missing its ${runtime.selected_provider} model credential grant.`;
@@ -1356,7 +1357,7 @@ function schemaView(read: SchemaRead): SchemaView {
 }
 
 async function observeRollback(
-  { context, reservation, deployedSetup }: Subject,
+  { context, reservation, inspection, runtime, current }: Subject,
   live: SchemaRead,
 ): Promise<RollbackView> {
   const unavailable = { available: false, previous_commit: null, schema_moved: null, onecli_database: null };
@@ -1380,10 +1381,27 @@ async function observeRollback(
     reason: 'error' in live ? failure(live.error).reason : null,
   };
   try {
+    // The registry can still name the old release after the checkout switches. Match
+    // the live link to one recorded commit, then recheck both ends of the comparison.
+    const running = requireRuntime(runtime);
+    const name = await current();
+    const record = inspection.state === 'open' || inspection.state === 'failed' ? inspection.record : undefined;
+    const matches = liveCheckoutCommits(reservation, record).filter((commit) => releaseName(commit) === name);
+    const [commit] = matches;
+    if (!commit || matches.length !== 1 || commit === point.release.deployed_commit) {
+      throw new Unobservable('Cannot identify a distinct live release for rollback.');
+    }
     const [from, to] = await Promise.all([
-      deployedSetup(),
-      readDeployedSetup(context.paths, reservationAt(reservation, point.release)),
+      readReleaseReceipt(context.paths, running, commit),
+      readReleaseReceipt(context.paths, running, point.release.deployed_commit),
     ]);
+    const [latest, latestPoint] = await Promise.all([
+      readCurrent(context.paths.instanceLayout(reservation.instance_id)),
+      readRollbackPoint(context.paths, reservation.instance_id),
+    ]);
+    if (latest !== name || !isDeepStrictEqual(point, latestPoint)) {
+      throw new Unobservable('The live release or rollback point changed during inspection. Check status again.');
+    }
     return {
       ...rollback,
       onecli_database: onecliRollbackRestoresDatabase(from.onecli.gateway, to.onecli.gateway) ? 'snapshot' : 'current',

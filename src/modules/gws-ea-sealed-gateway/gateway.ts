@@ -1,6 +1,6 @@
 /**
- * The gateway identity of a host-owned sealed group: fail-closed agent grants holding strictly and only its
- * provider's model credential. Every other secret in the gateway stays off sealed groups.
+ * A host-owned sealed group can hold only its provider's model secret. An app connection can authorize
+ * credentials independently of secret grants, so no connection is permitted.
  */
 import type { ExistingGatewayIdentity } from '../../container-runner.js';
 import { getContainerConfig } from '../../db/container-configs.js';
@@ -16,7 +16,7 @@ export function sealedGatewayAdmin(label: string): OnecliAdmin {
   const url = process.env.ONECLI_URL || stored.ONECLI_URL;
   const key = process.env.ONECLI_API_KEY || stored.ONECLI_API_KEY;
   if (!url || !key) throw new Error(`${label} gateway administration is not configured`);
-  return createOnecliAdmin(url, key);
+  return createOnecliAdmin(url, key, { gatewayUrl: process.env.ONECLI_GATEWAY_URL });
 }
 
 export async function sealedGatewayIdentity(
@@ -48,11 +48,26 @@ async function modelSecret(client: OnecliAdmin, group: string, label: string): P
   return id;
 }
 
-/**
- * Admission refuses a group without a verified model-only gateway identity; this creates it if absent, attaches its
- * model credential, detaches any other secret grant, and reads back the grants to verify. Only this group's identity
- * is written.
- */
+/** Retiring agents keep no model secret. Callers verify the identity and both collections after writes. */
+export async function setSealedGatewayGrants(
+  client: OnecliAdmin,
+  agentId: string,
+  target: { kind: 'model-only'; secretId: string } | { kind: 'none' },
+): Promise<void> {
+  const { secrets, connections } = await client.listAgentGrants(agentId);
+  for (const id of connections) await client.detachAgentConnectionGrant(agentId, id);
+  for (const id of secrets) {
+    if (target.kind === 'none' || id !== target.secretId) await client.detachAgentSecretGrant(agentId, id);
+  }
+  if (target.kind === 'none' || connections.length || secrets.some((id) => id !== target.secretId)) {
+    await client.invalidateGatewayCache();
+  }
+  if (target.kind === 'model-only' && !secrets.includes(target.secretId)) {
+    await client.attachAgentSecretGrant(agentId, target.secretId);
+  }
+}
+
+/** Create this group's identity if absent, enforce model-only access and verify the result. */
 export async function reconcileSealedGateway(group: string, label: string): Promise<void> {
   if ((await sealedGatewayDrift(group, label)).length === 0) return;
   const client = sealedGatewayAdmin(label);
@@ -68,11 +83,7 @@ export async function reconcileSealedGateway(group: string, label: string): Prom
   if (current.secretMode === 'all') {
     throw new Error(`${label} gateway identity is in legacy all-secrets mode; upgrade or reconvert OneCLI`);
   }
-  const granted = await client.listAgentSecretGrants(current.id);
-  if (!granted.includes(secret)) await client.attachAgentSecretGrant(current.id, secret);
-  for (const extra of granted) {
-    if (extra !== secret) await client.detachAgentSecretGrant(current.id, extra);
-  }
+  await setSealedGatewayGrants(client, current.id, { kind: 'model-only', secretId: secret });
   const problems = await sealedGatewayDrift(group, label);
   if (problems.length > 0) throw new Error(`${label} gateway reconciliation failed: ${problems.join('; ')}`);
 }
@@ -86,8 +97,11 @@ export async function sealedGatewayDrift(group: string, label: string): Promise<
   const current = await sealedGatewayIdentity(client, group, label);
   if (!current) return ['its gateway identity is missing'];
   if (current.secretMode === 'all') return ['its gateway secret mode is all'];
-  const [secret, granted] = await Promise.all([model, client.listAgentSecretGrants(current.id)]);
-  return granted.length === 1 && granted[0] === secret ? [] : ['its gateway secret grants are not model-only'];
+  const [secret, { secrets, connections }] = await Promise.all([model, client.listAgentGrants(current.id)]);
+  const problems: string[] = [];
+  if (secrets.length !== 1 || secrets[0] !== secret) problems.push('its gateway secret grants are not model-only');
+  if (connections.length !== 0) problems.push('its gateway identity has app connection grants');
+  return problems;
 }
 
 /** Keep the host's exact grants through gateway setup and verify them again before launch. */
@@ -96,6 +110,8 @@ export function sealedGatewayAdmission(group: string, label: string): ExistingGa
     async verifyGatewayIdentity() {
       const problems = await sealedGatewayDrift(group, label);
       if (problems.length) throw new Error(`${label} may not start: ${problems.join('; ')}`);
+      // Even an already-clean grant list can follow a lost DELETE acknowledgement.
+      await sealedGatewayAdmin(label).invalidateGatewayCache();
     },
   };
 }

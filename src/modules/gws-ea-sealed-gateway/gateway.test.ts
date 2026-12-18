@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 import { ensureContainerConfig } from '../../db/container-configs.js';
 import { closeDb, createAgentGroup, initTestDb, runMigrations } from '../../db/index.js';
-import { reconcileSealedGateway, sealedGatewayDrift } from './gateway.js';
+import { reconcileSealedGateway, sealedGatewayAdmission, sealedGatewayDrift } from './gateway.js';
 import { APP_SECRET, MODEL_SECRET, useFakeGateway } from './testing/fake-gateway.js';
 
 beforeEach(async () => {
@@ -58,4 +58,54 @@ it('replaces a non-model grant with strictly the model credential while leaving 
   expect(gateway.injected('ag-sealed', MODEL_SECRET.hostPattern)).toEqual([MODEL_SECRET.id]);
   expect(other.secrets).toEqual([MODEL_SECRET.id, APP_SECRET.id]);
   expect(await sealedGatewayDrift('ag-sealed', 'browser')).toEqual([]);
+});
+
+it('refuses an otherwise model-only agent until reconciliation removes every connection from that agent alone', async () => {
+  const gateway = useFakeGateway();
+  const sealed = gateway.createDefault('ag-sealed', 'browser');
+  sealed.secrets.push(MODEL_SECRET.id);
+  sealed.connections.push('app/one', 'app/two');
+  const peers = ['main', 'peer', 'chat-operator'].map((name) => gateway.createDefault(name, name));
+  for (const peer of peers) peer.connections.push('app/one');
+  const admission = sealedGatewayAdmission('ag-sealed', 'browser');
+
+  await expect(admission.verifyGatewayIdentity()).rejects.toThrow('app connection grants');
+  expect(vi.mocked(fetch).mock.calls.every(([, init]) => init?.method === 'GET')).toBe(true);
+  await reconcileSealedGateway('ag-sealed', 'browser');
+
+  expect(sealed).toMatchObject({ secrets: [MODEL_SECRET.id], connections: [] });
+  for (const peer of peers) expect(peer.connections).toEqual(['app/one']);
+  await expect(admission.verifyGatewayIdentity()).resolves.toBeUndefined();
+});
+
+it('rejects an omitted connection collection before admission or repair can assume an empty one', async () => {
+  const sealed = useFakeGateway().createDefault('ag-sealed', 'browser');
+  sealed.secrets.push(MODEL_SECRET.id);
+  const serve = fetch;
+  const incomplete = vi.fn(async (input: string | URL | Request, init?: RequestInit) =>
+    String(input).endsWith('/grants')
+      ? Response.json({ agentId: sealed.id, mode: 'grants', secrets: [{ secretId: MODEL_SECRET.id }] })
+      : serve(input, init),
+  );
+  vi.stubGlobal('fetch', incomplete);
+
+  await expect(sealedGatewayAdmission('ag-sealed', 'browser').verifyGatewayIdentity()).rejects.toMatchObject({
+    code: 'invalid_onecli_output',
+  });
+  await expect(reconcileSealedGateway('ag-sealed', 'browser')).rejects.toMatchObject({ code: 'invalid_onecli_output' });
+  expect(incomplete.mock.calls.every(([, init]) => init?.method === 'GET')).toBe(true);
+});
+
+it('requires readback even when the gateway acknowledges a connection removal', async () => {
+  const sealed = useFakeGateway().createDefault('ag-sealed', 'browser');
+  sealed.secrets.push(MODEL_SECRET.id);
+  sealed.connections.push('app');
+  const serve = fetch;
+  vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) =>
+    init?.method === 'DELETE' ? new Response(null, { status: 204 }) : serve(input, init),
+  );
+
+  await expect(reconcileSealedGateway('ag-sealed', 'browser')).rejects.toThrow(
+    'browser gateway reconciliation failed: its gateway identity has app connection grants',
+  );
 });

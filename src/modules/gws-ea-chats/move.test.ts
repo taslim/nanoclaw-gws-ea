@@ -34,6 +34,7 @@ import type { ChannelAdapter } from '../../channels/adapter.js';
 import type { MailboxSession } from '../../mailbox/types.js';
 import { requestWake } from '../../request-wake.js';
 import { pruneEchoBacklog } from '../cross-session-context/prune.js';
+import { agentGrantsResponse } from '../gws-ea-sealed-gateway/testing/fake-gateway.js';
 import { outboundDbPath } from '../../mailbox/sqlite/paths.js';
 
 const deliveredToChat = vi.fn<ChannelAdapter['deliver']>(async () => undefined);
@@ -139,6 +140,7 @@ beforeEach(async () => {
   vi.mocked(requestWake).mockClear();
   agents.clear();
   vi.stubEnv('ONECLI_URL', 'http://gateway.test');
+  vi.stubEnv('ONECLI_GATEWAY_URL', 'http://127.0.0.1:15001');
   vi.stubEnv('ONECLI_API_KEY', `oc_${'k'.repeat(32)}`);
   vi.stubEnv('GWS_EA_BROWSER_ROOT', `${ROOT}/browser`);
   vi.stubGlobal(
@@ -146,6 +148,8 @@ beforeEach(async () => {
     vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(String(input));
       const body: unknown = init?.body ? JSON.parse(String(init.body)) : undefined;
+      if (url.href === 'http://127.0.0.1:15001/v1/cache/invalidate' && init?.method === 'POST')
+        return Response.json({ invalidated: true });
       if (url.pathname === '/v1/secrets')
         return Response.json([
           { id: 'model', hostPattern: 'api.anthropic.com' },
@@ -166,7 +170,7 @@ beforeEach(async () => {
       if (grantsMatch && (init?.method ?? 'GET') === 'GET') {
         const agent = [...agents.values()].find((entry) => entry.id === decodeURIComponent(grantsMatch[1]!));
         if (!agent) throw new Error(`Unexpected gateway request ${url.pathname}`);
-        return Response.json({ secrets: agent.secrets.map((secretId) => ({ secretId })) });
+        return agentGrantsResponse({ ...agent, connections: [] });
       }
       const secretGrantMatch = /^\/v1\/agents\/([^/]+)\/grants\/secrets\/([^/]+)$/u.exec(url.pathname);
       if (secretGrantMatch) {

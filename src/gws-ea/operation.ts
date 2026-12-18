@@ -36,6 +36,7 @@ import {
   releaseOf,
   sameRelease,
   shortCommit,
+  type GwsEaErrorOptions,
   type InstanceReservation,
   type ReleaseCoordinates,
 } from './types.js';
@@ -608,21 +609,50 @@ export async function admitInstanceCommand(
   if (refused) throw refused;
 }
 
+/** Recovery owns the next safe command. Retrying the initiating command can contradict the durable phase. */
+export class OperationRecoveryError extends GwsEaError {
+  constructor(
+    code: 'operation_recovery_unknown' | 'update_recovery_failed',
+    message: string,
+    readonly nextCommand: readonly string[],
+    options: GwsEaErrorOptions,
+  ) {
+    super(code, message, options);
+  }
+}
+
+export function recoveryUnavailable(instanceId: string, cause: unknown, failure: string, error: unknown): GwsEaError {
+  return new OperationRecoveryError(
+    'operation_recovery_unknown',
+    `${failure} Recovery could not confirm the operation record. ${safeErrorMessage(error)} ` +
+      `Inspect it with gws-ea status --id ${instanceId} --details before continuing.`,
+    ['gws-ea', 'status', '--id', instanceId, '--details'],
+    { cause },
+  );
+}
+
 /**
  * Recovery's first read, the resolution the gate makes: an operation that
  * failed before it was committed may have passed its commit point anyway.
  * When the registry already names its target, the compare-and-swap ran and
  * only the writes after it failed, so the release stands and nothing may
  * revert it: this throws `cause` reported that way, naming the command whose
- * gate settles the record and runs its follow-ups. Nothing is written, since
- * the write that failed may fail again. Otherwise it returns, and recovery
- * goes on.
+ * gate settles the record and runs its follow-ups. Otherwise use the durable
+ * phase, including a live switch whose first journal write failed. Never
+ * attempt recovery using a stale record when that evidence is unreadable.
  */
-export async function assertNotCommitted(operation: InstanceOperation, cause: unknown): Promise<void> {
+export async function operationForRecovery(operation: InstanceOperation, cause: unknown): Promise<OperationRecord> {
   operation.assertActive();
   const { paths, instanceId } = operation;
-  const record = await readOperationRecord(paths, instanceId);
-  if (!record || !committedByRegistry(record, await getInstanceReservation(paths, instanceId))) return;
+  let record: OperationRecord;
+  try {
+    record = await currentRecord(operation);
+    if (record.phase !== 'committed' && !committedByRegistry(record, await getInstanceReservation(paths, instanceId))) {
+      return await recordPublishedSwitch(operation, record);
+    }
+  } catch (error) {
+    throw recoveryUnavailable(instanceId, cause, safeErrorMessage(cause), error);
+  }
   const continueWith = `gws-ea ${record.kind} --id ${instanceId}`;
   throw new GwsEaError(
     'operation_unsettled',
@@ -669,7 +699,12 @@ export async function readContinuingOperation(operation: InstanceOperation): Pro
   operation.assertActive();
   const { paths, instanceId } = operation;
   const record = await readOperationRecord(paths, instanceId);
-  if (record?.phase !== 'snapshotted' || record.returning || record.closed) return record;
+  return record && recordPublishedSwitch(operation, record);
+}
+
+async function recordPublishedSwitch(operation: InstanceOperation, record: OperationRecord): Promise<OperationRecord> {
+  if (record.phase !== 'snapshotted' || record.returning || record.closed) return record;
+  const { paths, instanceId } = operation;
   if ((await readCurrent(paths.instanceLayout(instanceId))) !== releaseName(record.to.deployed_commit)) return record;
   return advanceOperation(operation, 'switched');
 }

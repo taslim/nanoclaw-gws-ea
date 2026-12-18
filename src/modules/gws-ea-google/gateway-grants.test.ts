@@ -36,6 +36,7 @@ function fakeVault(
     const method = init?.method ?? 'GET';
     const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
     if (url.pathname === '/v1/secrets' && method === 'GET') return Response.json(secrets);
+    if (url.pathname === '/v1/cache/invalidate' && method === 'POST') return Response.json({ invalidated: true });
     if (url.pathname === '/v1/agents' && method === 'GET') {
       return Response.json(
         [...agents.values()].map(({ id, identifier, name, secretMode }) => ({ id, identifier, name, secretMode })),
@@ -74,6 +75,7 @@ function fakeVault(
     secrets,
     agents,
     admin: createOnecliAdmin('http://127.0.0.1:31002', `oc_${'k'.repeat(32)}`, {
+      gatewayUrl: 'http://127.0.0.1:15001',
       fetch: fetch as unknown as typeof globalThis.fetch,
     }),
   };
@@ -157,6 +159,33 @@ describe('reconcileGroupGoogleGrants', () => {
       mainGroupId: () => 'ag-main',
     });
     expect(agent.grants).toEqual(['sec-model']);
+  });
+
+  it('rejects an unrestricted peer even before the first Google publication, without creating a missing identity', async () => {
+    const vault = fakeVault();
+    vault.secrets.length = 0;
+    const mainGroupId = vi.fn(() => null);
+    const options = {
+      admin: vault.admin,
+      createMissingAgent: true,
+      groupName: 'helper',
+      mainGroupId,
+      getCapabilities: async () => new Set(['google-calendar']),
+    };
+    await reconcileGroupGoogleGrants('peer', options);
+    expect(vault.agents.size).toBe(0);
+    await vault.admin.createAgent({ identifier: 'peer', name: 'helper' });
+    await reconcileGroupGoogleGrants('peer', options);
+    vault.agents.get('peer')!.secretMode = 'all';
+    await expect(reconcileGroupGoogleGrants('peer', options)).rejects.toThrow(/unrestricted access/);
+    await expect(
+      reconcileAllGoogleGrants(vault.admin, {
+        ...options,
+        listGroups: async () => [{ id: 'peer', name: 'helper' }],
+        isProtected: async () => false,
+      }),
+    ).rejects.toThrow(/unrestricted access/);
+    expect(mainGroupId).not.toHaveBeenCalled();
   });
 
   it('attaches all 7 Google grants to main while preserving model and operator MCP grants', async () => {

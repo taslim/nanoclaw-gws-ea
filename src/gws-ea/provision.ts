@@ -23,7 +23,7 @@ import {
   type ProvisionSteps,
 } from './phases.js';
 import { assertReleaseCheckoutAgreement, type ResolvedRelease } from './checkout.js';
-import { loadReleasePreflightReceipt, type ReleasePreflightReceipt } from './kept-release.js';
+import { loadReleasePreflightReceipt, readReleaseReceipt, type ReleasePreflightReceipt } from './kept-release.js';
 import type { DeployedSetup, ReleasePreflightInput } from './release-preflight.js';
 import { applyReleaseEnvironment, stageRelease } from './release-stage.js';
 import {
@@ -149,7 +149,6 @@ export interface ProductionProvisionInput {
   readonly onecli: OnecliRuntimeLayout;
   readonly runtime: InstanceRuntimeConfig;
   readonly gcp: GcpProjectInput;
-  readonly providerCredentialMetadata?: ProviderCredentialMetadata;
   readonly requestProviderCredential?: () => Promise<ProviderCredential>;
   readonly identity: MainIdentityInput;
   /** The principal's name in the operator's messages: the published profile's, or create's before. */
@@ -164,7 +163,7 @@ export interface ProductionProvisionInput {
   readonly bootstrapManifestFile?: string;
   readonly serviceDependencies: InstanceRuntimeDependencies;
   readonly onecliDependencies?: OnecliRuntimeDependencies;
-  readonly identityDependencies?: Omit<MainIdentityDependencies, 'onecliPins'>;
+  readonly identityDependencies?: Pick<MainIdentityDependencies, 'onecliAdmin' | 'runNcl'>;
   readonly principalDependencies?: PrincipalBindingDependencies;
   readonly hostStatus: HostStatusHelpers;
   /** The assistant's Google sign-in (`sign_in_google`), and agents' access to it (`connect_google`). */
@@ -304,18 +303,17 @@ async function defaultObserveOnecli(context: ProductionProvisionContext): Promis
 }
 
 async function defaultObserveProvider(context: ProductionProvisionContext): Promise<Observation> {
-  const credential = context.input.providerCredentialMetadata;
+  const credential = context.input.releasePreflight.providerCredential;
   try {
     const secrets = await (await onecliAdminFor(context)).listSecrets();
     if (context.state.providerSecretId) {
       const match = secrets.find((candidate) => candidate.id === context.state.providerSecretId);
       if (!match) return ABSENT;
-      if (!credential || !onecliSecretMatchesCredentialMetadata(match, credential)) {
+      if (!onecliSecretMatchesCredentialMetadata(match, credential)) {
         throw new GwsEaError('onecli_secret_conflict', 'Provider credential metadata does not match');
       }
       return PRESENT;
     }
-    if (!credential) return ABSENT;
     const match = findCredentialSecret(secrets, credential, {
       ambiguous: 'Provider credential is ambiguous',
       conflict: 'Provider credential metadata does not match',
@@ -471,11 +469,7 @@ async function defaultObserveMainIdentity(context: ProductionProvisionContext): 
       if (agent.secretMode === 'all') return ABSENT;
       const [secrets, granted] = await Promise.all([admin.listSecrets(), admin.listAgentSecretGrants(agent.id)]);
       const grantedSet = new Set(granted);
-      const modelId = resolveModelSecretId(
-        secrets,
-        context.input.runtime.selected_provider,
-        context.input.providerCredentialMetadata,
-      );
+      const modelId = resolveModelSecretId(secrets, context.input.releasePreflight.providerCredential);
       if (modelId === undefined || !grantedSet.has(modelId)) return ABSENT;
       for (const googleId of publishedGoogleSecretIds(secrets).values()) {
         if (!grantedSet.has(googleId)) return ABSENT;
@@ -829,8 +823,7 @@ export function createProductionProvisionSteps(
                 'Authenticate the selected provider, then resume.',
               );
             }
-            const expected = value.input.providerCredentialMetadata;
-            if (expected && !credentialMatchesMetadata(credential, expected)) {
+            if (!credentialMatchesMetadata(credential, value.input.releasePreflight.providerCredential)) {
               throw new GwsEaError(
                 'provider_credential_mismatch',
                 'The selected provider returned credential metadata that does not match its definition',
@@ -909,9 +902,7 @@ export function createProductionProvisionSteps(
             const main = await dependencies.reconcileMainIdentity(value.input.runtime, value.input.identity, {
               ...value.input.identityDependencies,
               onecliPins: await instanceOnecliPins(value),
-              ...(value.input.providerCredentialMetadata
-                ? { providerCredential: value.input.providerCredentialMetadata }
-                : {}),
+              providerCredential: value.input.releasePreflight.providerCredential,
             });
             value.state.mainAgentGroupId = main.agentGroupId;
             if (value.input.bootstrapManifestFile) await removePrivateFile(value.input.bootstrapManifestFile);
@@ -1294,7 +1285,7 @@ async function readInstanceState(paths: ControlPlanePaths, reservation: Instance
   };
   const [manifest, runtime] = await Promise.all([
     loadProductionBootstrapManifest(paths.bootstrapFile(reservation.instance_id)).catch(absent),
-    loadInstanceRuntimeConfig(paths.runtimeFile(reservation.instance_id)).catch(absent),
+    loadInstanceRuntimeConfig(paths.runtimeFile(reservation.instance_id), reservation.instance_id).catch(absent),
   ]);
   return { ...(manifest ? { manifest } : {}), ...(runtime ? { runtime } : {}) };
 }
@@ -1326,12 +1317,8 @@ export async function readDeployedSetup(
   reservation: InstanceReservation,
 ): Promise<DeployedSetup> {
   const commit = reservation.deployed_commit;
-  const runtime = await loadInstanceRuntimeConfig(paths.runtimeFile(reservation.instance_id));
-  const receipt = await loadReleasePreflightReceipt(paths.releasePreflightFile(reservation.instance_id, commit), {
-    instanceId: reservation.instance_id,
-    deployedCommits: [commit],
-    provider: runtime.selected_provider,
-  });
+  const runtime = await loadInstanceRuntimeConfig(paths.runtimeFile(reservation.instance_id), reservation.instance_id);
+  const receipt = await readReleaseReceipt(paths, runtime, commit);
   const onecli = instanceOnecliLayout(paths, reservation, runtime.docker_endpoint);
   const images = parseOnecliComposeImages(await readOwnerOnlyFile(onecli.composeFile));
   return {
@@ -1435,7 +1422,6 @@ export async function runProductionProvision(
         cwd: runtime.instance_root,
         ...(billingAccount ? { billingAccount } : {}),
       },
-      providerCredentialMetadata: source.providerCredentialMetadata,
       ...(manifest && interaction
         ? {
             requestProviderCredential: () =>
@@ -1535,7 +1521,10 @@ export async function provisionAssistantResources(
     if (!journal.decisions.alias_skipped_at) await recordAliasSkipped(operation);
     const reservation = await getInstanceReservation(operation.paths, operation.instanceId);
     if (reservation.exclusive_resource_claims.alias_email) {
-      const runtime = await loadInstanceRuntimeConfig(operation.paths.runtimeFile(operation.instanceId));
+      const runtime = await loadInstanceRuntimeConfig(
+        operation.paths.runtimeFile(operation.instanceId),
+        operation.instanceId,
+      );
       const host = aliasHost((args) => (alias.ncl ?? runInstanceNclJson)(runtime, args));
       const setup = await host.setup();
       if (!setup.alias) {
@@ -1545,7 +1534,10 @@ export async function provisionAssistantResources(
     }
     return { status: 'ready', nextActions: connectors.next_actions, pendingConnectors: connectors.pending };
   }
-  const runtime = await loadInstanceRuntimeConfig(operation.paths.runtimeFile(operation.instanceId));
+  const runtime = await loadInstanceRuntimeConfig(
+    operation.paths.runtimeFile(operation.instanceId),
+    operation.instanceId,
+  );
   const result = await runAliasStep(operation.paths, operation.instanceId, runtime, reporter, alias);
   if (result.status === 'ready')
     return { ...result, nextActions: connectors.next_actions, pendingConnectors: connectors.pending };

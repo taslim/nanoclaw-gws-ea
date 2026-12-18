@@ -80,6 +80,32 @@ describe('the OneCLI API key', () => {
 });
 
 describe('OneCLI administration', () => {
+  it.each([
+    undefined,
+    'https://elsewhere.test',
+    'http://127.0.0.1:1234@bad.test',
+    'http://127.0.0.1:65536',
+    'http://127.0.0.1:1234/private',
+  ])('rejects an untrusted gateway endpoint %s before sending the key', async (gatewayUrl) => {
+    const { fetch } = oneCli(() => json({ invalidated: true }));
+    await expect(
+      createOnecliAdmin(APP_URL, API_KEY, { fetch, gatewayUrl }).invalidateGatewayCache(),
+    ).rejects.toMatchObject({ code: 'onecli_request_failed' });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('requires an explicit acknowledgement from the configured gateway itself', async () => {
+    const { fetch, requests } = oneCli(() => json({ invalidated: 'yes' }));
+    const gatewayUrl = 'http://127.0.0.1:14010';
+    await expect(
+      createOnecliAdmin(APP_URL, API_KEY, { fetch, gatewayUrl }).invalidateGatewayCache(),
+    ).rejects.toMatchObject({ code: 'invalid_onecli_output' });
+    expect(requests).toMatchObject([
+      { method: 'POST', route: gatewayUrl + '/v1/cache/invalidate', init: { redirect: 'error' } },
+    ]);
+    expect(requests[0]?.headers.get('authorization')).toBe('Bearer ' + API_KEY);
+  });
+
   it.each([200, 403])('releases unused grant response bodies on HTTP %i', async (status) => {
     const response = json({ message: 'unused' }, status);
     const { fetch } = oneCli(() => response);
@@ -104,6 +130,54 @@ describe('OneCLI administration', () => {
       { method: 'PUT', route: `${APP_URL}/v1/agents/agent%2Fchat/grants/secrets/model%2Fsecret`, body: undefined },
       { method: 'DELETE', route: `${APP_URL}/v1/agents/agent%2Fchat/grants/secrets/extra%2Fsecret`, body: undefined },
     ]);
+  });
+
+  it('reads both grant collections together and detaches only the requested agent connection grant', async () => {
+    const { fetch, requests } = oneCli(({ method }) =>
+      method === 'GET'
+        ? json({
+            agentId: 'agent/chat',
+            mode: 'grants',
+            secrets: [{ secretId: 'model' }],
+            connections: [
+              { connectionId: 'app/one', access: 'full' },
+              { connectionId: 'app/two', access: 'custom', ask: ['read'] },
+            ],
+          })
+        : new Response(null, { status: 204 }),
+    );
+    const admin = createOnecliAdmin(APP_URL, API_KEY, { fetch });
+    const grants = await admin.listAgentGrants('agent/chat');
+    expect(grants).toEqual({ secrets: ['model'], connections: ['app/one', 'app/two'] });
+    await admin.detachAgentConnectionGrant('agent/chat', 'app/one');
+    expect(requests.map(({ method, route, body }) => ({ method, route, body }))).toEqual([
+      { method: 'GET', route: `${APP_URL}/v1/agents/agent%2Fchat/grants`, body: undefined },
+      { method: 'DELETE', route: `${APP_URL}/v1/agents/agent%2Fchat/grants/connections/app%2Fone`, body: undefined },
+    ]);
+  });
+
+  it.each([
+    { agentId: 'other' },
+    { mode: 'all' },
+    { secrets: undefined },
+    { secrets: [{ connectionId: 'app' }] },
+    { connections: undefined },
+    { connections: {} },
+    { connections: [null] },
+    { connections: [{ secretId: 'app' }] },
+    { connections: [{ connectionId: 12 }] },
+    { connections: [{ connectionId: '' }] },
+    { connections: [{ connectionId: ' ' }] },
+    { connections: [{ connectionId: '..' }] },
+    { connections: [{ connectionId: 'x'.repeat(257) }] },
+    { connections: [{ connectionId: 'app' }, { connectionId: 'app' }] },
+  ])('refuses an incomplete or invalid full grant response %#', async (invalid) => {
+    const { fetch } = oneCli(() =>
+      json({ agentId: 'agent', mode: 'grants', secrets: [{ secretId: 'model' }], connections: [], ...invalid }),
+    );
+    await expect(createOnecliAdmin(APP_URL, API_KEY, { fetch }).listAgentGrants('agent')).rejects.toMatchObject({
+      code: 'invalid_onecli_output',
+    });
   });
 
   it.each(

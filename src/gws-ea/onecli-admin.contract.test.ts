@@ -217,7 +217,8 @@ describe.runIf(CONTRACT)(`the OneCLI admin client against OneCLI ${ONECLI_GATEWA
       expect(agent).toMatchObject({ id: expect.any(String), identifier, name: 'main' });
       expect(agent!.secretMode).not.toBe('all');
 
-      expect(await admin.listAgentSecretGrants(agent!.id)).toEqual([]);
+      expect(await admin.listAgentGrants(agent!.id)).toEqual({ secrets: [], connections: [] });
+      await admin.detachAgentConnectionGrant(agent!.id, randomUUID());
 
       const createGrant = (name: string) =>
         admin.createSecret({
@@ -234,7 +235,7 @@ describe.runIf(CONTRACT)(`the OneCLI admin client against OneCLI ${ONECLI_GATEWA
       expect((await admin.listAgentSecretGrants(agent!.id)).slice().sort()).toEqual([firstSecret, secondSecret].sort());
 
       await admin.detachAgentSecretGrant(agent!.id, secondSecret);
-      expect(await admin.listAgentSecretGrants(agent!.id)).toEqual([firstSecret]);
+      expect(await admin.listAgentGrants(agent!.id)).toEqual({ secrets: [firstSecret], connections: [] });
 
       const legacy = await fetch(new URL(`/v1/agents/${encodeURIComponent(agent!.id)}/secret-mode`, layout!.appUrl), {
         method: 'PATCH',
@@ -321,6 +322,81 @@ it('removes the upgrade workspace and its SQL dump even when Docker teardown fai
   await expect(stat(root)).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
+function postgresQuery(layout: OnecliRuntimeLayout, input: string) {
+  return runSanitizedCommand({
+    command: 'docker',
+    args: [
+      'compose',
+      '--project-name',
+      layout.project,
+      '--file',
+      layout.composeFile,
+      '--env-file',
+      layout.envFile,
+      'exec',
+      '-T',
+      'postgres',
+      'sh',
+      '-ceu',
+      'psql -XqAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" "$POSTGRES_DB"',
+    ],
+    cwd: layout.rootDirectory,
+    env: buildToolEnvironment(process.env, { DOCKER_HOST: layout.dockerEndpoint }),
+    timeoutMs: CALL_TIMEOUT_MS,
+    privateOutput: true,
+    input,
+  });
+}
+
+/** Create disposable policy projects in the contract stack only. Do not touch the migrated agents' project. */
+async function verifyPolicyFence(layout: OnecliRuntimeLayout, file: string): Promise<void> {
+  const sql = (input: string) => postgresQuery(layout, input);
+  const project = randomUUID();
+  const legacy = randomUUID();
+  const old = randomUUID();
+  const active = randomUUID();
+  const behavior = randomUUID();
+  const blocked = randomUUID();
+  const disabled = randomUUID();
+  const blocklist = randomUUID();
+  const legacyRule = randomUUID();
+  await sql(`
+    BEGIN;
+    INSERT INTO projects(id, organization_id, updated_at)
+    SELECT project.id, org.id, now() FROM (SELECT id FROM organizations LIMIT 1) org
+    CROSS JOIN (VALUES ('${project}'), ('${legacy}')) AS project(id);
+    INSERT INTO policy_rules_v2(id,scope,project_id,status,generation,priority,source,enabled,is_default,name,action,conditions,updated_at) VALUES
+      ('${old}','project','${project}','published',1,0,'custom',true,false,'previous','block',null,now()),
+      ('${active}','project','${project}','published',2,0,'custom',true,false,'network','block',null,now()),
+      ('${behavior}','project','${project}','draft',0,0,'custom',true,false,'behavior','block','[{"target":"path","operator":"equals","value":"/private"}]',now()),
+      ('${disabled}','project','${project}','draft',0,1,'custom',false,false,'disabled','block',null,now()),
+      ('${blocklist}','project','${project}','draft',0,2,'blocklist',true,false,'retained','block',null,now()),
+      ('${blocked}','project','${project}','draft',0,3,'default',true,true,'terminal','block',null,now());
+    INSERT INTO policy_rule_targets(id,rule_id,kind,host_pattern)
+    SELECT gen_random_uuid()::text, id,'network','contract.invalid' FROM policy_rules_v2
+    WHERE project_id='${project}' AND id IN ('${old}','${active}','${disabled}','${blocklist}');
+    INSERT INTO policy_rules(id, project_id, name, host_pattern, action, enabled, updated_at)
+    VALUES ('${legacyRule}','${legacy}','legacy','contract.invalid','block',true,now());
+    COMMIT;
+  `);
+  const failure: unknown = await backupOnecliDatabase(layout, file, 'grant_conversion').catch(
+    (error: unknown) => error,
+  );
+  expect(failure).toMatchObject({ code: 'onecli_policy_loss' });
+  if (!(failure instanceof Error)) throw new Error('Expected a policy loss diagnostic');
+  for (const affected of [project, legacy, active, behavior, blocked, legacyRule])
+    expect(failure.message).toContain(affected);
+  for (const excluded of [old, disabled, blocklist, '/private', 'contract.invalid'])
+    expect(failure.message).not.toContain(excluded);
+  await expect(stat(file)).rejects.toMatchObject({ code: 'ENOENT' });
+  await sql(`
+    BEGIN;
+    DELETE FROM policy_rules WHERE project_id = '${legacy}';
+    DELETE FROM projects WHERE id IN ('${project}','${legacy}');
+    COMMIT;
+  `);
+}
+
 describe.runIf(CONTRACT)('OneCLI 1.42.0 -> 1.45.0 -> 1.42.0 upgrade and rollback contract', () => {
   it(
     'backs up 1.42.0 Postgres, upgrades to 1.45.0 with verified grant conversion, and rolls back cleanly to 1.42.0',
@@ -360,7 +436,7 @@ describe.runIf(CONTRACT)('OneCLI 1.42.0 -> 1.45.0 -> 1.42.0 upgrade and rollback
       // 1. Bring up a real 1.42.0 OneCLI stack with main (all) and browser (selective, model-only).
       const receipt142 = await reconcileOnecliRuntime(upgradeLayout, fromPins);
       const key142 = await fetchOnecliApiKey(upgradeLayout.appUrl);
-      const admin142 = createOnecliAdmin(upgradeLayout.appUrl, key142);
+      const admin142 = createOnecliAdmin(upgradeLayout.appUrl, key142, { gatewayUrl: upgradeLayout.gatewayUrl });
 
       const model = await importProviderCredential(receipt142, {
         name: 'Anthropic',
@@ -423,7 +499,8 @@ describe.runIf(CONTRACT)('OneCLI 1.42.0 -> 1.45.0 -> 1.42.0 upgrade and rollback
         releaseVersion: toPins.gateway,
       });
       const backupFile = path.join(upgradeRoot, 'onecli-db-142.sql');
-      await backupOnecliDatabase(upgradeLayout, backupFile);
+      await verifyPolicyFence(upgradeLayout, backupFile);
+      await backupOnecliDatabase(upgradeLayout, backupFile, 'grant_conversion');
 
       // 3. Upgrade to 1.45.0 via restoreReleaseGateway (isolation + [grant-conversion] gate).
       const compose142 = renderOnecliCompose(upgradeLayout, fromPins, wrapper142.image);
@@ -431,7 +508,7 @@ describe.runIf(CONTRACT)('OneCLI 1.42.0 -> 1.45.0 -> 1.42.0 upgrade and rollback
       await restoreReleaseGateway(upgradeLayout, toPins, { compose: compose145, left: compose142 });
       await verifyOnecliGrantConversion(upgradeLayout);
 
-      const admin145 = createOnecliAdmin(upgradeLayout.appUrl, key142);
+      const admin145 = createOnecliAdmin(upgradeLayout.appUrl, key142, { gatewayUrl: upgradeLayout.gatewayUrl });
       const agents145 = await admin145.listAgents();
       expect(agents145.every((agent) => agent.secretMode !== 'all')).toBe(true);
       expect((await admin145.listAgentSecretGrants(mainAgent.id)).slice().sort()).toEqual(
@@ -464,8 +541,19 @@ describe.runIf(CONTRACT)('OneCLI 1.42.0 -> 1.45.0 -> 1.42.0 upgrade and rollback
 
       // 4. Roll back Postgres from the 1.42.0 backup and restore 1.42.0 Compose.
       const quarantineFile = path.join(upgradeRoot, 'onecli-db-145.sql');
-      await backupOnecliDatabase(upgradeLayout, quarantineFile);
-      await restoreOnecliDatabase(upgradeLayout, backupFile);
+      // Database recovery must work before the live Compose file can be repaired.
+      const saved = { ...upgradeLayout, composeFile: path.join(upgradeRoot, 'kept-145.yaml') };
+      await writeFile(saved.composeFile, compose145, { mode: 0o600 });
+      await writeFile(upgradeLayout.composeFile, 'broken live configuration');
+      await backupOnecliDatabase(saved, quarantineFile, 'archive');
+      const postmasterStart = async () => {
+        const { stdout } = await postgresQuery(saved, 'SELECT EXTRACT(EPOCH FROM pg_postmaster_start_time());');
+        expect(stdout.trim()).toMatch(/^\d+(?:\.\d+)?$/u);
+        return stdout.trim();
+      };
+      const beforeRestore = await postmasterStart();
+      await restoreOnecliDatabase(saved, backupFile);
+      expect(await postmasterStart()).not.toBe(beforeRestore);
       await restoreReleaseGateway(upgradeLayout, fromPins, { compose: compose142, left: compose145 });
 
       const secretsBack = await admin142.listSecrets();

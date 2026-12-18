@@ -914,6 +914,16 @@ async function ensureGatewaySession(
       controller,
       identityChecks,
     };
+    // Adoption has no driver preparation or beforeStart. Recheck the sealed
+    // identity after acquiring the lease on both startup and deferred adoption.
+    if (input.disposition === 'adopt') {
+      try {
+        for (const check of identityChecks) await check.verifyGatewayIdentity();
+      } catch (error) {
+        await releaseGatewaySession(session, { kind: 'host-detached', reason: 'gateway-adoption-failed' });
+        throw error;
+      }
+    }
     if (gatewayUnavailableReason || generation !== gatewayAdmissionGeneration) {
       await releaseGatewaySession(session, { kind: 'host-detached', reason: 'admission-closed' });
       throw new Error('Gateway session admission closed while acquiring lease');

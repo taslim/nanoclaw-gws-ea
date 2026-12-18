@@ -1052,12 +1052,6 @@ function productionContext(operation: InstanceOperation, reserved: InstanceReser
         credentialFile: runtime.secret_files.gchat_subscriber_key,
         cwd: runtime.instance_root,
       },
-      providerCredentialMetadata: {
-        name: 'Claude provider',
-        type: 'api_key',
-        hostPattern: 'api.anthropic.com',
-        headerName: 'x-api-key',
-      },
       requestProviderCredential: async () => ({
         name: 'Claude provider',
         type: 'api_key',
@@ -1692,7 +1686,7 @@ describe('production provision step composition', () => {
       const requestProviderCredential = vi.fn(async () => ({ ...model, value: 'prompted-secret' }));
       const input = {
         ...base.input,
-        providerCredentialMetadata: model,
+        releasePreflight: { ...base.input.releasePreflight, providerCredential: model },
         requestProviderCredential,
         identityDependencies: probeIdentityDependencies(base, state),
       };

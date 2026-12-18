@@ -231,7 +231,15 @@ function harness(
   });
   const onecliAdmin = async (config: InstanceRuntimeConfig) =>
     createOnecliAdmin(config.onecli_app_url, ADMIN_KEY, { fetch: onecli as unknown as typeof globalThis.fetch });
-  return { state, dependencies: { runNcl, onecliAdmin, onecliPins: { gateway: '1.45.0' } } };
+  return {
+    state,
+    dependencies: {
+      runNcl,
+      onecliAdmin,
+      onecliPins: { gateway: '1.45.0' },
+      providerCredential: { name: 'Anthropic', type: 'anthropic', hostPattern: 'api.anthropic.com' },
+    },
+  };
 }
 
 /** Main once it is published: the profile holds the principal, and a reconcile names none. */
@@ -263,6 +271,16 @@ describe('main identity reconciliation', () => {
     ).rejects.toThrow(/email/i);
 
     expect(state).toMatchObject({ groupCreated: 0, provider: null, profileWrites: 0, agents: [] });
+  });
+
+  it('refuses a same-host operator credential in place of the declared model before granting access', async () => {
+    const { state, dependencies } = harness({ noModelSecret: true });
+    state.secrets.push({ id: 'other', name: 'Operator key', type: 'anthropic', hostPattern: 'api.anthropic.com' });
+    await expect(reconcileMainIdentity(runtimeConfig(), create, dependencies)).rejects.toMatchObject({
+      code: 'onecli_model_credential_missing',
+    });
+    expect(state.grantWrites).toBe(0);
+    expect(state.profileWrites).toBe(0);
   });
 
   it('refuses a same-host operator secret under a managed name before attaching grants or publishing main', async () => {
@@ -429,14 +447,17 @@ describe('main identity reconciliation', () => {
   });
 
   it.each(['selective', undefined] as const)(
-    'refuses to publish a 1.42 main with secretMode %s even when the model grant is present',
+    'requires operator recovery instead of widening a 1.42 main with secretMode %s',
     async (secretMode) => {
       const { state, dependencies } = harness();
       state.agents.push({ id: 'oc-main', identifier: GROUP_ID, name: 'main', secretMode, grants: ['sec-anthropic'] });
 
       await expect(
         reconcileMainIdentity(runtimeConfig(), create, { ...dependencies, onecliPins: { gateway: '1.42.0' } }),
-      ).rejects.toMatchObject({ code: 'onecli_secret_mode_mismatch' });
+      ).rejects.toMatchObject({
+        code: 'onecli_secret_mode_mismatch',
+        message: expect.stringContaining(`Verify that agent oc-main belongs to group ${GROUP_ID}`),
+      });
       expect(state.grantWrites).toBe(0);
       expect(state.profileWrites).toBe(0);
     },

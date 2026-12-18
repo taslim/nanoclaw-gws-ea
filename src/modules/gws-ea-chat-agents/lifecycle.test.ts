@@ -20,18 +20,13 @@ import { updateContainerConfigJson } from '../../db/container-configs.js';
 import { closeDb, createMessagingGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
 import '../gws-ea-browser/guidance.js';
 import { hasBrowserAccess } from '../gws-ea-browser/access.js';
+import { agentGrantsResponse, type FakeGatewayAgent } from '../gws-ea-sealed-gateway/testing/fake-gateway.js';
 import { ensureExternalChatGroup, reconcileChatAgents, resumeRetiringJobAgents } from './index.js';
+import { retireChatGateway } from './gateway.js';
 import { activateJobAgent, createJobAgent } from './jobs.js';
 import { retireJobAgent } from './retire.js';
 
-interface GatewayAgent {
-  id: string;
-  identifier: string;
-  name: string;
-  secretMode: string;
-  secrets: string[];
-}
-const agents = new Map<string, GatewayAgent>();
+const agents = new Map<string, FakeGatewayAgent>();
 let unavailable: string | undefined;
 let extraCapabilityFor: string | undefined;
 
@@ -47,6 +42,7 @@ beforeEach(async () => {
   unavailable = undefined;
   extraCapabilityFor = undefined;
   vi.stubEnv('ONECLI_URL', 'http://gateway.test');
+  vi.stubEnv('ONECLI_GATEWAY_URL', 'http://127.0.0.1:15001');
   vi.stubEnv('ONECLI_API_KEY', `oc_${'k'.repeat(32)}`);
   vi.stubEnv('NANOCLAW_INSTALL_ID', '11111111111141118111111111111111');
   vi.stubEnv('GWS_EA_BROWSER_ROOT', path.join(storage.root, 'browser'));
@@ -55,6 +51,8 @@ beforeEach(async () => {
     vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(String(input));
       const body: unknown = init?.body ? JSON.parse(String(init.body)) : undefined;
+      if (url.href === 'http://127.0.0.1:15001/v1/cache/invalidate' && init?.method === 'POST')
+        return Response.json({ invalidated: true });
       if (url.pathname === '/v1/secrets')
         return Response.json([
           { id: 'model', name: 'Model', type: 'anthropic', hostPattern: 'api.anthropic.com' },
@@ -62,7 +60,13 @@ beforeEach(async () => {
         ]);
       if (url.pathname === '/v1/agents' && init?.method === 'POST') {
         const value = body as { name: string; identifier: string };
-        agents.set(value.identifier, { ...value, id: `gateway-${agents.size}`, secretMode: 'selective', secrets: [] });
+        agents.set(value.identifier, {
+          ...value,
+          id: `gateway-${agents.size}`,
+          secretMode: 'selective',
+          secrets: [],
+          connections: [],
+        });
         return Response.json({}, { status: 201 });
       }
       if (url.pathname === '/v1/agents') return Response.json([...agents.values()]);
@@ -71,7 +75,15 @@ beforeEach(async () => {
         const agent = [...agents.values()].find((value) => value.id === decodeURIComponent(grantsMatch[1]!));
         if (!agent) throw new Error(`Unexpected gateway request ${url.pathname}`);
         if (agent.identifier === unavailable) throw new Error('Gateway observation unavailable');
-        return Response.json({ secrets: agent.secrets.map((secretId) => ({ secretId })) });
+        return agentGrantsResponse(agent);
+      }
+      const connectionGrantMatch = /^\/v1\/agents\/([^/]+)\/grants\/connections\/([^/]+)$/u.exec(url.pathname);
+      if (connectionGrantMatch && init?.method === 'DELETE') {
+        const agent = [...agents.values()].find((value) => value.id === decodeURIComponent(connectionGrantMatch[1]!));
+        if (!agent) throw new Error(`Unexpected gateway request ${url.pathname}`);
+        if (agent.identifier === unavailable) throw new Error('Gateway observation unavailable');
+        agent.connections = agent.connections.filter((id) => id !== decodeURIComponent(connectionGrantMatch[2]!));
+        return new Response(null, { status: 204 });
       }
       const secretGrantMatch = /^\/v1\/agents\/([^/]+)\/grants\/secrets\/([^/]+)$/u.exec(url.pathname);
       if (secretGrantMatch) {
@@ -193,14 +205,62 @@ it('reconciles the release shape at update startup while preserving an explicitl
 it('reports a retired job healthy only while its gateway has no usable credential', async () => {
   await ensureExternalChatGroup();
   const retired = await job('retired');
+  const agent = agents.get(retired)!;
+  agent.connections.push('app');
   await retireJobAgent(retired);
+  expect(agent).toMatchObject({ secrets: [], connections: [] });
   expect(await health()).toMatchObject({ jobs: [{ state: 'retired', health: { status: 'ok', reason: null } }] });
-  agents.get(retired)!.secrets = ['google'];
+  agent.connections.push('app');
+  expect(await health()).toMatchObject({
+    jobs: [{ state: 'retired', health: { status: 'degraded', reason: expect.stringContaining('connection grants') } }],
+  });
+  agent.connections = [];
+  agent.secrets = ['google'];
   expect(await health()).toMatchObject({
     jobs: [{ state: 'retired', health: { status: 'degraded', reason: expect.stringContaining('secret grants') } }],
   });
   agents.delete(retired);
   expect(await health()).toMatchObject({ jobs: [{ state: 'retired', health: { status: 'ok', reason: null } }] });
+});
+
+it('keeps a job retiring until the gateway confirms removal of its remaining connection', async () => {
+  const group = await job('resumable');
+  const agent = agents.get(group)!;
+  agent.connections.push('app');
+  const serve = fetch;
+  vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) =>
+    init?.method === 'DELETE' && String(input).endsWith('/connections/app')
+      ? new Response(null, { status: 204 })
+      : serve(input, init),
+  );
+
+  await expect(retireJobAgent(group)).rejects.toThrow('connection grants');
+  expect(agent).toMatchObject({ secrets: [], connections: ['app'] });
+  expect(await getDb().get('SELECT state FROM gws_ea_job_agents WHERE agent_group_id=?', group)).toEqual({
+    state: 'retiring',
+  });
+
+  vi.stubGlobal('fetch', serve);
+  await resumeRetiringJobAgents();
+  expect(agent).toMatchObject({ secrets: [], connections: [] });
+  expect(await getDb().get('SELECT state FROM gws_ea_job_agents WHERE agent_group_id=?', group)).toEqual({
+    state: 'retired',
+  });
+});
+
+it('refuses to verify removal against a replacement gateway identity', async () => {
+  const group = await job('replaced');
+  const original = agents.get(group)!;
+  original.connections.push('app');
+  const serve = fetch;
+  vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+    const answer = await serve(input, init);
+    if (init?.method === 'DELETE' && String(input).endsWith('/secrets/model')) {
+      agents.set(group, { ...original, id: 'replacement' });
+    }
+    return answer;
+  });
+  await expect(retireChatGateway(group)).rejects.toThrow('gateway identity changed during retirement');
 });
 
 it('continues retiring independent jobs when one gateway cleanup is unavailable', async () => {

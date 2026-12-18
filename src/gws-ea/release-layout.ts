@@ -57,7 +57,7 @@ import path from 'node:path';
 import { isErrno } from '../community-portal/errors.js';
 import { writePrivate } from '../community-portal/private-file.js';
 import { GwsEaError } from './types.js';
-import { canonicalTimestamp, isRecord } from './validation.js';
+import { canonicalTimestamp, isRecord, UUID_V4_PATTERN } from './validation.js';
 
 /** `.env` is a file; the other state roots are directories. */
 export const STATE_ROOTS = ['.env', 'data', 'groups', 'store'] as const;
@@ -75,6 +75,8 @@ const RECEIPT = 'release-preflight.json';
 const SNAPSHOT_RECORD = 'snapshot.json';
 const ONECLI_DUMP = 'onecli-db.sql';
 const RETURNED = '-returned';
+const QUARANTINE_DUMP = `-${ONECLI_DUMP}`;
+const RETURNED_DUMP = '-onecli-db-returned.sql';
 
 export interface InstanceLayout {
   readonly root: string;
@@ -108,9 +110,9 @@ export function instanceLayout(root: string): InstanceLayout {
     snapshot: (op) => path.join(snapshotsRoot(resolved), requireOperationName(op)),
     quarantine: (op) => path.join(quarantineRoot(resolved), requireOperationName(op)),
     onecliSnapshotBackup: (op) => path.join(snapshotsRoot(resolved), requireOperationName(op), ONECLI_DUMP),
-    onecliQuarantineBackup: (op) => path.join(quarantineRoot(resolved), `${requireOperationName(op)}-onecli-db.sql`),
-    onecliReturnedBackup: (op) =>
-      path.join(quarantineRoot(resolved), `${requireOperationName(op)}-onecli-db-returned.sql`),
+    onecliQuarantineBackup: (op) =>
+      path.join(quarantineRoot(resolved), `${requireOperationName(op)}${QUARANTINE_DUMP}`),
+    onecliReturnedBackup: (op) => path.join(quarantineRoot(resolved), `${requireOperationName(op)}${RETURNED_DUMP}`),
   };
 }
 
@@ -268,9 +270,13 @@ async function readRecordFile(file: string): Promise<Record<string, unknown> | u
   return isRecord(value) ? value : undefined;
 }
 
+function validEpoch(epoch: unknown): epoch is string {
+  return typeof epoch === 'string' && UUID_V4_PATTERN.test(epoch);
+}
+
 async function readEpoch(file: string): Promise<string | undefined> {
   const epoch = (await readRecordFile(file))?.epoch;
-  return typeof epoch === 'string' && epoch ? epoch : undefined;
+  return validEpoch(epoch) ? epoch : undefined;
 }
 
 /**
@@ -382,12 +388,18 @@ async function copyState(from: string, to: string, complete?: (building: string)
   const building = `${to}.building`;
   await rm(building, { recursive: true, force: true });
   await mkdir(building, { mode: 0o700 });
-  for (const root of STATE_ROOTS) {
-    const source = path.join(from, root);
-    if (await lstatIfPresent(source)) await copyTree(source, path.join(building, root));
+  try {
+    for (const root of STATE_ROOTS) {
+      const source = path.join(from, root);
+      if (await lstatIfPresent(source)) await copyTree(source, path.join(building, root));
+    }
+    await complete?.(building);
+    await rename(building, to);
+  } catch (error) {
+    // Only the unpublished staging directory can be removed here. A retry also cleans up after a hard kill.
+    await rm(building, { recursive: true, force: true }).catch(() => undefined);
+    throw error;
   }
-  await complete?.(building);
-  await rename(building, to);
   await syncDirectory(path.dirname(to));
 }
 
@@ -410,15 +422,18 @@ export async function takeSnapshot(
   const snapshot = layout.snapshot(op);
   const epoch = await assertFenced(layout, 'no snapshot is taken');
   if (await lstatIfPresent(snapshot)) {
-    const previous = await readEpoch(path.join(snapshot, SNAPSHOT_RECORD));
-    if (!previous) throw unsafe(`Snapshot ${op} has no valid fence record and cannot be replaced safely.`);
-    if (previous === epoch) return snapshot;
+    const previous = await readRecordFile(path.join(snapshot, SNAPSHOT_RECORD));
+    if (previous?.release !== release || !validEpoch(previous.epoch) || !canonicalTimestamp(previous.taken_at)) {
+      throw unsafe(`Snapshot ${op} has no valid fence record and cannot be replaced safely.`);
+    }
+    if (previous.epoch === epoch) return snapshot;
   }
   await mkdir(snapshotsRoot(layout.root), { recursive: true, mode: 0o700 });
-  await rm(snapshot, { recursive: true, force: true });
   await copyState(layout.state, snapshot, async (building) => {
     await backupOnecli?.(path.join(building, ONECLI_DUMP));
     await writePrivate(path.join(building, SNAPSHOT_RECORD), { release, epoch, taken_at: new Date().toISOString() });
+    // Keep an earlier fence's snapshot until this replacement is complete.
+    await rm(snapshot, { recursive: true, force: true });
   });
   return snapshot;
 }
@@ -483,6 +498,17 @@ export async function returnQuarantinedState(layout: InstanceLayout, op: string)
   await syncDirectory(layout.root);
 }
 
+/** A code-only rollback may have a dump without a state directory. Both name the same quarantine. */
+function quarantineName(entry: string): string | undefined {
+  if (OPERATION_NAME.test(entry)) return entry;
+  for (const suffix of [RETURNED, QUARANTINE_DUMP, RETURNED_DUMP]) {
+    if (!entry.endsWith(suffix)) continue;
+    const op = entry.slice(0, -suffix.length);
+    if (OPERATION_NAME.test(op)) return suffix === QUARANTINE_DUMP ? op : `${op}${RETURNED}`;
+  }
+  return undefined;
+}
+
 /** What a prune keeps besides the live release. */
 export interface PruneKeep {
   /** The release a rollback returns to, and the snapshot taken as the assistant left it. */
@@ -537,10 +563,14 @@ export async function pruneInstance(
     }
   }
   // Operation names sort by start time, and an operation's returned state sorts after what it quarantined first.
-  const quarantines = (await entries(quarantineRoot(layout.root))).sort();
-  const newest = quarantines.filter((entry) => OPERATION_NAME.test(entry.replace(RETURNED, ''))).at(-1);
-  for (const entry of quarantines) {
-    if (entry !== newest) await rm(path.join(quarantineRoot(layout.root), entry), { recursive: true, force: true });
+  const root = quarantineRoot(layout.root);
+  const quarantines = (await entries(root)).map((entry) => ({ entry, name: quarantineName(entry) }));
+  const newest = quarantines
+    .flatMap(({ name }) => (name ? [name] : []))
+    .sort()
+    .at(-1);
+  for (const { entry, name } of quarantines) {
+    if (!name || name !== newest) await rm(path.join(root, entry), { recursive: true, force: true });
   }
   return pruned;
 }

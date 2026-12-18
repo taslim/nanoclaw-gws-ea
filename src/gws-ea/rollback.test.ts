@@ -9,7 +9,7 @@
  * Google Chat health, and `ncl` are faked at their boundaries (see
  * `testing/cutover-fixture.ts`).
  */
-import { mkdirSync, readFileSync, readlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readlinkSync, writeFileSync } from 'node:fs';
 import { mkdir, readdir, readFile, readlink, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -236,6 +236,17 @@ describe('gws-ea rollback when no schema moved', GIT_HEAVY, () => {
 
     expect(err.join('\n')).toContain('keeps no rollback point, so there is nothing to roll back to');
     expect(state.events).toEqual([]);
+  });
+
+  it('uses the kept pins and repairs damaged live Compose during rollback', async () => {
+    const { host, runtime, next, state } = await updatedAssistant();
+    const compose = path.join(runtime.instance_root, 'onecli', 'compose.yaml');
+    const known = await readFile(compose, 'utf8');
+    await writeFile(compose, 'damaged live compose');
+    const { run, err } = cli(host, state, next, runtime);
+    expect(await run(['rollback', '--id', runtime.instance_id, '--yes']), err.join(' ')).toBe(0);
+    expect(await readFile(compose, 'utf8')).toBe(known);
+    expect(state.onecliRestores).toHaveLength(0);
   });
 
   it('refuses an assistant that is turned off, naming gws-ea start and changing nothing', async () => {
@@ -1050,6 +1061,16 @@ describe('OneCLI 1.45.0 -> 1.42.0 gateway rollback', GIT_HEAVY, () => {
     return { host, runtime, next, state };
   }
 
+  it('can back up and restore Postgres with the saved release when the live Compose file is damaged', async () => {
+    const { host, runtime, next, state } = await upgradedAssistant();
+    const compose = path.join(runtime.instance_root, 'onecli', 'compose.yaml');
+    await writeFile(compose, 'unreadable live compose');
+    const { run, err } = cli(host, state, next, runtime);
+    expect(await run(['rollback', '--id', runtime.instance_id, '--yes']), err.join(' ')).toBe(0);
+    expect(state.onecliDbState).toBe('1.42-initial');
+    expect(await readFile(compose, 'utf8')).toContain('ghcr.io/onecli/onecli:1.42.0');
+  });
+
   it('restores the 1.42.0 OneCLI Postgres backup during a code-only rollback while keeping post-update conversations', async () => {
     const { host, runtime, next, state } = await upgradedAssistant();
     await converse(runtime, 'm2');
@@ -1060,6 +1081,7 @@ describe('OneCLI 1.45.0 -> 1.42.0 gateway rollback', GIT_HEAVY, () => {
     const { run, transcript } = cli(host, state, next, runtime);
     expect(await run(['rollback', '--id', runtime.instance_id])).toBe(0);
     expect(transcript.join('\n')).toContain('OneCLI credentials and grants were restored');
+    expect(transcript.join('\n')).toContain('Check access for groups created since the upgrade');
     expect(transcript.join('\n')).not.toContain('Only its code went back');
 
     await expectRolledBack(host, runtime, next, state);
@@ -1154,7 +1176,18 @@ describe('OneCLI 1.45.0 -> 1.42.0 gateway rollback', GIT_HEAVY, () => {
     records.killReturning = true;
     await killRollback(host, runtime, state, next, {});
     expect(state.onecliDbState).toBe('1.42-initial');
-    await pointCurrent(layoutOf(host, runtime), releaseName(next.commit));
+    const layout = layoutOf(host, runtime);
+    await pointCurrent(layout, releaseName(next.commit));
+    // Interrupt the return after the dump moved to its returned path but before the gateway comes up.
+    state.hangAt = 'stamp';
+    await killRollback(host, runtime, state, next, {});
+    delete state.hangAt;
+    expect(await exists(state.onecliBackups[1]!)).toBe(false);
+    await expect(readlink(runtime.checkout_root)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(state.onecliDbState).toBe('1.45-with-later-grants');
+    reboot(state, runtime);
+    expect(state.running).toBe(false);
+    const resumedAt = state.commands.length;
     const atStart: string[] = [];
     state.onStart = () => {
       atStart.push(state.onecliDbState);
@@ -1164,6 +1197,11 @@ describe('OneCLI 1.45.0 -> 1.42.0 gateway rollback', GIT_HEAVY, () => {
     expect(await run(['rollback', '--id', runtime.instance_id, '--yes'])).toBe(1);
     expect(err.join('\n')).toContain('went back');
     expect(atStart).toEqual(['1.45-with-later-grants']);
+    expect(
+      state.commands
+        .slice(resumedAt)
+        .filter(({ command, args }) => command === 'docker' && args[0] === 'compose' && args.includes('up')),
+    ).toHaveLength(1);
     expect(state.onecliRestores).toEqual([state.onecliBackups[0]!.replace('.building/', '/'), state.onecliBackups[1]]);
     expect(await exists(state.onecliBackups[1]!)).toBe(false);
     expect(await readOperationRecord(host.paths, runtime.instance_id)).toBeUndefined();
@@ -1194,11 +1232,6 @@ describe('OneCLI 1.45.0 -> 1.42.0 gateway rollback', GIT_HEAVY, () => {
     reboot(state, runtime);
     await migratedByNext(runtime, 'm-upgraded');
     state.onecliDbState = '1.45-with-new-grants';
-    let atStart: string | undefined;
-    state.onStart = () => {
-      const quarantine = state.onecliBackups[1];
-      if (quarantine) atStart = readFileSync(quarantine, 'utf8');
-    };
     const confirmRollback = vi.fn(async () => true);
     const { run } = cli(host, state, next, runtime, { confirmRollback });
     expect(await run(['rollback', '--id', runtime.instance_id])).toBe(0);
@@ -1206,9 +1239,7 @@ describe('OneCLI 1.45.0 -> 1.42.0 gateway rollback', GIT_HEAVY, () => {
     expect(readCentralMigrations(runtime.state_root)).toEqual([...LIVE_MIGRATIONS]);
     expect(state.onecliDbState).toBe('1.42-initial');
     expect(state.onecliBackups).toHaveLength(2);
-    expect(atStart).toContain('1.45-with-new-grants');
-    // Only a failed rollback can use the quarantined SQL. A successful rollback prunes it.
-    expect(await exists(state.onecliBackups[1]!)).toBe(false);
+    expect(await readFile(state.onecliBackups[1]!, 'utf8')).toContain('1.45-with-new-grants');
   });
 
   it('restores the 1.42.0 Postgres backup when reverting a snapshotted update killed after OneCLI migrated', async () => {

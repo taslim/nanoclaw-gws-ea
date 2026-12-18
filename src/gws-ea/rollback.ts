@@ -32,6 +32,7 @@ import { committedTree } from './checkout.js';
 import {
   assistantImageDocker,
   cutoverOnecli,
+  databaseGateway,
   fenceInstance,
   finishFollowUps,
   openCutoverHost,
@@ -52,7 +53,7 @@ import { assertInstanceCreated, loadCreatedRuntime, type InstanceOperation } fro
 import { readOnecliBackup } from './onecli-backup.js';
 import {
   advanceOperation,
-  assertNotCommitted,
+  operationForRecovery,
   beginOperation,
   beginOperationReturn,
   closeOperationFailed,
@@ -60,7 +61,6 @@ import {
   discardOperation,
   planFollowUps,
   readContinuingOperation,
-  readOperationRecord,
   readRollbackPoint,
   recordOperationFacts,
   reservationAt,
@@ -505,6 +505,14 @@ export function rollbackPreviewLines(preview: RollbackPreview, timezone: string)
   ];
 }
 
+export function restoredOnecliDetails(outcome: Extract<RollbackOutcome, { kind: 'rolled_back' }>): string[] {
+  if (outcome.onecliDatabase !== 'snapshot') return [];
+  const details = ['OneCLI credentials and grants were restored to their pre-upgrade state.'];
+  if (outcome.mode === 'code_only')
+    details.push('Check access for groups created since the upgrade before sending them new work.');
+  return details;
+}
+
 /** A sentence's tail, for the caller to begin. */
 export function describeRollback(outcome: RollbackOutcome, timezone: string): string {
   switch (outcome.kind) {
@@ -513,11 +521,11 @@ export function describeRollback(outcome: RollbackOutcome, timezone: string): st
         outcome.mode === 'code_only'
           ? `the assistant runs ${releaseLine(outcome.to)} again with its current conversations and memory.`
           : `the assistant runs ${releaseLine(outcome.to)} again on its snapshot from ${formatLocalTime(outcome.snapshotAt, timezone)}; what it recorded since is kept in ${outcome.keptAt}.`;
-      const gateway =
-        outcome.onecliDatabase === 'snapshot'
-          ? ' OneCLI credentials and grants were restored to their pre-upgrade state.'
-          : '';
-      return runs + gateway + (outcome.signInNeeded ? ` ${outcome.signInNeeded}.` : '');
+      return [
+        runs,
+        ...restoredOnecliDetails(outcome),
+        ...(outcome.signInNeeded ? [`${outcome.signInNeeded}.`] : []),
+      ].join(' ');
     }
     case 'update_discarded':
       return `the update to ${releaseLine(outcome.discarded)} was discarded, and the assistant runs ${releaseLine(outcome.release)} again.`;
@@ -749,8 +757,9 @@ export async function verifyGatewayBackup(host: CutoverHost, snapshot: string): 
 export async function restoreUpdateGateway(host: CutoverHost, update: OperationRecord): Promise<OperationRecord> {
   const snapshot = operationName(update.started_at);
   await verifyGatewayBackup(host, snapshot);
+  const gateway = await databaseGateway(host, update.from);
   await recordOperationFacts(host.operation, { onecli_upgrade: 'restoring' });
-  await cutoverOnecli(host).restoreDatabase(host.onecli, host.layout.onecliSnapshotBackup(snapshot));
+  await cutoverOnecli(host).restoreDatabase(gateway, host.layout.onecliSnapshotBackup(snapshot));
   return recordOperationFacts(host.operation, { onecli_upgrade: 'restored' });
 }
 
@@ -782,11 +791,12 @@ async function restoreOnecliForRollback(rollback: Rollback): Promise<void> {
     reporter,
     { id: 'restore_gateway_database', label: "Restoring OneCLI's pre-upgrade database…" },
     async () => {
+      const gateway = await databaseGateway(rollback, rollback.from);
       if (!(await exists(quarantineBackup))) {
-        await cutoverOnecli(rollback).backupDatabase(rollback.onecli, quarantineBackup);
+        await cutoverOnecli(rollback).backupDatabase(gateway, quarantineBackup, 'archive');
       }
       await readOnecliBackup(quarantineBackup, rollback.onecli.instanceId);
-      await cutoverOnecli(rollback).restoreDatabase(rollback.onecli, snapshotBackup);
+      await cutoverOnecli(rollback).restoreDatabase(gateway, snapshotBackup);
     },
   );
 }
@@ -805,7 +815,7 @@ async function goBack(rollback: Rollback): Promise<void> {
   const restore = async () => {
     await returnQuarantinedState(layout, rollback.op);
     if (await exists(quarantineBackup)) {
-      await cutoverOnecli(rollback).restoreDatabase(rollback.onecli, quarantineBackup);
+      await cutoverOnecli(rollback).restoreDatabase(await databaseGateway(rollback, rollback.from), quarantineBackup);
       await rename(quarantineBackup, layout.onecliReturnedBackup(rollback.op));
       await syncDirectory(path.dirname(quarantineBackup));
     }
@@ -1005,8 +1015,7 @@ async function runRollback(rollback: Rollback, start: OperationRecord): Promise<
     }
   } catch (error) {
     if (deliberate(error)) throw error;
-    await assertNotCommitted(operation, error);
-    const failed = (await readOperationRecord(operation.paths, operation.instanceId)) ?? record;
+    const failed = await operationForRecovery(operation, error);
     if (rollback.reverting) {
       // After quarantine, the database may be empty or partially imported. A fix-forward must never use it.
       if (failed.phase === 'snapshotted' && (await exists(layout.onecliQuarantineBackup(rollback.op)))) {

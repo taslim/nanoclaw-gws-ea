@@ -41,6 +41,7 @@ vi.mock('../../config.js', async () => {
 
 const TEST_DIR = '/tmp/nanoclaw-test-cli-groups';
 
+import * as capabilities from '../../capabilities.js';
 import { GROUPS_DIR } from '../../config.js';
 import { initTestDb, closeDb, runMigrations, createAgentGroup, getDb } from '../../db/index.js';
 import { getRegisteredMigrations } from '../../db/migrations/index.js';
@@ -783,6 +784,34 @@ describe('groups config --capabilities', () => {
   it('starts every group at all and shows it in config get', async () => {
     const shown = await dispatch({ id: 'get', command: 'groups-config-get', args: { id: GID } }, { caller: 'host' });
     expect(shown).toMatchObject({ ok: true, data: { capabilities: 'all' } });
+  });
+
+  it('checks speed against the provider that won while a mixed capability update waited', async () => {
+    const prepare = capabilities.updateGroupCapabilities;
+    const pending = vi.spyOn(capabilities, 'updateGroupCapabilities').mockImplementationOnce(async (...args) => {
+      expect((await update({ provider: TURBO_PROVIDER })).ok).toBe(true);
+      return prepare(...args);
+    });
+    try {
+      const changed = await update({ speed: 'fast', capabilities: 'reply' });
+      expect(changed.ok).toBe(false);
+      expect(errorMessage(changed)).toContain(TURBO_PROVIDER);
+      expect(await getContainerConfig(GID)).toMatchObject({ provider: TURBO_PROVIDER, speed: null });
+      expect(await stored()).toBe('all');
+    } finally {
+      pending.mockRestore();
+    }
+  });
+
+  it('keeps a just-saved speed and capability pair valid if a provider-only edit runs second', async () => {
+    expect((await update({ speed: 'fast', capabilities: 'reply' })).ok).toBe(true);
+    const change = await update({ provider: TURBO_PROVIDER });
+    expect(change.ok).toBe(false);
+    expect(errorMessage(change)).toContain(TURBO_PROVIDER);
+    expect(await getContainerConfig(GID)).toMatchObject({ speed: 'fast' });
+    expect(await stored()).toEqual(['reply']);
+    expect((await update({ provider: TURBO_PROVIDER, speed: '' })).ok).toBe(true);
+    expect(await getContainerConfig(GID)).toMatchObject({ provider: TURBO_PROVIDER, speed: null });
   });
 
   it('stores a host-set list in registry order, and all again on request', async () => {

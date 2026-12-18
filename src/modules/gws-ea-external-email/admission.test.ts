@@ -278,26 +278,32 @@ describe('the session admission external-email registers', () => {
     expect(await wakeContainer(await sessionFor(group))).toBe(true);
     expect(grantsAtStart).toEqual(kind === 'sealed' ? [MODEL_SECRET.id] : [MODEL_SECRET.id, APP_SECRET.id]);
     if (kind === 'sealed') {
-      expect(vi.mocked(fetch).mock.calls.every(([, init]) => (init?.method ?? 'GET') === 'GET')).toBe(true);
+      const writes = vi.mocked(fetch).mock.calls.filter(([, init]) => (init?.method ?? 'GET') !== 'GET');
+      expect(writes.map(([url, init]) => [String(url), init?.method])).toEqual([
+        ['http://127.0.0.1:15001/v1/cache/invalidate', 'POST'],
+      ]);
     }
     expect(readProviderCredentials(DATA_DIR).providers.claude).toEqual([MODEL_SECRET.id, APP_SECRET.id]);
   });
 
-  it('refuses to start if the sealed grants drift during driver preparation', async () => {
-    const { id } = await externalEmail();
-    const { handle, stopped } = fakeHandle(id);
-    const start = vi.spyOn(handle, 'start');
-    prepare.mockImplementation(async () => {
-      gateway.agents.get(id)!.secrets.push(APP_SECRET.id);
-      return handle;
-    });
+  it.each(['secrets', 'connections'] as const)(
+    'refuses to start if sealed %s drift during driver preparation',
+    async (kind) => {
+      const { id } = await externalEmail();
+      const { handle, stopped } = fakeHandle(id);
+      const start = vi.spyOn(handle, 'start');
+      prepare.mockImplementation(async () => {
+        gateway.agents.get(id)![kind].push(APP_SECRET.id);
+        return handle;
+      });
 
-    expect(await wakeContainer(await sessionFor(id))).toBe(false);
-    expect(start).not.toHaveBeenCalled();
-    expect(stopped).toContain('start-failed');
-    expect(isContainerRunning(SESSION)).toBe(false);
-    expect(await getSessionClaim(SESSION)).toMatchObject({ claimed_by: null, container_ref: null });
-  });
+      expect(await wakeContainer(await sessionFor(id))).toBe(false);
+      expect(start).not.toHaveBeenCalled();
+      expect(stopped).toContain('start-failed');
+      expect(isContainerRunning(SESSION)).toBe(false);
+      expect(await getSessionClaim(SESSION)).toMatchObject({ claimed_by: null, container_ref: null });
+    },
+  );
 
   it('gives it a gateway identity holding only the model credential at each start, and leaves main grants untouched', async () => {
     const ee = await externalEmail();
@@ -342,6 +348,23 @@ describe('the session admission external-email registers', () => {
     for (const [, drift] of DRIFTS) await drift(other);
 
     await expect(admit(other.id)).resolves.toBeUndefined();
+  });
+
+  it('stops a surviving sealed session if an app grant appears while acquiring its lease', async () => {
+    const { id } = await externalEmail();
+    const { handle, stopped } = fakeHandle(id);
+    await sessionFor(id);
+    snapshots.push({ handle, phase: 'running' } as SupervisedSnapshot);
+    const release = vi.fn(async () => undefined);
+    ensure.mockImplementationOnce(async () => {
+      gateway.agents.get(id)!.connections.push('late-connection');
+      return { contribution: { networkAccess: { endpoint: 'localhost', target: { kind: 'host' as const } } }, release };
+    });
+    expect(await adoptRunningSessions()).toEqual({ adopted: 0, stopped: 1 });
+    expect(release).toHaveBeenCalledOnce();
+    expect(stopped).toEqual(['gateway-adoption-failed']);
+    expect(isContainerRunning(SESSION)).toBe(false);
+    expect(await getSessionClaim(SESSION)).toMatchObject({ claimed_by: null, container_ref: null });
   });
 
   it('stops a drifted running external-email at adoption without asking the gateway, and adopts one as stamped', async () => {

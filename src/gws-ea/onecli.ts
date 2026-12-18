@@ -4,6 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { isErrno } from '../community-portal/errors.js';
 import { createOnecliAdmin, fetchOnecliApiKey, onecliInjection } from './onecli-admin.js';
 import { POSTGRES_DUMP_MAX_BYTES, readOnecliBackup, writeOnecliBackup } from './onecli-backup.js';
+import { assertConvertiblePolicies, POLICY_LOSS_QUERY } from './onecli-upgrade-policy.js';
 import { isRegularFile, preparePrivateDirectory } from './paths.js';
 import { PRESENT, type Observation } from './phases.js';
 import { EXACT_VERSION_PATTERN, onecliUsesAgentGrants } from './pins.js';
@@ -59,7 +60,8 @@ const UP_TIMEOUT_MS = (ONECLI_WAIT_TIMEOUT_SECONDS + 120) * 1_000;
 const INSPECT_TIMEOUT_MS = 30_000;
 const POSTGRES_DUMP_TIMEOUT_MS = 120_000;
 const CONVERSION_POLL_MS = 1_000;
-const CONVERSION_LIMIT_MS = 30_000;
+// Health can precede the background grant conversion. Leave room for it and the final API checks.
+const CONVERSION_LIMIT_MS = 90_000;
 
 export type OnecliCommand = SanitizedCommand;
 export type OnecliCommandRunner = SanitizedCommandRunner;
@@ -214,7 +216,10 @@ interface InstanceOnecliImages extends OnecliServiceImages {
  * wrapper tag, whose hash its image's provenance label carries. A missing file
  * raises the underlying ENOENT for the caller to interpret.
  */
-async function instanceOnecliImages(layout: OnecliRuntimeLayout, pins: OnecliPins): Promise<InstanceOnecliImages> {
+export async function instanceOnecliImages(
+  layout: OnecliRuntimeLayout,
+  pins: OnecliPins,
+): Promise<InstanceOnecliImages> {
   const images = parseOnecliComposeImages(await readOwnerOnlyFile(layout.composeFile));
   const pinned = onecliGatewayImage(pins);
   if (images.app !== pinned) {
@@ -408,6 +413,8 @@ async function ensureOnecliPostgresRunning(docker: OnecliDocker): Promise<void> 
   await composeUp(docker, ['postgres']);
 }
 
+export type OnecliBackupPurpose = 'grant_conversion' | 'archive';
+
 /**
  * Stop `app` and `gateway` so no client writes to Postgres, then dump the
  * OneCLI database atomically to `backupFile` (owner-only, private stdout).
@@ -415,11 +422,39 @@ async function ensureOnecliPostgresRunning(docker: OnecliDocker): Promise<void> 
 export async function backupOnecliDatabase(
   layout: OnecliRuntimeLayout,
   backupFile: string,
+  purpose: OnecliBackupPurpose,
   dependencies: Pick<OnecliRuntimeDependencies, 'dockerCommandRunner' | 'ambientEnv'> = {},
 ): Promise<void> {
   const docker = dockerContext(layout, dependencies);
   await stopOnecliServices(docker, ['app', 'gateway']);
   await ensureOnecliPostgresRunning(docker);
+  // Run this before the first new boot, while neither the policy editor nor the gateway can write.
+  if (purpose === 'grant_conversion') {
+    const inspection = await docker
+      .runner({
+        ...buildComposeInvocation(layout, [
+          'exec',
+          '-T',
+          'postgres',
+          'sh',
+          '-ceu',
+          'psql -XqAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" "$POSTGRES_DB"',
+        ]),
+        env: docker.environment,
+        input: POLICY_LOSS_QUERY,
+        privateOutput: true,
+        outputLimitBytes: 1024 * 1024,
+        timeoutMs: INSPECT_TIMEOUT_MS,
+      })
+      .catch((cause: unknown) => {
+        throw new GwsEaError(
+          'onecli_policy_unreadable',
+          'Cannot inspect OneCLI project policies. Check the legacy database before upgrading.',
+          { cause },
+        );
+      });
+    assertConvertiblePolicies(inspection.stdout);
+  }
   const dump = await docker.runner({
     ...buildComposeInvocation(layout, [
       'exec',
@@ -438,9 +473,10 @@ export async function backupOnecliDatabase(
 }
 
 /**
- * Stop `app` and `gateway`, drop and recreate the OneCLI Postgres database,
- * and restore `backupFile` with `ON_ERROR_STOP=1`. Never drops the database
- * before validating the backup file is complete.
+ * Validate the backup before touching the running stack. A killed Docker
+ * client can leave dropdb, createdb or psql running inside the container.
+ * Stop the owned Postgres container too, so no earlier import can race a
+ * retry. Bring up only Postgres and wait for its health check before dropping.
  */
 export async function restoreOnecliDatabase(
   layout: OnecliRuntimeLayout,
@@ -449,7 +485,7 @@ export async function restoreOnecliDatabase(
 ): Promise<void> {
   const sql = await readOnecliBackup(backupFile, layout.instanceId);
   const docker = dockerContext(layout, dependencies);
-  await stopOnecliServices(docker, ['app', 'gateway']);
+  await stopOnecliServices(docker);
   await ensureOnecliPostgresRunning(docker);
   await docker.runner({
     ...buildComposeInvocation(layout, [

@@ -14,16 +14,22 @@ import { CHAT_HEALTH_ARGS, chatReceiving, parseChatHealth } from './chat-health.
 import { observeLiveCheckout } from './checkout.js';
 import { runStep, type StepReporter } from './events.js';
 import { loadCreatedRuntime, type InstanceOperation } from './journal.js';
-import { readKeptRelease } from './kept-release.js';
+import { keptReleaseFiles, readKeptRelease, readReleaseReceipt } from './kept-release.js';
 import { runInstanceNclJson, type InstanceNclOptions } from './ncl.js';
-import { backupOnecliDatabase, observeOnecliRuntime, reconcileOnecliRuntime, restoreOnecliDatabase } from './onecli.js';
+import {
+  backupOnecliDatabase,
+  instanceOnecliImages,
+  observeOnecliRuntime,
+  reconcileOnecliRuntime,
+  restoreOnecliDatabase,
+  type OnecliBackupPurpose,
+} from './onecli.js';
 import type { OnecliPins, OnecliRuntimeLayout } from './onecli-compose.js';
 import {
   addFollowUps,
   completeFollowUp,
   readOperationRecord,
   readRollbackPoint,
-  reservationAt,
   type OperationFollowUp,
   type OperationNodePathChange,
   type OperationStop,
@@ -32,7 +38,7 @@ import { canonicalPath, isWithinDirectory, type ControlPlanePaths } from './path
 import type { Observation } from './phases.js';
 import { pollUntil } from './poll.js';
 import { buildToolEnvironment, runSanitizedCommand, type SanitizedCommandRunner } from './process.js';
-import { instanceOnecliLayout, readDeployedSetup } from './provision.js';
+import { instanceOnecliLayout } from './provision.js';
 import { redact, safeErrorMessage } from './redact.js';
 import { getInstanceReservation } from './registry.js';
 import {
@@ -461,7 +467,7 @@ export interface CutoverOnecli {
   /** Health only, never repairing, once a release serves. */
   observe(layout: OnecliRuntimeLayout, pins: OnecliPins): Promise<Observation>;
   /** Stop app/gateway and dump OneCLI Postgres atomically to `backupFile`. */
-  backupDatabase(layout: OnecliRuntimeLayout, backupFile: string): Promise<void>;
+  backupDatabase(layout: OnecliRuntimeLayout, backupFile: string, purpose: OnecliBackupPurpose): Promise<void>;
   /** Stop app/gateway and restore OneCLI Postgres from `backupFile`. */
   restoreDatabase(layout: OnecliRuntimeLayout, backupFile: string): Promise<void>;
 }
@@ -504,8 +510,20 @@ export interface CutoverHost {
 }
 
 export async function releasePins(host: CutoverHost, release: ReleaseCoordinates): Promise<OnecliPins> {
-  const { onecli } = await readDeployedSetup(host.operation.paths, reservationAt(host.reservation, release));
+  const { onecli } = await readReleaseReceipt(host.operation.paths, host.runtime, release.deployed_commit);
   return { gateway: onecli.gateway };
+}
+
+/**
+ * Postgres may need to be restored before the switch can replace a broken
+ * live Compose file. Keep the same project, secrets, and working directory,
+ * but run database commands with the verified file of the release we left.
+ */
+export async function databaseGateway(host: CutoverHost, release: ReleaseCoordinates): Promise<OnecliRuntimeLayout> {
+  const kept = keptReleaseFiles(host.layout.kept(releaseName(release.deployed_commit)));
+  const layout = { ...host.onecli, composeFile: kept.compose };
+  await instanceOnecliImages(layout, await releasePins(host, release));
+  return layout;
 }
 
 async function readCutoverRuntime(
@@ -596,7 +614,7 @@ export function cutoverOnecli(host: CutoverHost): CutoverOnecli {
     observe: dependencies.onecli?.observe ?? ((layout, pins) => observeOnecliRuntime(layout, pins, boundaries)),
     backupDatabase:
       dependencies.onecli?.backupDatabase ??
-      ((layout, backupFile) => backupOnecliDatabase(layout, backupFile, boundaries)),
+      ((layout, backupFile, purpose) => backupOnecliDatabase(layout, backupFile, purpose, boundaries)),
     restoreDatabase:
       dependencies.onecli?.restoreDatabase ??
       ((layout, backupFile) => restoreOnecliDatabase(layout, backupFile, boundaries)),

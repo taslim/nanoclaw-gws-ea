@@ -16,7 +16,6 @@ import {
 import { normalizePersonName, type PersonName, type NameOwner } from './person-name.js';
 import { publishedGoogleSecretIds } from '../modules/gws-ea-google/gateway-grants.js';
 import type { ProviderCredentialMetadata } from '../provider-credential.js';
-import { getProviderHostContract } from '../provider-contracts/index.js';
 import { ianaTimezone } from '../timezone.js';
 
 export const MAIN_TEMPLATE = 'gws-ea/main';
@@ -52,7 +51,7 @@ export interface MainIdentityDependencies {
   readonly onecliPins: OnecliPins;
   readonly runNcl?: (config: InstanceRuntimeConfig, args: readonly string[]) => Promise<unknown>;
   readonly onecliAdmin?: (config: InstanceRuntimeConfig) => Promise<OnecliAdmin>;
-  readonly providerCredential?: ProviderCredentialMetadata;
+  readonly providerCredential: ProviderCredentialMetadata;
 }
 
 function safeString(value: unknown, label: string, maxLength = 256): string {
@@ -161,41 +160,17 @@ function sameAddresses(held: unknown, declared: readonly string[]): boolean {
   return holding.size === held.length && held.length === declared.length && declared.every((e) => holding.has(e));
 }
 
-/**
- * Resolve the one unambiguous model secret ID in OneCLI for `provider`. Uses
- * exact credential metadata when supplied, otherwise falls back to the
- * provider's declared model endpoint hostnames.
- */
+// Endpoint ownership alone does not identify a provider credential. Use the
+// release's complete injection metadata, including the path and header.
 export function resolveModelSecretId(
   secrets: readonly Record<string, unknown>[],
-  provider: string,
-  providerCredential?: ProviderCredentialMetadata,
+  providerCredential: ProviderCredentialMetadata,
 ): string | undefined {
-  if (providerCredential !== undefined) {
-    const found = findCredentialSecret(secrets, providerCredential, {
-      ambiguous: `More than one OneCLI secret matches ${providerCredential.name}`,
-      conflict: `An existing OneCLI secret named ${providerCredential.name} has incompatible metadata`,
-    });
-    return typeof found?.id === 'string' && found.id.length > 0 ? found.id : undefined;
-  }
-  const endpoints = getProviderHostContract(provider)?.modelEndpoints;
-  const hosts = new Set(
-    [endpoints?.api, endpoints?.subscription]
-      .filter((value): value is string => value !== undefined)
-      .map((value) => new URL(value).hostname),
-  );
-  if (hosts.size === 0) return undefined;
-  const candidates = secrets.filter(
-    (secret): secret is Record<string, unknown> & { id: string } =>
-      typeof secret.id === 'string' &&
-      secret.id.length > 0 &&
-      typeof secret.hostPattern === 'string' &&
-      hosts.has(secret.hostPattern),
-  );
-  if (candidates.length > 1) {
-    throw new GwsEaError('ambiguous_onecli_secret', `More than one OneCLI secret matches provider ${provider}`);
-  }
-  return candidates[0]?.id;
+  const found = findCredentialSecret(secrets, providerCredential, {
+    ambiguous: `More than one OneCLI secret matches ${providerCredential.name}`,
+    conflict: `An existing OneCLI secret named ${providerCredential.name} has incompatible metadata`,
+  });
+  return typeof found?.id === 'string' && found.id.length > 0 ? found.id : undefined;
 }
 
 /**
@@ -208,7 +183,7 @@ async function reconcileMainGatewayAccess(
   agentGroupId: string,
   provider: string,
   pins: OnecliPins,
-  providerCredential?: ProviderCredentialMetadata,
+  providerCredential: ProviderCredentialMetadata,
 ): Promise<string> {
   let agent = exactAgent(await admin.listAgents(), agentGroupId);
   if (!agent) {
@@ -218,7 +193,11 @@ async function reconcileMainGatewayAccess(
   }
   if (!onecliUsesAgentGrants(pins.gateway)) {
     if (agent.secretMode !== 'all') {
-      throw new GwsEaError('onecli_secret_mode_mismatch', 'Canonical main lacks all-secret access on legacy OneCLI');
+      throw new GwsEaError(
+        'onecli_secret_mode_mismatch',
+        `Legacy OneCLI requires all-secret access for main. Verify that agent ${agent.id} belongs to group ${agentGroupId}. ` +
+          'Only if you trust main with every secret, restore its all mode in legacy OneCLI and run gws-ea resume. See the operator guide for recovery.',
+      );
     }
     return agent.id;
   }
@@ -230,7 +209,7 @@ async function reconcileMainGatewayAccess(
   }
 
   const secrets = await admin.listSecrets();
-  const modelId = resolveModelSecretId(secrets, provider, providerCredential);
+  const modelId = resolveModelSecretId(secrets, providerCredential);
   if (modelId === undefined) {
     throw new GwsEaError(
       'onecli_model_credential_missing',

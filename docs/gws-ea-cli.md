@@ -428,16 +428,49 @@ schemas or an explicit `--snapshot` require restoration. The preview explains
 what the assistant retains.
 
 The OneCLI upgrade from 1.42.0 to 1.45.0 converts access to per-agent grants.
+Before the first 1.45 boot, the assistant stops the gateway and its policy
+editor, then checks each project's policies. The upgrade stops if conversion
+would drop a network or behavioral rule or change a blocking project default
+to allow. The error lists the project and rule IDs for the current publication,
+draft or legacy policy. Verify an equivalent restriction is in force before
+retiring an affected rule. Publish the replacement in 1.42 and retry the
+update. If there is no equivalent protection, keep the assistant on 1.42.
+The [upstream converter](https://github.com/onecli/onecli/blob/v1.45.0/packages/api/src/services/policy-grant-conversion/convert.ts)
+retains blocklist entries and can report success after discarding other rules.
+
 Rolling back across this upgrade always restores the pre-upgrade OneCLI
 database. Credential and grant changes made after the upgrade no longer apply,
-even on a code-only rollback. Treat the database dump in the assistant's
-private snapshot as sensitive.
+even on a code-only rollback. The assistant keeps the replaced database in
+its newest private `quarantine/` as an owner-only SQL dump. A later quarantine
+replaces it when cleanup runs. Treat both the snapshot and quarantine dumps
+as sensitive. The quarantined credentials stay inactive. After a code-only
+rollback, groups created since the upgrade still exist in NanoClaw. Their
+OneCLI identities and any grants added since the snapshot are absent from
+the restored database. Check each group's required access before resuming
+its work. A normal new session can create its identity and attach its model
+credential. Review any other grants under the restored release's policy.
 
 Main keeps its model and seven standard Google credentials. On OneCLI 1.45.0,
 a helper with Calendar access receives a separate Calendar-only token on
 `www.googleapis.com`. The shared Calendar and Drive credential is reserved
 for Main with both capabilities. Existing operator grants stay in place.
 The assistant's host continues to hold principal-added app credentials.
+Before committing a narrower selection the host confirms revocation with
+OneCLI and waits for the local gateway to acknowledge cache invalidation.
+Requests already in flight can finish. If the gateway cannot confirm the
+change, the saved selection stays in place and the host retries its grants.
+Sealed agents need only their model credential and must have no app
+connections, including when the host adopts a running session.
+
+An unfinished 1.42 setup expects Main to have all-secret access. If
+`onecli_secret_mode_mismatch` stops setup, use that assistant's **1.42**
+admin API to check the reported agent ID and group identifier in
+`GET /v1/agents`. Only if they identify Main and you trust it with every
+secret, send `PATCH /v1/agents/<agent-id>/secret-mode` with
+`{"mode":"all"}`, confirm `secretMode` is `all` on a fresh read and run
+`gws-ea resume --id <assistant-id>`. Keep the admin key on the host.
+If access was restricted intentionally, leave setup paused. Never use
+this recovery for another agent or a grants-based gateway.
 
 Repeat `remove` to continue its teardown journal. External
 resource abandonment needs the command's explicit `--abandon` selection.

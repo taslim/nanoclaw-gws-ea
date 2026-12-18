@@ -78,7 +78,7 @@ export function hostOnecliAdmin(): OnecliAdmin {
   const url = process.env.ONECLI_URL || stored?.ONECLI_URL;
   const key = process.env.ONECLI_API_KEY || stored?.ONECLI_API_KEY;
   if (!url || !key) throw new Error('OneCLI credentials are required to reconcile Google access');
-  return createOnecliAdmin(url, key);
+  return createOnecliAdmin(url, key, { gatewayUrl: process.env.ONECLI_GATEWAY_URL });
 }
 
 interface GrantPolicy {
@@ -99,6 +99,10 @@ export interface ReconcileGroupGoogleGrantsOptions extends GrantPolicy {
   };
 }
 
+function requireRestrictedAccess(agent: OnecliAgent): void {
+  if (agent.secretMode === 'all') throw new Error(`OneCLI agent for group ${agent.identifier} has unrestricted access`);
+}
+
 /**
  * Called under the group's capability lock. Confirm revocations before the
  * selection can change. New access is safe only after the new selection commits.
@@ -115,8 +119,6 @@ export async function prepareGroupGoogleGrants(
     throw new Error(`No container config for group: ${agentGroupId}`);
   }
   const published = batch?.published ?? publishedGoogleSecretIds(await admin.listSecrets(), ONECLI_GOOGLE_CREDENTIALS);
-  if (published.size === 0) return;
-
   const matches = batch
     ? (batch.agentsByGroup.get(agentGroupId) ?? [])
     : (await admin.listAgents()).filter((agent) => agent.identifier === agentGroupId);
@@ -124,7 +126,8 @@ export async function prepareGroupGoogleGrants(
     throw new Error(`Multiple OneCLI agents claim group ${agentGroupId}`);
   }
   let agent = matches[0];
-  if (!agent && !options.createMissingAgent) return;
+  if (agent) requireRestrictedAccess(agent);
+  if (published.size === 0 || (!agent && !options.createMissingAgent)) return;
   // The control plane verifies main's grants *before* publishing its ID.
   // Never classify that group as a peer from a batch-wide or startup snapshot.
   const mainId = await (options.mainGroupId ?? readMainAgentGroupId)();
@@ -137,8 +140,8 @@ export async function prepareGroupGoogleGrants(
     const refreshed = (await admin.listAgents()).filter((entry) => entry.identifier === agentGroupId);
     if (refreshed.length !== 1) throw new Error(`OneCLI agent for group ${agentGroupId} could not be resolved`);
     agent = refreshed[0]!;
+    requireRestrictedAccess(agent);
   }
-  if (agent.secretMode === 'all') throw new Error(`OneCLI agent for group ${agentGroupId} has unrestricted access`);
 
   const readGrants = async () => new Set(await admin.listAgentSecretGrants(agent.id));
   let granted = await readGrants();
@@ -149,6 +152,9 @@ export async function prepareGroupGoogleGrants(
     if (revoked.some((id) => granted.has(id)))
       throw new Error(`OneCLI did not revoke Google access for ${agentGroupId}`);
   }
+  // Edits and admission must also confirm a prior DELETE whose acknowledgement
+  // was lost. The batch also confirms any outstanding writes once at the end.
+  if (revoked.length || !batch) await admin.invalidateGatewayCache();
   const missing = [...wanted].filter((id) => !granted.has(id));
   if (!missing.length) return;
   return async () => {
@@ -156,6 +162,7 @@ export async function prepareGroupGoogleGrants(
     const verified = await readGrants();
     if (missing.some((id) => !verified.has(id)))
       throw new Error(`OneCLI did not grant Google access to ${agentGroupId}`);
+    if (!batch) await admin.invalidateGatewayCache();
   };
 }
 
@@ -184,8 +191,6 @@ export async function reconcileAllGoogleGrants(
   dependencies: ReconcileAllGoogleGrantsDependencies = {},
 ): Promise<void> {
   const published = publishedGoogleSecretIds(await admin.listSecrets(), ONECLI_GOOGLE_CREDENTIALS);
-  if (published.size === 0) return;
-
   const [groups, agents] = await Promise.all([(dependencies.listGroups ?? getAllAgentGroups)(), admin.listAgents()]);
   const isProtected =
     dependencies.isProtected ?? (async (groupId: string) => (await protectedGroupReason(groupId)) !== undefined);
@@ -209,6 +214,15 @@ export async function reconcileAllGoogleGrants(
       // eslint-disable-next-line no-catch-all/no-catch-all -- Finish other groups before reporting the failure for retry.
     } catch (error) {
       firstFailure ??= { error };
+    }
+  }
+  // A retry may find the right grants in storage after losing the gateway's
+  // acknowledgement. Invalidate once even if this pass needed no new writes.
+  if (published.size && agents.length) {
+    try {
+      await admin.invalidateGatewayCache();
+    } catch (error) {
+      if (!firstFailure) throw error;
     }
   }
   if (firstFailure) throw firstFailure.error;
