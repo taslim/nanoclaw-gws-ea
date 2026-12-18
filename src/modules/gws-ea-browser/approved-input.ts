@@ -4,7 +4,7 @@ import type { CDPSession, ElementHandle } from 'playwright-core';
 
 import { isRecord } from '../../gws-ea/validation.js';
 import type { ClickPoint } from './click.js';
-import { bounded, withinTime } from './page-targets.js';
+import { bounded, frameTreeFrames, withinTime, type FrameTreeNode } from './page-targets.js';
 import { buildKeyEventParams, CDP_MODIFIER_SHIFT, resolveKeyDescriptor } from './vendor/input-model.js';
 
 export type ApprovedInput =
@@ -18,6 +18,47 @@ const events = {
   click: ['pointermove', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'],
   key: ['keydown', 'keypress', 'keyup', 'click'],
 };
+
+type FrameTransform = readonly [number, number, number, number, number, number];
+
+/** Chrome reports each content quad in the main viewport, including the
+ * transforms of all its ancestors. Map the unit square to that quad so a
+ * child's CSS pixels can be projected without guessing borders or scale. */
+export async function inputFrameTransforms(
+  session: CDPSession,
+  tree: FrameTreeNode,
+  frameId: string,
+): Promise<FrameTransform[]> {
+  if (frameId === tree.frame.id) return [];
+  const frames = frameTreeFrames(tree);
+  const path: string[] = [];
+  while (frameId !== tree.frame.id) {
+    const parent = frames.find((frame) => frame.id === frameId)?.parentId;
+    if (!parent || path.includes(frameId)) throw new Error('Missing input frame ancestor.');
+    path.push(frameId);
+    frameId = parent;
+  }
+  return Promise.all(
+    path.map(async (id) => {
+      const { backendNodeId } = await session.send('DOM.getFrameOwner', { frameId: id });
+      const {
+        model: { content },
+      } = await session.send('DOM.getBoxModel', { backendNodeId });
+      const [x, y, rightX, rightY, farX, farY, bottomX, bottomY] = content;
+      const [a, b, c, d] = [rightX - x, rightY - y, bottomX - x, bottomY - y];
+      // Perspective can turn a rectangle into a non-parallelogram. Refuse
+      // non-affine or collapsed frames even at review, before offering a grant.
+      if (
+        content.length !== 8 ||
+        !content.every(Number.isFinite) ||
+        Math.abs(a * d - b * c) < 1 ||
+        Math.hypot(x + a + c - farX, y + b + d - farY) > 0.01
+      )
+        throw new Error('Cannot verify the input frame geometry.');
+      return [a, b, c, d, x, y] as const;
+    }),
+  );
+}
 
 /** Install in Chrome's isolated world before the site's first script. This
  * lets the host reject a stale input even when the site commits on a window
@@ -73,23 +114,41 @@ export const ARM_INPUT_SOURCE = String.raw`
   let state = 'armed';
   let hover;
   let keyDown;
-  // Keep Playwright's actual hit-tested point. CDP expects viewport coordinates
+  // Keep the actual hit-tested point. CDP expects viewport coordinates
   // in the main frame, even when the approved control is inside an iframe.
-  const point = () => {
-    if (!hover) return null;
-    let {x, y} = hover;
+  const hit = (target, x, y) => {
+    const found = target.getRootNode().elementFromPoint(x, y);
+    return found && target.contains(found);
+  };
+  const point = (frames, position) => {
+    let aim = hover;
+    if (position) {
+      // prepareClick found a spot away from a covered centre. Its offset
+      // starts at the control's padding edge in the child viewport.
+      const box = node.getBoundingClientRect();
+      const style = getComputedStyle(node);
+      aim = {
+        x:box.left + (parseInt(style.borderLeftWidth, 10) || 0) + position.x,
+        y:box.top + (parseInt(style.borderTopWidth, 10) || 0) + position.y
+      };
+    }
+    if (!aim) return null;
+    let view = window;
     let target = node;
-    for (let view = window; ; view = view.parent) {
-      const hit = target.getRootNode().elementFromPoint(x, y);
-      if (!hit || !target.contains(hit)) return null;
-      if (view === view.top) return {x, y};
+    const matrices = frames.map(frame => new DOMMatrixReadOnly(frame));
+    const {x, y} = matrices.length
+      ? matrices[0].transformPoint({x:aim.x / view.innerWidth, y:aim.y / view.innerHeight})
+      : aim;
+    // Project the same point back into each containing document. A sibling
+    // overlay in any of them must still veto the press or release.
+    for (const matrix of matrices) {
+      const local = matrix.inverse().transformPoint({x, y});
+      if (!hit(target, local.x * view.innerWidth, local.y * view.innerHeight)) return null;
       target = view.frameElement;
       if (!target) return null;
-      const box = target.getBoundingClientRect();
-      const style = view.parent.getComputedStyle(target);
-      x += box.left + target.clientLeft + parseFloat(style.paddingLeft);
-      y += box.top + target.clientTop + parseFloat(style.paddingTop);
+      view = view.parent;
     }
+    return view === view.top && hit(target, x, y) ? {x, y} : null;
   };
   const guard = event => {
     if (!types.includes(event.type)) return;
@@ -142,13 +201,14 @@ export const ARM_INPUT_SOURCE = String.raw`
   input.active = guard;
   // Also clean up after a host crash or loss of the debugger connection.
   const timer = setTimeout(remove, Math.max(0, deadline - Date.now()) + 5000);
-  return phase => {
+  return (phase, frames, position) => {
     if (phase !== 'finish') {
-      if (input.active !== guard || state !== (phase === 'press' ? 'armed' : 'pressed') || !matches()) return null;
+      const required = phase === 'hover' || phase === 'press' ? 'armed' : 'pressed';
+      if (input.active !== guard || state !== required || !matches()) return null;
       // Chrome suppresses keypress when the page cancels keydown. Preserve
       // that behavior when dispatching the character as a separate command.
       if (phase === 'character' && keyDown.defaultPrevented) return 'skip';
-      return key ? true : point();
+      return key ? true : point(frames, position);
     }
     clearTimeout(timer);
     const intact = input.active === guard && input.ready();
@@ -161,8 +221,9 @@ export const ARM_INPUT_SOURCE = String.raw`
 `;
 
 export type InputOutcome = 'activated' | 'changed' | 'uncertain';
-const clickPhases = ['press', 'release'] as const;
+const clickPhases = ['hover', 'press', 'release'] as const;
 const keyPhases = ['press', 'character', 'release'] as const;
+type InputPhase = (typeof clickPhases)[number] | (typeof keyPhases)[number];
 
 /** A Playwright click can queue the release before the press handler has run.
  * Use separate native commands so the isolated guard can veto each step.
@@ -174,26 +235,31 @@ export async function dispatchGuardedInput(
   input: ApprovedInput,
   deadline: number,
   stillAuthorized: () => Promise<boolean>,
+  frameTransforms: () => Promise<FrameTransform[]>,
 ): Promise<InputOutcome> {
-  const check = async (phase: (typeof keyPhases)[number] | 'finish'): Promise<unknown> => {
+  const check = async (phase: InputPhase | 'finish'): Promise<unknown> => {
+    const position = phase === 'hover' && input.kind === 'click' ? input.position : undefined;
+    if (phase === 'hover' && !position) return 'center';
+    const frames = phase !== 'finish' && input.kind === 'click' ? await frameTransforms() : [];
     const response = await session.send('Runtime.callFunctionOn', {
       objectId: guard,
-      functionDeclaration: 'function(phase) {return this(phase);}',
-      arguments: [{ value: phase }],
+      functionDeclaration: 'function(phase, frames, position) {return this(phase, frames, position);}',
+      arguments: [{ value: phase }, { value: frames }, { value: position ?? null }],
       returnByValue: true,
     });
     return response.exceptionDetails ? undefined : response.result.value;
   };
-  let fallback: InputOutcome = 'changed';
+  let lastSent: InputPhase | undefined;
   const remaining = () => Math.max(1, deadline - Date.now());
   const dispatch = async () => {
-    const timeout = deadline - Date.now();
-    if (!(timeout > 0)) return;
-    if (input.kind === 'click') await handle.hover({ position: input.position, timeout });
     for (const phase of input.kind === 'key' ? keyPhases : clickPhases) {
-      if (!(Date.now() < deadline) || !(await withinTime(stillAuthorized(), remaining()))) return;
+      if (!(Date.now() < deadline)) return;
       const permit = await withinTime(check(phase), remaining());
       if (!permit || !(Date.now() < deadline)) return;
+      // A takeover can commit while Chrome is checking the document. Read
+      // authority last, then enqueue this command without another await.
+      // After a press, withholding the release leaves the outcome uncertain.
+      if (!(await withinTime(stillAuthorized(), remaining())) || !(Date.now() < deadline)) return;
       const down = phase === 'press';
       if (input.kind === 'key') {
         if (phase === 'character' && permit === 'skip') continue;
@@ -206,11 +272,22 @@ export async function dispatchGuardedInput(
           keyboard,
           modifiers,
         );
-        fallback = 'uncertain';
+        lastSent = phase;
         await withinTime(session.send('Input.dispatchKeyEvent', params), remaining());
       } else {
+        if (phase === 'hover' && permit === 'center') {
+          await handle.hover({ timeout: remaining() });
+          continue;
+        }
         if (!isRecord(permit) || typeof permit.x !== 'number' || typeof permit.y !== 'number') return;
-        fallback = 'uncertain';
+        if (phase === 'hover') {
+          await withinTime(
+            session.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: permit.x, y: permit.y }),
+            remaining(),
+          );
+          continue;
+        }
+        lastSent = phase;
         await withinTime(
           session.send('Input.dispatchMouseEvent', {
             type: down ? 'mousePressed' : 'mouseReleased',
@@ -227,6 +304,8 @@ export async function dispatchGuardedInput(
   };
   await dispatch().catch(() => undefined);
   const receipt = await bounded(check('finish')).catch(() => undefined);
-  if (fallback === 'changed') return 'changed';
-  return receipt === 'activated' || receipt === 'changed' ? receipt : 'uncertain';
+  if (!lastSent || receipt === 'changed') return 'changed';
+  // A principal's own release can complete the renderer's event sequence.
+  // Only credit a complete sequence to the worker if it sent the release.
+  return lastSent === 'release' && receipt === 'activated' ? 'activated' : 'uncertain';
 }

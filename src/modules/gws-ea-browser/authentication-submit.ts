@@ -1,8 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { selectors, type BrowserContext, type CDPSession, type ElementHandle, type Frame } from 'playwright-core';
 
-import { ARM_INPUT_SOURCE, dispatchGuardedInput, type ApprovedInput, type InputOutcome } from './approved-input.js';
-import { attachFrameTarget, frameTreeFrames } from './page-targets.js';
+import {
+  ARM_INPUT_SOURCE,
+  dispatchGuardedInput,
+  inputFrameTransforms,
+  type ApprovedInput,
+  type InputOutcome,
+} from './approved-input.js';
+import { attachFrameTarget, bounded, frameTreeFrames, type FrameTreeNode } from './page-targets.js';
 
 const exactNodeRootsSource = String.raw`
   const exactNodeRoots = (doc = document) => {
@@ -159,7 +165,7 @@ async function withBoundNodes<T>(
   document: { readonly frameId: string; readonly loaderId: string },
   backendNodeIds: readonly number[],
   refused: T,
-  operation: (session: CDPSession, objectIds: readonly string[]) => Promise<T>,
+  operation: (session: CDPSession, objectIds: readonly string[], frameTree: FrameTreeNode) => Promise<T>,
 ): Promise<T> {
   let attached: Awaited<ReturnType<typeof attachFrameTarget>>;
   try {
@@ -173,9 +179,10 @@ async function withBoundNodes<T>(
   const objectGroup = `gws-ea-auth-${randomUUID()}`;
   try {
     const objectIds: string[] = [];
+    let tree: FrameTreeNode;
     try {
-      const { frameTree } = await session.send('Page.getFrameTree');
-      const selected = frameTreeFrames(frameTree).find((listed) => listed.id === document.frameId);
+      tree = (await session.send('Page.getFrameTree')).frameTree;
+      const selected = frameTreeFrames(tree).find((listed) => listed.id === document.frameId);
       if (!selected || selected.loaderId !== document.loaderId) return refused;
       const { executionContextId } = await session.send('Page.createIsolatedWorld', {
         frameId: document.frameId,
@@ -190,7 +197,7 @@ async function withBoundNodes<T>(
     } catch (_error) {
       return refused;
     }
-    return await operation(session, objectIds);
+    return await operation(session, objectIds, tree);
   } finally {
     await session.send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => undefined);
     await session.detach().catch(() => undefined);
@@ -441,12 +448,14 @@ function chosenFrame(tree: NativeFrameTree, frame: Frame, owner: Frame): NativeF
   return candidates.length === 1 ? candidates[0] : undefined;
 }
 
+type NativeFacts = { action: NativeActionFacts; credential: NativeCredentialFacts };
+
 /** Transfer exact DOM identity between public APIs without mutable DOM markers. */
-async function inspectNativeNode<T>(
+async function inspectNativeNode<K extends keyof NativeFacts>(
   element: ElementHandle,
   frame: Frame,
-  readNode: string,
-): Promise<NativeBinding<T> | undefined> {
+  kind: K,
+): Promise<NativeBinding<NativeFacts[K]> | undefined> {
   const registered = contextSelectors.get(frame.page().context());
   if (!registered) return undefined;
   const selectorName = await registered;
@@ -465,6 +474,9 @@ async function inspectNativeNode<T>(
     const { frameTree } = await session.send('Page.getFrameTree');
     const selected = chosenFrame(frameTree, frame, owner);
     if (!selected?.frame.loaderId || (await element.ownerFrame()) !== frame) return undefined;
+    if (kind === 'action' && selected !== frameTree)
+      await bounded(inputFrameTransforms(session, frameTree, selected.frame.id));
+    const readNode = kind === 'action' ? readActionNode : 'readCredentialNode';
     const isolated = await session.send('Page.createIsolatedWorld', {
       frameId: selected.frame.id,
       worldName: nativeWorldName,
@@ -498,7 +510,7 @@ async function inspectNativeNode<T>(
         return slot.count === 1 && slot.control ? (${readNode})(slot.control) : null;
       })()`,
     });
-    const facts = factsResult.result.value as T | null | undefined;
+    const facts = factsResult.result.value as NativeFacts[K] | null | undefined;
     if (factsResult.exceptionDetails || !facts) return undefined;
     const ids: Array<number | null> = [];
     for (const name of ['control', 'form'] as const) {
@@ -548,7 +560,7 @@ export function inspectNativeCredentialControl(
   element: ElementHandle,
   frame: Frame,
 ): Promise<NativeCredentialBinding | undefined> {
-  return inspectNativeNode<NativeCredentialFacts>(element, frame, 'readCredentialNode');
+  return inspectNativeNode(element, frame, 'credential');
 }
 
 // Both readers use the same precedence, but run independently in the page
@@ -611,21 +623,43 @@ const readActionNode = String.raw`(node, predictClick = false) => {
   // A ticking hold must not invalidate every review. Only elide a clock
   // with a countdown label, never event times, amounts or unlabelled numbers.
   const countdown = /\b(time (?:remaining|left)|(?:ends?|expires?) in)(\s*:?\s*)\d{1,3}:[0-5]\d(?::[0-5]\d)?(?=\s|$)/giu;
+  // innerText stops at shadow boundaries. A range also covers bare text
+  // directly under the root and display:contents wrappers without a box.
+  const shadowTerms = (view, root) => {
+    const walker = view.document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const range = view.document.createRange();
+    const parts = [];
+    for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+      const parent = text.parentElement || root.host;
+      if (parent.closest('script, style, textarea, input') || parent.isContentEditable) continue;
+      range.selectNodeContents(text);
+      if (range.getClientRects().length && view.getComputedStyle(parent).visibility === 'visible') parts.push(text.data);
+    }
+    return parts;
+  };
   const documents = [];
+  const inlineText = [];
   let paymentField = false;
   for (let view = window; ; view = view.parent) {
     const body = view.document.body;
     if (!body) return null;
     const choices = [];
+    const rendered = [body.innerText];
     for (const root of exactNodeRoots(view.document)) {
+      if (root !== view.document) {
+        const parts = shadowTerms(view, root);
+        if (parts.length) rendered.push(parts.join(' '));
+        // Also check payment words split by inline markup, e.g. Pay<b>ment</b>.
+        if (parts.length > 1) inlineText.push(parts.join(''));
+      }
       paymentField ||= hasPaymentField(root);
       for (const field of root.querySelectorAll('select, input[type=radio], input[type=checkbox]')) choices.push(choice(field));
     }
-    const terms = body.innerText.replace(countdown, '$1$2[countdown]');
+    const terms = rendered.map(part => part.replace(countdown, '$1$2[countdown]')).join('\n');
     documents.push([view.location.href, terms, choices]);
     if (view === view.top) break;
   }
-  const text = documents.map(([, rendered]) => rendered).join('\n');
+  const text = [...documents.map(([, rendered]) => rendered), ...inlineText].join('\n');
   // A brand name alone is common in presale or sponsorship copy. Look for
   // an actual payment field, an instrument, a charge or a paying action.
   const instrument = /[•*·x]{3,}\s*\d{4}|\b(?:visa|mastercard|amex|card)\s+(?:ending(?: in)?\s+)?\d{4}\b/iu;
@@ -642,7 +676,7 @@ const readActionNode = String.raw`(node, predictClick = false) => {
 /** Inspect an approval target using the same exact node handoff as a credential action. */
 export async function inspectNativeActionControl(element: ElementHandle): Promise<NativeActionBinding | undefined> {
   const frame = await element.ownerFrame().catch(() => null);
-  return frame ? inspectNativeNode<NativeActionFacts>(element, frame, readActionNode) : undefined;
+  return frame ? inspectNativeNode(element, frame, 'action') : undefined;
 }
 
 export type NativeActionBinding = NativeBinding<NativeActionFacts>;
@@ -659,7 +693,7 @@ export async function activateNativeActionControl(
   if (!frame || binding.facts.payment) return 'changed';
   const nodes = [binding.controlBackendNodeId];
   if (binding.formBackendNodeId !== null) nodes.push(binding.formBackendNodeId);
-  return withBoundNodes<InputOutcome>(frame, binding, nodes, 'changed', async (session, [control, form]) => {
+  return withBoundNodes<InputOutcome>(frame, binding, nodes, 'changed', async (session, [control, form], tree) => {
     if (!(await stillAuthorized().catch(() => false)) || !(Date.now() < deadline)) return 'changed';
     const armed = await session
       .send('Runtime.callFunctionOn', {
@@ -678,6 +712,8 @@ export async function activateNativeActionControl(
       })
       .catch(() => undefined);
     if (!armed?.result.objectId || armed.exceptionDetails) return 'changed';
-    return dispatchGuardedInput(session, armed.result.objectId, handle, input, deadline, stillAuthorized);
+    return dispatchGuardedInput(session, armed.result.objectId, handle, input, deadline, stillAuthorized, () =>
+      inputFrameTransforms(session, tree, binding.frameId),
+    );
   });
 }

@@ -1972,6 +1972,8 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
     'expired',
     'changed mandate',
     'changed on focus',
+    'focus exceeds action budget',
+    'focus exceeds grant deadline',
     'no ref',
     'unsupported key',
     'select all',
@@ -2049,12 +2051,20 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       ).toBe(true);
       if (scenario === 'changed label suffix')
         await page.locator('button').evaluate((button, label) => button.setAttribute('aria-label', label + 'B'), label);
+      const stalledFocus = vi.fn(() => new Promise<never>(() => {}));
       const consume = coordinator.consumeAnsweredJudgeConfirmDecision.bind(coordinator);
       const claim = vi
         .spyOn(ErrandControlCoordinator.prototype, 'consumeAnsweredJudgeConfirmDecision')
         .mockImplementationOnce(async (id) => {
           const won = await consume(id);
           if (scenario === 'expired') vi.spyOn(Date, 'now').mockReturnValue(Date.parse(d.expires_at!));
+          if (scenario === 'focus exceeds action budget' || scenario === 'focus exceeds grant deadline') {
+            const target = await page.locator('button').elementHandle();
+            vi.spyOn(Object.getPrototypeOf(target) as typeof target, 'focus').mockImplementationOnce(stalledFocus);
+            await target.dispose();
+            if (scenario === 'focus exceeds action budget') vi.spyOn(context, 'remaining').mockReturnValue(150);
+            else vi.spyOn(Date, 'now').mockReturnValue(Date.parse(d.expires_at!) - 150);
+          }
           if (scenario === 'changed mandate')
             await getDb().run(
               'UPDATE gws_ea_browser_errands SET mandate_revision = mandate_revision+1 WHERE id = ?',
@@ -2070,6 +2080,7 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
         });
       const result = await press();
       expect(claim).toHaveBeenCalledOnce();
+      if (scenario.startsWith('focus exceeds')) expect(stalledFocus).toHaveBeenCalledOnce();
       if (scenario === 'valid' || scenario === 'long label') {
         expect(result.status).toBe('completed');
         expect(await page.locator('button').getAttribute('data-submitted')).toBe('yes');
@@ -2205,6 +2216,61 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
     });
     expect(result).toBe('activated');
     expect(await button.evaluate((node) => ({ ...node.dataset }))).toEqual({ handled: '1', released: '1' });
+    await button.dispose();
+  });
+
+  it.each([
+    ['click', 'press', 'changed', ''],
+    ['click', 'release', 'uncertain', 'D'],
+    ['click', 'principal release', 'uncertain', 'DU'],
+    ['click', 'none', 'activated', 'DU'],
+    ['key', 'press', 'changed', ''],
+    ['key', 'character', 'uncertain', 'D'],
+    ['key', 'release', 'uncertain', 'DC'],
+    ['key', 'none', 'activated', 'DCU'],
+  ] as const)('checks control after the renderer permits a %s (%s)', async (kind, revoke, outcome, events) => {
+    const { coordinator, errand } = await setupBrowserErrand({});
+    await page.goto(baseUrl);
+    await setBody(`<button data-events="" onpointerdown="this.dataset.events+='D'" onpointerup="this.dataset.events+='U'"
+      onkeydown="this.dataset.events+='D'" onkeypress="this.dataset.events+='C'" onkeyup="this.dataset.events+='U'">Reserve</button>`);
+    const button = await page.locator('button').elementHandle();
+    if (kind === 'key') await button.focus();
+    const binding = await inspectNativeActionControl(button);
+    if (!binding) throw new Error('Missing reservation binding.');
+    const session = await page.context().newCDPSession(page);
+    const send = session.send.bind(session);
+    let claimed = false;
+    const sentAfterClaim: string[] = [];
+    // Hold back the successful renderer reply until the takeover commits.
+    vi.spyOn(session, 'send').mockImplementation(async (method, params) => {
+      if (claimed && method.startsWith('Input.')) sentAfterClaim.push(method);
+      const reply = await send(method, params);
+      if (
+        method === 'Runtime.callFunctionOn' &&
+        params &&
+        'arguments' in params &&
+        params.arguments?.[0]?.value === (revoke === 'principal release' ? 'release' : revoke)
+      ) {
+        claimed = (await coordinator.requestTakeControl(errand.id, errand.control_epoch)).ok;
+        // An independent trusted release can satisfy the renderer listener.
+        // It is not a receipt for the command the worker withheld.
+        if (revoke === 'principal release') await page.mouse.up();
+      }
+      return reply;
+    });
+    vi.spyOn(page.context(), 'newCDPSession').mockResolvedValueOnce(session);
+    const authorized = async () => (await coordinator.getErrand(errand.id))?.control_epoch === errand.control_epoch;
+    const result = await activateNativeActionControl(
+      button,
+      binding,
+      Date.now() + 5000,
+      authorized,
+      kind === 'key' ? { kind, key: 'Enter' } : { kind },
+    );
+    expect(claimed).toBe(revoke !== 'none');
+    expect(sentAfterClaim).toEqual([]);
+    expect(await button.getAttribute('data-events')).toBe(events);
+    expect(result).toBe(outcome);
     await button.dispose();
   });
 

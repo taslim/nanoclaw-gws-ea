@@ -90,6 +90,7 @@ import {
 } from './observe.js';
 import type { BrowserStopCause } from './operational-codes.js';
 import { redactPageText, sanitizeBrowserUrl } from './page-privacy.js';
+import { withinTime } from './page-targets.js';
 import { openErrandDecision } from './takeover-approval.js';
 import { attachModalController, toPublicModalState, type ModalStateEntry } from './vendor/modal-state.js';
 import { abortableDelay, settleAfterAction } from './vendor/settling.js';
@@ -584,23 +585,25 @@ async function dispatchConfirmedInput(
     'judge_confirm',
     'The page changed or the approval expired before input. Stop and request fresh confirmation.',
   );
-  const timeout = Math.min(ACTIONABLE_WAIT_MS, remaining, grant.deadline - Date.now());
+  const start = Date.now();
+  const timeout = Math.min(ACTIONABLE_WAIT_MS, remaining, grant.deadline - start);
   if (!(timeout > 0)) throw changed;
   // Scrolling or focusing can change the rendered terms. Recheck them
   // after preparation and again as the browser dispatches each event.
-  const waitUntil = Date.now() + timeout;
+  const waitUntil = start + timeout;
   let position: ClickPoint | undefined;
   try {
-    if (key) await handle.focus();
+    if (key) await withinTime(handle.focus(), timeout, () => changed);
     else position = await prepareClick(handle, timeout);
   } catch (error) {
     if (!(error instanceof errors.TimeoutError)) throw error;
     throw changed;
   }
+  if (!(Date.now() < waitUntil)) throw changed;
   const result = await activateNativeActionControl(
     handle,
     grant.binding,
-    Math.min(waitUntil, grant.deadline),
+    waitUntil,
     grant.stillAuthorized,
     key ? { kind: 'key', key } : { kind: 'click', position },
   );
@@ -1332,6 +1335,7 @@ async function executeLeanBatch(
                     binding: control.binding,
                     deadline: Date.parse(grant.expires_at),
                     stillAuthorized: async () => {
+                      await context.assertActive();
                       const latest = await coordinator.admit({
                         errandId: admitted.errand.id,
                         expectedEpoch: admitted.errand.control_epoch,
@@ -1339,8 +1343,9 @@ async function executeLeanBatch(
                         effect: declaredEffect,
                         confirmedByPrincipal: true,
                       });
-                      await context.assertActive();
                       return (
+                        !context.signal.aborted &&
+                        context.remaining() > 0 &&
                         latest.admitted &&
                         latest.errand.mandate_revision === grant.mandate_revision &&
                         activeTabId() === grant.tab_id &&
