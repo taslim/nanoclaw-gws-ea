@@ -338,6 +338,10 @@ const REVIEWED: Readonly<Record<string, Review>> = {
     kind: 'host-only',
     reason: 'the inbox router pairs each Gmail message with its requested id to settle missing mail in order',
   },
+  'gws-ea-inbox/forward.ts emailForward: thread_key': {
+    kind: 'rendered',
+    reason: 'the forwarding confirmation gives main the new thread key for follow-ups',
+  },
   'gws-ea-inbox/gmail-api.ts labelsAdded: labelIds': {
     kind: 'host-only',
     reason: "a Gmail history entry read by host code; `message` is Gmail's message reference",

@@ -144,7 +144,7 @@ const emailForward: ActionAnswer = async (content, session, requestId) => {
           }),
       };
     });
-    return { thread_key: threadKey, message: 'Email forwarded.' };
+    return { thread_key: threadKey, message: `Email forwarded in new thread ${threadKey}.` };
   } catch (error) {
     if (error instanceof OutboundRefusedError) throw forbidden(error.reason);
     if (error instanceof LinkCheckUnavailableError) throw forbidden(LINKS_UNCHECKED);

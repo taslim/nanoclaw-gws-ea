@@ -1145,7 +1145,7 @@ describe('email_forward', () => {
       { name: 'info.txt', data: Buffer.from('full') },
     ]);
     const key = await threadOf(sent.threadId);
-    expect(response).toMatchObject({ data: { thread_key: key } });
+    expect(response).toMatchObject({ data: { thread_key: key, message: expect.stringContaining(key) } });
     expect(await threadMessages(key, 'outside')).toMatchObject([{ gmailMessageId: sent.id }]);
     const followUp = await arrives({ from: REMY, threadId: sent.threadId, body: 'Thanks!' });
     expect(followUp.key).toBe(key);
