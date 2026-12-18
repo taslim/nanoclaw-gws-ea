@@ -1132,6 +1132,32 @@ describe('OneCLI 1.45.0 -> 1.42.0 gateway rollback', GIT_HEAVY, () => {
     expect(await readOperationRecord(host.paths, id)).toBeUndefined();
   });
 
+  it('only restarts the current release when a declined restore is retried after a failed restart', async () => {
+    const { host, runtime, next, state } = await upgradedAssistant();
+    const id = runtime.instance_id;
+    const point = await readRollbackPoint(host.paths, id);
+    state.onecliDbState = '1.45-with-revocations';
+    state.startFails = true;
+    const confirmRollback = vi.fn(async () => false);
+    const first = cli(host, state, next, runtime, { confirmRollback });
+    expect(await first.run(['rollback', '--id', id])).toBe(1);
+    expect(confirmRollback).toHaveBeenCalledTimes(1);
+    expect(first.err.join('\n')).toContain('The restore was not confirmed.');
+    expect(first.err.join('\n')).toContain(`Continue going back with gws-ea rollback --id ${id}`);
+    expect(await readOperationRecord(host.paths, id)).toMatchObject({ kind: 'rollback', returning: true });
+
+    delete state.startFails;
+    const retry = cli(host, state, next, runtime);
+    expect(await retry.run(['rollback', '--id', id, '--no-input'])).toBe(1);
+    expect(retry.err.join('\n')).toContain('went back');
+    expect(state.onecliRestores).toEqual([]);
+    expect(state.onecliDbState).toBe('1.45-with-revocations');
+    expect(state.running).toBe(true);
+    expect(await readlink(runtime.checkout_root)).toBe(releaseName(next.commit));
+    expect(await readRollbackPoint(host.paths, id)).toEqual(point);
+    expect(await readOperationRecord(host.paths, id)).toBeUndefined();
+  });
+
   it('resumes a confirmed OneCLI-only restore without a second prompt after the decision was recorded', async () => {
     const { host, runtime, next, state } = await upgradedAssistant();
     const point: unknown = JSON.parse(await readFile(host.paths.rollbackPointFile(runtime.instance_id), 'utf8'));

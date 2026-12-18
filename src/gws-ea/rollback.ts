@@ -989,7 +989,7 @@ async function runRollback(rollback: Rollback, start: OperationRecord): Promise<
           const decision = await decideAndRestore(rollback, record);
           if (decision.kind !== 'accepted') {
             if (rollback.reverting) throw unconfirmedRevert(decision);
-            await goBack(rollback, `Could not restart ${releaseLine(rollback.from)} after the restore was declined.`);
+            await goBack(rollback, `The restore was not confirmed. Restarting ${releaseLine(rollback.from)} failed.`);
             if (decision.kind === 'unconfirmable') throw confirmationRequired(decision.preview);
             return { kind: 'declined', release: rollback.from };
           }
