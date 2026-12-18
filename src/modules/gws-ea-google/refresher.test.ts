@@ -414,8 +414,9 @@ describe('the Google token refresher', () => {
     expect(w.vault.get('google-calendar-only')?.value).not.toBe(limited?.value);
   });
 
-  it('repairs grants when replacing a missing secret succeeds but the save reply is lost', async () => {
-    const w = world();
+  it('repairs a replacement after losing the save reply even if the next Google mint fails', async () => {
+    let unavailable = false;
+    const w = world(() => (unavailable ? { status: 503 } : {}));
     const clock = { now: 0 };
     const sync = vi.fn(async () => undefined);
     let loseReply = false;
@@ -427,7 +428,7 @@ describe('the Google token refresher', () => {
           ...connection,
           async save(value) {
             await connection.save(value);
-            if (loseReply) throw new Error('connection lost after create');
+            if (loseReply && target.name === 'google-calendar-only') throw new Error('connection lost after create');
           },
         };
       },
@@ -444,11 +445,19 @@ describe('the Google token refresher', () => {
     loseReply = true;
     await r.tick();
     expect(w.vault.has('google-calendar-only')).toBe(true);
+    expect(sync).toHaveBeenCalledTimes(2);
+    const replacement = w.vault.get('google-calendar-only');
+    unavailable = true;
     loseReply = false;
     await r.tick();
+    expect(w.vault.get('google-calendar-only')).toBe(replacement);
     expect(sync).toHaveBeenCalledTimes(2);
+    // Confirm the uncertain publication once, then resume ordinary renewal.
+    unavailable = false;
     await r.tick();
-    expect(sync).toHaveBeenCalledTimes(2);
+    expect(sync).toHaveBeenCalledTimes(3);
+    await r.tick();
+    expect(sync).toHaveBeenCalledTimes(3);
   });
 
   it('never publishes a Calendar-only credential if Google returns extra Drive access', async () => {

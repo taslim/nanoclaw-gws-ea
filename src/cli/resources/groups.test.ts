@@ -808,10 +808,11 @@ describe('groups config --capabilities', () => {
 
   it('keeps a just-saved speed and capability pair valid if a provider-only edit runs second', async () => {
     expect((await update({ speed: 'fast', capabilities: 'reply' })).ok).toBe(true);
+    const { provider } = (await getContainerConfig(GID))!;
     const change = await update({ provider: TURBO_PROVIDER });
     expect(change.ok).toBe(false);
     expect(errorMessage(change)).toContain(TURBO_PROVIDER);
-    expect(await getContainerConfig(GID)).toMatchObject({ speed: 'fast' });
+    expect(await getContainerConfig(GID)).toMatchObject({ provider, speed: 'fast' });
     expect(await stored()).toEqual(['reply']);
     expect((await update({ provider: TURBO_PROVIDER, speed: '' })).ok).toBe(true);
     expect(await getContainerConfig(GID)).toMatchObject({ provider: TURBO_PROVIDER, speed: null });
