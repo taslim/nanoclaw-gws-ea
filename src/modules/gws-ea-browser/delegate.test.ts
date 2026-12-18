@@ -280,47 +280,64 @@ describe('browser errand delegation regressions', () => {
     }
   });
 
-  it('bounds cleanup during an outage and recovers every durable receipt on a replacement adapter', async () => {
-    const total = 20;
-    for (let i = 0; i < total; i++) {
-      await createPendingApproval({
-        approval_id: `outage-${i}`,
-        request_id: `outage-${i}`,
-        action: decisionApproval.BROWSER_CONFIRMATION,
-        payload: '{}',
-        created_at: new Date().toISOString(),
-        channel_type: 'whatsapp',
-        platform_id: '12000@lid',
-        platform_message_id: `posted-${i}`,
-        status: 'retiring',
-        title: 'Reserve seats?',
-        options_json: '[]',
+  it.each(['outage', 'repeated errors'] as const)(
+    'bounds cleanup and retries every receipt despite %s',
+    async (failure) => {
+      const total = 20;
+      for (let i = 0; i < total; i++) {
+        await createPendingApproval({
+          approval_id: `outage-${String(i).padStart(2, '0')}`,
+          request_id: `outage-${i}`,
+          action: decisionApproval.BROWSER_CONFIRMATION,
+          payload: '{}',
+          created_at: new Date().toISOString(),
+          channel_type: 'whatsapp',
+          platform_id: '12000@lid',
+          platform_message_id: `posted-${i}`,
+          status: 'retiring',
+          title: 'Reserve seats?',
+          options_json: '[]',
+        });
+      }
+      let release!: () => void;
+      const outage = new Promise<undefined>((resolve) => {
+        release = () => resolve(undefined);
       });
-    }
-    let release!: () => void;
-    const outage = new Promise<undefined>((resolve) => {
-      release = () => resolve(undefined);
-    });
-    const stalled = vi.fn(() => outage);
-    const adapter = vi.spyOn(delivery, 'getDeliveryAdapter').mockReturnValue({ deliver: stalled });
-    const flush = async () => {
-      await decisionApproval.retireClosedDecisionCards();
-      await new Promise<void>((resolve) => setImmediate(resolve));
-    };
-    try {
-      await flush();
-      expect(stalled).toHaveBeenCalledTimes(16);
-      const recovered = vi.fn(async () => 'edited');
-      adapter.mockReturnValue({ deliver: recovered });
-      await flush();
-      await flush();
-      expect(recovered).toHaveBeenCalledTimes(total);
-      expect(await getDb().all("SELECT approval_id FROM pending_approvals WHERE status = 'retiring'")).toEqual([]);
-    } finally {
-      release();
-      await new Promise<void>((resolve) => setImmediate(resolve));
-    }
-  });
+      const stalled = vi.fn<delivery.ChannelDeliveryAdapter['deliver']>(
+        async (_channel, _id, _thread, _kind, content) => {
+          if (failure === 'outage') return outage;
+          const message = JSON.parse(content) as { messageId: string };
+          if (Number(message.messageId.split('-')[1]) < 16) throw new Error('Card is unavailable');
+          return message.messageId;
+        },
+      );
+      const adapter = vi.spyOn(delivery, 'getDeliveryAdapter').mockReturnValue({ deliver: stalled });
+      const flush = async () => {
+        await decisionApproval.retireClosedDecisionCards();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      };
+      try {
+        await flush();
+        expect(stalled).toHaveBeenCalledTimes(16);
+        if (failure === 'repeated errors') {
+          await flush();
+          expect(await getDb().all("SELECT approval_id FROM pending_approvals WHERE status = 'retiring'")).toHaveLength(
+            16,
+          );
+          return;
+        }
+        const recovered = vi.fn(async () => 'edited');
+        adapter.mockReturnValue({ deliver: recovered });
+        await flush();
+        await flush();
+        expect(recovered).toHaveBeenCalledTimes(total);
+        expect(await getDb().all("SELECT approval_id FROM pending_approvals WHERE status = 'retiring'")).toEqual([]);
+      } finally {
+        release();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+    },
+  );
 
   it('omits a confirmation that expires while reading chat delivery state', async () => {
     const { main, errand, deadline } = await startWithConfirmation();

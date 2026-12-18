@@ -17,6 +17,8 @@ vi.mock('../../config.js', async (original) => ({
   TEMPLATES_DIR: `${process.cwd()}/templates`,
 }));
 
+import { secureJobPage } from './connection.js';
+import * as native from './authentication-submit.js';
 import { protectedGroupReason } from '../../cli/guard.js';
 import { assertSessionAdmitted } from '../../container-runner.js';
 import { getDb } from '../../db/connection.js';
@@ -1027,9 +1029,16 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
       ['reference', 'moved during capture', 300],
       ['reference', 'moved back before capture returned', 30],
       ['reference', 'covered', null],
+      ['reference', 'spoofed hit', null],
+      ['reference', 'click-through cover', null],
+      ['reference', 'click-through cover with inset', null],
+      ['reference', 'repainted terms', 30],
+      ['reference', 'file assignment', 30],
       ['reference', 'invisible', null],
       ['reference', 'label changed during capture', null],
       ['frame', 'stationary', 30],
+      ['frame', 'moved back before capture returned', 30],
+      ['cross-origin frame', 'moved back before capture returned', 30],
       ['frame', 'covered', null],
       ['frame', 'moved during capture', 300],
       ['cross-origin frame', 'stationary', 30],
@@ -1048,8 +1057,10 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
       });
       if (!created.ok) throw new Error(created.code);
       const context = await browser.newContext();
+      await native.prepareAuthenticationIsolation(context, true);
       onTestFinished(() => context.close());
       const page = await context.newPage();
+      await secureJobPage(page);
       const compositorPage = await context.newPage();
       const style =
         '<style>button { position:fixed; top:10px; width:150px; height:40px; border:0; color:white }</style>';
@@ -1063,9 +1074,17 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
       const target = inFrame
         ? `<iframe style="position:fixed;left:30px;top:0;border:0;width:200px" ${source}></iframe>`
         : book;
-      await page.setContent(
-        `${style}${target}<button id="other" style="left:300px;background:green">Other action</button>`,
+      const control =
+        scenario === 'file assignment'
+          ? '<input type=file aria-label="Reserve Tickets" id=book style="position:fixed;top:10px;left:30px;width:150px;height:40px">'
+          : target;
+      await page.route('https://venue.example/', (route) =>
+        route.fulfill({
+          contentType: 'text/html',
+          body: `${style}${control}<button id="other" style="left:300px;background:green">Other action</button><p style="margin-top:160px">Total $75</p>`,
+        }),
       );
+      await page.goto('https://venue.example/');
       const snapshot = await page.locator('body').ariaSnapshot({ mode: 'ai' });
       const ref = /button "Reserve Tickets"[^\n]*\[ref=((?:f\d+)?e\d+)\]/u.exec(snapshot)?.[1];
       if (!ref) throw new Error('Missing booking button');
@@ -1080,6 +1099,23 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
         if (!active) return;
         if (scenario === 'moved before capture') await swap();
         if (scenario === 'covered') await page.locator('#other').evaluate((el) => (el.style.left = '30px'));
+        if (scenario === 'file assignment')
+          await page.locator('#book').evaluate((el) => {
+            el.style.pointerEvents = 'none';
+          });
+        if (scenario === 'spoofed hit' || scenario.startsWith('click-through cover')) {
+          await page.locator('#other').evaluate((el, spoof) => {
+            el.style.left = '30px';
+            if (spoof) el.ownerDocument.elementFromPoint = () => el.ownerDocument.getElementById('book');
+            else el.style.pointerEvents = 'none';
+          }, scenario === 'spoofed hit');
+        }
+        if (scenario === 'click-through cover with inset')
+          await page.locator('#other').evaluate((el) => {
+            const dot = el.ownerDocument.createElement('span');
+            dot.style.cssText = 'position:fixed;left:103px;top:28px;width:4px;height:4px';
+            el.after(dot);
+          });
         if (scenario === 'invisible') await page.locator('#book').evaluate((el) => (el.style.opacity = '0'));
       });
       if (
@@ -1094,6 +1130,19 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
           else await swap();
           const jpeg = await capture(options);
           if (scenario === 'moved back before capture returned') await swap();
+          return jpeg;
+        });
+      }
+      const screenshot = page.screenshot.bind(page);
+      if (scenario === 'repainted terms') {
+        vi.spyOn(page, 'screenshot').mockImplementationOnce(async (options) => {
+          const showTotal = (value: string) =>
+            page.locator('p').evaluate((p, text) => {
+              p.textContent = text;
+            }, value);
+          await showTotal('Total $125');
+          const jpeg = await screenshot(options);
+          await showTotal('Total $75');
           return jpeg;
         });
       }
@@ -1122,7 +1171,9 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
         evaluateJudge: judged,
         ...(kind === 'coordinate'
           ? { primitive: 'coordinate_click', targetCoordinates: { x: 50, y: 20 } }
-          : { primitive: 'click', targetRef: ref }),
+          : scenario === 'file assignment'
+            ? { primitive: 'upload', targetRef: ref, skipClickCheck: true }
+            : { primitive: 'click', targetRef: ref }),
       });
       if (outcome.status === 'allow') await outcome.witness?.dispose();
       if (x === null) {
@@ -1131,6 +1182,11 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
         return;
       }
       expect(judged).toHaveBeenCalledOnce();
+      if (scenario === 'repainted terms') expect(page.screenshot).toHaveBeenCalledTimes(2);
+      if (scenario === 'file assignment') {
+        expect(outcome.status).toBe('allow');
+        return;
+      }
       const [request] = judged.mock.calls[0]!;
       const box = { x, y: 10, width: 150, height: 40 };
       expect(outcome).toMatchObject({ status: 'allow', witness: { snapshot: { box } } });
@@ -1172,7 +1228,7 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
         isDetached: () => false,
         url: () => 'https://shop.example/checkout',
       })),
-      evaluateHandle: async () => ({ evaluate: async () => true, dispose: async () => undefined }),
+
       evaluate: vi.fn(async () => {
         if (rpcFinished) {
           await coordinator.requestTakeControl(created.errand.id, created.errand.control_epoch);
@@ -1190,6 +1246,7 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
       boundingBox: vi.fn(async () => ({ x: 10, y: 20, width: 100, height: 40 })),
       dispose: disposeSpy,
     };
+    vi.spyOn(native, 'withNativeReviewTarget').mockImplementationOnce(async (_handle, _options, capture) => capture());
     const pageWithRef = {
       ...makeFakePage('https://shop.example/checkout'),
       getByRef: vi.fn(() => ({
@@ -1427,6 +1484,7 @@ describe.skipIf(!chromePath)('Playwright pinned-handle TOCTOU witness and host-s
   beforeEach(async () => {
     browser = await chromium.launch({ executablePath: chromePath, headless: true });
     context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    await native.prepareAuthenticationIsolation(context, true);
   });
 
   afterEach(async () => {

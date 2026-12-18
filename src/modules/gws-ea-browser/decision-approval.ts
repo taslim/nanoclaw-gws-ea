@@ -149,6 +149,10 @@ registerApprovalHandler(
   { rejectionNote: () => null },
 );
 
+// Rotate global sweeps past the last admitted receipt. Otherwise the same
+// failing cards could take every free transport slot on every pass.
+let retirementCursor = '';
+
 /** A control transfer, cancellation or restart can invalidate a decision
  * without anyone answering its card. A closed decision never reopens. */
 export async function retireClosedDecisionCards(errandId?: string): Promise<void> {
@@ -160,9 +164,9 @@ export async function retireClosedDecisionCards(errandId?: string): Promise<void
     `SELECT p.*, d.status AS decision_status FROM pending_approvals p
      LEFT JOIN gws_ea_browser_decisions d ON d.approval_id = p.approval_id
      WHERE ((p.action = ? AND p.status = 'retiring') OR (p.status = 'pending' AND d.status <> 'open'))
-     ${errandId ? ' AND d.errand_id = ?' : ''}`,
+     ${errandId ? ' AND d.errand_id = ?' : 'ORDER BY CASE WHEN p.approval_id > ? THEN 0 ELSE 1 END, p.approval_id'}`,
     BROWSER_CONFIRMATION,
-    ...(errandId ? [errandId] : []),
+    errandId || retirementCursor,
   );
   for (const card of cards) {
     const expired = card.decision_status === 'expired';
@@ -173,7 +177,7 @@ export async function retireClosedDecisionCards(errandId?: string): Promise<void
         : 'This request is closed.';
     try {
       if (card.status === 'retiring') {
-        queueApprovalCardRetirement(card, label);
+        if (queueApprovalCardRetirement(card, label) && !errandId) retirementCursor = card.approval_id;
         continue;
       }
       const detached = await detachApproval(card.approval_id);

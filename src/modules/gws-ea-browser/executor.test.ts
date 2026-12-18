@@ -756,33 +756,63 @@ describe('one decision shared by the browser page and principal chat', () => {
     expect(deliver).toHaveBeenCalledTimes(2);
   });
 
-  it('retires the unread approval and writes expiry once when the real mailbox wake fails', async () => {
-    const { decision, errand, approvalId } = await posted();
-    if (!errand.browser_session_id) throw new Error('Expected a browser worker');
-    const sessionId = errand.browser_session_id;
-    const inbox = () =>
-      withExistingMailboxSession('browser', sessionId, (box) => box.getInboundRecords({ status: 'pending' }));
-    const worker = vi
-      .fn<() => Promise<boolean>>()
-      .mockResolvedValueOnce(false)
-      .mockResolvedValueOnce(false)
-      .mockResolvedValue(true);
-    configureBrowserDelegateHooks({ wakeSession: worker });
-    configureErrandControlHooks({
-      onWakeErrandAgent: (row, reason, payload, messageId, supersededMessageId) =>
-        wakeErrandAgentSession(row, reason, payload, { messageId, supersededMessageId, retryWake: true }),
-    });
-    expect(await handleApprovalsResponse(decisionReply(approvalId, 'approve'))).toBe('accepted');
-    expect(JSON.stringify(await inbox())).toContain('decision_answered');
-    const deadline = new Date(decision.expires_at!);
-    expect(await recoverPendingErrandDecisionWakes(deadline)).toEqual([]);
-    expect(await recoverPendingErrandDecisionWakes(deadline)).toEqual([decision.id]);
-    expect(await recoverPendingErrandDecisionWakes(deadline)).toEqual([]);
-    const pending = await inbox();
-    expect(JSON.stringify(pending)).not.toContain('decision_answered');
-    expect(JSON.stringify(pending)).toContain('decision_expired');
-    expect(pending?.filter((m) => m.id === 'errand-decision-expired-' + decision.id)).toHaveLength(1);
-    expect(worker).toHaveBeenCalledTimes(3);
+  it.each(['expired', 'ambiguous after upgrade'] as const)(
+    'retires an unread approval once when a failed mailbox wake becomes %s',
+    async (failure) => {
+      const { decision, errand, approvalId } = await posted();
+      if (!errand.browser_session_id) throw new Error('Expected a browser worker');
+      const sessionId = errand.browser_session_id;
+      const inbox = () =>
+        withExistingMailboxSession('browser', sessionId, (box) => box.getInboundRecords({ status: 'pending' }));
+      const worker = vi
+        .fn<() => Promise<boolean>>()
+        .mockResolvedValueOnce(false)
+        .mockResolvedValueOnce(false)
+        .mockResolvedValue(true);
+      configureBrowserDelegateHooks({ wakeSession: worker });
+      configureErrandControlHooks({
+        onWakeErrandAgent: (row, reason, payload, messageId, supersededMessageId) =>
+          wakeErrandAgentSession(row, reason, payload, { messageId, supersededMessageId, retryWake: true }),
+      });
+      expect(await handleApprovalsResponse(decisionReply(approvalId, 'approve'))).toBe('accepted');
+      expect(JSON.stringify(await inbox())).toContain('decision_answered');
+      if (failure === 'ambiguous after upgrade')
+        await getDb().run('UPDATE gws_ea_browser_errands SET latest_confirmation_id = NULL WHERE id = ?', errand.id);
+      const deadline = failure === 'expired' ? new Date(decision.expires_at!) : new Date();
+      expect(await recoverPendingErrandDecisionWakes(deadline)).toEqual([]);
+      expect(await recoverPendingErrandDecisionWakes(deadline)).toEqual([decision.id]);
+      expect(await recoverPendingErrandDecisionWakes(deadline)).toEqual([]);
+      const pending = await inbox();
+      expect(JSON.stringify(pending)).not.toContain('decision_answered');
+      expect(JSON.stringify(pending)).toContain('decision_expired');
+      expect(pending?.filter((m) => m.id === 'errand-decision-expired-' + decision.id)).toHaveLength(1);
+      expect(worker).toHaveBeenCalledTimes(3);
+    },
+  );
+
+  it('refuses settlement cards while the approved gesture is still being dispatched', async () => {
+    const { coordinator, errand, decision, web } = await open();
+    const main = (await resolveSystemSession('main', 'system:test:main-dispatch')).session;
+    await web();
+    const result = await coordinator.runApprovedInput(
+      {
+        errandId: errand.id,
+        expectedEpoch: errand.control_epoch,
+        decisionId: decision.id,
+        mandateRevision: errand.mandate_revision,
+        effect: 'navigate',
+      },
+      async () => {
+        await expect(
+          handleSettleBrowserHold({ errand_id: errand.id, disposition: 'confirm_not_placed' }, main),
+        ).rejects.toThrow(/input.*in progress/iu);
+        return 'activated';
+      },
+    );
+    expect(result).toBe('activated');
+    expect(await getDb().all("SELECT approval_id FROM pending_approvals WHERE action = 'browser_settle_hold'")).toEqual(
+      [],
+    );
   });
 
   it.each(['unread', 'consumed'] as const)(
@@ -992,7 +1022,9 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
     it('marks the judged control where the picture shows it, whatever the window size and pixel density', async () => {
       await pageContext!.close();
       pageContext = await browser!.newContext({ viewport: { width: 1000, height: 1300 }, deviceScaleFactor: 2 });
+      await prepareAuthenticationIsolation(pageContext, true);
       page = await pageContext.newPage();
+      await secureJobPage(page);
       const compositorPage = await pageContext.newPage();
       const { context } = await setupBrowserErrand({ id: 'errand-picture', mandate });
       await page.goto(`${baseUrl}/slots`);
@@ -1583,6 +1615,9 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
     ['book', 'pointer up only'],
     ['book', 'document replaced'],
     ['book', 'changed after down'],
+    ['book', 'changed at final witness'],
+    ['book', 'changed during redemption review'],
+    ['book', 'terms change with unknown effect'],
     ['book', 'changed seat value'],
     ['book', 'seat value changes on press'],
     ['book', 'missing currency'],
@@ -1843,6 +1878,55 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
     expect(await getPendingApproval(reply.questionId)).toBeUndefined();
     expect(await coordinator.getOpenDecision(errand.id)).toBeUndefined();
     expect(await page.locator('button').getAttribute('data-clicked')).toBeNull();
+    if (scenario === 'terms change with unknown effect') {
+      total = '85.00';
+      const evaluate = evaluateJudge.getMockImplementation()!;
+      evaluateJudge.mockImplementationOnce(async () => {
+        await coordinator.markEffectUnknown(errand.id, 'unrelated', { attemptId: 'other' });
+        return evaluate();
+      });
+      expect((await reserve()).status).toBe('stopped');
+      expect(await coordinator.getErrand(errand.id)).toMatchObject({
+        effect_state: 'unknown',
+        effect_attempt_id: 'other',
+      });
+      expect((await coordinator.getDecision(decision!.id))?.status).toBe('superseded');
+      expect((await coordinator.disposeUnknownEffect(errand.id, errand.control_epoch, 'did_not_submit')).ok).toBe(true);
+      total = '75.00';
+      expect((await reserve()).status).toBe('stopped');
+      expect(await page.locator('[data-clicked]').count()).toBe(0);
+      return;
+    }
+    if (scenario === 'changed at final witness' || scenario === 'changed during redemption review') {
+      const replaceLabel = () =>
+        page.locator('button').evaluate((button) => {
+          button.textContent = 'Other reservation';
+        });
+      if (scenario === 'changed during redemption review') {
+        const evaluate = evaluateJudge.getMockImplementation()!;
+        evaluateJudge.mockImplementationOnce(async () => {
+          await replaceLabel();
+          return evaluate();
+        });
+        expect(await reserve()).toMatchObject({ status: 'stopped', cause: 'target_detached' });
+      } else {
+        const judge = await import('./judge.js');
+        const verify = judge.verifyPinnedHandleWitness;
+        const check = vi.spyOn(judge, 'verifyPinnedHandleWitness').mockImplementationOnce(async (...args) => {
+          await replaceLabel();
+          return verify(...args);
+        });
+        await reserve();
+        expect(check).toHaveBeenCalledOnce();
+      }
+      await page.locator('button').evaluate((button) => {
+        button.textContent = 'Reserve Tickets';
+      });
+      expect((await coordinator.getDecision(decision!.id))?.status).toBe('superseded');
+      expect((await reserve()).status).toBe('stopped');
+      expect(await page.locator('[data-clicked]').count()).toBe(0);
+      return;
+    }
     if (scenario === 'same total') total = '75';
     if (scenario === 'countdown changes')
       await page.locator('div').evaluate((clock) => {
@@ -2121,7 +2205,11 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
           return won;
         });
       const result = await press();
-      expect(claim).toHaveBeenCalledOnce();
+      if (scenario === 'changed label suffix') {
+        expect(claim).not.toHaveBeenCalled();
+        expect(await coordinator.getDecision(d.id)).toMatchObject({ status: 'superseded' });
+        expect(await page.locator('button').getAttribute('data-focused')).toBeNull();
+      } else expect(claim).toHaveBeenCalledOnce();
       if (scenario.startsWith('focus exceeds')) expect(stalledFocus).toHaveBeenCalledOnce();
       if (scenario === 'changed mandate' || scenario === 'expired')
         expect(await page.locator('button').getAttribute('data-focused')).toBeNull();
@@ -2134,6 +2222,21 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       }
     },
   );
+
+  it.each([
+    '<p>Total $75</p><p>Pay<b>ment</b> method</p>',
+    'Order<br>Pay<b>ment</b> method<br>Details',
+    '<p><span>Payment</span><span>method</span></p>',
+    '<div>Total</div><div><span>Pay</span>ment meth<i>od</i></div>',
+  ])('recognizes payment terms next to a private draft (%s)', async (text) => {
+    await page.goto(baseUrl);
+    await setBody(`${text}<textarea>private notes</textarea><button>Reserve</button>`);
+    const handle = await page.locator('button').elementHandle();
+    const binding = await inspectNativeActionControl(handle);
+    expect(binding?.facts.document).not.toContain('private');
+    expect(binding?.facts.payment).toBe(true);
+    await handle.dispose();
+  });
 
   it.each(['draft', 'terms', 'payment'] as const)(
     'excludes editable drafts while still checking %s',
@@ -2172,6 +2275,11 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
     ['remote', 'press'],
     ['remote', 'release'],
     ['remote', 'character'],
+    ['rewritten', 'press'],
+    ['rewritten', 'release'],
+    ['rewritten', 'character'],
+    ['rewritten during dispatch', 'release'],
+    ['rewritten during dispatch', 'character'],
   ] as const)('withholds approved input if a %s iframe takes the %s during authorization', async (origin, phase) => {
     await page.goto(baseUrl);
     const contents = `<button style="position:fixed;inset:0">Other</button>
@@ -2186,6 +2294,14 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       <iframe style="position:fixed;top:300px;left:0;border:none;width:300px;height:200px" src="${src}"></iframe>`);
     const other = page.frameLocator('iframe').locator('button');
     await other.waitFor();
+    const rewrite = () =>
+      other.evaluate((node, html) => {
+        const doc = node.ownerDocument;
+        doc.open();
+        doc.write(html);
+        doc.close();
+      }, contents);
+    if (origin === 'rewritten') await rewrite();
     const handle = await page.locator('button').elementHandle();
     if (phase === 'character') await handle.focus();
     const binding = await inspectNativeActionControl(handle);
@@ -2194,6 +2310,7 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
     const authorize = async () => {
       if (!moved && (await handle.getAttribute(phase === 'press' ? 'data-hover' : 'data-down'))) {
         moved = true;
+        if (origin === 'rewritten during dispatch') await rewrite();
         if (phase === 'character') await other.focus();
         else
           await page.locator('iframe').evaluate((frame) => {
@@ -2209,9 +2326,18 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       authorize,
       phase === 'character' ? { kind: 'key', key: 'Enter' } : { kind: 'click' },
     );
-    expect(moved).toBe(true);
+    if (origin === 'rewritten') {
+      expect(result).toBe('changed');
+      expect(await handle.getAttribute('data-down')).toBeNull();
+    } else expect(moved).toBe(true);
     expect(await page.frameLocator('iframe').locator('body').getAttribute('data-received')).toBeNull();
-    expect(result).not.toBe('activated');
+    if (origin !== 'rewritten' && phase !== 'press') {
+      expect(await handle.getAttribute('data-down')).toBe('1');
+      expect(result).toBe('uncertain');
+    } else {
+      expect(await handle.getAttribute('data-down')).toBeNull();
+      expect(result).not.toBe('activated');
+    }
     // An interrupted agent gesture cannot leave the user's frame locked.
     await other.click({ timeout: 1500 });
     expect(await page.frameLocator('iframe').locator('body').getAttribute('data-received')).toBe('click');

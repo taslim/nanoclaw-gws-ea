@@ -48,6 +48,7 @@ import { handleApprovalsResponse } from '../approvals/response-handler.js';
 import { upsertUser } from '../permissions/db/users.js';
 import { upsertUserDm } from '../permissions/db/user-dms.js';
 import type { BrowserExecutionContext } from './actions.js';
+import { prepareAuthenticationIsolation } from './authentication-submit.js';
 import { cancelBrowserJob } from './cancel.js';
 import type { ChromeConnection } from './connection.js';
 import { BrowserStore } from './db.js';
@@ -412,6 +413,7 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
   ): Promise<{ readonly context: BrowserContext; readonly page: Page }> {
     const context = await browser.newContext({ viewport });
     openContexts.push(context);
+    await prepareAuthenticationIsolation(context, true);
     const page = await context.newPage();
     return { context, page };
   }
@@ -791,6 +793,7 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
   it('4. handles OAuth and rel=noopener 3DS popups in real Chromium without losing the opener checkout', async () => {
     const browserContext = await browser.newContext({ viewport: null });
     openContexts.push(browserContext);
+    await prepareAuthenticationIsolation(browserContext, true);
     const probe = await browserContext.newPage();
     const probeCdp = await browserContext.newCDPSession(probe);
     const { targetInfo } = await probeCdp.send('Target.getTargetInfo');

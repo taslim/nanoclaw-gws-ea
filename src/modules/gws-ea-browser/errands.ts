@@ -633,13 +633,15 @@ async function hasUnknownOutcomePaymentIntent(
 async function hasUnresolvedPaymentIntent(
   db: DbDriver,
   errand: Pick<BrowserErrandRow, 'id' | 'thread_id'>,
+  scope: 'unresolved' | 'all_active' = 'unresolved',
 ): Promise<boolean> {
   if (!(await db.hasTable('gws_ea_browser_payment_intents'))) return false;
   const jobIds = await resolveErrandJobIds(db, errand);
   const placeholders = jobIds.map(() => '?').join(', ');
+  const states = scope === 'all_active' ? REVOCABLE_PRE_PRESS_PAYMENT_INTENT_STATES_SQL : "'revoking'";
   const row = await db.get<{ id: string }>(
     `SELECT id FROM gws_ea_browser_payment_intents
-     WHERE job_id IN (${placeholders}) AND state IN ('committing', 'revoking', 'unconfirmed')
+     WHERE job_id IN (${placeholders}) AND state IN ('committing', 'unconfirmed', ${states})
      LIMIT 1`,
     ...jobIds,
   );
@@ -811,6 +813,10 @@ function shouldCancelWatchForMandate(
 
 export class ErrandControlCoordinator {
   constructor(readonly db: DbDriver = getDb()) {}
+
+  isDispatchingInput(attemptId: string | null): boolean {
+    return attemptId !== null && dispatchingInputs.has(attemptId);
+  }
 
   getErrand(id: string): Promise<BrowserErrandRow | undefined> {
     return this.db.get<BrowserErrandRow>('SELECT * FROM gws_ea_browser_errands WHERE id = ?', id);
@@ -1201,7 +1207,10 @@ export class ErrandControlCoordinator {
     return this.checkAdmission(request);
   }
 
-  private checkAdmission(request: AdmitRequest, inputAttempt?: string): Promise<AdmitResult> {
+  private checkAdmission(
+    request: AdmitRequest,
+    input?: { phase: 'reserving' } | { phase: 'dispatching'; attemptId: string },
+  ): Promise<AdmitResult> {
     return this.db.transaction(async () => {
       const errand = await this.getErrand(request.errandId);
       if (!errand) return { admitted: false, reason: 'not_found' };
@@ -1245,10 +1254,13 @@ export class ErrandControlCoordinator {
           return { admitted: false, reason: 'waiting_for_profile', leaseHolderErrandId: leaseHolder.id };
         }
       }
-      if (inputAttempt && (errand.effect_state !== 'unknown' || errand.effect_attempt_id !== inputAttempt)) {
+      if (
+        input?.phase === 'dispatching' &&
+        (errand.effect_state !== 'unknown' || errand.effect_attempt_id !== input.attemptId)
+      ) {
         return { admitted: false, reason: 'effect_outcome_unknown' };
       }
-      const unresolved = errand.effect_state === 'unknown' && !inputAttempt;
+      const unresolved = errand.effect_state === 'unknown' && input?.phase !== 'dispatching';
       if (unresolved && request.actor === 'agent' && request.effect !== 'observe' && request.effect !== 'wake') {
         return { admitted: false, reason: 'effect_outcome_unknown' };
       }
@@ -1270,8 +1282,8 @@ export class ErrandControlCoordinator {
         return { admitted: false, reason: 'effect_forbidden' };
       }
       if (
-        (request.actor === 'payment_commit' || UNKNOWN_BLOCKED_EFFECTS.has(request.effect)) &&
-        (await hasUnresolvedPaymentIntent(this.db, errand))
+        (input || request.actor === 'payment_commit' || UNKNOWN_BLOCKED_EFFECTS.has(request.effect)) &&
+        (await hasUnresolvedPaymentIntent(this.db, errand, input ? 'all_active' : 'unresolved'))
       ) {
         return { admitted: false, reason: 'effect_outcome_unknown' };
       }
@@ -2020,7 +2032,11 @@ export class ErrandControlCoordinator {
               confirmedProof.attemptId === undefined ||
               confirmedProof.attemptId === detailAttemptId));
       let attemptId = errand.effect_attempt_id;
-      if (!sameConfirmedSubmission) {
+      // An interrupted native input has no separate payment row. Keep it
+      // first until settled. disposeUnknownEffect then surfaces each pending
+      // payment by id, even after a restart.
+      const inputHold = detailIntentId && errand.effect_state === 'unknown' && attemptId?.startsWith('input-');
+      if (!sameConfirmedSubmission && !inputHold) {
         attemptId = detailIntentId ?? detailAttemptId ?? `eff-${randomUUID()}`;
         await this.db.run(
           "UPDATE gws_ea_browser_errands SET effect_state = 'unknown', effect_attempt_id = ?, effect_proof_json = NULL, updated_at = ? WHERE id = ?",
@@ -2101,6 +2117,15 @@ export class ErrandControlCoordinator {
     );
   }
 
+  /** Revocation grants no authority. It must work even when an unrelated
+   * effect or a takeover prevents the worker from redeeming this answer. */
+  async retireJudgeConfirmation(decisionId: string): Promise<void> {
+    await this.db.run(
+      "UPDATE gws_ea_browser_decisions SET status = 'superseded' WHERE id = ? AND status = 'answered' AND kind = 'judge_confirm'",
+      decisionId,
+    );
+  }
+
   async consumeAnsweredJudgeConfirmDecision(decisionId: string, now?: Date): Promise<boolean> {
     return this.db.transaction(async () => {
       const row = await this.db.get<BrowserDecisionRow>(
@@ -2139,7 +2164,10 @@ export class ErrandControlCoordinator {
       confirmedByPrincipal: true,
     };
     const admission = async (owner?: string) => {
-      const result = await this.checkAdmission(request, owner);
+      const result = await this.checkAdmission(
+        request,
+        owner ? { phase: 'dispatching', attemptId: owner } : { phase: 'reserving' },
+      );
       return result.admitted &&
         result.errand.mandate_revision === input.mandateRevision &&
         result.errand.latest_confirmation_id === input.decisionId
@@ -2164,6 +2192,7 @@ export class ErrandControlCoordinator {
       // evidence, never fabricate a booking confirmation or erase newer work.
       return await this.db.transaction(async () => {
         const at = new Date().toISOString();
+        if (await hasUnresolvedPaymentIntent(this.db, prior)) return 'uncertain';
         const restored = await this.db.run(
           `UPDATE gws_ea_browser_errands
          SET effect_state = ?, effect_attempt_id = ?, effect_proof_json = ?, updated_at = ?
@@ -2216,7 +2245,7 @@ export class ErrandControlCoordinator {
     return this.db.transaction(async () => {
       const errand = await this.getErrand(errandId);
       if (!errand) return { ok: false, reason: 'not_found' };
-      if (errand.effect_attempt_id && dispatchingInputs.has(errand.effect_attempt_id)) {
+      if (this.isDispatchingInput(errand.effect_attempt_id)) {
         return { ok: false, reason: 'invalid_state' };
       }
       if (options?.expectedEpoch !== undefined && errand.control_epoch !== options.expectedEpoch) {
@@ -2316,7 +2345,7 @@ export class ErrandControlCoordinator {
     return this.db.transaction(async () => {
       const errand = await this.getErrand(errandId);
       if (!errand) return { ok: false, reason: 'not_found' };
-      if (errand.effect_attempt_id && dispatchingInputs.has(errand.effect_attempt_id)) {
+      if (this.isDispatchingInput(errand.effect_attempt_id)) {
         return { ok: false, reason: 'invalid_state' };
       }
       if (TERMINAL_CONTROLLERS.has(errand.controller) && errand.effect_state !== 'unknown') {

@@ -63,20 +63,21 @@ const MAX_OUTSTANDING_EDITS = 16;
 /** The adapter cannot cancel requests. Allow one retry of a stalled edit,
  * and keep counting timed-out transports until they actually finish. A new
  * adapter can recover the durable receipts even if the old one never replies. */
-export function queueApprovalCardRetirement(approval: PendingApproval, resolution: string): void {
+export function queueApprovalCardRetirement(approval: PendingApproval, resolution: string): boolean {
   const adapter = getDeliveryAdapter();
-  if (!adapter) return;
+  if (!adapter) return false;
   const id = approval.approval_id;
   const pending = editing.get(adapter) ?? new Set<CardEdit>();
-  if (pending.size >= MAX_OUTSTANDING_EDITS) return;
+  if (pending.size >= MAX_OUTSTANDING_EDITS) return false;
   const earlier = [...pending].filter((edit) => edit.id === id);
-  if (earlier.length >= 2 || earlier.some((edit) => edit.phase === 'editing')) return;
+  if (earlier.length >= 2 || earlier.some((edit) => edit.phase === 'editing')) return false;
   const attempt: CardEdit = { id, phase: 'editing' };
   pending.add(attempt);
   editing.set(adapter, pending);
   void editRetiringCard(adapter, approval, resolution, attempt)
     .finally(() => pending.delete(attempt))
     .catch((err: unknown) => log.warn('Approval card cleanup deferred', { approvalId: id, err }));
+  return true;
 }
 
 async function editRetiringCard(

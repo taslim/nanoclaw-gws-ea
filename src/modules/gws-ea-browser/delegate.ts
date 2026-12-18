@@ -1222,6 +1222,9 @@ export async function handleSettleBrowserHold(
     if (!errand.effect_attempt_id) {
       throw forbidden('Cannot settle hold without an active unknown attempt.');
     }
+    if (coordinator.isDispatchingInput(errand.effect_attempt_id)) {
+      throw forbidden('Browser input is still in progress. Check the outcome after it finishes.');
+    }
     const approvalPayload: SettleHoldApprovalPayload = {
       errandId: errand.id,
       disposition,

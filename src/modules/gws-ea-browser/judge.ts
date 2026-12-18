@@ -17,8 +17,13 @@ import type { Session } from '../../types.js';
 import { getSessionsByAgentGroup } from '../../db/sessions.js';
 import { getBrowserJudgeAgentGroupId } from '../gws-ea-profile/db.js';
 import { isApprovedActivationKey } from './approved-input.js';
-import { ACTION_LABEL_SOURCE, inspectNativeActionControl, type NativeActionBinding } from './authentication-submit.js';
-import { FIND_CLICK_POINT_SOURCE, prepareClick, type ClickPoint } from './click.js';
+import {
+  ACTION_LABEL_SOURCE,
+  inspectNativeActionControl,
+  withNativeReviewTarget,
+  type NativeActionBinding,
+} from './authentication-submit.js';
+import { prepareClick } from './click.js';
 import {
   ErrandControlCoordinator,
   type AdmitActor,
@@ -507,51 +512,6 @@ export async function verifyPinnedHandleWitness(
     : { ok: true, snapshot: after };
 }
 
-// A control can move away and back between two host reads. Sample the exact
-// node on rendered frames while Chrome captures the viewport, without scrolling
-// or sending trial input. A coordinate must keep hitting the original node.
-const WATCH_REVIEW_TARGET = new Function(
-  'el',
-  'point',
-  `const initial = el.getBoundingClientRect();
-  const exposed = ${FIND_CLICK_POINT_SOURCE};
-  const matches = () => {
-    if (!el.isConnected || !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
-    const now = el.getBoundingClientRect();
-    if (now.x !== initial.x || now.y !== initial.y || now.width !== initial.width || now.height !== initial.height)
-      return false;
-    return point ? el.ownerDocument.elementFromPoint(point.x, point.y) === el : !!exposed(el);
-  };
-  if (!matches()) throw new Error('Review target is not exposed.');
-  // An iframe cannot hit-test a covering element in its parent. Chrome's
-  // visibility observation accounts for clipping and occlusion up to the top viewport.
-  let state = window === window.top ? 'visible' : 'pending';
-  const observer = state === 'visible' ? null : new IntersectionObserver(entries => {
-    if (state !== 'changed')
-      state = entries.every(entry => entry.isVisible && entry.isIntersecting) ? 'visible' : 'changed';
-  }, { trackVisibility: true, delay: 100 });
-  observer?.observe(el);
-  const check = () => {
-    if (state === 'changed' || !matches()) state = 'changed';
-    else frame = requestAnimationFrame(check);
-  };
-  let frame = requestAnimationFrame(check);
-  const stop = () => {
-    observer?.disconnect();
-    cancelAnimationFrame(frame);
-  };
-  // A lost protocol reply may leave the host without the cleanup handle.
-  const expiry = setTimeout(() => {
-    state = 'changed';
-    stop();
-  }, ${DEFAULT_JUDGE_TIMEOUT_MS});
-  return () => {
-    clearTimeout(expiry);
-    stop();
-    return state === 'visible' && matches();
-  };`,
-) as (el: unknown, point?: ClickPoint) => () => boolean;
-
 interface ReviewImage {
   readonly jpeg: Buffer;
   readonly witness?: PinnedHandleWitness;
@@ -570,30 +530,32 @@ async function captureReviewImage(
   // around the JPEG and discard a shifted frame once before asking for a fresh action.
   const { handle, snapshot } = witness;
   for (let attempt = 0; attempt < 2; attempt++) {
-    const photographedControlDigest = needsInputBinding(input.primitive)
-      ? (await confirmationControl(witness, origin))?.digest
-      : undefined;
-    const watch = await handle.evaluateHandle(WATCH_REVIEW_TARGET, input.targetCoordinates).catch(() => null);
-    if (!watch) return undefined;
-    let stable: boolean;
-    let candidate: ReviewImage | undefined;
-    try {
-      const before = await computeHandleSnapshot(input.page, handle);
-      if (!before?.box || before.digest !== snapshot.digest) return undefined;
-      const jpeg = await screenshot();
-      const after = await computeHandleSnapshot(input.page, handle);
-      if (!after?.box || after.digest !== snapshot.digest) return undefined;
-      // Playwright's boxes include movement of the frame itself, which the
-      // local renderer's bounding rectangle cannot see.
-      const a = before.box;
-      const b = after.box;
-      if (a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height)
-        candidate = { jpeg, witness: { ...witness, snapshot: before }, photographedControlDigest };
-    } finally {
-      stable = await watch.evaluate((finish) => finish()).catch(() => false);
-      await watch.dispose().catch(() => undefined);
-    }
-    if (stable && candidate) return candidate;
+    const control = needsInputBinding(input.primitive) ? await confirmationControl(witness, origin) : undefined;
+    const candidate = await withNativeReviewTarget(
+      handle,
+      {
+        binding: control?.binding,
+        point: input.targetCoordinates,
+        pointer:
+          input.primitive === 'click' || input.primitive === 'coordinate_click' || input.primitive === 'download',
+        timeout: DEFAULT_JUDGE_TIMEOUT_MS,
+      },
+      async () => {
+        const before = await computeHandleSnapshot(input.page, handle);
+        if (!before?.box || before.digest !== snapshot.digest) return undefined;
+        const jpeg = await screenshot();
+        const after = await computeHandleSnapshot(input.page, handle);
+        if (!after?.box || after.digest !== snapshot.digest) return undefined;
+        // Playwright's boxes include movement of the frame itself, which the
+        // local renderer's bounding rectangle cannot see.
+        const a = before.box;
+        const b = after.box;
+        if (a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height)
+          return { jpeg, witness: { ...witness, snapshot: before }, photographedControlDigest: control?.digest };
+        return undefined;
+      },
+    );
+    if (candidate) return candidate;
   }
   return undefined;
 }

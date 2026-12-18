@@ -1229,7 +1229,9 @@ async function deliverDecision(
           `errand-decision-expired-${decision.id}`,
           id,
         );
-      if (grantExpired()) {
+      // Recovery may find an answer whose order was ambiguous at upgrade.
+      // Retire an unread grant instead of advertising an unusable approval.
+      if (grantExpired() || (grant && errand.latest_confirmation_id !== decision.id)) {
         await supersedeGrant();
       } else if (decision.status === 'expired') {
         await wake(errand, 'decision_expired', { decision_id: decision.id, source: 'expiry' }, id);

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { closeDb, createAgentGroup, createSession, initTestDb, runMigrations } from '../../db/index.js';
 import type { DbDriver } from '../../db/driver.js';
@@ -978,25 +978,97 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
     },
   );
 
+  async function approvedBooking() {
+    const group = await seedGroupsAndSession('dispatch', { groupId: 'main' });
+    const created = await coordinator.createErrand(baseCreate(group));
+    if (!created.ok) throw new Error(created.message);
+    const errandId = created.errand.id;
+    const scope = { errandId, expectedEpoch: 1 };
+    const opened = await coordinator.openDecision({
+      ...scope,
+      kind: 'judge_confirm',
+      prompt: { title: 'Reserve tickets' },
+      binding: { expires_at: new Date(Date.now() + 60_000).toISOString() },
+    });
+    if (!opened.ok) throw new Error(opened.reason);
+    const decisionId = opened.decision.id;
+    expect((await coordinator.answerDecision({ ...scope, decisionId, answer: { choice: 'Approve' } })).ok).toBe(true);
+    const input = { ...scope, decisionId, mandateRevision: 1, effect: 'book' } as const;
+    return input;
+  }
+
+  it.each(['existing', 'concurrent'] as const)(
+    'keeps booking and payment holds separate (%s payment)',
+    async (timing) => {
+      const input = await approvedBooking();
+      const { errandId, decisionId } = input;
+      const now = new Date().toISOString();
+      const seedPayment = (state: 'awaiting_approval' | 'unconfirmed') =>
+        db.run(
+          `INSERT INTO gws_ea_browser_payment_intents (
+         id, job_id, request_id, attempt_seq, site, provider_id, approval_mode, instrument_kind, state,
+         cancel_requested, idempotency_key, facts_json, bounds_json, surface_json, created_at, updated_at
+       ) VALUES ('pi-1', ?, 'req-1', 1, 'tix.africa', 'link', 'external', 'card', ?, 0, 'idem-1', '{}', '{}', '{}', ?, ?)`,
+          errandId,
+          state,
+          now,
+          now,
+        );
+
+      if (timing === 'concurrent') {
+        const result = await coordinator.runApprovedInput(input, async (authorized) => {
+          expect(await authorized()).toBe(true);
+          await seedPayment('unconfirmed');
+          await coordinator.markEffectUnknown(errandId, 'provider_reconciliation', { intentId: 'pi-1' });
+          expect(await authorized()).toBe(false);
+          return 'activated';
+        });
+        expect(result).toBe('uncertain');
+        const pending = (await coordinator.getErrand(errandId))!;
+        expect(pending.effect_attempt_id).toMatch(/^input-/u);
+        expect(
+          (
+            await coordinator.disposeUnknownEffect(errandId, 1, 'did_not_submit', undefined, undefined, {
+              expectedAttemptId: 'pi-1',
+            })
+          ).ok,
+        ).toBe(false);
+        expect(
+          (
+            await coordinator.disposeUnknownEffect(errandId, 1, 'did_not_submit', undefined, undefined, {
+              expectedAttemptId: pending.effect_attempt_id!,
+            })
+          ).ok,
+        ).toBe(true);
+        expect(await coordinator.getErrand(errandId)).toMatchObject({
+          effect_state: 'unknown',
+          effect_attempt_id: 'pi-1',
+        });
+        return;
+      }
+      await seedPayment('awaiting_approval');
+      const dispatch = vi.fn(async () => 'activated' as const);
+      expect(await coordinator.runApprovedInput(input, dispatch)).toBe('changed');
+      expect(dispatch).not.toHaveBeenCalled();
+      expect((await coordinator.getDecision(decisionId))?.status).toBe('answered');
+      await db.run("UPDATE gws_ea_browser_payment_intents SET state='aborted' WHERE id='pi-1'");
+      expect(await coordinator.runApprovedInput(input, dispatch)).toBe('activated');
+      expect(dispatch).toHaveBeenCalledOnce();
+    },
+  );
+
   it.each(['uncertain', 'crash', 'changed', 'activated', 'replaced', 'takeover'] as const)(
     'reserves exactly one input and fences settlement and late receipts (%s)',
     async (outcome) => {
-      const group = await seedGroupsAndSession('dispatch', { groupId: 'main' });
-      const created = await coordinator.createErrand(baseCreate(group));
-      if (!created.ok) throw new Error(created.message);
-      const errandId = created.errand.id;
-      const scope = { errandId, expectedEpoch: 1 };
-      const opened = await coordinator.openDecision({
-        ...scope,
-        kind: 'judge_confirm',
-        prompt: { title: 'Reserve tickets' },
-        binding: { expires_at: new Date(Date.now() + 60_000).toISOString() },
-      });
-      if (!opened.ok) throw new Error(opened.reason);
-      const decisionId = opened.decision.id;
-      expect((await coordinator.answerDecision({ ...scope, decisionId, answer: { choice: 'Approve' } })).ok).toBe(true);
-      const input = { ...scope, decisionId, mandateRevision: 1, effect: 'book' } as const;
-      const request = { ...scope, actor: 'agent', effect: 'book', confirmedByPrincipal: true } as const;
+      const input = await approvedBooking();
+      const { errandId, decisionId } = input;
+      const request = {
+        errandId,
+        expectedEpoch: input.expectedEpoch,
+        actor: 'agent',
+        effect: 'book',
+        confirmedByPrincipal: true,
+      } as const;
       const competing = new ErrandControlCoordinator(db);
       const proof = JSON.stringify({ source: 'prior receipt' });
       if (outcome === 'activated')

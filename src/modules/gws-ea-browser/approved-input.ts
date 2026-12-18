@@ -28,6 +28,7 @@ const events = {
 
 const inputEvents = [...new Set([...events.click, ...events.key])];
 const activationEvents = inputEvents.filter((name) => name !== 'pointermove');
+const recipientReady = `gws-ea-ready-${randomUUID()}`;
 const recipientProbe = `gws-ea-recipient-${randomUUID()}`;
 
 /** Playwright installs this before site scripts even in out-of-process frames,
@@ -39,6 +40,10 @@ export async function installRecipientProbe(context: BrowserContext): Promise<vo
     const EventClass = Event;
     const prevent = Function.prototype.call.bind(Event.prototype.preventDefault);
     const stop = Function.prototype.call.bind(Event.prototype.stopImmediatePropagation);
+    window.addEventListener('${recipientReady}', event => {
+      stop(event);
+      prevent(event);
+    }, true);
     const capture = event => {
       if (event.isTrusted && !dispatch(new EventClass('${recipientProbe}', {cancelable:true}))) {
         prevent(event);
@@ -83,6 +88,7 @@ async function withInputRecipient(
     if (!sessions || changed || !(Date.now() < deadline)) return;
     const armed = await Promise.allSettled(
       [...sessions.values()].map(async (session) => {
+        session.on('Page.documentOpened', invalidate);
         await bounded(session.send('Page.enable'), remaining());
         if (changed || !(Date.now() < deadline)) return invalidate();
         await run(
@@ -101,9 +107,35 @@ async function withInputRecipient(
       })()`,
           remaining(),
         );
+        // A document.open() before attachment erases the document-start
+        // bridge. A new isolated veto alone cannot intercept native events.
+        const { frameTree } = await bounded(session.send('Page.getFrameTree'), remaining());
+        return Promise.all(
+          frameTreeFrames(frameTree).map(async ({ id }) => {
+            if (!(Date.now() < deadline)) return false;
+            const { executionContextId } = await bounded(
+              session.send('Page.createIsolatedWorld', { frameId: id, worldName }),
+              remaining(),
+            );
+            if (!(Date.now() < deadline)) return false;
+            const proof = await bounded(
+              session.send('Runtime.evaluate', {
+                contextId: executionContextId,
+                expression: `globalThis.gwsEaInputGuard?.active?.token === '${token}' ||
+                (typeof globalThis['${token}'] === 'function' &&
+                  !window.dispatchEvent(new Event('${recipientReady}', {cancelable:true})))`,
+                returnByValue: true,
+              }),
+              remaining(),
+            );
+            return !proof.exceptionDetails && proof.result.value === true;
+          }),
+        );
       }),
     );
-    if (changed || !(Date.now() < deadline) || armed.some((result) => result.status === 'rejected')) return;
+    const verified = armed.flatMap((r) => (r.status === 'fulfilled' && r.value ? r.value : [false]));
+    if (changed || !(Date.now() < deadline) || verified.length !== page.frames().length || !verified.every(Boolean))
+      return;
     await dispatch(() => !changed);
   } finally {
     page.off('frameattached', invalidate);
@@ -112,6 +144,7 @@ async function withInputRecipient(
     if (sessions)
       await Promise.all(
         [...sessions.values()].map(async (session) => {
+          session.off('Page.documentOpened', invalidate);
           await run(session, `globalThis['${token}']?.()`, PROTOCOL_READ_TIMEOUT_MS).catch(() => undefined);
           await bounded(session.detach()).catch(() => undefined);
         }),

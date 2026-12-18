@@ -9,6 +9,8 @@ import {
   type ApprovedInput,
   type InputOutcome,
 } from './approved-input.js';
+import { isRecord } from '../../gws-ea/validation.js';
+import { FIND_CLICK_POINT_SOURCE, type ClickPoint } from './click.js';
 import { attachFrameTarget, bounded, frameTreeFrames, type FrameTreeNode } from './page-targets.js';
 
 const exactNodeRootsSource = String.raw`
@@ -450,7 +452,7 @@ function chosenFrame(tree: NativeFrameTree, frame: Frame, owner: Frame): NativeF
   return candidates.length === 1 ? candidates[0] : undefined;
 }
 
-type NativeFacts = { action: NativeActionFacts; credential: NativeCredentialFacts };
+type NativeFacts = { action: NativeActionFacts; credential: NativeCredentialFacts; review: true };
 
 /** Transfer exact DOM identity between public APIs without mutable DOM markers. */
 async function inspectNativeNode<K extends keyof NativeFacts>(
@@ -478,7 +480,8 @@ async function inspectNativeNode<K extends keyof NativeFacts>(
     if (!selected?.frame.loaderId || (await element.ownerFrame()) !== frame) return undefined;
     if (kind === 'action' && selected !== frameTree)
       await bounded(inputFrameTransforms(session, frameTree, selected.frame.id));
-    const readNode = kind === 'action' ? readActionNode : 'readCredentialNode';
+    const readNode =
+      kind === 'action' ? readActionNode : kind === 'review' ? 'node => node.isConnected' : 'readCredentialNode';
     const isolated = await session.send('Page.createIsolatedWorld', {
       frameId: selected.frame.id,
       worldName: nativeWorldName,
@@ -625,22 +628,42 @@ const readActionNode = String.raw`(node, predictClick = false) => {
   // A ticking hold must not invalidate every review. Only elide a clock
   // with a countdown label, never event times, amounts or unlabelled numbers.
   const countdown = /\b(time (?:remaining|left)|(?:ends?|expires?) in)(\s*:?\s*)\d{1,3}:[0-5]\d(?::[0-5]\d)?(?=\s|$)/giu;
+  const instrument = /[•*·x]{3,}\s*\d{4}|\b(?:visa|mastercard|amex|card)\s+(?:ending(?: in)?\s+)?\d{4}\b/iu;
+  const paymentTerms = /\b(?:payment\s+(?:method|details)|pay\s+(?:now|with)|card\s+(?:ending|number|on file)|charge(?:d)?\s+(?:your|my|the)|credit card|debit card|auto[- ]?renew)\b/iu;
   // innerText stops at shadow boundaries. A range also covers bare text
   // directly under the root and display:contents wrappers without a box.
   const renderedTerms = (view, root) => {
-    const walker = view.document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const walker = view.document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
     const range = view.document.createRange();
     const parts = [];
+    const fragments = [];
+    let lastBlock;
     for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+      if (text.nodeType !== Node.TEXT_NODE) {
+        if (text.tagName === 'BR') lastBlock = undefined;
+        continue;
+      }
       const parent = text.parentElement || root.host;
       if (parent.closest('script, style, textarea, input') || parent.isContentEditable) continue;
       range.selectNodeContents(text);
-      if (range.getClientRects().length && view.getComputedStyle(parent).visibility === 'visible') parts.push(text.data);
+      if (!range.getClientRects().length || view.getComputedStyle(parent).visibility !== 'visible') continue;
+      // Concatenate inline runs (Pay<b>ment</b>), keeping the word boundary
+      // at a new paragraph or line break even when the HTML has no whitespace.
+      let block = parent;
+      while (block.parentElement && /^(?:inline.*|contents)$/.test(view.getComputedStyle(block).display))
+        block = block.parentElement;
+      fragments.push(text.data);
+      if (block !== lastBlock) parts.push(text.data);
+      else parts[parts.length - 1] += text.data;
+      lastBlock = block;
     }
+    // CSS can separate adjacent inline labels without a text space.
+    // Check those boundaries for payment indicators too.
+    if (fragments.length !== parts.length)
+      paymentField ||= instrument.test(fragments.join(' ')) || paymentTerms.test(fragments.join(' '));
     return parts;
   };
   const documents = [];
-  const inlineText = [];
   let paymentField = false;
   for (let view = window; ; view = view.parent) {
     const body = view.document.body;
@@ -656,8 +679,6 @@ const readActionNode = String.raw`(node, predictClick = false) => {
       } else {
         const parts = renderedTerms(view, root === view.document ? body : root);
         if (parts.length) rendered.push(parts.join(' '));
-        // Also check payment words split by inline markup, e.g. Pay<b>ment</b>.
-        if (parts.length > 1) inlineText.push(parts.join(''));
       }
       paymentField ||= hasPaymentField(root);
       for (const field of root.querySelectorAll('select, input[type=radio], input[type=checkbox]')) choices.push(choice(field));
@@ -666,11 +687,9 @@ const readActionNode = String.raw`(node, predictClick = false) => {
     documents.push([view.location.href, terms, choices]);
     if (view === view.top) break;
   }
-  const text = [...documents.map(([, rendered]) => rendered), ...inlineText].join('\n');
+  const text = documents.map(([, rendered]) => rendered).join('\n');
   // A brand name alone is common in presale or sponsorship copy. Look for
   // an actual payment field, an instrument, a charge or a paying action.
-  const instrument = /[•*·x]{3,}\s*\d{4}|\b(?:visa|mastercard|amex|card)\s+(?:ending(?: in)?\s+)?\d{4}\b/iu;
-  const paymentTerms = /\b(?:payment\s+(?:method|details)|pay\s+(?:now|with)|card\s+(?:ending|number|on file)|charge(?:d)?\s+(?:your|my|the)|credit card|debit card|auto[- ]?renew)\b/iu;
   const chargeAction = /\b(?:pay|paypal|purchase|subscribe|donate|buy now|place (?:your )?order|confirm (?:and )?payment)\b/iu;
   const payment = paymentField ||
     instrument.test(text) || paymentTerms.test(text) || chargeAction.test(label) || chargeAction.test(facts.label) ||
@@ -687,6 +706,162 @@ export async function inspectNativeActionControl(element: ElementHandle): Promis
 }
 
 export type NativeActionBinding = NativeBinding<NativeActionFacts>;
+
+interface ReviewTarget {
+  readonly binding?: NativeActionBinding;
+  readonly point?: ClickPoint;
+  readonly pointer: boolean;
+  readonly timeout: number;
+}
+
+// Check the exact control and its rendered terms on each frame. Both the
+// hit test and geometry must come from Chrome, even if a page patches them.
+// The observer also detects opaque overlays that pass pointer events through.
+const WATCH_REVIEW_SOURCE = `function(expected, point, pointer, timeout) {
+  const el = this;
+  const exposed = ${FIND_CLICK_POINT_SOURCE};
+  ${readControlSource}
+  const read = ${readActionNode};
+  const terms = JSON.stringify(expected);
+  const initial = el.getBoundingClientRect();
+  const matches = () => {
+    if (!el.isConnected || !el.checkVisibility({opacityProperty:true, visibilityProperty:true})) return false;
+    const now = el.getBoundingClientRect();
+    if (now.x !== initial.x || now.y !== initial.y || now.width !== initial.width || now.height !== initial.height)
+      return false;
+    if (expected && JSON.stringify(read(el)) !== terms) return false;
+    if (point) return el.ownerDocument.elementFromPoint(point.x, point.y) === el;
+    return !pointer || !!exposed(el);
+  };
+  if (!matches()) return null;
+  // Chrome reports even a tiny inset over the centre as occlusion of
+  // the whole button. Only allow an alternative that also passes Chrome's
+  // paint hit test with pointer-events:none layers included.
+  const alternate = pointer && !point && window === window.top && exposed(el);
+  const inset = alternate && alternate !== 'center';
+  let state = 'pending';
+  const observe = entries => {
+    if (entries.length && state !== 'changed')
+      state = entries.every(entry => entry.isIntersecting && (entry.isVisible || inset)) ? 'visible' : 'changed';
+  };
+  const observer = new IntersectionObserver(observe, { trackVisibility: true, delay: 100 });
+  observer.observe(el);
+  const check = () => {
+    try {
+      if (state !== 'changed' && matches()) {
+        frame = requestAnimationFrame(check);
+        return;
+      }
+    } catch { /* A temporarily unreadable ancestor invalidates this capture. */ }
+    state = 'changed';
+  };
+  let frame = requestAnimationFrame(check);
+  const stop = () => {
+    observer.disconnect();
+    cancelAnimationFrame(frame);
+  };
+  // A lost protocol reply may leave the host without the cleanup handle.
+  const expiry = setTimeout(() => {
+    state = 'changed';
+    stop();
+  }, timeout);
+  const style = getComputedStyle(el);
+  return {
+    inset: inset ? {
+      x: Math.floor(initial.left + (parseInt(style.borderLeftWidth, 10) || 0) + alternate.x),
+      y: Math.floor(initial.top + (parseInt(style.borderTopWidth, 10) || 0) + alternate.y)
+    } : null,
+    finish() {
+      clearTimeout(expiry);
+      observe(observer.takeRecords());
+      stop();
+      return state === 'visible' && matches();
+    }
+  };
+}`;
+
+/** Reject a photograph when the pinned control, its terms or an embedding
+ * frame moved or disappeared, including a change reversed before the reply. */
+export async function withNativeReviewTarget<T>(
+  handle: ElementHandle,
+  options: ReviewTarget,
+  capture: () => Promise<T>,
+): Promise<T | undefined> {
+  const frame = await handle.ownerFrame().catch(() => null);
+  if (!frame) return undefined;
+  const bound = options.binding ?? (await inspectNativeNode(handle, frame, 'review'));
+  if (!bound) return undefined;
+  return withBoundNodes<T | undefined>(
+    frame,
+    bound,
+    [bound.controlBackendNodeId],
+    undefined,
+    async (session, [objectId]) => {
+      const watch = await bounded(
+        session.send('Runtime.callFunctionOn', {
+          objectId,
+          functionDeclaration: WATCH_REVIEW_SOURCE,
+          arguments: [
+            { value: options.binding?.facts ?? null },
+            { value: options.point ?? null },
+            { value: options.pointer },
+            { value: options.timeout },
+          ],
+        }),
+      ).catch(() => undefined);
+      if (watch?.exceptionDetails || !watch?.result.objectId) return undefined;
+      let result: T | undefined;
+      let stable: boolean;
+      try {
+        const proof = await bounded(
+          session.send('Runtime.callFunctionOn', {
+            objectId: watch.result.objectId,
+            functionDeclaration: 'function(){return this.inset;}',
+            returnByValue: true,
+          }),
+        ).catch(() => undefined);
+        const inset: unknown = proof?.result.value;
+        const visible = async () => {
+          if (inset === null) return true;
+          if (!isRecord(inset) || typeof inset.x !== 'number' || typeof inset.y !== 'number') return false;
+          const hit = await bounded(
+            session.send('DOM.getNodeForLocation', {
+              x: inset.x,
+              y: inset.y,
+              ignorePointerEventsNone: true,
+            }),
+          ).catch(() => undefined);
+          return hit?.backendNodeId === bound.controlBackendNodeId;
+        };
+        if (!(await visible())) return undefined;
+        if (frame.parentFrame()) {
+          const owner = await frame.frameElement().catch(() => undefined);
+          if (!owner) return undefined;
+          try {
+            result = await withNativeReviewTarget(
+              owner,
+              { pointer: options.pointer, timeout: options.timeout },
+              capture,
+            );
+          } finally {
+            await owner.dispose().catch(() => undefined);
+          }
+        } else result = await capture();
+        if (!(await visible())) return undefined;
+      } finally {
+        const checked = await bounded(
+          session.send('Runtime.callFunctionOn', {
+            objectId: watch.result.objectId,
+            functionDeclaration: 'function() {return this.finish();}',
+            returnByValue: true,
+          }),
+        ).catch(() => undefined);
+        stable = checked?.result.value === true;
+      }
+      return stable ? result : undefined;
+    },
+  );
+}
 
 /** Arm the exact reviewed control before dispatching trusted input. */
 export async function activateNativeActionControl(

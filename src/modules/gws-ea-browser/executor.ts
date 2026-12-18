@@ -570,6 +570,7 @@ class LeanBatchStop extends Error {
 }
 
 interface ConfirmedInput {
+  readonly witness: PinnedHandleWitness;
   readonly binding: NativeActionBinding;
   readonly deadline: number;
   readonly coordinator: ErrandControlCoordinator;
@@ -578,7 +579,8 @@ interface ConfirmedInput {
   readonly stillAuthorized: (authorized: () => Promise<boolean>) => Promise<boolean>;
 }
 
-async function dispatchConfirmedInput(handle: ElementHandle, grant: ConfirmedInput, key?: string): Promise<void> {
+async function dispatchConfirmedInput(page: Page, grant: ConfirmedInput, key?: string): Promise<void> {
+  const { handle } = grant.witness;
   const changed = new LeanBatchStop(
     'needs_principal',
     'judge_confirm',
@@ -589,6 +591,13 @@ async function dispatchConfirmedInput(handle: ElementHandle, grant: ConfirmedInp
     const stillAuthorized = () => grant.stillAuthorized(authorized);
     // Focus and scroll run page handlers. A revoked grant must stop before
     // preparation as well as before the press, character and release.
+    // Verify after claiming the grant so a changed target cannot revive it.
+    const remaining = waitUntil - Date.now();
+    if (
+      !(remaining > 0) ||
+      !(await withinTime(verifyPinnedHandleWitness(page, grant.witness), remaining).catch(() => null))?.ok
+    )
+      return 'changed';
     const left = waitUntil - Date.now();
     if (!(left > 0) || !(await withinTime(stillAuthorized(), left).catch(() => false))) return 'changed';
     const budget = waitUntil - Date.now();
@@ -1263,6 +1272,10 @@ async function executeLeanBatch(
               throw await buildDeniedStop(errand, page, options, declaredEffect, alignment.reason);
             }
             if (alignment.status === 'not_actionable') {
+              // The target can change while the judge is answering. Do not
+              // revive a matched approval if the old label reappears later.
+              if (matchedApprovedDecision && alignment.reason === 'target_detached')
+                await coordinator.retireJudgeConfirmation(matchedApprovedDecision.id);
               throw new LeanBatchStop(
                 'not_actionable',
                 alignment.reason === 'target_detached'
@@ -1326,15 +1339,16 @@ async function executeLeanBatch(
                       (witness && witness.snapshot.digest !== grant.target_digest)));
                 // Retire an obsolete approval even if the site later returns to its old total.
                 if (changed) {
-                  await coordinator.consumeAnsweredJudgeConfirmDecision(matchedApprovedDecision.id);
+                  await coordinator.retireJudgeConfirmation(matchedApprovedDecision.id);
                   throw new LeanBatchStop(
                     'needs_principal',
                     'judge_confirm',
                     'The action or amount changed. Stop and report the change. The previous approval no longer applies.',
                   );
                 }
-                if (control) {
+                if (control && witness) {
                   confirmedInput = {
+                    witness,
                     binding: control.binding,
                     deadline: Date.parse(grant.expires_at),
                     coordinator,
@@ -1498,12 +1512,12 @@ async function executeLeanBatch(
             } else if (target) {
               await runModalRaced(page, async () => {
                 const clickHandle: ElementHandle = witness ? witness.handle : target.element;
-                await assertWitnessFresh(page, witness, 'Target changed before click.');
+                if (!confirmedInput) await assertWitnessFresh(page, witness, 'Target changed before click.');
                 await settleAfterAction(
                   page,
                   () =>
                     confirmedInput
-                      ? dispatchConfirmedInput(clickHandle, confirmedInput)
+                      ? dispatchConfirmedInput(page, confirmedInput)
                       : clickControl(clickHandle, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) }),
                   settleBudget,
                 );
@@ -1560,14 +1574,10 @@ async function executeLeanBatch(
             }
             const isActivating = ENTER_KEY.test(action.key) || SPACE_KEY.test(action.key);
             await runModalRaced(page, async () => {
-              await assertWitnessFresh(page, witness, 'Target changed before key activation.');
+              if (!confirmedInput) await assertWitnessFresh(page, witness, 'Target changed before key activation.');
               const keyHandle: ElementHandle | undefined = witness ? witness.handle : target?.element;
               const press = (): Promise<void> => {
-                if (confirmedInput) {
-                  if (!keyHandle)
-                    throw new LeanBatchStop('needs_principal', 'judge_confirm', 'The approved control is missing.');
-                  return dispatchConfirmedInput(keyHandle, confirmedInput, action.key);
-                }
+                if (confirmedInput) return dispatchConfirmedInput(page, confirmedInput, action.key);
                 return keyHandle
                   ? keyHandle.press(action.key, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) })
                   : page.keyboard.press(action.key);

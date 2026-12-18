@@ -197,19 +197,19 @@ export function createWhatsAppOutbound(options: WhatsAppOutboundOptions) {
   async function deliver(
     platformId: string,
     message: OutboundMessage,
-    rowId?: string,
+    key: string,
+    host: boolean,
     request?: WhatsAppOutreachRequest,
   ): Promise<string> {
     if (!isRecord(message.content)) throw new Error('WhatsApp outbound content must be an object');
     const content = message.content;
-    const key = rowId ?? `host-${randomUUID()}`;
     let admittedRequest = request;
     const messageId = whatsappMessageId(key);
     const originalTime = message.timestamp === undefined ? options.now() : Date.parse(message.timestamp);
     if (!Number.isFinite(originalTime)) throw new Error('WhatsApp outbound row has an invalid original timestamp');
     const existing = options.index.recordedSend(key);
     if (existing?.accepted) {
-      if (rowId === undefined) options.index.complete(key);
+      if (host) options.index.complete(key);
       return existing.messageId;
     }
     const currentLink = await options.link();
@@ -228,7 +228,7 @@ export function createWhatsAppOutbound(options: WhatsAppOutboundOptions) {
     }
     const pending = options.index.prepare(key, platformId, messageId, originalTime);
     if (pending.accepted) {
-      if (rowId === undefined) options.index.complete(key);
+      if (host) options.index.complete(key);
       return pending.messageId;
     }
     if (options.now() - pending.createdAt > HELD_SEND_LIMIT_MS) {
@@ -398,7 +398,7 @@ export function createWhatsAppOutbound(options: WhatsAppOutboundOptions) {
       }
     }
     if (content.operation !== 'edit') options.index.accepted(key);
-    if (rowId === undefined) options.index.complete(key);
+    if (host) options.index.complete(key);
     return firstId;
   }
   return {
@@ -408,14 +408,29 @@ export function createWhatsAppOutbound(options: WhatsAppOutboundOptions) {
       rowId?: string,
       request?: WhatsAppOutreachRequest,
     ): Promise<string> {
-      if (rowId === undefined) return deliver(platformId, message, undefined, request);
-      const running = inflight.get(rowId);
+      // A terminal edit consumes its request index. A lost host reply must
+      // find that edit's receipt even after restart, before looking up the
+      // now-closed request. Unrelated host messages remain independent.
+      let key = rowId;
+      if (key === undefined) {
+        const content = message.content;
+        if (
+          !isRecord(content) ||
+          content.operation !== 'edit' ||
+          typeof content.questionId !== 'string' ||
+          typeof content.messageId !== 'string'
+        )
+          return deliver(platformId, message, `host-${randomUUID()}`, true, request);
+        const identity = JSON.stringify([platformId, content.questionId, content.messageId]);
+        key = `host-outcome-${createHash('sha256').update(identity).digest('hex')}`;
+      }
+      const running = inflight.get(key);
       if (running) return running;
-      const run = deliver(platformId, message, rowId, request);
-      inflight.set(rowId, run);
+      const run = deliver(platformId, message, key, rowId === undefined, request);
+      inflight.set(key, run);
       void run
         .finally(() => {
-          inflight.delete(rowId);
+          inflight.delete(key);
         })
         .catch(() => undefined);
       return run;
