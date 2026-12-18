@@ -179,7 +179,8 @@ import { registerInboxObserver } from './observers.js';
 import { browserSignInAssistantOnlyMigration, browserSignInMigration } from '../gws-ea-browser/sign-in-migration.js';
 import { createCalendarListApi, UNSHARED_RETRY_MS } from './calendar-notifications.js';
 import { emailMessagingGroupIds, listPrincipalCalendars, recordFailedAttempt } from './db.js';
-import { MAX_ATTACHMENT_BYTES, MESSAGES_PER_SENDER_PER_HOUR } from './route-mail.js';
+import { MAX_ATTACHMENT_BYTES } from './mime.js';
+import { MESSAGES_PER_SENDER_PER_HOUR } from './route-mail.js';
 import { runnerPoll } from './testing/runner-poll.js';
 import {
   attachGmailThread,

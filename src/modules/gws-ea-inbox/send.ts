@@ -209,3 +209,50 @@ export async function sendExactlyOnce(
     at,
   );
 }
+
+/**
+ * A forward starts its own thread. Only the caller that created that thread
+ * and pending send may POST. Sent search can lag acceptance, so a replay
+ * can confirm delivery but can never infer non-delivery from a missing hit.
+ */
+export async function sendForwardOnce(
+  runtime: InboxRuntime,
+  scope: SendScope,
+  contentHash: string,
+  prepare: (messageId: string) => Promise<{
+    raw: string;
+    claim: (send: NewSend, at: string) => Promise<boolean>;
+  }>,
+): Promise<void> {
+  const uncertain = 'Could not confirm whether Gmail sent this forward. Check Sent before trying again.';
+  function unconfirmed(cause?: unknown): never {
+    throw new Error(uncertain, { cause });
+  }
+  async function reconcile(): Promise<void> {
+    const existing = await findSend(scope, contentHash);
+    if (!existing) throw new Error('This request already belongs to a different forward.');
+    if (existing.state === 'sent') return;
+    const found = await findSent(runtime.gmail, existing.rfcMessageId, null).catch(unconfirmed);
+    if (!found) unconfirmed();
+    await completeSend(runtime, existing, found, runtime.now().toISOString()).catch(unconfirmed);
+  }
+  if (await getThread(scope.threadKey)) return reconcile();
+  const send: NewSend = {
+    id: randomUUID(),
+    scope,
+    contentHash,
+    rfcMessageId: newMessageId(domainOf(await runtime.gmailAddress())),
+  };
+  const prepared = await prepare(send.rfcMessageId);
+  const at = runtime.now().toISOString();
+  if (!(await prepared.claim(send, at))) return reconcile();
+  // Any failure after acceptance, including one saving the receipt, leaves a
+  // recoverable pending send. Don't tell the caller to send a second copy.
+  const sent = await runtime.gmail.send({ raw: prepared.raw }).catch(async (error: unknown) => {
+    if (error instanceof GoogleApiError && !error.retryable) throw error;
+    await runtime.sleep(SEND_BACKOFF_MS[0]);
+    return undefined;
+  });
+  if (sent) await completeSend(runtime, send, sent, at).catch(unconfirmed);
+  else await reconcile();
+}

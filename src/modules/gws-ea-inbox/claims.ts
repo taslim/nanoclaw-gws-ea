@@ -75,6 +75,20 @@ function addressedTo(claim: SignInClaim, mail: ParsedMail): boolean {
   return [...mail.to, ...mail.cc].some((mailbox) => mailbox.address.toLowerCase() === account);
 }
 
+function matchesClaim(claim: SignInClaim, mail: ParsedMail): boolean {
+  return (
+    mail.receivedAt !== undefined &&
+    mail.receivedAt.getTime() >= Date.parse(claim.since_at) &&
+    dkimAlignedToSite(mail.headers, claim.domain) &&
+    addressedTo(claim, mail)
+  );
+}
+
+/** A forward can get to Gmail before the inbox poll reserves a verification message. */
+export async function awaitingSignIn(mail: ParsedMail, at: Date): Promise<boolean> {
+  return (await unmatchedSignInClaims(at)).some((claim) => matchesClaim(claim, mail));
+}
+
 /** The inbox reserves the first verified fresh message, atomically. Replays return the same claim. */
 export async function claimSignInMail(mail: ParsedMail, at = new Date()): Promise<SignInClaim | undefined> {
   const db = getDb();
@@ -85,12 +99,7 @@ export async function claimSignInMail(mail: ParsedMail, at = new Date()): Promis
       at.toISOString(),
     );
     for (const claim of claims) {
-      if (
-        mail.receivedAt!.getTime() < Date.parse(claim.since_at) ||
-        !dkimAlignedToSite(mail.headers, claim.domain) ||
-        !addressedTo(claim, mail)
-      )
-        continue;
+      if (!matchesClaim(claim, mail)) continue;
       if (claim.gmail_message_id !== null) {
         if (claim.gmail_message_id === mail.id) return claim;
         continue;

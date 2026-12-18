@@ -1,0 +1,160 @@
+/** Email from Gmail is untrusted. Rebuild from parsed nodes, never splice the original markup into a send. */
+import { parse, type DefaultTreeAdapterMap } from 'parse5';
+
+const STRUCTURE = new Set([
+  'a',
+  'b',
+  'blockquote',
+  'br',
+  'caption',
+  'code',
+  'dd',
+  'del',
+  'div',
+  'dl',
+  'dt',
+  'em',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'hr',
+  'i',
+  'li',
+  'ol',
+  'p',
+  'pre',
+  's',
+  'small',
+  'span',
+  'strong',
+  'sub',
+  'sup',
+  'table',
+  'tbody',
+  'td',
+  'tfoot',
+  'th',
+  'thead',
+  'tr',
+  'u',
+  'ul',
+]);
+const SKIP = new Set([
+  'head',
+  'script',
+  'style',
+  'template',
+  'noscript',
+  'iframe',
+  'object',
+  'embed',
+  'textarea',
+  'select',
+  'button',
+  'title',
+]);
+const QUOTE_STYLE = 'margin:0 0 0 .8ex;border-left:1px #ccc solid;padding-left:1ex';
+export const BLOCKQUOTE = `<blockquote class="gmail_quote" style="${QUOTE_STYLE}">`;
+
+export function escapeHtml(text: string): string {
+  return text.replace(/[&<>"]/gu, (character) =>
+    character === '&' ? '&amp;' : character === '<' ? '&lt;' : character === '>' ? '&gt;' : '&quot;',
+  );
+}
+
+/** Restore the quote depth of a plain-text message, including earlier replies from text-only clients. */
+export function plainToHtml(lines: readonly string[]): string {
+  let depth = 0;
+  const parts: string[] = [];
+  for (const line of lines) {
+    const prefix = /^(?:>[ \t]?){1,64}/u.exec(line)?.[0] ?? '';
+    const next = prefix.split('>').length - 1;
+    if (next > depth) parts.push(BLOCKQUOTE.repeat(next - depth));
+    else if (next < depth) parts.push('</blockquote>'.repeat(depth - next));
+    else if (parts.length > 0) parts.push('<br>\n');
+    parts.push(escapeHtml(line.slice(prefix.length)));
+    depth = next;
+  }
+  return parts.join('') + '</blockquote>'.repeat(depth);
+}
+
+/**
+ * Older replies wrote a literal > into the HTML at each quote level.
+ * Only reinterpret plain runs separated by breaks. Preserve code and preformatted text.
+ */
+function flattenedQuote(node: DefaultTreeAdapterMap['element']): string | undefined {
+  if (!['body', 'div', 'blockquote'].includes(node.tagName)) return undefined;
+  if (!node.childNodes.every((child) => 'value' in child || child.nodeName === 'br')) return undefined;
+  const text = node.childNodes
+    .map((child, i) => {
+      if (!('value' in child)) return '\n';
+      return node.childNodes[i - 1]?.nodeName === 'br' ? child.value.replace(/^\n/u, '') : child.value;
+    })
+    .join('');
+  if (!/^> /mu.test(text) || (node.tagName !== 'blockquote' && !text.includes('\n'))) return undefined;
+  return plainToHtml(text.split('\n'));
+}
+
+/**
+ * Retain structure, genuine quote boundaries and safe links. No remote image requests,
+ * event handlers, original CSS, arbitrary classes, forms or foreign markup. Only the
+ * host can supply the replacement Content-IDs for a forward's actual inline files.
+ */
+export function originalHtml(source: string | undefined, inline?: ReadonlyMap<string, string>): string | undefined {
+  if (!source || source.length > 2_000_000) return undefined;
+  let tooDeep = false;
+  function visit(node: DefaultTreeAdapterMap['node'], depth: number): string {
+    if (depth > 128) {
+      tooDeep = true;
+      return '';
+    }
+    if ('value' in node) return escapeHtml(node.value);
+    if (!('childNodes' in node)) return '';
+    const children = () =>
+      ('tagName' in node ? flattenedQuote(node) : undefined) ??
+      node.childNodes.map((child) => visit(child, depth + 1)).join('');
+    if (!('tagName' in node)) return children();
+    const tag = node.tagName;
+    if (node.namespaceURI !== 'http://www.w3.org/1999/xhtml' || SKIP.has(tag)) return '';
+    const attr = (name: string) => node.attrs.find((a) => a.name === name)?.value;
+    if (
+      attr('hidden') !== undefined ||
+      /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b/iu.test(attr('style') ?? '')
+    )
+      return '';
+    if (tag === 'img') {
+      const alt = escapeHtml(attr('alt') ?? '');
+      const cid = /^cid:(.+)$/iu.exec(attr('src') ?? '')?.[1];
+      const id = cid && inline?.get(cid);
+      return id ? `<img src="cid:${escapeHtml(id)}" alt="${alt}">` : alt;
+    }
+    if (!STRUCTURE.has(tag)) return children();
+    if (tag === 'br' || tag === 'hr') return `<${tag}>`;
+    if (tag === 'a') {
+      const href = attr('href')?.trim() ?? '';
+      if (!/^(?:https?:\/\/|mailto:)/iu.test(href) || !URL.canParse(href)) return children();
+      return `<a href="${escapeHtml(new URL(href).href)}">${children()}</a>`;
+    }
+    if (tag === 'blockquote') return BLOCKQUOTE + children() + '</blockquote>';
+    let attrs = '';
+    const dir = attr('dir');
+    if (dir === 'ltr' || dir === 'rtl' || dir === 'auto') attrs += ` dir="${dir}"`;
+    if (tag === 'div') {
+      const classes = attr('class')?.split(/\s+/u);
+      if (classes?.includes('gmail_quote')) attrs += ' class="gmail_quote gmail_quote_container"';
+      else if (classes?.includes('gmail_attr')) attrs += ' class="gmail_attr"';
+    }
+    if (tag === 'td' || tag === 'th') {
+      for (const name of ['colspan', 'rowspan']) {
+        const value = attr(name) ?? '';
+        if (/^[1-9]\d{0,2}$/u.test(value)) attrs += ` ${name}="${value}"`;
+      }
+    }
+    return `<${tag}${attrs}>${children()}</${tag}>`;
+  }
+  const html = visit(parse(source), 0).trim();
+  return tooDeep || !html.replace(/<(?!img\b)[^>]*>/gu, '').trim() ? undefined : html;
+}

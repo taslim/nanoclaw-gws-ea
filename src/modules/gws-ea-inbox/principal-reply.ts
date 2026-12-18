@@ -109,6 +109,7 @@ export async function sendToPrincipal(
         sentAt,
         timezone: zoneAt(timeline, sentAt.getTime()) ?? TIMEZONE,
         text: anchor.mail.text,
+        html: anchor.mail.html,
       },
     });
     const from = await assistantMailbox(runtime);

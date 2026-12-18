@@ -65,7 +65,12 @@ import { ALLOW, DENY, defineGuardedAction } from '../../guard/index.js';
 import { readOutboxFiles } from '../../session-manager.js';
 import type { Session } from '../../types.js';
 import { getExternalEmailAgentGroupId } from '../gws-ea-external-email/index.js';
-import { audienceForAddresses, checkOutbound, PRIVACY_GUARD_ID } from '../gws-ea-privacy/index.js';
+import {
+  audienceForAddresses,
+  checkOutbound,
+  privateValuesGivenAwayInHtml,
+  PRIVACY_GUARD_ID,
+} from '../gws-ea-privacy/index.js';
 import { getMainAgentGroupId } from '../gws-ea-profile/db.js';
 import {
   checkLinksOpenable,
@@ -155,11 +160,11 @@ interface OutsideEmail extends EmailWords {
   readonly cc?: readonly string[];
 }
 
-function addressesOf(value: unknown, field: 'to' | 'cc'): string[] | undefined {
+export function addressesOf(value: unknown, field: 'to' | 'cc'): string[] | undefined {
   if (value === undefined) return undefined;
   if (!Array.isArray(value)) throw refused(`${field} must list email addresses.`);
   return value.map((entry: unknown) => {
-    const address = typeof entry === 'string' ? normalizeAddress(entry) : undefined;
+    const address = typeof entry === 'string' && !hasControlCharacters(entry) ? normalizeAddress(entry) : undefined;
     if (address === undefined) {
       throw refused(`${field} must list email addresses; ${JSON.stringify(entry)} is not one.`);
     }
@@ -260,7 +265,7 @@ async function handedFiles(threadKey: string, files: readonly OutboundFile[]): P
   return attachments;
 }
 
-function filesText(files: readonly OutboundFile[]): string[] {
+export function filesText(files: readonly OutboundFile[]): string[] {
   return files.flatMap((file) => [file.filename, ...(isUtf8(file.data) ? [file.data.toString('utf8')] : [])]);
 }
 
@@ -280,7 +285,13 @@ async function carriedOver(
   const quote: QuotedMessage | undefined =
     anchor.from === undefined
       ? undefined
-      : { from: anchor.from, sentAt: anchor.receivedAt ?? runtime.now(), timezone: TIMEZONE, text: anchor.text };
+      : {
+          from: anchor.from,
+          sentAt: anchor.receivedAt ?? runtime.now(),
+          timezone: TIMEZONE,
+          text: anchor.text,
+          html: anchor.html,
+        };
   const readers = new Set(
     [...(anchor.from === undefined ? [] : [anchor.from]), ...anchor.to, ...anchor.cc].flatMap(
       ({ address }) => normalizeAddress(address) ?? [],
@@ -297,7 +308,10 @@ async function carriedOver(
     );
   }
   if (quote === undefined) return undefined;
-  return (await checkOutbound([quotedBy(quote), quote.text], audience)).allowed ? quote : undefined;
+  if (!(await checkOutbound([quotedBy(quote), quote.text], audience)).allowed) return undefined;
+  if (audience === 'others' && quote.html && (await privateValuesGivenAwayInHtml(quote.html, quotedBy(quote))).length)
+    return undefined;
+  return quote;
 }
 
 /**

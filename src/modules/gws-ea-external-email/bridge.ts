@@ -49,15 +49,9 @@ import type { Session } from '../../types.js';
 import { hostGoogleAccessToken } from '../gws-ea-google/index.js';
 import { isBookableCalendar } from '../gws-ea-inbox/calendar-notifications.js';
 import { calendarAccessOf, emailMessagingGroupIds } from '../gws-ea-inbox/db.js';
-import { normalizeAddress } from '../gws-ea-inbox/mime.js';
+import { MAX_ATTACHMENT_BYTES, normalizeAddress } from '../gws-ea-inbox/mime.js';
 import { handoffDeadline } from '../gws-ea-inbox/pace.js';
-import {
-  listed,
-  loadRoutingContext,
-  MAX_ATTACHMENT_BYTES,
-  releaseHeldMail,
-  type RoutingContext,
-} from '../gws-ea-inbox/route-mail.js';
+import { listed, loadRoutingContext, releaseHeldMail, type RoutingContext } from '../gws-ea-inbox/route-mail.js';
 import { assistantAddresses, EMAIL_CHANNEL_TYPE, INBOX_PLATFORM_ID } from '../gws-ea-inbox/runtime.js';
 import {
   createThread,

@@ -22,8 +22,9 @@ import { compile, parse, postprocess, preprocess } from 'micromark';
 import { gfm, gfmHtml } from 'micromark-extension-gfm';
 import { normalizeUri } from 'micromark-util-sanitize-uri';
 
-import { formatLocalTime } from '../../timezone.js';
-import { oneLine, type Mailbox } from './mime.js';
+import { resolveTimezone } from '../../timezone.js';
+import { headerValue, oneLine, type Mailbox, type ParsedMail } from './mime.js';
+import { BLOCKQUOTE, escapeHtml, originalHtml, plainToHtml } from './quoted-html.js';
 
 export interface QuotedMessage {
   readonly from: Mailbox;
@@ -31,6 +32,7 @@ export interface QuotedMessage {
   readonly timezone: string;
   /** Its readable text, its own quotes included. */
   readonly text: string;
+  readonly html?: string;
 }
 
 export interface EmailContent {
@@ -45,19 +47,11 @@ export interface RenderedEmail {
   readonly html: string;
 }
 
-/** Gmail's own quote style: the one style attribute the HTML carries. */
-const QUOTE_STYLE = 'margin:0 0 0 .8ex;border-left:1px #ccc solid;padding-left:1ex';
 const IMAGE = /<img src="[^"]*" alt="([^"]*)"[^>]*>/gu;
 const LINK = /<a href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/gu;
 const LINK_TARGET = /^(?:https?|mailto):/iu;
 
 type MarkdownEvent = ReturnType<typeof postprocess>[number];
-
-function escapeHtml(text: string): string {
-  return text.replace(/[&<>"]/gu, (character) =>
-    character === '&' ? '&amp;' : character === '<' ? '&lt;' : character === '>' ? '&gt;' : '&quot;',
-  );
-}
 
 /**
  * Every line ending inside a paragraph, outside code, becomes a hard break, as
@@ -228,25 +222,71 @@ function quotedLines(text: string): string[] {
     .map((line) => line.trimEnd());
 }
 
-export function quotedBy(quote: QuotedMessage): string {
-  const name = quote.from.displayName === undefined ? '' : oneLine(quote.from.displayName);
-  const writer = name === '' ? quote.from.address : `${name} <${quote.from.address}>`;
-  return `On ${formatLocalTime(quote.sentAt.toISOString(), quote.timezone)}, ${writer} wrote:`;
+function writer(mailbox: Mailbox, html = false): string {
+  const name = oneLine(mailbox.displayName ?? '');
+  const address = mailbox.address;
+  if (!html) return name === '' ? address : `${name} <${address}>`;
+  const link = `<a href="mailto:${escapeHtml(address)}">${escapeHtml(address)}</a>`;
+  return name === '' ? link : `${escapeHtml(name)} &lt;${link}&gt;`;
+}
+
+function mailTime(date: Date, timezone: string): string {
+  const timeZone = resolveTimezone(timezone);
+  const day = date.toLocaleDateString('en-US', {
+    timeZone,
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  });
+  const time = date.toLocaleTimeString('en-US', { timeZone, hour: 'numeric', minute: '2-digit', hour12: true });
+  return `${day} at ${time}`;
+}
+
+export function quotedBy(quote: QuotedMessage, html = false): string {
+  return `On ${mailTime(quote.sentAt, quote.timezone)}, ${writer(quote.from, html)} wrote:`;
 }
 
 export function renderEmail(content: EmailContent): RenderedEmail {
   const markdown = content.markdown.replace(/\r\n?/gu, '\n').trim();
-  // micromark leaves a line ending after a trailing link definition, which writes nothing.
   const body = markdownHtml(markdown).trimEnd();
-  const text = [plainText(markdown)];
+  let text = plainText(markdown);
   let html = `<div dir="ltr">\n${body}\n</div>`;
-  if (content.quote !== undefined) {
-    const said = quotedBy(content.quote);
-    const lines = quotedLines(content.quote.text);
-    text.push('', said, '', ...lines.map((line) => (line === '' ? '>' : `> ${line}`)));
+  const quote = content.quote;
+  if (quote !== undefined) {
+    const lines = quotedLines(quote.text);
+    text += `\n\n${quotedBy(quote)}\n\n${lines.map((line) => (line === '' ? '>' : `> ${line}`)).join('\n')}`;
     html +=
-      `\n<br>\n<div class="gmail_quote"><div dir="ltr" class="gmail_attr">${escapeHtml(said)}<br></div>` +
-      `<blockquote class="gmail_quote" style="${QUOTE_STYLE}">${lines.map(escapeHtml).join('<br>\n')}</blockquote></div>`;
+      `\n<br>\n<div class="gmail_quote gmail_quote_container"><div dir="ltr" class="gmail_attr">${quotedBy(quote, true)}<br></div>` +
+      `${BLOCKQUOTE}${originalHtml(quote.html) ?? plainToHtml(lines)}</blockquote></div>`;
   }
-  return { text: text.join('\n'), html };
+  return { text, html };
+}
+
+/** Only visible message headers belong in a forward. None participates in the new envelope. */
+export function renderForward(
+  mail: ParsedMail,
+  note: string,
+  timezone: string,
+  inline: ReadonlyMap<string, string>,
+): RenderedEmail {
+  const intro = note ? renderEmail({ markdown: note }) : undefined;
+  const date = Date.parse(headerValue(mail.headers, 'Date') ?? '');
+  const sentAt = Number.isNaN(date) ? mail.receivedAt : new Date(date);
+  const fields = [
+    '---------- Forwarded message ---------',
+    ...(mail.from ? [`From: ${writer(mail.from)}`] : []),
+    ...(sentAt ? [`Date: ${mailTime(sentAt, timezone)}`] : []),
+    `Subject: ${oneLine(mail.subject)}`,
+    ...(mail.to.length ? [`To: ${mail.to.map((m) => writer(m)).join(', ')}`] : []),
+    ...(mail.cc.length ? [`Cc: ${mail.cc.map((m) => writer(m)).join(', ')}`] : []),
+  ];
+  return {
+    text: [intro?.text, fields.join('\n'), mail.text].filter(Boolean).join('\n\n'),
+    html:
+      (intro ? intro.html + '<br>' : '') +
+      `<div class="gmail_quote"><div dir="ltr" class="gmail_attr">${fields.map(escapeHtml).join('<br>')}<br><br></div>` +
+      (originalHtml(mail.html, inline) ?? plainToHtml(quotedLines(mail.text))) +
+      '</div>',
+  };
 }

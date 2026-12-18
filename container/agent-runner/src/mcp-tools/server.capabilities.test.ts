@@ -61,7 +61,7 @@ const EXTERNAL_EMAIL_TOOLS = [
 ];
 
 /** main's email tools, which `gws-ea-email` grants. */
-const MAIN_EMAIL_TOOLS = ['email_handoff', 'email_principal'];
+const MAIN_EMAIL_TOOLS = ['email_forward', 'email_handoff', 'email_principal'];
 const MAIN_CHAT_TOOLS = ['chat_admit', 'chat_decline', 'chat_handoff', 'chat_leave', 'chat_reach_out', 'whatsapp_link'];
 const EXTERNAL_CHAT_TOOLS = [
   'book',
@@ -244,6 +244,8 @@ describe('NanoClaw tool server capabilities', () => {
         await close();
       }
     }
+    expect(await fieldsOf(ALL, 'email_forward')).toEqual(['cc', 'message_id', 'note', 'to']);
+    expect(await fieldsOf(EXTERNAL_EMAIL, 'email_forward')).toBeUndefined();
     expect(await fieldsOf(ALL, 'email_principal')).toEqual(['files', 'text', 'thread_key']);
     expect(await fieldsOf(ALL, 'email_send')).toBeUndefined();
     expect(await fieldsOf(EXTERNAL_EMAIL, 'email_send')).toEqual(['cc', 'files', 'subject', 'text', 'to']);
