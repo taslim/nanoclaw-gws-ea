@@ -65,15 +65,25 @@ export function escapeHtml(text: string): string {
   );
 }
 
+/** Share the expansion limit across repaired HTML runs and all body parts of one message. */
+export function quoteBudget() {
+  return { remaining: 2_000_000 };
+}
+
 /** Restore the quote depth of a plain-text message, including earlier replies from text-only clients. */
-export function plainToHtml(lines: readonly string[]): string {
+export function plainToHtml(lines: readonly string[], budget = quoteBudget()): string {
   let depth = 0;
   const parts: string[] = [];
   for (const line of lines) {
     const prefix = /^(?:>[ \t]?){1,64}/u.exec(line)?.[0] ?? '';
     const next = prefix.split('>').length - 1;
-    if (next > depth) parts.push(BLOCKQUOTE.repeat(next - depth));
-    else if (next < depth) parts.push('</blockquote>'.repeat(depth - next));
+    if (next > depth) {
+      // Charge the closing tags now, before allocating the styled opening tags.
+      const cost = (next - depth) * (BLOCKQUOTE.length + '</blockquote>'.length);
+      if (cost > budget.remaining) return lines.map(escapeHtml).join('<br>\n');
+      budget.remaining -= cost;
+      parts.push(BLOCKQUOTE.repeat(next - depth));
+    } else if (next < depth) parts.push('</blockquote>'.repeat(depth - next));
     else if (parts.length > 0) parts.push('<br>\n');
     parts.push(escapeHtml(line.slice(prefix.length)));
     depth = next;
@@ -85,17 +95,21 @@ export function plainToHtml(lines: readonly string[]): string {
  * Older replies wrote a literal > into the HTML at each quote level.
  * Only reinterpret plain runs separated by breaks. Preserve code and preformatted text.
  */
-function flattenedQuote(node: DefaultTreeAdapterMap['element']): string | undefined {
+function flattenedQuote(
+  node: DefaultTreeAdapterMap['element'],
+  budget: ReturnType<typeof quoteBudget>,
+): string | undefined {
   if (!['body', 'div', 'blockquote'].includes(node.tagName)) return undefined;
   if (!node.childNodes.every((child) => 'value' in child || child.nodeName === 'br')) return undefined;
-  const text = node.childNodes
-    .map((child, i) => {
-      if (!('value' in child)) return '\n';
-      return node.childNodes[i - 1]?.nodeName === 'br' ? child.value.replace(/^\n/u, '') : child.value;
-    })
-    .join('');
-  if (!/^> /mu.test(text) || (node.tagName !== 'blockquote' && !text.includes('\n'))) return undefined;
-  return plainToHtml(text.split('\n'));
+  // Only a rendered break creates a line here. Newlines in HTML source are spaces.
+  const lines = node.childNodes
+    .map((child) => ('value' in child ? child.value.replace(/[\t\r\n ]+/gu, ' ') : '\n'))
+    .join('')
+    .split('\n')
+    .map((line) => line.trimStart());
+  if ((node.tagName !== 'blockquote' && lines.length === 1) || !lines.some((line) => line.startsWith('> ')))
+    return undefined;
+  return plainToHtml(lines, budget);
 }
 
 /**
@@ -103,7 +117,11 @@ function flattenedQuote(node: DefaultTreeAdapterMap['element']): string | undefi
  * event handlers, original CSS, arbitrary classes, forms or foreign markup. Only the
  * host can supply the replacement Content-IDs for a forward's actual inline files.
  */
-export function originalHtml(source: string | undefined, inline?: ReadonlyMap<string, string>): string | undefined {
+export function originalHtml(
+  source: string | undefined,
+  inline?: ReadonlyMap<string, string>,
+  budget = quoteBudget(),
+): string | undefined {
   if (!source || source.length > 2_000_000) return undefined;
   let tooDeep = false;
   function visit(node: DefaultTreeAdapterMap['node'], depth: number, verbatim = false): string {
@@ -115,7 +133,7 @@ export function originalHtml(source: string | undefined, inline?: ReadonlyMap<st
     if (!('childNodes' in node)) return '';
     const literal = verbatim || node.nodeName === 'pre' || node.nodeName === 'code';
     const children = () =>
-      (!literal && 'tagName' in node ? flattenedQuote(node) : undefined) ??
+      (!literal && 'tagName' in node ? flattenedQuote(node, budget) : undefined) ??
       node.childNodes.map((child) => visit(child, depth + 1, literal)).join('');
     if (!('tagName' in node)) return children();
     const tag = node.tagName;

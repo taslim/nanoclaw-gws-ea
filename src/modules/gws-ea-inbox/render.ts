@@ -25,7 +25,7 @@ import { normalizeUri } from 'micromark-util-sanitize-uri';
 import { formatLocalTime } from '../../timezone.js';
 import type { ForwardSource } from './forward-source.js';
 import { headerValue, oneLine, type Mailbox } from './mime.js';
-import { BLOCKQUOTE, escapeHtml, originalHtml, plainToHtml } from './quoted-html.js';
+import { BLOCKQUOTE, escapeHtml, originalHtml, plainToHtml, quoteBudget } from './quoted-html.js';
 
 export interface QuotedMessage {
   readonly from: Mailbox;
@@ -259,7 +259,11 @@ export function renderEmail(content: EmailContent): RenderedEmail {
 }
 
 /** Only visible message headers belong in a forward. None participates in the new envelope. */
-export function renderForwardOriginal({ mail, segments, inline }: ForwardSource, timezone: string): RenderedEmail {
+export function renderForwardOriginal(
+  { mail, text, htmlParts, inline }: ForwardSource,
+  timezone: string,
+): RenderedEmail {
+  const budget = quoteBudget();
   const date = Date.parse(headerValue(mail.headers, 'Date') ?? '');
   const sentAt = Number.isNaN(date) ? mail.receivedAt : new Date(date);
   const fields = [
@@ -271,10 +275,12 @@ export function renderForwardOriginal({ mail, segments, inline }: ForwardSource,
     ...(mail.cc.length ? [`Cc: ${mail.cc.map((m) => writer(m)).join(', ')}`] : []),
   ];
   return {
-    text: [fields.join('\n'), ...segments.map((part) => part.text)].filter(Boolean).join('\n\n'),
+    text: [fields.join('\n'), text].filter(Boolean).join('\n\n'),
     html:
       `<div class="gmail_quote"><div dir="ltr" class="gmail_attr">${fields.map(escapeHtml).join('<br>')}<br><br></div>` +
-      segments.map((part) => originalHtml(part.html, inline) ?? plainToHtml(quotedLines(part.text))).join('<br><br>') +
+      htmlParts
+        .map((part) => originalHtml(part.html, inline, budget) ?? plainToHtml(quotedLines(part.text), budget))
+        .join('<br><br>') +
       '</div>',
   };
 }

@@ -1029,7 +1029,7 @@ function attachmentEntity(file: MailFile): Entity {
   // Base64 would be invalid on a message or multipart container. A copied
   // calendar is a download, not a fresh invitation from the assistant.
   const type =
-    /^(?:message\/|multipart\/)/iu.test(declared) || file.mimeType === 'text/calendar'
+    /^(?:message\/|multipart\/)/iu.test(declared) || file.mimeType?.toLowerCase() === 'text/calendar'
       ? 'application/octet-stream'
       : declared;
   if (file.inlineId && !/^[a-z0-9.-]+@[a-z0-9.-]+$/iu.test(file.inlineId)) throw new Error('Invalid inline image id');
@@ -1050,8 +1050,9 @@ function attachmentEntity(file: MailFile): Entity {
 /** Parts under a fresh random boundary, which no part can contain by chance. */
 function multipart(subtype: 'alternative' | 'mixed' | 'related', parts: readonly Entity[]): Entity {
   const boundary = `=_${randomBytes(12).toString('hex')}`;
+  const rootType = subtype === 'related' ? ' type="text/html";' : '';
   return {
-    headers: [headerLine('Content-Type', `multipart/${subtype}; boundary="${boundary}"`)],
+    headers: [headerLine('Content-Type', `multipart/${subtype};${rootType} boundary="${boundary}"`)],
     body: `${parts.map((part) => `--${boundary}\r\n${serialize(part)}\r\n`).join('')}--${boundary}--`,
   };
 }

@@ -780,6 +780,16 @@ describe('an email', () => {
     expect(field(message, 'References')).toBe(long.references.join(' '));
   });
 
+  it('treats a copied calendar as a download regardless of type casing and preserves extension-only invites', () => {
+    const calendar = { filename: 'invite.ics', data: Buffer.from('BEGIN:VCALENDAR\r\nEND:VCALENDAR') };
+    const message = entityOf(
+      buildMime({ ...mail, attachments: [{ ...calendar, mimeType: 'Text/Calendar' }, calendar] }),
+    );
+    const [, copied, invite] = partsOf(message);
+    expect(field(copied, 'Content-Type')).toBe('application/octet-stream; name="invite.ics"');
+    expect(field(invite, 'Content-Type')).toBe('text/calendar; name="invite.ics"');
+  });
+
   it('sends attachments in multipart/mixed, after the alternative part', () => {
     const agenda = Buffer.from('%PDF-1.7 agenda'.repeat(20), 'utf8');
     const menu = Buffer.from('Soup\nSalad\n', 'utf8');

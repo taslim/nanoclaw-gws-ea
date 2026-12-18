@@ -206,6 +206,27 @@ describe('a reply', () => {
     expect(email.html.match(/<blockquote class="gmail_quote"/gu)).toHaveLength(2);
   });
 
+  it('distinguishes a rendered break from a newline in the HTML source', () => {
+    const html = '<div>Today\n&gt; 10 items<br>Tomorrow<br>\n&gt; Yesterday</div>';
+    const email = renderEmail({ markdown: 'Hi', quote: { ...quote, html } });
+    expect(email.html).toMatch(/Today\s+&gt; 10 items<br>/u);
+    expect(email.html).not.toContain('&gt; Yesterday');
+    expect(email.html.match(/<blockquote class="gmail_quote"/gu)).toHaveLength(2);
+  });
+
+  it('keeps alternating deep quotes bounded and readable, including across separate HTML runs', () => {
+    const text = ('>'.repeat(64) + ' <sample>\nReply\n').repeat(600) + 'Last line';
+    const plain = renderEmail({ markdown: 'Hi', quote: { ...quote, text } });
+    expect(plain.html.length).toBeLessThan(300_000);
+    expect(plain.html).toContain('&lt;sample&gt;');
+    expect(plain.html).toContain('Last line');
+    const run = `<div>Reply<br>${'&gt; '.repeat(64)}&lt;sample&gt;</div>`;
+    const rich = renderEmail({ markdown: 'Hi', quote: { ...quote, html: run.repeat(600) + '<b>Last line</b>' } });
+    expect(rich.html.length).toBeLessThan(2_500_000);
+    expect(rich.html.match(/&lt;sample&gt;/gu)).toHaveLength(600);
+    expect(rich.html).toContain('<b>Last line</b>');
+  });
+
   it('never replays tracking, active HTML, unsafe links or arbitrary attributes from quoted mail', () => {
     const html =
       '<style>bad</style><script>bad()</script><svg><script>bad</script></svg>' +

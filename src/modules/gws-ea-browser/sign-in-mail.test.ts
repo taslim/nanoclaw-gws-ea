@@ -714,6 +714,7 @@ describe('a signup waiting for its email verification', () => {
   });
 
   it("opens no wait for an account outside the assistant's mailbox, or without an inbox", async () => {
+    expect(await openSignupVerification({ ...signup, username: 'juno' })).toBe(false);
     expect(await openSignupVerification({ ...signup, username: 'morgan.ellery@elsewhere.example' })).toBe(false);
     setActiveInbox(undefined);
     expect(await openSignupVerification(signup)).toBe(false);

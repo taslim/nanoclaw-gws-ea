@@ -14,6 +14,7 @@ import {
 } from '../../cli/delivery-action.js';
 import { TIMEZONE } from '../../config.js';
 import { getDb } from '../../db/connection.js';
+import { getSession } from '../../db/sessions.js';
 import { assertOutboundAllowed, OutboundRefusedError } from '../../delivery.js';
 import { ALLOW, DENY, defineGuardedAction } from '../../guard/index.js';
 import { identityMatchKey } from '../../gws-ea/validation.js';
@@ -96,7 +97,8 @@ const emailForward: ActionAnswer = async (content, session, requestId) => {
         if (!file.inlineId || referenced.has(file.inlineId)) return file;
         return { filename: file.filename, mimeType: file.mimeType, data: file.data };
       });
-      // Like email_send, this is a host-built email after a guarded tool request.
+      // This is a host-built message. Check the requesting session inside
+      // the final claim below, after guards, downloads and authentication.
       await assertOutboundAllowed({
         channelType: EMAIL_CHANNEL_TYPE,
         platformId: INBOX_PLATFORM_ID,
@@ -147,6 +149,10 @@ const emailForward: ActionAnswer = async (content, session, requestId) => {
         claim: (send, at) =>
           getDb().transaction(async () => {
             if (await getThread(threadKey)) return false;
+            const caller = await getSession(session.id);
+            if (caller?.status !== 'active' || caller.agent_group_id !== session.agent_group_id) {
+              throw forbidden('The conversation that requested this forward ended. Nothing was sent.');
+            }
             await checkForwardSource(mail);
             const current = await loadPrincipalRecognizer();
             if (recipients.some((address) => current.has(address) !== principal.has(address))) {

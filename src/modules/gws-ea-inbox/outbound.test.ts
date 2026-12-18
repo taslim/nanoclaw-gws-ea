@@ -75,7 +75,7 @@ import type { ResponseFrame } from '../../cli/frame.js';
 import { TIMEZONE } from '../../config.js';
 import { getDb } from '../../db/connection.js';
 import { closeDb, createAgentGroup, createMessagingGroup, initTestDb, runMigrations } from '../../db/index.js';
-import { findSessionForAgent } from '../../db/sessions.js';
+import { findSessionForAgent, updateSession } from '../../db/sessions.js';
 import { deliverSessionMessages, getDeliveryAction, setDeliveryAdapter } from '../../delivery.js';
 import { inboundDbPath, outboundDbPath } from '../../mailbox/sqlite/paths.js';
 import { requestWake } from '../../request-wake.js';
@@ -1244,6 +1244,44 @@ describe('email_forward', () => {
     expect(post).not.toHaveBeenCalled();
   });
 
+  it('refuses to claim a forward if the requesting session closed during preparation', async () => {
+    const id = source('Original');
+    const post = vi.spyOn(gmail, 'send');
+    vi.mocked(gmail.getAttachment).mockImplementationOnce(async () => {
+      await updateSession(main.id, { status: 'closed' });
+      return b64('file');
+    });
+    expect(refusalOf(await forward({ message_id: id, to: [REMY] }))).toMatch(/conversation.*ended/iu);
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('keeps each mixed alternative intact across files without duplicating the other representation', async () => {
+    const id = gmail.receive({ from: SAM });
+    const message = gmail.messages.get(id)!;
+    gmail.messages.set(id, {
+      ...message,
+      payload: {
+        mimeType: 'multipart/alternative',
+        headers: message.payload?.headers,
+        parts: ['plain', 'html'].map((format) => ({
+          mimeType: 'multipart/mixed',
+          parts: [
+            { mimeType: `text/${format}`, body: { data: b64(`First ${format}`) } },
+            { mimeType: 'application/pdf', filename: `${format}.pdf`, body: { data: b64(format) } },
+            { mimeType: `text/${format}`, body: { data: b64(format === 'html' ? '<b>Last HTML</b>' : 'Last plain') } },
+          ],
+        })),
+      },
+    });
+    expect(await forward({ message_id: id, to: [REMY] })).toMatchObject({ ok: true });
+    const [sent] = gmail.sent;
+    expect(sent.text).toContain('First plain\n\nLast plain');
+    expect(sent.text).not.toMatch(/First html|Last HTML/u);
+    expect(sent.html).toContain('First html<br><br><b>Last HTML</b>');
+    expect(sent.html).not.toContain('plain');
+    expect(sent.files.map((file) => file.name)).toEqual(['plain.pdf', 'html.pdf']);
+  });
+
   it('keeps text after an attachment together with the earlier plain and HTML alternatives', async () => {
     const id = source('<b>Original</b>');
     const message = gmail.messages.get(id)!;
@@ -1463,7 +1501,7 @@ describe('email_forward', () => {
     expect(await forward({ message_id: id, to: [REMY] })).toMatchObject({ ok: true });
     const raw = Buffer.from(send.mock.calls[0][0].raw, 'base64url').toString('utf8');
     const image = leaves(entity(raw)).find((part) => header(part.headers, 'Content-Disposition')?.startsWith('inline'));
-    expect(raw).toContain('multipart/related');
+    expect(raw).toContain('multipart/related; type="text/html";');
     expect(image).toBeDefined();
     expect(bytesOf(image!)).toEqual(Buffer.from('image'));
     const cid = header(image!.headers, 'Content-ID')?.slice(1, -1);
