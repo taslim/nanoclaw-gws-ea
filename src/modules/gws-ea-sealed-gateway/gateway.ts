@@ -2,10 +2,12 @@
  * A host-owned sealed group can hold only its provider's model secret. An app connection can authorize
  * credentials independently of secret grants, so no connection is permitted.
  */
+import { DATA_DIR } from '../../config.js';
 import type { ExistingGatewayIdentity } from '../../container-runner.js';
 import { getContainerConfig } from '../../db/container-configs.js';
 import { getAgentGroup } from '../../db/agent-groups.js';
 import { readEnvFile } from '../../env.js';
+import { readProviderCredentials } from '../../gateway-providers/onecli-provider-credentials.js';
 import { createOnecliAdmin, type OnecliAdmin, type OnecliAgent } from '../../gws-ea/onecli-admin.js';
 import { getProviderHostContract } from '../../provider-contracts/index.js';
 import { resolveProviderName } from '../../providers/provider-name.js';
@@ -29,7 +31,8 @@ export async function sealedGatewayIdentity(
   return found[0];
 }
 
-async function modelSecret(client: OnecliAdmin, group: string, label: string): Promise<string> {
+const UNRECORDED_MODEL = 'its model credential is not recorded for this provider';
+async function modelSecret(client: OnecliAdmin, group: string, label: string): Promise<string | undefined> {
   const config = await getContainerConfig(group);
   const provider = resolveProviderName(null, config?.provider);
   const endpoints = getProviderHostContract(provider)?.modelEndpoints;
@@ -45,7 +48,9 @@ async function modelSecret(client: OnecliAdmin, group: string, label: string): P
   if (candidates.length !== 1) throw new Error(`${label} needs one unambiguous model credential`);
   const id = candidates[0]?.id;
   if (typeof id !== 'string' || !id) throw new Error(`${label} model credential has no ID`);
-  return id;
+  // A unique key on the provider's host can still be an operator's unrelated
+  // credential. Only setup or upgrade can bind a model ID to this install.
+  return readProviderCredentials(DATA_DIR).providers[provider]?.includes(id) ? id : undefined;
 }
 
 /** Retiring agents keep no model secret. Callers verify the identity and both collections after writes. */
@@ -72,6 +77,7 @@ export async function reconcileSealedGateway(group: string, label: string): Prom
   if ((await sealedGatewayDrift(group, label)).length === 0) return;
   const client = sealedGatewayAdmin(label);
   const secret = await modelSecret(client, group, label);
+  if (!secret) throw new Error(`${label} cannot start because ${UNRECORDED_MODEL}`);
   let current = await sealedGatewayIdentity(client, group, label);
   if (!current) {
     const stored = await getAgentGroup(group);
@@ -99,7 +105,8 @@ export async function sealedGatewayDrift(group: string, label: string): Promise<
   if (current.secretMode === 'all') return ['its gateway secret mode is all'];
   const [secret, { secrets, connections }] = await Promise.all([model, client.listAgentGrants(current.id)]);
   const problems: string[] = [];
-  if (secrets.length !== 1 || secrets[0] !== secret) problems.push('its gateway secret grants are not model-only');
+  if (!secret) problems.push(UNRECORDED_MODEL);
+  else if (secrets.length !== 1 || secrets[0] !== secret) problems.push('its gateway secret grants are not model-only');
   if (connections.length !== 0) problems.push('its gateway identity has app connection grants');
   return problems;
 }

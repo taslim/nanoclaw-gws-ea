@@ -20,6 +20,8 @@ import { updateContainerConfigJson } from '../../db/container-configs.js';
 import { closeDb, createMessagingGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
 import '../gws-ea-browser/guidance.js';
 import { hasBrowserAccess } from '../gws-ea-browser/access.js';
+import { DATA_DIR } from '../../config.js';
+import { recordProviderCredentials } from '../../gateway-providers/onecli-provider-credentials.js';
 import { agentGrantsResponse, type FakeGatewayAgent } from '../gws-ea-sealed-gateway/testing/fake-gateway.js';
 import { ensureExternalChatGroup, reconcileChatAgents, resumeRetiringJobAgents } from './index.js';
 import { retireChatGateway } from './gateway.js';
@@ -41,6 +43,7 @@ beforeEach(async () => {
   agents.clear();
   unavailable = undefined;
   extraCapabilityFor = undefined;
+  await recordProviderCredentials(DATA_DIR, 'claude', ['model']);
   vi.stubEnv('ONECLI_URL', 'http://gateway.test');
   vi.stubEnv('ONECLI_GATEWAY_URL', 'http://127.0.0.1:15001');
   vi.stubEnv('ONECLI_API_KEY', `oc_${'k'.repeat(32)}`);

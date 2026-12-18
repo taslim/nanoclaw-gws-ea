@@ -459,8 +459,9 @@ Before committing a narrower selection the host confirms revocation with
 OneCLI and waits for the local gateway to acknowledge cache invalidation.
 Requests already in flight can finish. If the gateway cannot confirm the
 change, the saved selection stays in place and the host retries its grants.
-Sealed agents need only their model credential and must have no app
-connections, including when the host adopts a running session.
+A sealed agent can use only the model credential recorded for its provider
+during setup or upgrade. It cannot have any app connections. The host
+checks both conditions when starting or adopting a session.
 
 An unfinished 1.42 setup expects Main to have all-secret access. If
 `onecli_secret_mode_mismatch` stops setup, use that assistant's **1.42**

@@ -71,7 +71,7 @@ import '../gws-ea-profile/index.js';
 import {
   APP_SECRET,
   MODEL_SECRET,
-  useFakeGateway,
+  useFakeGatewayApi,
   type FakeGateway,
 } from '../gws-ea-sealed-gateway/testing/fake-gateway.js';
 
@@ -224,9 +224,10 @@ const DRIFTS: ReadonlyArray<readonly [string, (group: AgentGroup) => Promise<voi
 ];
 
 beforeEach(async () => {
-  gateway = useFakeGateway();
+  gateway = useFakeGatewayApi();
   fs.rmSync(TEST_ROOT, { recursive: true, force: true });
   fs.mkdirSync(TEST_ROOT, { recursive: true });
+  await recordProviderCredentials(DATA_DIR, 'claude', [MODEL_SECRET.id]);
   snapshots.length = 0;
   ensure.mockClear();
   prepare.mockReset();
@@ -258,13 +259,21 @@ describe('the session admission external-email registers', () => {
     expect((await externalEmailHealth()).problems).toEqual([]);
   });
 
+  it('refuses a secret on the model host when the setup record authorizes a different ID', async () => {
+    const { id } = await externalEmail();
+    await recordProviderCredentials(DATA_DIR, 'claude', ['another-model'], { replace: true });
+    vi.mocked(fetch).mockClear();
+    await expect(admit(id)).rejects.toThrow(/model credential is not recorded/);
+    expect((await externalEmailHealth()).problems.join(' ')).toMatch(/model credential is not recorded/);
+    expect(vi.mocked(fetch).mock.calls.every(([, init]) => init?.method === 'GET')).toBe(true);
+  });
+
   it.each(['sealed', 'ordinary'])('applies only the allowed OneCLI grants at a %s session start', async (kind) => {
     const group = kind === 'sealed' ? (await externalEmail()).id : 'ag-other';
     if (kind === 'ordinary') {
       await createAgentGroup({ id: group, name: 'other', folder: 'other', agent_provider: null, created_at: '' });
       await ensureContainerConfig(group);
     }
-    await recordProviderCredentials(DATA_DIR, 'claude', [MODEL_SECRET.id]);
     await recordProviderCredentials(DATA_DIR, 'claude', [APP_SECRET.id]);
     resetGatewayProvider(getGatewayProviderRegistration('onecli')!);
     const { handle } = fakeHandle(group);

@@ -4,7 +4,9 @@
  * grants; legacy `/secret-mode` and `/secrets` routes answer `410 Gone`. Callers unstub envs and globals after each
  * test.
  */
-import { vi } from 'vitest';
+import { onTestFinished, vi } from 'vitest';
+
+import * as providerCredentials from '../../../gateway-providers/onecli-provider-credentials.js';
 
 export interface FakeGatewaySecret {
   readonly id: string;
@@ -48,6 +50,17 @@ export function agentGrantsResponse(agent: Pick<FakeGatewayAgent, 'id' | 'secret
 }
 
 export function useFakeGateway(secrets: readonly FakeGatewaySecret[] = [MODEL_SECRET, APP_SECRET]): FakeGateway {
+  const readRecord = vi
+    .spyOn(providerCredentials, 'readProviderCredentials')
+    .mockReturnValue({ providers: { claude: [MODEL_SECRET.id] }, matched: [] });
+  onTestFinished(() => {
+    readRecord.mockRestore();
+  });
+  return useFakeGatewayApi(secrets);
+}
+
+/** Tests of setup and admission can exercise the real on-disk provider record. */
+export function useFakeGatewayApi(secrets: readonly FakeGatewaySecret[] = [MODEL_SECRET, APP_SECRET]): FakeGateway {
   const agents = new Map<string, FakeGatewayAgent>();
   const createDefault = (identifier: string, name: string): FakeGatewayAgent => {
     const existing = agents.get(identifier);

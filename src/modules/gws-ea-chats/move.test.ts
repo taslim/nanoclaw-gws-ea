@@ -34,6 +34,8 @@ import type { ChannelAdapter } from '../../channels/adapter.js';
 import type { MailboxSession } from '../../mailbox/types.js';
 import { requestWake } from '../../request-wake.js';
 import { pruneEchoBacklog } from '../cross-session-context/prune.js';
+import { DATA_DIR } from '../../config.js';
+import { recordProviderCredentials } from '../../gateway-providers/onecli-provider-credentials.js';
 import { agentGrantsResponse } from '../gws-ea-sealed-gateway/testing/fake-gateway.js';
 import { outboundDbPath } from '../../mailbox/sqlite/paths.js';
 
@@ -139,6 +141,7 @@ beforeEach(async () => {
   runtime.kill.mockClear();
   vi.mocked(requestWake).mockClear();
   agents.clear();
+  await recordProviderCredentials(DATA_DIR, 'claude', ['model']);
   vi.stubEnv('ONECLI_URL', 'http://gateway.test');
   vi.stubEnv('ONECLI_GATEWAY_URL', 'http://127.0.0.1:15001');
   vi.stubEnv('ONECLI_API_KEY', `oc_${'k'.repeat(32)}`);
