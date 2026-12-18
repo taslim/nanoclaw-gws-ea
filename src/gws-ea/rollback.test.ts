@@ -59,7 +59,7 @@ import { pointCurrent, releaseName } from './release-layout.js';
 import { rollBack, rollbackPreviewLines, summarizeDiscard, type RollbackPreview } from './rollback.js';
 import * as secrets from './secrets.js';
 import { loadInstanceRuntimeConfig, type InstanceRuntimeConfig } from './service.js';
-import { releaseOf } from './types.js';
+import { GwsEaError, releaseOf } from './types.js';
 import { readCentralMigrations } from './verify.js';
 
 /**
@@ -69,7 +69,7 @@ import { readCentralMigrations } from './verify.js';
 const records = vi.hoisted(() => ({
   killAfter: undefined as string | undefined,
   killBefore: undefined as string | undefined,
-  returnFault: undefined as 'kill' | 'refuse' | undefined,
+  returnFault: undefined as 'kill' | 'refuse' | 'close-before' | 'close-after' | undefined,
   reached: undefined as (() => void) | undefined,
 }));
 vi.mock('../community-portal/private-file.js', async (importOriginal) => {
@@ -85,7 +85,12 @@ vi.mock('../community-portal/private-file.js', async (importOriginal) => {
     const returning =
       record && typeof value === 'object' && value !== null && 'returning' in value && value.returning === true;
     if (returning && records.returnFault === 'refuse') throw new Error('return claim failed');
+    const closing =
+      record && typeof value === 'object' && value !== null && 'closed' in value && value.closed === 'failed';
+    if (closing && records.returnFault === 'close-before')
+      throw new GwsEaError('journal_write_failed', 'Journal close write failed.');
     await actual.writePrivate(file, value);
+    if (closing && records.returnFault === 'close-after') throw new Error('journal close sync failed');
     if ((record && phase === records.killAfter) || (returning && records.returnFault === 'kill')) {
       records.killAfter = undefined;
       records.returnFault = undefined;
@@ -1159,6 +1164,31 @@ describe('OneCLI 1.45.0 -> 1.42.0 gateway rollback', GIT_HEAVY, () => {
     expect(await readRollbackPoint(host.paths, id)).toEqual(point);
     expect(await readOperationRecord(host.paths, id)).toBeUndefined();
   });
+
+  it.each(['close-before', 'close-after'] as const)(
+    'preserves verification and close errors without returning a second time (%s)',
+    async (fault) => {
+      const { host, runtime, next, state } = await upgradedAssistant();
+      const id = runtime.instance_id;
+      state.events.length = 0;
+      state.chatDown = true;
+      records.returnFault = fault;
+      const { run, err } = cli(host, state, next, runtime, { confirmRollback: async () => false });
+      expect(await run(['rollback', '--id', id])).toBe(1);
+      const message = err.join('\n');
+      expect(message).toContain('Google Chat is not receiving: its consumer is not connected');
+      expect(message).toContain('Closing the operation also failed.');
+      if (fault === 'close-before') expect(message).toContain('Journal close write failed.');
+      else expect(message).not.toContain('journal close sync failed'); // Raw filesystem errors stay private.
+      expect(message).toContain(`gws-ea status --id ${id} --details`);
+      expect(message).not.toMatch(/Fix it forward|gws-ea (update|rollback) --id/);
+      expect(state.events.filter((event) => event === 'start')).toHaveLength(1);
+      expect(state.onecliRestores).toEqual([]);
+      expect(await readOperationRecord(host.paths, id)).toMatchObject(
+        fault === 'close-before' ? { returning: true } : { closed: 'failed' },
+      );
+    },
+  );
 
   it('does not suggest a retry after a declined restore if it could not record the return', async () => {
     const { host, runtime, next, state } = await upgradedAssistant();

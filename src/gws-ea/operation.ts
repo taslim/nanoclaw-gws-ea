@@ -36,6 +36,7 @@ import {
   releaseOf,
   sameRelease,
   shortCommit,
+  type GwsEaErrorDetails,
   type GwsEaErrorOptions,
   type InstanceReservation,
   type ReleaseCoordinates,
@@ -892,6 +893,25 @@ export async function closeOperationFailed(operation: InstanceOperation): Promis
     operation.paths,
     { ...rest, closed: 'failed', updated_at: new Date().toISOString() },
     operation.recordEffect,
+  );
+}
+
+/** A failed close may have reached either side of rename. Recommend a new release only after a confirmed close. */
+export async function closeForFixForward(
+  operation: InstanceOperation,
+  cause: unknown,
+  failure: string,
+  details?: GwsEaErrorDetails,
+): Promise<never> {
+  const id = operation.instanceId;
+  const record = await closeOperationFailed(operation).catch((error: unknown) => {
+    throw recoveryUnavailable(id, cause, `${failure} Closing the operation also failed.`, error);
+  });
+  const continueWith = `gws-ea update --id ${id}`;
+  throw new GwsEaError(
+    record.kind === 'update' ? 'update_failed' : 'rollback_return_failed',
+    `${failure} Fix it forward: update it to a newer release with ${continueWith}.`,
+    { cause, details: { ...details, continueWith } },
   );
 }
 

@@ -61,7 +61,7 @@ import {
   recoveryCommandLine,
   recoveryUnavailable,
   beginOperation,
-  closeOperationFailed,
+  closeForFixForward,
   commitOperationRelease,
   discardOperation,
   operationNextSteps,
@@ -835,31 +835,30 @@ async function recoverUpdate(
   const id = record.instance_id;
   const failure = `${safeErrorMessage(cause)} The update to ${releaseLine(record.to)} stopped at ${record.phase}`;
   const details: GwsEaErrorDetails = { ...(cause instanceof GwsEaError ? cause.details : {}), phase: record.phase };
-  const fixForward = `update it to a newer release with gws-ea update --id ${id}`;
   if (STARTED.has(record.phase) && record.no_rollback_target) {
-    await closeOperationFailed(operation);
-    throw new GwsEaError(
-      'update_failed',
-      `${failure}, and it has no release to return to. Fix it forward: ${fixForward}.`,
-      { cause, details: { ...details, continueWith: `gws-ea update --id ${id}` } },
-    );
+    return closeForFixForward(operation, cause, `${failure}, and it has no release to return to.`, details);
   }
   if (targetMayHaveStarted(record) && !record.no_rollback_target) {
     let rolledBack: string;
     try {
       rolledBack = describeRollback(await revertUpdate(operation, dependencies), localTimezone());
     } catch (error) {
-      const primary = error instanceof GwsEaError && error.cause !== undefined ? error.cause : error;
-      const pending = await readOperationRecord(operation.paths, id).catch((readError: unknown) => {
-        throw recoveryUnavailable(
-          id,
-          cause,
-          `${failure}, and rollback failed too: ${safeErrorMessage(primary)}`,
-          readError,
-        );
-      });
-      const next =
-        pending && !pending.closed ? operationContinuationArgv(id, pending) : ['gws-ea', 'update', '--id', id];
+      let next: readonly string[];
+      if (error instanceof OperationRecoveryError) {
+        // A readable journal alone cannot settle whether the registry committed.
+        next = error.nextCommand;
+      } else {
+        const pending = await readOperationRecord(operation.paths, id).catch((readError: unknown) => {
+          const primary = error instanceof GwsEaError && error.cause !== undefined ? error.cause : error;
+          throw recoveryUnavailable(
+            id,
+            cause,
+            `${failure}, and rollback failed too: ${safeErrorMessage(primary)}`,
+            readError,
+          );
+        });
+        next = pending && !pending.closed ? operationContinuationArgv(id, pending) : ['gws-ea', 'update', '--id', id];
+      }
       const continueWith = recoveryCommandLine(next);
       const message = `${failure}, and rolling it back failed too: ${safeErrorMessage(error)}`;
       throw new OperationRecoveryError(

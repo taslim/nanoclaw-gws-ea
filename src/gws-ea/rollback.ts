@@ -53,7 +53,7 @@ import {
   advanceOperation,
   beginOperation,
   beginOperationReturn,
-  closeOperationFailed,
+  closeForFixForward,
   commitOperationRelease,
   discardOperation,
   inspectOperation,
@@ -889,7 +889,7 @@ async function goBack(rollback: Rollback, why: string): Promise<void> {
     step = 'finish';
     await discardOperation(rollback.operation);
   } catch (cause) {
-    if (step === 'verify') throw await closedForFixForward(rollback, cause, why);
+    if (step === 'verify') return closeForFixForward(rollback.operation, cause, `${safeErrorMessage(cause)} ${why}`);
     const { paths, instanceId } = rollback.operation;
     // The return claim may have failed, or unlink or replacement may have
     // succeeded before directory sync failed. Only a recorded return can resume.
@@ -918,16 +918,6 @@ function returned(rollback: Rollback, mode: RollbackMode | undefined, cause: unk
     'rollback_failed',
     `${cause === undefined ? 'An earlier attempt failed.' : safeErrorMessage(cause)} The rollback to ${releaseLine(rollback.to)} went back: the assistant runs ${releaseLine(rollback.from)} again.${next}`,
     { ...(cause === undefined ? {} : { cause }), details: { continueWith: `gws-ea rollback --id ${id}` } },
-  );
-}
-
-async function closedForFixForward(rollback: Rollback, cause: unknown, why: string): Promise<GwsEaError> {
-  await closeOperationFailed(rollback.operation);
-  const id = rollback.operation.instanceId;
-  return new GwsEaError(
-    'rollback_return_failed',
-    `${safeErrorMessage(cause)} ${why} Fix it forward: update it to a newer release with gws-ea update --id ${id}.`,
-    { cause, details: { continueWith: `gws-ea update --id ${id}` } },
   );
 }
 
@@ -1080,10 +1070,10 @@ async function runRollback(rollback: Rollback, start: OperationRecord): Promise<
           { cause: error, details: { continueWith } },
         );
       }
-      throw await closedForFixForward(
-        rollback,
+      return closeForFixForward(
+        operation,
         error,
-        `The rollback to ${releaseLine(rollback.to)} failed, and the update it reverts has no release to go back to.`,
+        `${safeErrorMessage(error)} The rollback to ${releaseLine(rollback.to)} failed, and the update it reverts has no release to go back to.`,
       );
     }
     await goBack(

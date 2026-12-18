@@ -76,6 +76,7 @@ import { acquireInstanceOperation } from './journal.js';
 import * as operations from './operation.js';
 import { readOperationRecord, readRollbackPoint, type OperationPhase } from './operation.js';
 import type { SanitizedCommandRunner } from './process.js';
+import * as registry from './registry.js';
 import { getInstanceReservation } from './registry.js';
 import { fence, releaseName } from './release-layout.js';
 import type { RollbackPreview } from './rollback.js';
@@ -104,6 +105,7 @@ const records = vi.hoisted(() => ({
   killAtSnapshot: false,
   reached: undefined as (() => void) | undefined,
   failCommitted: false,
+  failClose: false,
   switchFailures: [] as GwsEaError[],
 }));
 vi.mock('../community-portal/private-file.js', async (importOriginal) => {
@@ -111,6 +113,16 @@ vi.mock('../community-portal/private-file.js', async (importOriginal) => {
   const writePrivate: typeof actual.writePrivate = async (file, value) => {
     const phase = typeof value === 'object' && value !== null && 'phase' in value ? value.phase : undefined;
     const record = file.endsWith('/operation.json');
+    if (
+      record &&
+      records.failClose &&
+      typeof value === 'object' &&
+      value !== null &&
+      'closed' in value &&
+      value.closed === 'failed'
+    ) {
+      throw new GwsEaError('journal_write_failed', 'Cannot close the update.');
+    }
     if (record && phase === 'switched' && records.switchFailures.length) throw records.switchFailures.shift();
     if (records.failCommitted && record && phase === 'committed') {
       records.failCommitted = false;
@@ -134,6 +146,7 @@ afterEach(() => {
   records.killAtSnapshot = false;
   records.switchFailures.length = 0;
   records.failCommitted = false;
+  records.failClose = false;
 });
 
 /** Each case clones, fetches, and stages real Git repositories, which a loaded machine slows. */
@@ -1286,6 +1299,30 @@ describe('an update that fails once its release started', GIT_HEAVY, () => {
     expect(await readOperationRecord(host.paths, runtime.instance_id)).toBeUndefined();
   });
 
+  it('requires status if an update without a rollback target cannot close its failed operation', async () => {
+    const host = await machine();
+    const runtime = await assistant(host);
+    const next = await nextRelease(host);
+    const state = world(runtime);
+    state.chatDown = true;
+    const id = runtime.instance_id;
+    const { run, out } = cli(host, state, next, runtime);
+    expect(await run(['update', '--id', id, '--yes'])).toBe(1);
+    expect(await readOperationRecord(host.paths, id)).toMatchObject({ kind: 'rollback', closed: 'failed' });
+    records.failClose = true;
+    out.length = 0;
+    expect(await run(['update', '--id', id, '--yes', '--json'])).toBe(1);
+    const message = out.join('\n');
+    expect(JSON.parse(message)).toMatchObject({
+      error: { code: 'operation_recovery_unknown' },
+      next_actions: [{ kind: 'command', argv: ['gws-ea', 'status', '--id', id, '--details'] }],
+    });
+    expect(message).toContain('Google Chat is not receiving');
+    expect(message).toContain('Cannot close the update.');
+    expect(message).not.toContain('Fix it forward');
+    expect(await readOperationRecord(host.paths, id)).toMatchObject({ kind: 'update', no_rollback_target: true });
+  });
+
   it('closes for fix-forward when rolling back fails too, and a newer release supersedes it', async () => {
     const host = await machine();
     const runtime = await assistant(host);
@@ -1794,6 +1831,42 @@ describe('OneCLI 1.42.0 -> 1.45.0 gateway upgrade', GIT_HEAVY, () => {
     expect(await cli(host, state, next, runtime).run(['update', '--id', id, '--yes'])).toBe(0);
     expect(state.onecliBackups).toHaveLength(1);
   });
+
+  it.each([false, true])(
+    'keeps the status command from automatic recovery when only the journal is readable (json=%s)',
+    async (json) => {
+      const host = await machine();
+      const runtime = await assistant(host, { onecliGatewayVersion: '1.42.0' });
+      const next = await nextRelease(host);
+      const state = world(runtime);
+      state.missingModelCredential = true;
+      state.failOnecliImport = true;
+      const id = runtime.instance_id;
+      const read = registry.getInstanceReservation;
+      const inspect = vi.spyOn(registry, 'getInstanceReservation').mockImplementation(async (...args) => {
+        if (state.onecliDbState === 'incomplete-import')
+          throw new GwsEaError('registry_unavailable', 'Registry unavailable.');
+        return read(...args);
+      });
+      const { run, err, out } = cli(host, state, next, runtime);
+      try {
+        expect(await run(['update', '--id', id, '--yes', ...(json ? ['--json'] : [])])).toBe(1);
+      } finally {
+        inspect.mockRestore();
+      }
+      if (json)
+        expect(JSON.parse(out.join('\n'))).toMatchObject({
+          next_actions: [{ kind: 'command', argv: ['gws-ea', 'status', '--id', id, '--details'] }],
+        });
+      const message = (json ? out : err).join('\n');
+      expect(message).toContain('no model credential for provider claude');
+      expect(message).toContain('psql import interrupted');
+      expect(message).toContain('Registry unavailable.');
+      expect(message).toContain(`gws-ea status --id ${id} --details`);
+      expect(message).not.toMatch(/gws-ea (update|rollback) --id/);
+      expect(await readOperationRecord(host.paths, id)).toMatchObject({ kind: 'rollback', phase: 'snapshotted' });
+    },
+  );
 
   it.each([false, true])(
     'reports the update and rollback errors when the pending continuation cannot be read (json=%s)',
