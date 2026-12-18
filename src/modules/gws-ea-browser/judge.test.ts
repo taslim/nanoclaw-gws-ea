@@ -1023,6 +1023,64 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
     });
     afterAll(async () => browser?.close());
 
+    const insets = [
+      ['button inset', 320],
+      ['frame inset', 320],
+      ['covered button', null],
+      ['covered frame', null],
+      ['late cover', null],
+      ['temporary cover', 320],
+      ['filter', null],
+      ['faded ancestor', null],
+    ] as const;
+    type Inset = (typeof insets)[number][0];
+    const isInset = (scenario: string): scenario is Inset => insets.some(([name]) => name === scenario);
+    const offsetCases = (kind: 'frame' | 'cross-origin frame') => [
+      [kind, 'offset', 320] as const,
+      ...insets.map(([scenario, x]) => [kind, scenario, x] as const),
+    ];
+
+    async function addInset(page: Page, scenario: Inset, inFrame: boolean) {
+      const onFrame = scenario === 'frame inset' || scenario === 'covered frame';
+      const button = (inFrame ? page.frameLocator('iframe') : page).locator('#book');
+      const target = onFrame ? page.locator('iframe') : button;
+      await target.evaluate((el) => {
+        const box = el.getBoundingClientRect();
+        const dot = el.ownerDocument.createElement('div');
+        dot.style.cssText = `position:fixed;left:${box.x + box.width / 2 - 2}px;top:${box.y + box.height / 2 - 2}px;width:4px;height:4px;background:orange`;
+        el.after(dot);
+      });
+      // Cover the button while leaving the rest of the frame clear. A
+      // pointer-transparent cover can fool the document's elementFromPoint.
+      const coverButton = async () => {
+        const box = await button.boundingBox();
+        if (!box) throw new Error('Missing booking button geometry');
+        await page.locator('#other').evaluate((el, { x, y }) => {
+          el.style.cssText = `position:fixed;left:${x}px;top:${y}px;background:green;pointer-events:none`;
+        }, box);
+      };
+      if (scenario === 'covered frame') await coverButton();
+      if (scenario === 'covered button')
+        await button.evaluate((el) => {
+          el.insertAdjacentHTML(
+            'afterend',
+            '<div style="position:fixed;left:20px;top:20px;width:150px;height:40px;background:green;pointer-events:none"></div>',
+          );
+        });
+      if (scenario === 'filter') await button.evaluate((el) => (el.style.filter = 'opacity(0)'));
+      if (scenario === 'faded ancestor') await page.locator('iframe').evaluate((el) => (el.style.opacity = '0.01'));
+      if (scenario === 'late cover' || scenario === 'temporary cover') {
+        const screenshot = page.screenshot.bind(page);
+        vi.spyOn(page, 'screenshot').mockImplementationOnce(async (options) => {
+          await coverButton();
+          const jpeg = await screenshot(options);
+          if (scenario === 'temporary cover')
+            await page.locator('#other').evaluate((el) => (el.style.cssText = 'left:300px;background:green'));
+          return jpeg;
+        });
+      }
+    }
+
     it.each([
       ['reference', 'stationary', 30],
       ['reference', 'moved before capture', 300],
@@ -1032,6 +1090,8 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
       ['reference', 'spoofed hit', null],
       ['reference', 'click-through cover', null],
       ['reference', 'click-through cover with inset', null],
+      ['reference', 'temporary cover', 30],
+      ['reference', 'filter', null],
       ['reference', 'repainted terms', 30],
       ['reference', 'file assignment', 30],
       ['reference', 'invisible', null],
@@ -1042,6 +1102,8 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
       ['frame', 'covered', null],
       ['frame', 'moved during capture', 300],
       ['cross-origin frame', 'stationary', 30],
+      ...offsetCases('frame'),
+      ...offsetCases('cross-origin frame'),
       ['coordinate', 'stationary', 30],
       ['coordinate', 'moved before capture', null],
     ] as const)('reviews only the visible pinned button (%s, %s)', async (kind, scenario, x) => {
@@ -1065,14 +1127,17 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
       const style =
         '<style>button { position:fixed; top:10px; width:150px; height:40px; border:0; color:white }</style>';
       const inFrame = kind.endsWith('frame');
-      const book = `<button id="book" style="left:${inFrame ? 0 : 30}px;background:blue">Reserve Tickets</button>`;
+      const offset = inFrame && (scenario === 'offset' || isInset(scenario));
+      const button = offset ? 'left:20px;top:20px' : `left:${inFrame ? 0 : 30}px`;
+      const frame = offset ? 'left:300px;top:200px' : 'left:30px;top:0';
+      const book = `<button id="book" style="${button};background:blue">Reserve Tickets</button>`;
       if (kind === 'cross-origin frame')
         await page.route('https://embedded.example/seat', (route) =>
           route.fulfill({ contentType: 'text/html', body: style + book }),
         );
       const source = kind === 'cross-origin frame' ? 'src="https://embedded.example/seat"' : `srcdoc='${style}${book}'`;
       const target = inFrame
-        ? `<iframe style="position:fixed;left:30px;top:0;border:0;width:200px" ${source}></iframe>`
+        ? `<iframe style="position:fixed;${frame};border:0;width:200px;height:150px" ${source}></iframe>`
         : book;
       const control =
         scenario === 'file assignment'
@@ -1099,6 +1164,7 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
         if (!active) return;
         if (scenario === 'moved before capture') await swap();
         if (scenario === 'covered') await page.locator('#other').evaluate((el) => (el.style.left = '30px'));
+        if (isInset(scenario)) await addInset(page, scenario, inFrame);
         if (scenario === 'file assignment')
           await page.locator('#book').evaluate((el) => {
             el.style.pointerEvents = 'none';
@@ -1182,13 +1248,14 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
         return;
       }
       expect(judged).toHaveBeenCalledOnce();
-      if (scenario === 'repainted terms') expect(page.screenshot).toHaveBeenCalledTimes(2);
+      if (scenario === 'repainted terms' || scenario === 'temporary cover')
+        expect(page.screenshot).toHaveBeenCalledTimes(2);
       if (scenario === 'file assignment') {
         expect(outcome.status).toBe('allow');
         return;
       }
       const [request] = judged.mock.calls[0]!;
-      const box = { x, y: 10, width: 150, height: 40 };
+      const box = { x, y: offset ? 220 : 10, width: 150, height: 40 };
       expect(outcome).toMatchObject({ status: 'allow', witness: { snapshot: { box } } });
       expect(request.trusted_facts).toMatchObject({ target_aria_name: 'Reserve Tickets', target_box: box });
       // Decode the actual review. A fresh box on an old image would still enclose the green button.
@@ -1197,7 +1264,7 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
         image.src = 'data:image/jpeg;base64,${request.image_jpeg_base64}';
         await image.decode();
         const ctx = document.createElement('canvas').getContext('2d');
-        ctx.drawImage(image, -${x}, -${JUDGE_HEADER_HEIGHT_PX + 10});
+        ctx.drawImage(image, -${x}, -${JUDGE_HEADER_HEIGHT_PX + box.y});
         const at = x => ctx.getImageData(x, 10, 1, 1).data;
         return { redBorder: at(0)[0] - at(0)[2], blueButton: at(10)[2] - at(10)[1] };
       })()`)) as { redBorder: number; blueButton: number };

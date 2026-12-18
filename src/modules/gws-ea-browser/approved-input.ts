@@ -154,9 +154,27 @@ async function withInputRecipient(
 
 type FrameTransform = readonly [number, number, number, number, number, number];
 
-/** Chrome reports each content quad in the main viewport, including the
+/** Chrome reports each content quad in the target's viewport, including the
  * transforms of all its ancestors. Map the unit square to that quad so a
  * child's CSS pixels can be projected without guessing borders or scale. */
+export async function frameContentTransform(session: CDPSession, backendNodeId: number): Promise<FrameTransform> {
+  const {
+    model: { content },
+  } = await session.send('DOM.getBoxModel', { backendNodeId });
+  const [x, y, rightX, rightY, farX, farY, bottomX, bottomY] = content;
+  const [a, b, c, d] = [rightX - x, rightY - y, bottomX - x, bottomY - y];
+  // Perspective can turn a rectangle into a non-parallelogram. Refuse
+  // non-affine or collapsed frames even at review, before offering a grant.
+  if (
+    content.length !== 8 ||
+    !content.every(Number.isFinite) ||
+    Math.abs(a * d - b * c) < 1 ||
+    Math.hypot(x + a + c - farX, y + b + d - farY) > 0.01
+  )
+    throw new Error('Cannot verify the input frame geometry.');
+  return [a, b, c, d, x, y];
+}
+
 export async function inputFrameTransforms(
   session: CDPSession,
   tree: FrameTreeNode,
@@ -174,21 +192,7 @@ export async function inputFrameTransforms(
   return Promise.all(
     path.map(async (id) => {
       const { backendNodeId } = await session.send('DOM.getFrameOwner', { frameId: id });
-      const {
-        model: { content },
-      } = await session.send('DOM.getBoxModel', { backendNodeId });
-      const [x, y, rightX, rightY, farX, farY, bottomX, bottomY] = content;
-      const [a, b, c, d] = [rightX - x, rightY - y, bottomX - x, bottomY - y];
-      // Perspective can turn a rectangle into a non-parallelogram. Refuse
-      // non-affine or collapsed frames even at review, before offering a grant.
-      if (
-        content.length !== 8 ||
-        !content.every(Number.isFinite) ||
-        Math.abs(a * d - b * c) < 1 ||
-        Math.hypot(x + a + c - farX, y + b + d - farY) > 0.01
-      )
-        throw new Error('Cannot verify the input frame geometry.');
-      return [a, b, c, d, x, y] as const;
+      return frameContentTransform(session, backendNodeId);
     }),
   );
 }

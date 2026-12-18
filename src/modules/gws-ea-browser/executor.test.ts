@@ -1612,6 +1612,7 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
     ['choose', 'approve'],
     ['book', 'approve'],
     ['book', 'title and text'],
+    ['book', 'inset in nested frames'],
     ['book', 'pointer up only'],
     ['book', 'document replaced'],
     ['book', 'changed after down'],
@@ -1754,6 +1755,31 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       await setBody('<iframe src="https://embedded.example/embedded-seat"></iframe>');
       await page.frameLocator('iframe').locator('button').waitFor();
     }
+    if (scenario === 'inset in nested frames') {
+      await page.route('**/seats', (route) =>
+        route.fulfill({
+          contentType: 'text/html',
+          body: `<p>Total $75.00</p>
+            <button style="position:fixed;left:20px;top:60px;width:160px;height:40px"
+              onclick="if(event.isTrusted)this.dataset.clicked=Number(this.dataset.clicked||0)+1">Reserve Tickets</button>
+            <div style="position:fixed;left:98px;top:78px;width:4px;height:4px;background:orange"></div>`,
+        }),
+      );
+      await page.route('**/widget', (route) =>
+        route.fulfill({
+          contentType: 'text/html',
+          body: '<iframe src="/seats" style="position:fixed;left:35px;top:40px;padding:6px;border:4px solid"></iframe>',
+        }),
+      );
+      await setBody(
+        '<iframe src="/widget" style="position:fixed;left:300px;top:200px;width:450px;height:280px;transform:scale(.8)"></iframe>',
+      );
+    }
+    const reservationButton =
+      scenario === 'inset in nested frames'
+        ? page.frameLocator('iframe').frameLocator('iframe').locator('button')
+        : page.locator('button');
+    if (scenario === 'inset in nested frames') await reservationButton.waitFor();
     let total = '75.00';
     let offline = false;
     const evaluateJudge = vi.fn(async () => {
@@ -1871,13 +1897,13 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
     expect(card).not.toMatch(/PRIVATE_|https?:|\/browser\/|judge_confirm|errand-/u);
     expect(decision!.binding_json).not.toContain('PRIVATE_A');
     expect(card).toContain('75.00');
-    expect(await page.locator('button').getAttribute('data-clicked')).toBeNull();
+    expect(await reservationButton.getAttribute('data-clicked')).toBeNull();
     const reply = decisionReply(approval!.approval_id, 'approve');
     expect(await handleApprovalsResponse({ ...reply, userId: 'somebody-else' })).toBe('refused');
     expect(await handleApprovalsResponse(reply)).toBe('accepted');
     expect(await getPendingApproval(reply.questionId)).toBeUndefined();
     expect(await coordinator.getOpenDecision(errand.id)).toBeUndefined();
-    expect(await page.locator('button').getAttribute('data-clicked')).toBeNull();
+    expect(await reservationButton.getAttribute('data-clicked')).toBeNull();
     if (scenario === 'terms change with unknown effect') {
       total = '85.00';
       const evaluate = evaluateJudge.getMockImplementation()!;
@@ -2086,8 +2112,9 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       return;
     }
     expect((await reserve()).status).toBe('completed');
-    expect(await page.locator('button').getAttribute('data-clicked')).toBe('1');
+    expect(await reservationButton.getAttribute('data-clicked')).toBe('1');
     expect((await reserve()).reason).toBe('needs_principal');
+    expect(await reservationButton.getAttribute('data-clicked')).toBe('1');
     if (scenario === 'pointer up only')
       expect(await page.locator('body').getAttribute('data-events')).toBe('pointerdown,pointerup,click,');
     expect(deliver).toHaveBeenCalledTimes(2);

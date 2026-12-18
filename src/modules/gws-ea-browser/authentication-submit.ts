@@ -4,6 +4,7 @@ import { selectors, type BrowserContext, type CDPSession, type ElementHandle, ty
 import {
   ARM_INPUT_SOURCE,
   dispatchGuardedInput,
+  frameContentTransform,
   inputFrameTransforms,
   installRecipientProbe,
   type ApprovedInput,
@@ -721,31 +722,49 @@ const WATCH_REVIEW_SOURCE = `function(expected, point, pointer, timeout) {
   const el = this;
   const exposed = ${FIND_CLICK_POINT_SOURCE};
   ${readControlSource}
+  ${exactNodeRootsSource}
   const read = ${readActionNode};
   const terms = JSON.stringify(expected);
   const initial = el.getBoundingClientRect();
+  const aim = pointer && !point ? exposed(el) : null;
+  const width = innerWidth, height = innerHeight;
+  let mutations;
+  // An unobstructed hit alone does not prove that a transparent or
+  // filtered control (or its embedding frame) can be seen.
+  const painted = () => {
+    for (let node = el; node; node = node.assignedSlot || node.parentElement || node.getRootNode().host) {
+      const css = getComputedStyle(node);
+      if (css.opacity !== '1' || css.filter !== 'none' || css.maskImage !== 'none') return false;
+    }
+    return true;
+  };
   const matches = () => {
     if (!el.isConnected || !el.checkVisibility({opacityProperty:true, visibilityProperty:true})) return false;
+    if (innerWidth !== width || innerHeight !== height || (mutations && !painted())) return false;
     const now = el.getBoundingClientRect();
     if (now.x !== initial.x || now.y !== initial.y || now.width !== initial.width || now.height !== initial.height)
       return false;
     if (expected && JSON.stringify(read(el)) !== terms) return false;
     if (point) return el.ownerDocument.elementFromPoint(point.x, point.y) === el;
-    return !pointer || !!exposed(el);
+    return !pointer || (!!aim && JSON.stringify(exposed(el)) === JSON.stringify(aim));
   };
   if (!matches()) return null;
   // Chrome reports even a tiny inset over the centre as occlusion of
   // the whole button. Only allow an alternative that also passes Chrome's
   // paint hit test with pointer-events:none layers included.
-  const alternate = pointer && !point && window === window.top && exposed(el);
-  const inset = alternate && alternate !== 'center';
   let state = 'pending';
   const observe = entries => {
-    if (entries.length && state !== 'changed')
-      state = entries.every(entry => entry.isIntersecting && (entry.isVisible || inset)) ? 'visible' : 'changed';
+    for (const entry of entries) {
+      const next = entry.isVisible ? 'visible' : 'obscured';
+      state = entry.isIntersecting && (state === 'pending' || state === next) ? next : 'changed';
+    }
   };
   const observer = new IntersectionObserver(observe, { trackVisibility: true, delay: 100 });
   observer.observe(el);
+  const invalidate = () => {
+    state = 'changed';
+    mutations?.disconnect();
+  };
   const check = () => {
     try {
       if (state !== 'changed' && matches()) {
@@ -758,6 +777,7 @@ const WATCH_REVIEW_SOURCE = `function(expected, point, pointer, timeout) {
   let frame = requestAnimationFrame(check);
   const stop = () => {
     observer.disconnect();
+    mutations?.disconnect();
     cancelAnimationFrame(frame);
   };
   // A lost protocol reply may leave the host without the cleanup handle.
@@ -765,20 +785,104 @@ const WATCH_REVIEW_SOURCE = `function(expected, point, pointer, timeout) {
     state = 'changed';
     stop();
   }, timeout);
-  const style = getComputedStyle(el);
   return {
-    inset: inset ? {
-      x: Math.floor(initial.left + (parseInt(style.borderLeftWidth, 10) || 0) + alternate.x),
-      y: Math.floor(initial.top + (parseInt(style.borderTopWidth, 10) || 0) + alternate.y)
-    } : null,
+    sample: aim && { width, height, inset: aim.position !== 'center', x: aim.x, y: aim.y },
+    // Once already occluded, a second cover need not produce a visibility
+    // change. For this fallback only, require an unchanged render tree
+    // across the two native hit tests, including click-through overlays.
+    watchInset() {
+      mutations = new MutationObserver(invalidate);
+      if (state === 'changed' || !matches()) return false;
+      for (const root of exactNodeRoots())
+        mutations.observe(root, {attributes:true, childList:true, characterData:true, subtree:true});
+      return true;
+    },
     finish() {
       clearTimeout(expiry);
+      if (mutations?.takeRecords().length) invalidate();
       observe(observer.takeRecords());
       stop();
-      return state === 'visible' && matches();
+      return matches() ? state : 'changed';
     }
   };
 }`;
+
+interface ReviewSample extends ClickPoint {
+  readonly width: number;
+  readonly height: number;
+  readonly inset: boolean;
+}
+
+interface ReviewLayer {
+  readonly session: CDPSession;
+  readonly watchId: string;
+  readonly backendNodeId: number;
+  readonly root: boolean;
+  readonly sample: ReviewSample;
+}
+
+function isReviewSample(value: unknown): value is ReviewSample {
+  return (
+    isRecord(value) &&
+    typeof value.inset === 'boolean' &&
+    typeof value.width === 'number' &&
+    value.width > 0 &&
+    typeof value.height === 'number' &&
+    value.height > 0 &&
+    typeof value.x === 'number' &&
+    Number.isFinite(value.x) &&
+    typeof value.y === 'number' &&
+    Number.isFinite(value.y)
+  );
+}
+
+/** Follow the button's one exposed point, never an arbitrary clear part of
+ * its iframe. A local child shares the target's hit test and backend ids.
+ * At a process boundary the host target can see only the embedding frame. */
+async function reviewPointVisible(layers: readonly ReviewLayer[], phase: 'before' | 'after'): Promise<boolean> {
+  if (!layers.at(-1)?.root) return false;
+  if (phase === 'before') {
+    const armed = await Promise.all(
+      layers.map(async ({ session, watchId }) => {
+        const result = await session.send('Runtime.callFunctionOn', {
+          objectId: watchId,
+          functionDeclaration: 'function(){return this.watchInset();}',
+          returnByValue: true,
+        });
+        return !result.exceptionDetails && result.result.value === true;
+      }),
+    );
+    if (!armed.every(Boolean)) return false;
+  }
+  let { x, y } = layers[0].sample;
+  let expected = layers[0].backendNodeId;
+  for (const [index, layer] of layers.entries()) {
+    const child = layers[index - 1];
+    // Content quads already include every ancestor in this CDP target.
+    // Project once from the leaf and once more per process boundary.
+    if (child && (index === 1 || child.root)) {
+      if (child.root) expected = layer.backendNodeId;
+      const [a, b, c, d, left, top] = await frameContentTransform(layer.session, layer.backendNodeId);
+      const u = x / child.sample.width;
+      const v = y / child.sample.height;
+      x = left + a * u + c * v;
+      y = top + b * u + d * v;
+    }
+    if (!layer.root) continue;
+    const hit = await layer.session.send('DOM.getNodeForLocation', {
+      x: Math.floor(x),
+      y: Math.floor(y),
+      ignorePointerEventsNone: true,
+    });
+    if (hit.backendNodeId !== expected) return false;
+  }
+  return true;
+}
+
+interface ReviewedImage<T> {
+  readonly visibility: 'observer' | 'verified_inset';
+  readonly value: T;
+}
 
 /** Reject a photograph when the pinned control, its terms or an embedding
  * frame moved or disappeared, including a change reversed before the reply. */
@@ -787,16 +891,25 @@ export async function withNativeReviewTarget<T>(
   options: ReviewTarget,
   capture: () => Promise<T>,
 ): Promise<T | undefined> {
+  return (await watchReviewFrame(handle, options, capture, []))?.value;
+}
+
+async function watchReviewFrame<T>(
+  handle: ElementHandle,
+  options: ReviewTarget,
+  capture: () => Promise<T>,
+  layers: readonly ReviewLayer[],
+): Promise<ReviewedImage<T> | undefined> {
   const frame = await handle.ownerFrame().catch(() => null);
-  if (!frame) return undefined;
+  if (!frame || (options.point && frame.parentFrame())) return undefined;
   const bound = options.binding ?? (await inspectNativeNode(handle, frame, 'review'));
   if (!bound) return undefined;
-  return withBoundNodes<T | undefined>(
+  return withBoundNodes<ReviewedImage<T> | undefined>(
     frame,
     bound,
     [bound.controlBackendNodeId],
     undefined,
-    async (session, [objectId]) => {
+    async (session, [objectId], tree) => {
       const watch = await bounded(
         session.send('Runtime.callFunctionOn', {
           objectId,
@@ -810,44 +923,43 @@ export async function withNativeReviewTarget<T>(
         }),
       ).catch(() => undefined);
       if (watch?.exceptionDetails || !watch?.result.objectId) return undefined;
-      let result: T | undefined;
+      let result: ReviewedImage<T> | undefined;
       let stable: boolean;
       try {
-        const proof = await bounded(
-          session.send('Runtime.callFunctionOn', {
-            objectId: watch.result.objectId,
-            functionDeclaration: 'function(){return this.inset;}',
-            returnByValue: true,
-          }),
-        ).catch(() => undefined);
-        const inset: unknown = proof?.result.value;
-        const visible = async () => {
-          if (inset === null) return true;
-          if (!isRecord(inset) || typeof inset.x !== 'number' || typeof inset.y !== 'number') return false;
-          const hit = await bounded(
-            session.send('DOM.getNodeForLocation', {
-              x: inset.x,
-              y: inset.y,
-              ignorePointerEventsNone: true,
+        let path = layers;
+        if (options.pointer && !options.point) {
+          const watchId = watch.result.objectId;
+          const proof = await bounded(
+            session.send('Runtime.callFunctionOn', {
+              objectId: watchId,
+              functionDeclaration: 'function(){return this.sample;}',
+              returnByValue: true,
             }),
           ).catch(() => undefined);
-          return hit?.backendNodeId === bound.controlBackendNodeId;
-        };
-        if (!(await visible())) return undefined;
+          const sample: unknown = proof?.result.value;
+          if (proof?.exceptionDetails || !isReviewSample(sample)) return undefined;
+          const root = tree.frame.id === bound.frameId;
+          path = [...layers, { session, watchId, backendNodeId: bound.controlBackendNodeId, root, sample }];
+        }
         if (frame.parentFrame()) {
           const owner = await frame.frameElement().catch(() => undefined);
           if (!owner) return undefined;
           try {
-            result = await withNativeReviewTarget(
+            result = await watchReviewFrame(
               owner,
               { pointer: options.pointer, timeout: options.timeout },
               capture,
+              path,
             );
           } finally {
             await owner.dispose().catch(() => undefined);
           }
-        } else result = await capture();
-        if (!(await visible())) return undefined;
+        } else if (path.some((layer) => layer.sample.inset)) {
+          if (!(await bounded(reviewPointVisible(path, 'before')).catch(() => false))) return undefined;
+          const value = await capture();
+          if (!(await bounded(reviewPointVisible(path, 'after')).catch(() => false))) return undefined;
+          result = { visibility: 'verified_inset', value };
+        } else result = { visibility: 'observer', value: await capture() };
       } finally {
         const checked = await bounded(
           session.send('Runtime.callFunctionOn', {
@@ -856,7 +968,10 @@ export async function withNativeReviewTarget<T>(
             returnByValue: true,
           }),
         ).catch(() => undefined);
-        stable = checked?.result.value === true;
+        const state: unknown = checked?.result.value;
+        stable =
+          !checked?.exceptionDetails &&
+          (state === 'visible' || (state === 'obscured' && result?.visibility === 'verified_inset'));
       }
       return stable ? result : undefined;
     },

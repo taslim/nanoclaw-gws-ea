@@ -18,7 +18,8 @@ export interface ClickPoint {
  * Where the browser would land a click on the control itself: its centre, else a sampled point of it. The centre may
  * land on anything inside the control, or inside the button or link it is part of, as Playwright allows; another point
  * must not land on a control nested in it.
- * Points are from the padding edge with whole-pixel borders, which is how Playwright reads `position`.
+ * Keep the viewport hit for Chrome's paint check and the same point relative to
+ * the padding edge with whole-pixel borders, which is how Playwright reads `position`.
  */
 export const FIND_CLICK_POINT_SOURCE = `(el, scrollTo) => {
   if (!el.isConnected) return null;
@@ -42,7 +43,8 @@ export const FIND_CLICK_POINT_SOURCE = `(el, scrollTo) => {
   const rects = [...el.getClientRects()].filter((rect) => rect.width > 0 && rect.height > 0).slice(0, 4);
   if (!rects.length) return null;
   const middle = rects[0];
-  if (lands(middle.x + middle.width / 2, middle.y + middle.height / 2, true)) return 'center';
+  const centerX = middle.x + middle.width / 2, centerY = middle.y + middle.height / 2;
+  if (lands(centerX, centerY, true)) return { x: centerX, y: centerY, position: 'center' };
   const box = el.getBoundingClientRect();
   const style = getComputedStyle(el);
   const left = box.x + (parseInt(style.borderLeftWidth, 10) || 0);
@@ -53,14 +55,15 @@ export const FIND_CLICK_POINT_SOURCE = `(el, scrollTo) => {
       for (const across of steps) {
         const x = rect.x + rect.width * across;
         const y = rect.y + rect.height * down;
-        if (x > left && y > top && lands(x, y, false)) return { x: x - left, y: y - top };
+        if (x > left && y > top && lands(x, y, false)) return { x, y, position: { x: x - left, y: y - top } };
       }
   return null;
 }`;
-const FIND_CLICK_POINT = new Function('el', 'scrollTo', `return (${FIND_CLICK_POINT_SOURCE})(el, scrollTo)`) as (
-  el: unknown,
-  scrollTo: ScrollTo,
-) => 'center' | ClickPoint | null;
+const FIND_CLICK_POINT = new Function(
+  'el',
+  'scrollTo',
+  `return (${FIND_CLICK_POINT_SOURCE})(el, scrollTo)?.position ?? null`,
+) as (el: unknown, scrollTo: ScrollTo) => 'center' | ClickPoint | null;
 
 async function exposedPoint(control: ElementHandle, searchUntil: number): Promise<ClickPoint | 'center' | null> {
   for (let attempt = 0; Date.now() < searchUntil; attempt++) {
