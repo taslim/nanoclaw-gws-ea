@@ -354,7 +354,27 @@ async function observeGoogleAccess(
   dependencies: AccessObservers,
   repair?: string,
 ): Promise<OnecliObservation> {
-  const mainGroupId = await publishedMainGroupId(runtime, dependencies.ncl ?? runInstanceNclJson);
+  let mainGroupId: string | undefined;
+  try {
+    mainGroupId = await publishedMainGroupId(runtime, dependencies.ncl ?? runInstanceNclJson);
+  } catch (error) {
+    // ncl exits 2 while the host's socket is absent or refusing connections.
+    // Only that transport failure is transient. A rejected profile read must surface.
+    if (
+      error instanceof GwsEaError &&
+      error.code === 'command_failed' &&
+      error.details?.exitCode === 2 &&
+      typeof error.details.stderrTail === 'string' &&
+      error.details.stderrTail.includes('ncl: cannot reach NanoClaw host')
+    ) {
+      return {
+        status: 'unknown',
+        reason: 'Waiting for the host to report Main',
+        evidence: 'ncl cannot reach the host',
+      };
+    }
+    throw error;
+  }
   if (!mainGroupId) return { status: 'absent', reason: 'The assistant profile names no main group' };
   const admin = await instanceOnecliAdmin(runtime, dependencies.fetch ? { fetch: dependencies.fetch } : {});
   return observeMainAccess({

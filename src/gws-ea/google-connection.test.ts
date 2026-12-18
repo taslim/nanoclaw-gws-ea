@@ -547,6 +547,29 @@ describe("connecting the assistant's Google account", () => {
     expect(world.vaultWrites).toEqual([]);
   });
 
+  it('retries a starting host during the profile check without hiding a profile error', async () => {
+    const world = new World();
+    world.publish();
+    fs.writeFileSync(path.join(SECRETS, 'google-grant.json'), JSON.stringify(grant()), { mode: 0o600 });
+    const starting = new GwsEaError('command_failed', 'Command failed (exit code 2)', {
+      details: { exitCode: 2, stderrTail: 'ncl: cannot reach NanoClaw host (connect ECONNREFUSED /private/cli.sock).' },
+    });
+    const sleep = vi.fn(async () => undefined);
+    const ncl = vi.fn(async () => ({ main_agent_group_id: MAIN.identifier }));
+    const [access] = googleAccessResources({ fetch: world.fetch, ncl, onecliAppBoot: async () => APP_BOOT, sleep });
+    const input = context(async () => grant());
+    ncl.mockRejectedValueOnce(starting);
+    expect(await access!.observe(input)).toMatchObject({ status: 'unknown' });
+    ncl.mockRejectedValueOnce(starting);
+    await expect(access!.apply(input)).resolves.toBeUndefined();
+    expect(sleep).toHaveBeenCalledTimes(1);
+    const denied = new GwsEaError('ncl_failed', 'Profile access denied');
+    ncl.mockRejectedValueOnce(denied);
+    await expect(access!.apply(input)).rejects.toBe(denied);
+    expect(sleep).toHaveBeenCalledTimes(1);
+    expect(world.vaultWrites).toEqual([]);
+  });
+
   it('waits for stable OneCLI access if the app restarts during the Google check', async () => {
     const world = new World();
     world.publish();

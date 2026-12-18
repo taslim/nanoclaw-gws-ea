@@ -530,23 +530,20 @@ registerResource({
           const provider = updates.provider === undefined ? current.provider : updates.provider;
           if (speed) assertDeclaredSpeedTier(speed, resolveProviderName(null, provider));
         };
-        const saveScalars = (current: ContainerConfigRow) => {
-          validateSpeed(current);
-          return updateContainerConfigScalars(id, updates);
-        };
+        const saveScalars = () => updateContainerConfigScalars(id, updates);
         if (capabilities !== undefined) {
-          validateSpeed(row);
-          await updateGroupCapabilities(id, capabilities, saveScalars);
+          await updateGroupCapabilities(id, capabilities, saveScalars, validateSpeed);
         } else if (changesTierOrProvider) {
           await withGroupCapabilityLock(id, () =>
             getDb().transaction(async () => {
               const current = await getContainerConfig(id);
               if (!current) throw new Error(`No container config for group: ${id}`);
-              await saveScalars(current);
+              validateSpeed(current);
+              await saveScalars();
             }),
           );
         } else {
-          await updateContainerConfigScalars(id, updates);
+          await saveScalars();
         }
 
         const updated = (await getContainerConfig(id))!;

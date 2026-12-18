@@ -110,6 +110,9 @@ export function createGoogleTokenRefresher(options: RefresherOptions): GoogleTok
         if (!token) continue;
         const connection = options.connection(googleCredentialTarget(credential));
         const existing = await connection.find();
+        // A create can commit and lose its reply. The next tick must grant the replacement
+        // even if find() then sees an existing secret and save() is just a renewal.
+        if (existing === null) published.delete(credential.secretName);
         await connection.save(token.accessToken);
         if (existing === null || held === undefined) grantSync = 'pending';
         published.set(credential.secretName, { expiresAt: token.expiresAt, partial: token.fallback !== undefined });

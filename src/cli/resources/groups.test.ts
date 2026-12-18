@@ -787,6 +787,8 @@ describe('groups config --capabilities', () => {
   });
 
   it('checks speed against the provider that won while a mixed capability update waited', async () => {
+    const prepareGrants = vi.fn(async () => undefined);
+    capabilities.onGroupCapabilityChange(prepareGrants);
     const prepare = capabilities.updateGroupCapabilities;
     const pending = vi.spyOn(capabilities, 'updateGroupCapabilities').mockImplementationOnce(async (...args) => {
       expect((await update({ provider: TURBO_PROVIDER })).ok).toBe(true);
@@ -796,6 +798,7 @@ describe('groups config --capabilities', () => {
       const changed = await update({ speed: 'fast', capabilities: 'reply' });
       expect(changed.ok).toBe(false);
       expect(errorMessage(changed)).toContain(TURBO_PROVIDER);
+      expect(prepareGrants).not.toHaveBeenCalled();
       expect(await getContainerConfig(GID)).toMatchObject({ provider: TURBO_PROVIDER, speed: null });
       expect(await stored()).toBe('all');
     } finally {

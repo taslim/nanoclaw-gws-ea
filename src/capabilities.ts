@@ -239,10 +239,14 @@ export async function updateGroupCapabilities(
   agentGroupId: string,
   selection: CapabilitySelection,
   saveRelatedConfig: (current: ContainerConfigRow) => Promise<void>,
+  validateRelatedConfig?: (current: ContainerConfigRow) => void,
 ): Promise<void> {
   await withGroupCapabilityLock(agentGroupId, async () => {
-    // A deletion may have won the lock since dispatch. Check before any external work.
-    if (!(await getContainerConfig(agentGroupId))) throw new Error(`No container config for group: ${agentGroupId}`);
+    // A deletion or provider change may have won the lock since dispatch.
+    // Reject the whole edit before a preparation hook can revoke access.
+    const current = await getContainerConfig(agentGroupId);
+    if (!current) throw new Error(`No container config for group: ${agentGroupId}`);
+    validateRelatedConfig?.(current);
     const next = await selectedCapabilities(agentGroupId, selection);
     const afterCommit: AfterCommit[] = [];
     for (const prepare of capabilityChanges) {
@@ -257,6 +261,7 @@ export async function updateGroupCapabilities(
     await getDb().transaction(async () => {
       const row = await getContainerConfig(agentGroupId);
       if (!row) throw new Error(`No container config for group: ${agentGroupId}`);
+      validateRelatedConfig?.(row);
       await saveRelatedConfig(row);
       if (row.capabilities !== JSON.stringify(selection)) {
         await updateContainerConfigJson(agentGroupId, 'capabilities', selection);
