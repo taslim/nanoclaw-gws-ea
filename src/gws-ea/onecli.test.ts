@@ -309,6 +309,17 @@ function containerJson(layout: OnecliRuntimeLayout, service: ServiceName, contai
   };
 }
 
+function addRetiredService(world: DockerWorld, layout: OnecliRuntimeLayout, running: boolean): void {
+  const container = containerJson(layout, 'postgres', {
+    id: 'id-retired',
+    running,
+    health: running ? 'healthy' : 'unhealthy',
+    configHash: 'f'.repeat(64),
+  });
+  const labels = { ...container.Config.Labels, 'com.docker.compose.service': 'retired-service' };
+  world.strays.set(container.Id, { ...container, Config: { ...container.Config, Labels: labels } });
+}
+
 /** `deployed` is the Compose file the seeded containers were created from. */
 function dockerWorld(
   layout: OnecliRuntimeLayout,
@@ -749,14 +760,7 @@ describe('OneCLI runtime stop', () => {
   it('stops a running owned container whose service the Compose file no longer defines', async () => {
     const layout = await layoutFixture();
     const { world, runner } = dockerWorld(layout, { postgres: 'healthy' });
-    const postgres = containerJson(layout, 'postgres', {
-      id: 'id-retired',
-      running: true,
-      health: 'healthy',
-      configHash: 'f'.repeat(64),
-    });
-    const labels = { ...postgres.Config.Labels, 'com.docker.compose.service': 'retired-service' };
-    world.strays.set('id-retired', { ...postgres, Id: 'id-retired', Config: { ...postgres.Config, Labels: labels } });
+    addRetiredService(world, layout, true);
 
     await expect(stopOnecliRuntime(layout, { dockerCommandRunner: runner })).resolves.toBe('stopped');
 
@@ -931,14 +935,7 @@ describe('OneCLI runtime start and repair', () => {
   it('removes an owned container of a retired service before starting the runtime', async () => {
     const layout = await layoutFixture();
     const { world, runner } = dockerWorld(layout);
-    const postgres = containerJson(layout, 'postgres', {
-      id: 'id-retired',
-      running: false,
-      health: 'unhealthy',
-      configHash: 'f'.repeat(64),
-    });
-    const labels = { ...postgres.Config.Labels, 'com.docker.compose.service': 'retired-service' };
-    world.strays.set('id-retired', { ...postgres, Id: 'id-retired', Config: { ...postgres.Config, Labels: labels } });
+    addRetiredService(world, layout, false);
 
     await reconcileOnecliRuntime(layout, PINS, {
       dockerCommandRunner: runner,
@@ -1607,7 +1604,9 @@ describe('OneCLI 1.42 -> 1.45 upgrade, backup, restore, and grant conversion', (
 
   it('checks for policy loss with only Postgres running and reports every affected project without starting a dump', async () => {
     const layout = await layoutFixture();
+    await writeInstanceCompose(layout);
     const { world, runner } = dockerWorld(layout, { postgres: 'healthy', app: 'healthy', gateway: 'healthy' });
+    addRetiredService(world, layout, true);
     const file = path.join(layout.rootDirectory, 'onecli-db.sql');
     let policies = JSON.stringify([
       ['p1', 'network', 'draft', 'network-rule'],
@@ -1621,6 +1620,7 @@ describe('OneCLI 1.42 -> 1.45 upgrade, backup, restore, and grant conversion', (
     const dockerCommandRunner: OnecliCommandRunner = async (command) => {
       if (!command.args.includes('exec')) return runner(command);
       expectPostgresOnly(world);
+      expect(world.strays.get('id-retired')).toMatchObject({ State: { Running: false } });
       if (command.args.join(' ').includes('pg_dump')) {
         dumps++;
         return { stdout: VALID_DUMP, stderr: '' };
@@ -1637,10 +1637,16 @@ describe('OneCLI 1.42 -> 1.45 upgrade, backup, restore, and grant conversion', (
         /p1.*network-rule.*p2.*behavior-rule.*p3.*block-default.*p4.*rate-limit.*limited-rule.*p5.*unpublished.*tool-block.*p6.*secret-policy.*held-secret/s,
       ),
     });
-    policies = JSON.stringify([['p7', 'scope-based', 'published', 'all-github']]);
+    policies = JSON.stringify([
+      ['p7', 'scope-based', 'published', 'all-github'],
+      ['p8', 'provider-wide', 'draft', 'block-github'],
+      ['p9', 'unavailable-connection', 'published', 'old-account'],
+    ]);
     await expect(capture()).rejects.toMatchObject({
       code: 'onecli_policy_loss',
-      message: expect.stringMatching(/p7.*scope-based.*all-github.*future.*explicit/s),
+      message: expect.stringMatching(
+        /p7.*scope-based.*all-github.*p8.*provider-wide.*block-github.*p9.*unavailable-connection.*old-account.*future.*explicit/s,
+      ),
     });
     for (const corrupt of [
       '',
@@ -1662,7 +1668,7 @@ describe('OneCLI 1.42 -> 1.45 upgrade, backup, restore, and grant conversion', (
     expect(dumps).toBe(1);
   });
 
-  it('backs up Postgres atomically after stopping app and gateway, using privateOutput and refusing truncated dumps', async () => {
+  it('stops all owned writers before archiving Postgres privately and refuses truncated dumps', async () => {
     const layout = await layoutFixture();
     await writeInstanceCompose(layout);
     const { world, runner: baseRunner } = dockerWorld(layout, {
@@ -1670,11 +1676,13 @@ describe('OneCLI 1.42 -> 1.45 upgrade, backup, restore, and grant conversion', (
       app: 'healthy',
       gateway: 'healthy',
     });
+    addRetiredService(world, layout, true);
     let dumpOutput = VALID_DUMP;
     const execCalls: OnecliCommand[] = [];
     const runner: OnecliCommandRunner = async (command) => {
       if (command.args[0] === 'compose' && command.args.includes('exec')) {
         expectPostgresOnly(world);
+        expect(world.strays.get('id-retired')).toMatchObject({ State: { Running: false } });
         execCalls.push(command);
         return { stdout: dumpOutput, stderr: '' };
       }

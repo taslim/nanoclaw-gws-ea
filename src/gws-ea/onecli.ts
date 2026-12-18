@@ -356,16 +356,10 @@ export async function prepareReleaseGatewayImage(
   return { current, release, currentVersion: pins.from.gateway, releaseVersion: pins.to.gateway };
 }
 
-async function stopOnecliServices(
-  docker: OnecliDocker,
-  services?: readonly (typeof EXPECTED_SERVICES)[number][],
-): Promise<'stopped' | 'already-stopped'> {
+async function stopOnecliServices(docker: OnecliDocker): Promise<'stopped' | 'already-stopped'> {
   const containers = await inspectProjectContainers(docker);
   assertOwnedContainers(docker.layout, containers);
-  const targets = services && new Set<string>(services);
-  const selected = (container: ObservedOnecliContainer) =>
-    container.running && (!targets || targets.has(container.service));
-  const runningIds = containers.filter(selected).map((container) => container.id);
+  const runningIds = containers.filter((container) => container.running).map((container) => container.id);
   if (runningIds.length === 0) return 'already-stopped';
   await docker.runner({
     command: 'docker',
@@ -375,13 +369,11 @@ async function stopOnecliServices(
     timeoutMs: 120_000,
     stream: true,
   });
-  const remaining = (await inspectProjectContainers(docker)).filter(selected);
+  const remaining = (await inspectProjectContainers(docker)).filter((container) => container.running);
   if (remaining.length > 0) {
     throw new GwsEaError(
       'onecli_stop_incomplete',
-      services
-        ? `OneCLI services still running after stop: ${remaining.map((container) => container.service).join(', ')}`
-        : `OneCLI containers still running after stop: ${remaining.map((container) => container.id).join(', ')}`,
+      `OneCLI containers still running after stop: ${remaining.map((container) => container.id).join(', ')}`,
     );
   }
   return 'stopped';
@@ -416,8 +408,8 @@ async function ensureOnecliPostgresRunning(docker: OnecliDocker): Promise<void> 
 export type OnecliBackupPurpose = 'grant_conversion' | 'archive';
 
 /**
- * Stop `app` and `gateway` so no client writes to Postgres, then dump the
- * OneCLI database atomically to `backupFile` (owner-only, private stdout).
+ * Quiesce every owned service, including retired writers. Start only Postgres
+ * for the policy check and the atomic, owner-only dump to `backupFile`.
  */
 export async function backupOnecliDatabase(
   layout: OnecliRuntimeLayout,
@@ -426,7 +418,7 @@ export async function backupOnecliDatabase(
   dependencies: Pick<OnecliRuntimeDependencies, 'dockerCommandRunner' | 'ambientEnv'> = {},
 ): Promise<void> {
   const docker = dockerContext(layout, dependencies);
-  await stopOnecliServices(docker, ['app', 'gateway']);
+  await stopOnecliServices(docker);
   await ensureOnecliPostgresRunning(docker);
   // Run this before the first new boot, while neither the policy editor nor the gateway can write.
   if (purpose === 'grant_conversion') {

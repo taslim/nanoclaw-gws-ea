@@ -5,8 +5,9 @@ import { parseJson } from './validation.js';
  * OneCLI 1.45.0, packages/api/src/services/policy-grant-conversion/convert.ts:
  * Grant conversion publishes from draft, dropping rate limits, network and
  * behavioral rules, and a blocking default. Secret grants have no Block or
- * approval modifier. Allow rules over a whole scope become a fixed list of
- * today's credentials. Compare enabled draft rules to the latest publication by
+ * approval modifier. Only connected accounts in the project's pool can get a
+ * stack. A provider-wide restriction or scope-wide Allow cannot cover future
+ * credentials. Compare enabled draft rules to the latest publication by
  * their effect, including identities and targets, regardless of per-copy IDs.
  * With no published generation the OSS legacy pass first turns non-blocklist
  * policy_rules into network rules and copies the organization's default.
@@ -23,8 +24,10 @@ WITH published AS (
   SELECT r.project_id, r.status, r.id,
     CASE
       WHEN r.is_default AND r.action = 'block' THEN 'block-default'
-      WHEN r.is_default OR r.source IN ('blocklist', 'default', 'grant') THEN NULL
+      WHEN r.is_default OR r.source IN ('blocklist', 'default') THEN NULL
+      -- Conversion can recompile existing grants too, without their rate counters.
       WHEN r.action = 'allow' AND r.rate_limit IS NOT NULL THEN 'rate-limit'
+      WHEN r.source = 'grant' THEN NULL
       WHEN jsonb_typeof(r.conditions) = 'array' AND r.conditions <> '[]'::jsonb THEN 'behavioral'
       WHEN EXISTS (SELECT 1 FROM policy_rule_targets t WHERE t.rule_id = r.id AND t.kind = 'network') THEN 'network'
       WHEN (r.action = 'block' OR r.require_approval)
@@ -35,6 +38,19 @@ WITH published AS (
           OR (t.kind = 'app' AND t.app_provider IS NOT NULL AND t.app_connection_scope IN ('project', 'organization'))
         )
       ) THEN 'scope-based'
+      WHEN (r.action = 'block' OR r.require_approval) AND EXISTS (
+        SELECT 1 FROM policy_rule_targets t WHERE t.rule_id = r.id
+          AND t.kind = 'app' AND t.app_provider IS NOT NULL AND t.app_connection_id IS NULL
+      ) THEN 'provider-wide'
+      -- Match the converter's project and organization pool. Even identical
+      -- draft and published rules vanish if the named connection is absent.
+      WHEN EXISTS (
+        SELECT 1 FROM policy_rule_targets t WHERE t.rule_id = r.id AND t.kind = 'connection'
+          AND NOT EXISTS (
+            SELECT 1 FROM app_connections c WHERE c.id = t.app_connection_id AND c.status = 'connected'
+              AND (c.project_id = r.project_id OR (c.scope = 'organization' AND c.organization_id = pr.organization_id))
+          )
+      ) THEN 'unavailable-connection'
     END AS loss,
     -- 1.42 selects defaults separately and renumbers priorities on publish.
     -- Count earlier rules with a different decision. Adjacent equivalent
@@ -62,6 +78,7 @@ WITH published AS (
       )
     ) AS effect
   FROM policy_rules_v2 r LEFT JOIN published p USING (project_id)
+  JOIN projects pr ON pr.id = r.project_id
   WHERE r.scope = 'project' AND r.enabled
     AND (r.status = 'draft' OR (r.status = 'published' AND r.generation = p.generation))
 ), risks AS (
@@ -99,6 +116,8 @@ const RISKS = new Set([
   'rate-limit',
   'secret-policy',
   'scope-based',
+  'provider-wide',
+  'unavailable-connection',
   'unpublished',
 ]);
 const identifier = (id: unknown): id is string => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/u.test(id);
@@ -134,10 +153,18 @@ export function assertConvertiblePolicies(output: string): void {
   const scopeAdvice = rules.some(({ kind }) => kind === 'scope-based')
     ? 'Scope-based rules would stop covering future credentials. Publish explicit grants for individual secrets and connections in 1.42 before retrying. '
     : '';
+  const providerAdvice = rules.some(({ kind }) => kind === 'provider-wide')
+    ? 'Provider-wide restrictions would stop protecting future connections. '
+    : '';
+  const connectionAdvice = rules.some(({ kind }) => kind === 'unavailable-connection')
+    ? 'A rule names a connection that is disconnected or outside the project’s connection pool. '
+    : '';
   throw new GwsEaError(
     'onecli_policy_loss',
     `OneCLI grant conversion would change policy for ${rules.map(({ description }) => description).join(' and ')}. ` +
       scopeAdvice +
+      providerAdvice +
+      connectionAdvice +
       'Publish or discard pending edits in legacy OneCLI. Replace protections that conversion would drop before retrying. If that is not possible, stay on the current release.',
   );
 }

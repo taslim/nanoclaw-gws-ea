@@ -478,7 +478,47 @@ async function verifyPolicyFence(layout: OnecliRuntimeLayout, file: string): Pro
     SELECT gen_random_uuid()::text,id,'app','github','organization' FROM policy_rules_v2 WHERE id IN ('${safe}','${safeDraft}');
   `);
   expect(await inspect()).toEqual(scopeRisks);
+  await sql(`UPDATE policy_rule_targets SET app_connection_scope='project'
+    WHERE kind='app' AND rule_id IN ('${safe}','${safeDraft}')`);
+  expect(await inspect()).toEqual(scopeRisks);
   await sql(`DELETE FROM policy_rule_targets WHERE kind='app' AND rule_id IN ('${safe}','${safeDraft}')`);
+  expect(await inspect()).toEqual([]);
+  // A provider Block also protects future connections. Two matching copies cannot make it convertible.
+  await sql(`UPDATE policy_rule_targets SET kind='app',app_provider='github',app_connection_id=NULL
+    WHERE rule_id IN ('${toolBlock}','${draftToolBlock}')`);
+  const providerRisks = [
+    [project, 'provider-wide', 'draft', draftToolBlock],
+    [project, 'provider-wide', 'published', toolBlock],
+  ];
+  expect(await inspect()).toEqual(providerRisks);
+  await sql(
+    `UPDATE policy_rules_v2 SET action='allow',require_approval=true WHERE id IN ('${toolBlock}','${draftToolBlock}')`,
+  );
+  expect(await inspect()).toEqual(providerRisks);
+  await sql(
+    `UPDATE policy_rules_v2 SET action='block',require_approval=false WHERE id IN ('${toolBlock}','${draftToolBlock}')`,
+  );
+  await sql(`UPDATE policy_rule_targets SET kind='connection',app_provider=NULL,app_connection_id='${connection}'
+    WHERE rule_id IN ('${toolBlock}','${draftToolBlock}')`);
+  expect(await inspect()).toEqual([]);
+  // Neither the Allow nor the tool Block survives omission of this connection from the conversion pool.
+  await sql(`UPDATE app_connections SET status='disconnected' WHERE id='${connection}'`);
+  const unavailable = expect.arrayContaining([
+    [project, 'unavailable-connection', 'draft', draftToolBlock],
+    [project, 'unavailable-connection', 'published', toolBlock],
+    [project, 'unavailable-connection', 'draft', safeDraft],
+    [project, 'unavailable-connection', 'published', safe],
+  ]);
+  expect(await inspect()).toEqual(unavailable);
+  // A connected account in a sibling project is outside the pool. A shared organization account is inside.
+  await sql(`UPDATE app_connections SET status='connected',project_id='${legacy}' WHERE id='${connection}'`);
+  expect(await inspect()).toEqual(unavailable);
+  await sql(`UPDATE app_connections SET scope='organization',project_id=NULL,
+    organization_id=(SELECT organization_id FROM projects WHERE id='${project}') WHERE id='${connection}'`);
+  expect(await inspect()).toEqual([]);
+  await sql(
+    `UPDATE app_connections SET scope='project',project_id='${project}',organization_id=NULL WHERE id='${connection}'`,
+  );
   expect(await inspect()).toEqual([]);
   await sql(`UPDATE policy_rule_targets SET app_tools=ARRAY['read'] WHERE rule_id='${draftToolBlock}'`);
   expect(await inspect()).toEqual([
@@ -489,10 +529,24 @@ async function verifyPolicyFence(layout: OnecliRuntimeLayout, file: string): Pro
     UPDATE policy_rule_targets SET app_tools=ARRAY['read','write'] WHERE rule_id='${draftToolBlock}';
     UPDATE policy_rules_v2 SET rate_limit=3,rate_limit_window='minute' WHERE id IN ('${safe}','${safeDraft}');
   `);
-  expect(await inspect()).toEqual([
+  const limitRisks = [
     [project, 'rate-limit', 'draft', safeDraft],
     [project, 'rate-limit', 'published', safe],
-  ]);
+  ];
+  expect(await inspect()).toEqual(limitRisks);
+  // Conversion can also replace an existing grant when it rewrites the same agent and connection.
+  const agent = randomUUID();
+  await sql(`
+    INSERT INTO agents(id,project_id,name,identifier,access_token,updated_at)
+      VALUES ('${agent}','${project}','contract agent','rate-test',gen_random_uuid()::text,now());
+    INSERT INTO policy_rule_identities(id,rule_id,agent_id)
+      SELECT gen_random_uuid()::text,id,'${agent}' FROM policy_rules_v2 WHERE id IN ('${safe}','${safeDraft}');
+    UPDATE policy_rules_v2 SET source='grant' WHERE id IN ('${safe}','${safeDraft}');
+  `);
+  expect(await inspect()).toEqual(limitRisks);
+  await sql(`UPDATE policy_rules_v2 SET rate_limit=NULL,rate_limit_window=NULL WHERE id IN ('${safe}','${safeDraft}')`);
+  expect(await inspect()).toEqual([]);
+  await sql(`DELETE FROM agents WHERE id='${agent}'`);
   await sql(`DELETE FROM projects WHERE id IN ('${project}','${legacy}')`);
 }
 

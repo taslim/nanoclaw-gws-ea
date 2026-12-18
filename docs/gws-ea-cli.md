@@ -428,8 +428,9 @@ schemas or an explicit `--snapshot` require restoration. The preview explains
 what the assistant retains.
 
 The OneCLI upgrade from 1.42.0 to 1.45.0 converts access to per-agent grants.
-Before the first 1.45 boot, the assistant stops the gateway and its policy
-editor, then checks each project's policies. Conversion publishes the draft.
+Before the first 1.45 boot, the assistant stops all its OneCLI containers,
+including retired services. It starts only Postgres to check each project's
+policies and take the backup. Conversion publishes the draft.
 If the draft changes access, the upgrade stops. Review the pending edits in
 1.42 and publish or discard them before retrying. The check ignores renamed
 rules, the order of tools within a target and swaps of adjacent rules that
@@ -444,6 +445,12 @@ Publish the replacement in 1.42 and retry the update. If there is no
 equivalent protection, keep the assistant on 1.42.
 The [upstream converter](https://github.com/onecli/onecli/blob/v1.45.0/packages/api/src/services/policy-grant-conversion/convert.ts)
 retains blocklist entries and can report success after discarding other rules.
+
+The upgrade stops for provider-wide Blocks and approval requirements because
+they would no longer protect future connections. It also stops if a rule
+names a disconnected account or one outside the project's connection pool.
+Check the account and its scope in 1.42. A connected account in the project
+or shared by its organization can still have an individual tool Block.
 
 An explicit Allow rule for every secret in a project or organization, or
 every connection of a provider in that scope, also stops the upgrade. OneCLI
