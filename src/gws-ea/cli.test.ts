@@ -745,6 +745,8 @@ describe('gws-ea usage', () => {
     const text = io.out.join('\n');
     expect(text).toContain('rollback --id <instance_id> [--snapshot] [--yes]');
     expect(text).toContain('discard post-snapshot data');
+    expect(text).toContain('Confirm once or pass --yes');
+    expect(text).toContain('including revocations');
   });
 
   it('refuses a rollback option it does not take, or one without --id, before anything runs', async () => {

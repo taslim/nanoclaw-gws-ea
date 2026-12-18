@@ -166,8 +166,8 @@ describe('launcher interaction modes', () => {
     if (!reader) throw new Error('Missing terminal token reader');
     await reader();
     const prompt = fixture.password.mock.calls[0]?.[0];
-    if (!prompt?.validate) throw new Error('Missing token validator');
-    expect(Reflect.apply(prompt.validate, undefined, [undefined])).toBe('Paste the API token only.');
+    if (typeof prompt?.validate !== 'function') throw new Error('Missing token validator');
+    expect(prompt.validate(undefined)).toBe('Paste the API token only.');
   });
   it.each([
     { label: 'all streams attached', stdin: true, stdout: true, stderr: true, override: undefined, expected: true },
@@ -404,23 +404,61 @@ describe('GWS-EA driver', () => {
       allowAmbientConfiguration: false,
     });
     expect(setup.credentialMetadata('opencode')).toBeUndefined();
-    // Without a TTY nobody can be asked, so an update, update --all, and a rollback's snapshot restore, need --yes.
+    // Without a TTY, updates and any rollback that restores a database need --yes.
     expect(runtime.confirmUpdate).toBeUndefined();
     expect(runtime.confirmUpdateAll).toBeUndefined();
     expect(runtime.confirmRollback).toBeUndefined();
   });
 
-  it('asks before a rollback restores a snapshot on a TTY, naming the assistant and the release, defaulting to keep what it recorded', async () => {
-    await main(['rollback', '--id', '11111111-1111-4111-8111-111111111111'], { interactive: true });
-    fixture.confirm.mockResolvedValueOnce(false);
-    const preview = { instanceId: 'x', to: { release_track: 'dogfood', deployed_commit: 'a'.repeat(40) } };
-
-    await expect(runtimeOf().confirmRollback!(preview as never)).resolves.toBe(false);
-
-    expect(fixture.confirm).toHaveBeenCalledExactlyOnceWith({
-      message: `Restore assistant x's pre-update snapshot on dogfood ${'a'.repeat(12)}, discarding what it recorded since?`,
-      initialValue: false,
-      output: process.stderr,
+  describe('rollback confirmation on a TTY', () => {
+    const instanceId = '11111111-1111-4111-8111-111111111111';
+    const release = { source_remote: 'https://example.test/nanoclaw.git', release_track: 'dogfood' };
+    const empty = { count: 0, ids: [] };
+    const discarded = {
+      inbound: { count: 1, ids: ['m2'] },
+      rerun: empty,
+      taskFirings: empty,
+      redelivered: empty,
+      centralRows: [],
+      files: { count: 0, paths: [] },
+      orphanedAgents: [],
+      jobAgents: [],
+    };
+    it.each([
+      {
+        effect: { reason: 'requested', onecliDatabase: 'current', discarded },
+        subject: 'pre-update snapshot',
+        warning: 'discarding what it recorded since',
+      },
+      {
+        effect: { reason: 'onecli_database', onecliDatabase: 'snapshot' },
+        subject: 'OneCLI database',
+        warning: 'undoing later credential and grant changes',
+      },
+      {
+        effect: { reason: 'central_schema', onecliDatabase: 'snapshot', discarded },
+        subject: 'snapshot and OneCLI database',
+        warning: 'undoing later data and access changes',
+      },
+    ] as const)('asks once about the $subject and defaults to cancel', async ({ effect, subject, warning }) => {
+      await main(['rollback', '--id', instanceId], { interactive: true });
+      fixture.confirm.mockResolvedValueOnce(fixture.cancel);
+      const confirm = runtimeOf().confirmRollback;
+      if (!confirm) throw new Error('Missing rollback confirmation');
+      const answer = await confirm({
+        instanceId,
+        from: { ...release, deployed_commit: 'b'.repeat(40) },
+        to: { ...release, deployed_commit: 'a'.repeat(40) },
+        snapshotAt: '2026-09-28T12:00:00.000Z',
+        keptAt: '/private/quarantine',
+        ...effect,
+      });
+      expect(answer).toBe(false);
+      expect(fixture.confirm).toHaveBeenCalledExactlyOnceWith({
+        message: `Restore assistant ${instanceId}'s ${subject} on dogfood ${'a'.repeat(12)}, ${warning}?`,
+        initialValue: false,
+        output: process.stderr,
+      });
     });
   });
 

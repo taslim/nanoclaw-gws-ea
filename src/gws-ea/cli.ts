@@ -258,7 +258,7 @@ export interface CliRuntime {
   confirmUpdateAll?: (plan: UpdateAllPlan) => Promise<boolean>;
   /** The central migrations `update --all`'s plan names; absent, this tool's registered migrations. */
   releaseMigrations?: () => Promise<readonly string[]>;
-  /** Asks before a rollback restores the pre-update snapshot; absent means that restore requires `--yes`. */
+  /** Asks once before restoring assistant state or OneCLI. Unattended restores need `--yes`. */
   confirmRollback?: (preview: RollbackPreview) => Promise<boolean>;
   update?: UpdateSeams;
   /** The checkout this tool runs from, which only the launcher names: a stray NanoClaw install there is removed. */
@@ -1412,8 +1412,8 @@ class Cli {
   }
 
   /**
-   * Also settles what the record says is unfinished. A restore of the pre-update snapshot is shown first and needs
-   * `--yes` or a terminal's confirmation; a code-only rollback loses nothing and is not asked about.
+   * Also settles unfinished operations. Rollback previews any database restore and requires
+   * `--yes` or a terminal's confirmation. A release switch alone needs neither.
    */
   async #rollbackWork({ reporter, state }: Session, instanceId: string, options: CommandOptions): Promise<Outcome> {
     const { serviceHelpers, upsertEnvVars, hostStatus, confirmRollback } = this.#runtime;
@@ -1881,7 +1881,7 @@ function rollbackOutcome(instanceId: string, outcome: RollbackOutcome, timezone:
               ]
             : [
                 `Its snapshot from ${formatLocalTime(outcome.snapshotAt, timezone)} was restored.`,
-                `What it recorded since on ${releaseLine(outcome.from)} is kept in ${outcome.keptAt} until another snapshot restore replaces it, or the assistant is removed.`,
+                `What it recorded since on ${releaseLine(outcome.from)} is kept in ${outcome.keptAt} until a later quarantine replaces it or the assistant is removed.`,
               ]),
           ...restoredOnecliDetails(outcome),
           ...signInDetails(outcome.signInNeeded),

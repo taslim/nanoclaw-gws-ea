@@ -562,12 +562,15 @@ const targets = array({
   ],
 });
 const discardedRows = object({ count, ids: array(text) });
-const rollbackPreview = object({
+const restoreSource = {
   instanceId: text,
-  onecliDatabase,
   from: release,
   to: release,
   snapshotAt: time,
+};
+const snapshotPreview = object({
+  ...restoreSource,
+  onecliDatabase,
   reason: choices('central_schema', 'session_schema', 'requested'),
   keptAt: text,
   discarded: object({
@@ -581,6 +584,17 @@ const rollbackPreview = object({
     jobAgents: array(object({ agent_group_id: text, messaging_group_id: text, state: text })),
   }),
 });
+const rollbackPreview = {
+  oneOf: [
+    snapshotPreview,
+    object({
+      ...restoreSource,
+      reason: { const: 'onecli_database' },
+      onecliDatabase: { const: 'snapshot' },
+      keptAt: nullable(text),
+    }),
+  ],
+};
 const rollbackFacts = {
   kind: { const: 'rolled_back' },
   onecliDatabase,

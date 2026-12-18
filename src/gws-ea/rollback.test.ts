@@ -204,9 +204,11 @@ describe('gws-ea rollback when no schema moved', GIT_HEAVY, () => {
     await converse(runtime, 'm2');
     expect(mainSkills(runtime)).toEqual(['agent-browser', 'gmail']);
     const inode = await centralInode(runtime);
-    const { run, transcript: out } = cli(host, state, next, runtime);
+    const confirmRollback = vi.fn(async () => false);
+    const { run, transcript: out } = cli(host, state, next, runtime, { confirmRollback });
 
     expect(await run(['rollback', '--id', runtime.instance_id])).toBe(0);
+    expect(confirmRollback).not.toHaveBeenCalled();
 
     await expectRolledBack(host, runtime, next, state);
     expect(await readFile(voicePolicy, 'utf8')).toBe(voiceRecord);
@@ -1071,6 +1073,78 @@ describe('OneCLI 1.45.0 -> 1.42.0 gateway rollback', GIT_HEAVY, () => {
     expect(await readFile(compose, 'utf8')).toContain('ghcr.io/onecli/onecli:1.42.0');
   });
 
+  it('pauses a OneCLI-only restore before stopping the assistant or moving its databases without input', async () => {
+    const { host, runtime, next, state } = await upgradedAssistant();
+    const id = runtime.instance_id;
+    const events = state.events.length;
+    const confirmRollback = vi.fn(async () => true);
+    const { run, out } = cli(host, state, next, runtime, { confirmRollback });
+    expect(await run(['rollback', '--id', id, '--no-input', '--json'])).toBe(10);
+    const report: unknown = JSON.parse(out.join('\n'));
+    expect(report).toMatchObject({
+      outcome: 'paused',
+      changed: false,
+      data: {
+        preview: {
+          instanceId: id,
+          reason: 'onecli_database',
+          onecliDatabase: 'snapshot',
+          snapshotAt: expect.any(String),
+          keptAt: path.join(runtime.instance_root, 'quarantine'),
+        },
+      },
+      error: { code: 'input_required', message: expect.stringContaining('OneCLI') },
+      next_actions: expect.arrayContaining([{ kind: 'command', argv: ['gws-ea', 'rollback', '--id', id, '--yes'] }]),
+    });
+    expect(report).not.toHaveProperty('data.preview.discarded');
+    expect(confirmRollback).not.toHaveBeenCalled();
+    expect(state.events.slice(events)).toEqual([]);
+    expect(state.running).toBe(true);
+    expect(state.onecliRestores).toEqual([]);
+    expect(state.onecliBackups).toHaveLength(1);
+    expect(await readOperationRecord(host.paths, id)).toBeUndefined();
+    expect(await readlink(runtime.checkout_root)).toBe(releaseName(next.commit));
+  });
+
+  it('can decline a OneCLI-only restore after seeing what would change, keeping grants and the rollback point', async () => {
+    const { host, runtime, next, state } = await upgradedAssistant();
+    const id = runtime.instance_id;
+    const point = await readRollbackPoint(host.paths, id);
+    state.onecliDbState = '1.45-with-revocations';
+    const confirmRollback = vi.fn(async (preview: RollbackPreview) => {
+      expect(preview.reason).toBe('onecli_database');
+      expect(transcript.join('\n')).toContain('revoked access');
+      expect(transcript.join('\n')).toContain('quarantine');
+      expect(transcript.join('\n')).not.toContain('Inbound messages lost');
+      expect(state.onecliRestores).toEqual([]);
+      return false;
+    });
+    const { run, transcript } = cli(host, state, next, runtime, { confirmRollback });
+    expect(await run(['rollback', '--id', id])).toBe(0);
+    expect(confirmRollback).toHaveBeenCalledTimes(1);
+    expect(transcript.join('\n')).toContain('Rollback cancelled');
+    expect(state.onecliDbState).toBe('1.45-with-revocations');
+    expect(state.onecliBackups).toHaveLength(1);
+    expect(state.onecliRestores).toEqual([]);
+    expect(state.running).toBe(true);
+    expect(await readlink(runtime.checkout_root)).toBe(releaseName(next.commit));
+    expect(await readRollbackPoint(host.paths, id)).toEqual(point);
+    expect(await readOperationRecord(host.paths, id)).toBeUndefined();
+  });
+
+  it('resumes a confirmed OneCLI-only restore without a second prompt after the decision was recorded', async () => {
+    const { host, runtime, next, state } = await upgradedAssistant();
+    await killRollback(host, runtime, state, next, { after: 'snapshotted' });
+    expect(state.onecliRestores).toEqual([]);
+    reboot(state, runtime);
+    const confirmRollback = vi.fn(async () => false);
+    const { run } = cli(host, state, next, runtime, { confirmRollback });
+    expect(await run(['rollback', '--id', runtime.instance_id])).toBe(0);
+    expect(confirmRollback).not.toHaveBeenCalled();
+    expect(state.onecliRestores).toHaveLength(1);
+    expect(state.onecliDbState).toBe('1.42-initial');
+  });
+
   it('restores the 1.42.0 OneCLI Postgres backup during a code-only rollback while keeping post-update conversations', async () => {
     const { host, runtime, next, state } = await upgradedAssistant();
     await converse(runtime, 'm2');
@@ -1078,8 +1152,13 @@ describe('OneCLI 1.45.0 -> 1.42.0 gateway rollback', GIT_HEAVY, () => {
     const point = await readRollbackPoint(host.paths, runtime.instance_id);
     const snapshotBackup = layoutOf(host, runtime).onecliSnapshotBackup(point!.snapshot);
 
-    const { run, transcript } = cli(host, state, next, runtime);
+    const confirmRollback = vi.fn(async () => true);
+    const { run, transcript } = cli(host, state, next, runtime, { confirmRollback });
     expect(await run(['rollback', '--id', runtime.instance_id])).toBe(0);
+    expect(confirmRollback).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ reason: 'onecli_database', onecliDatabase: 'snapshot' }),
+    );
+    expect(transcript.join('\n')).toContain('keeps its conversations and memory');
     expect(transcript.join('\n')).toContain('OneCLI credentials and grants were restored');
     expect(transcript.join('\n')).toContain('Check access for groups created since the upgrade');
     expect(transcript.join('\n')).not.toContain('Only its code went back');
@@ -1092,6 +1171,9 @@ describe('OneCLI 1.45.0 -> 1.42.0 gateway rollback', GIT_HEAVY, () => {
     // Quarantined 1.45.0 dump was captured before overwriting Postgres.
     expect(state.onecliBackups).toHaveLength(2);
     expect(state.onecliBackups[1]).toContain('quarantine');
+    expect(await readFile(state.onecliBackups[1]!, 'utf8')).toContain('migrated-1.45');
+    expect((await stat(state.onecliBackups[1]!)).mode & 0o777).toBe(0o600);
+    expect((await stat(path.dirname(state.onecliBackups[1]!))).mode & 0o777).toBe(0o700);
   });
 
   it('counts lost groups without reporting orphaned grants when both databases go back', async () => {
@@ -1113,7 +1195,8 @@ describe('OneCLI 1.45.0 -> 1.42.0 gateway rollback', GIT_HEAVY, () => {
     });
     expect(await run(['rollback', '--id', runtime.instance_id, '--snapshot'])).toBe(0);
     const discarded = { centralRows: [{ table: 'agent_groups', count: 1 }], orphanedAgents: [] };
-    expect(previews).toMatchObject([{ onecliDatabase: 'snapshot', discarded }]);
+    expect(previews).toMatchObject([{ reason: 'requested', onecliDatabase: 'snapshot', discarded }]);
+    expect(rollbackPreviewLines(previews[0]!, 'UTC').join('\n')).toContain('revoked access');
     const receipt = path.join(layoutOf(host, runtime).kept(releaseName(host.first)), 'rollback.json');
     expect(JSON.parse(await readFile(receipt, 'utf8'))).toMatchObject({ mode: 'snapshot', discarded });
   });
@@ -1141,7 +1224,7 @@ describe('OneCLI 1.45.0 -> 1.42.0 gateway rollback', GIT_HEAVY, () => {
     };
 
     const { run, err } = cli(host, state, next, runtime);
-    expect(await run(['rollback', '--id', runtime.instance_id])).toBe(1);
+    expect(await run(['rollback', '--id', runtime.instance_id, '--yes'])).toBe(1);
 
     expect(err.join('\n')).toContain(`went back: the assistant runs dogfood ${next.commit.slice(0, 12)} again`);
     expect(await readlink(runtime.checkout_root)).toBe(releaseName(next.commit));
@@ -1253,12 +1336,54 @@ describe('OneCLI 1.45.0 -> 1.42.0 gateway rollback', GIT_HEAVY, () => {
     // Simulate crash mid-switch after 1.45.0 migrated Postgres before advancing to `switched`.
     state.onecliDbState = 'migrated-1.45';
 
-    expect(await cli(host, state, next, runtime).run(['rollback', '--id', runtime.instance_id])).toBe(0);
+    const paused = cli(host, state, next, runtime);
+    expect(await paused.run(['rollback', '--id', runtime.instance_id, '--json'])).toBe(10);
+    expect(JSON.parse(paused.out.join('\n'))).toMatchObject({
+      data: { preview: { reason: 'onecli_database', onecliDatabase: 'snapshot', keptAt: null } },
+      error: { code: 'input_required' },
+    });
+    expect(state.onecliRestores).toEqual([]);
+    expect((await readOperationRecord(host.paths, runtime.instance_id))?.kind).toBe('update');
+    const confirmRollback = vi.fn(async () => false);
+    const declined = cli(host, state, next, runtime, { confirmRollback });
+    expect(await declined.run(['rollback', '--id', runtime.instance_id])).toBe(1);
+    expect(declined.err.join('\n')).toContain('remains stopped');
+    expect(state.onecliDbState).toBe('migrated-1.45');
+    expect(confirmRollback).toHaveBeenCalledTimes(1);
+    confirmRollback.mockClear();
+    const confirmed = cli(host, state, next, runtime, { confirmRollback });
+    expect(await confirmed.run(['rollback', '--id', runtime.instance_id, '--yes', '--no-input'])).toBe(0);
+    expect(confirmRollback).not.toHaveBeenCalled();
 
     expect(state.onecliDbState).toBe('1.42-initial');
     expect(state.onecliRestores).toEqual([state.onecliBackups[0]!.replace('.building/', '/')]);
     expect(await readlink(runtime.checkout_root)).toBe(releaseName(host.first));
     expect(state.running).toBe(true);
     expect(await readOperationRecord(host.paths, runtime.instance_id)).toBeUndefined();
+  });
+
+  it('finishes a previously authorized import when an interrupted upgrade is rolled back again', async () => {
+    const host = await machine();
+    const runtime = await assistant(host, { onecliGatewayVersion: '1.42.0' });
+    const next = await nextRelease(host);
+    const state = world(runtime);
+    records.killAfter = 'snapshotted';
+    records.reached = () => state.reached?.();
+    await killDuringUpdate(host, runtime, state, next);
+    state.onecliDbState = 'migrated-1.45';
+    state.hangAt = 'restore-onecli';
+    await killRollback(host, runtime, state, next, {});
+    delete state.hangAt;
+    expect(state.onecliDbState).toBe('incomplete-import');
+    expect(await readOperationRecord(host.paths, runtime.instance_id)).toMatchObject({
+      kind: 'update',
+      onecli_upgrade: 'restoring',
+    });
+    reboot(state, runtime);
+    const { run } = cli(host, state, next, runtime);
+    expect(await run(['rollback', '--id', runtime.instance_id, '--no-input'])).toBe(0);
+    expect(state.onecliDbState).toBe('1.42-initial');
+    expect(state.onecliRestores).toHaveLength(1);
+    expect(state.running).toBe(true);
   });
 });

@@ -445,10 +445,26 @@ retains blocklist entries and can report success after discarding other rules.
 
 Rolling back across this upgrade always restores the pre-upgrade OneCLI
 database. Credential and grant changes made after the upgrade no longer apply,
-even on a code-only rollback. The assistant keeps the replaced database in
+even on a code-only rollback. **Previously revoked access can return.**
+Review the snapshot time and access changes before confirming. One prompt
+covers both databases when the assistant snapshot also goes back. A rollback
+that only changes the running code needs no confirmation.
+
+For automation, `rollback --id <instance_id> --json --no-input` executes a
+code-only switch immediately if neither database needs restoring. When a
+restore needs approval, the command pauses with exit code 10 and
+`input_required`. Check `data.preview.onecliDatabase` and the snapshot
+time before repeating the command with `--yes`. A preview with
+`reason: "onecli_database"` means the assistant keeps its conversations and
+memory. An already authorized import can resume without asking again.
+Automatic recovery from a failed update uses the update's confirmation.
+
+After a downgrade from a running release, the assistant keeps the replaced database in
 its newest private `quarantine/` as an owner-only SQL dump. A later quarantine
 replaces it when cleanup runs. Treat both the snapshot and quarantine dumps
-as sensitive. The quarantined credentials stay inactive. After a code-only
+as sensitive. The quarantined credentials stay inactive. If an upgrade was
+interrupted before its release went live, the preview shows `keptAt: null`.
+Restoring OneCLI in that case discards the partial migration. After a code-only
 rollback, groups created since the upgrade still exist in NanoClaw. Their
 OneCLI identities and any grants added since the snapshot are absent from
 the restored database. Check each group's required access before resuming

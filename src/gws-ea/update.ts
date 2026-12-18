@@ -883,7 +883,7 @@ async function recoverUpdate(
   }
   try {
     const host = await openCutoverHost(operation, dependencies);
-    await serveBeforeUpdate(host, record);
+    await serveBeforeUpdate(host, record, 'update_recovery');
     await discardOperation(operation);
   } catch (error) {
     throw new GwsEaError(
