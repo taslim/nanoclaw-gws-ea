@@ -15,16 +15,27 @@ import type {
   GatewayCredentialTarget,
   GatewayRuntimeCredentialConnection,
 } from '../../gateway-providers/credential-connection.js';
-import { AGENT_GOOGLE_CREDENTIALS, googleGrantIdentity as grantIdentity, type GoogleGrant } from './grant.js';
+import {
+  AGENT_GOOGLE_CREDENTIALS,
+  googleGrantIdentity as grantIdentity,
+  type AgentGoogleCredential,
+  type GoogleGrant,
+} from './grant.js';
 import { GoogleGrantRevokedError, mintCredentialToken, RENEW_BEFORE_EXPIRY_MS, type TokenOptions } from './tokens.js';
 
 /** What agents' tools send in place of a token; the gateway replaces it on the credential's host. */
 export const GATEWAY_TOKEN_PLACEHOLDER = 'gateway-managed';
 
-const BEARER = { headerName: 'Authorization', valueFormat: 'Bearer {value}' } as const;
-
-function bearerTarget(name: string, host: string): GatewayCredentialTarget {
-  return { kind: 'api-key', name, host, proxyValue: GATEWAY_TOKEN_PLACEHOLDER, injection: { ...BEARER } };
+export function googleCredentialTarget(
+  credential: AgentGoogleCredential,
+): Extract<GatewayCredentialTarget, { kind: 'api-key' }> {
+  return {
+    kind: 'api-key',
+    name: credential.secretName,
+    host: credential.host,
+    proxyValue: GATEWAY_TOKEN_PLACEHOLDER,
+    injection: { headerName: 'Authorization', valueFormat: 'Bearer {value}' },
+  };
 }
 
 export interface RefresherLog {
@@ -38,6 +49,9 @@ export interface RefresherOptions {
   readonly readGrant: () => Promise<GoogleGrant | undefined>;
   /** The selected gateway's connection for one credential: the only way a token is stored. */
   readonly connection: (target: GatewayCredentialTarget) => GatewayRuntimeCredentialConnection;
+  readonly credentials?: readonly AgentGoogleCredential[];
+  /** Reconcile previously published grants on startup, after edits and when a secret is first published. */
+  readonly onPublished?: () => Promise<void>;
   readonly fetch?: typeof globalThis.fetch;
   readonly now?: () => number;
   readonly log: RefresherLog;
@@ -45,6 +59,7 @@ export interface RefresherOptions {
 
 export interface GoogleTokenRefresher {
   tick(): Promise<void>;
+  requestGrantSync(): void;
 }
 
 /** `partial`: the token carries its credential's first service alone. */
@@ -63,62 +78,90 @@ export function createGoogleTokenRefresher(options: RefresherOptions): GoogleTok
   const published = new Map<string, Published>();
   let revoked: string | undefined;
   let current: string | undefined;
+  let grantSync: 'pending' | 'current' = 'pending';
+
+  async function publishTokens(): Promise<void> {
+    let grant: GoogleGrant | undefined;
+    try {
+      grant = await options.readGrant();
+      /* eslint-disable-next-line no-catch-all/no-catch-all -- A background loop: any failure is logged and the next tick retries. */
+    } catch (error) {
+      options.log.error("Could not read the assistant's Google sign-in", { error: message(error) });
+      return;
+    }
+    if (!grant) return;
+    const identity = grantIdentity(grant);
+    if (identity !== current) {
+      // A new sign-in: every token is minted from it afresh.
+      current = identity;
+      published.clear();
+      grantSync = 'pending';
+    }
+    if (revoked === identity) return;
+
+    for (const credential of options.credentials ?? AGENT_GOOGLE_CREDENTIALS) {
+      const held = published.get(credential.secretName);
+      const fresh = held !== undefined && held.expiresAt - now() > RENEW_BEFORE_EXPIRY_MS;
+      if (fresh && !held.partial) continue;
+      // A fresh token carrying its first service alone stays until Google grants the full set.
+      const retrying = fresh;
+      try {
+        const token = await mintCredentialToken(grant, credential, { ...tokenOptions, fallBack: !retrying });
+        if (!token) continue;
+        const connection = options.connection(googleCredentialTarget(credential));
+        const existing = await connection.find();
+        if (existing === null) {
+          // A create can commit and lose its reply. Reconcile this tick even if
+          // the next mint fails, and recheck once the publication is confirmed.
+          published.delete(credential.secretName);
+          grantSync = 'pending';
+        }
+        await connection.save(token.accessToken);
+        if (held === undefined) grantSync = 'pending';
+        published.set(credential.secretName, { expiresAt: token.expiresAt, partial: token.fallback !== undefined });
+        const fields = { host: credential.host, expiresAt: new Date(token.expiresAt).toISOString() };
+        if (token.fallback) {
+          options.log.warn("Google refused part of agents' access; publishing the rest", {
+            ...fields,
+            refused: token.fallback.refused,
+            reason: token.fallback.reason,
+          });
+        } else {
+          options.log.info('Renewed Google access for agents', fields);
+        }
+        /* eslint-disable-next-line no-catch-all/no-catch-all -- A revoked grant stops; any other failure is logged and the next tick retries. */
+      } catch (error) {
+        if (error instanceof GoogleGrantRevokedError) {
+          revoked = identity;
+          options.log.error(error.message, { account: grant.account });
+          return;
+        }
+        if (retrying) continue;
+        options.log.warn('Could not renew Google access for agents; retrying', {
+          host: credential.host,
+          error: message(error),
+        });
+      }
+    }
+  }
 
   return {
+    requestGrantSync() {
+      grantSync = 'pending';
+    },
     async tick() {
-      let grant: GoogleGrant | undefined;
+      await publishTokens();
+      if (grantSync !== 'pending' || !options.onPublished) return;
+      // Claim this pass before awaiting it. An edit during the pass queues the next one.
+      grantSync = 'current';
       try {
-        grant = await options.readGrant();
+        await options.onPublished();
         /* eslint-disable-next-line no-catch-all/no-catch-all -- A background loop: any failure is logged and the next tick retries. */
       } catch (error) {
-        options.log.error("Could not read the assistant's Google sign-in", { error: message(error) });
-        return;
-      }
-      if (!grant) return;
-      const identity = grantIdentity(grant);
-      if (identity !== current) {
-        // A new sign-in: every token is minted from it afresh.
-        current = identity;
-        published.clear();
-      }
-      if (revoked === identity) return;
-
-      for (const credential of AGENT_GOOGLE_CREDENTIALS) {
-        const held = published.get(credential.host);
-        const fresh = held !== undefined && held.expiresAt - now() > RENEW_BEFORE_EXPIRY_MS;
-        if (fresh && !held.partial) continue;
-        // A fresh token carrying its first service alone stays until Google grants the full set.
-        const retrying = fresh;
-        try {
-          const token = await mintCredentialToken(grant, credential, { ...tokenOptions, fallBack: !retrying });
-          if (!token) continue;
-          const connection = options.connection(bearerTarget(credential.secretName, credential.host));
-          await connection.find();
-          await connection.save(token.accessToken);
-          published.set(credential.host, { expiresAt: token.expiresAt, partial: token.fallback !== undefined });
-          const fields = { host: credential.host, expiresAt: new Date(token.expiresAt).toISOString() };
-          if (token.fallback) {
-            options.log.warn("Google refused part of agents' access; publishing the rest", {
-              ...fields,
-              refused: token.fallback.refused,
-              reason: token.fallback.reason,
-            });
-          } else {
-            options.log.info('Renewed Google access for agents', fields);
-          }
-          /* eslint-disable-next-line no-catch-all/no-catch-all -- A revoked grant stops; any other failure is logged and the next tick retries. */
-        } catch (error) {
-          if (error instanceof GoogleGrantRevokedError) {
-            revoked = identity;
-            options.log.error(error.message, { account: grant.account });
-            return;
-          }
-          if (retrying) continue;
-          options.log.warn('Could not renew Google access for agents; retrying', {
-            host: credential.host,
-            error: message(error),
-          });
-        }
+        grantSync = 'pending';
+        options.log.warn('Could not sync Google access grants for agents; retrying', {
+          error: message(error),
+        });
       }
     },
   };

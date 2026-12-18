@@ -6,7 +6,9 @@ allowed-tools: Bash(gog:*)
 
 # Drive, Docs, Sheets, Slides and Forms with gog
 
-Every command is `gog <product> <command>`, where the product is `drive`, `docs`, `sheets`, `slides` or `forms`, and its output is JSON. You can run every one of their commands: `gog <product> --help` lists them, and `gog <product> <command> --help` shows a command's flags. A file's ID is the part of its link after `/d/`.
+Every command is `gog <product> <command>`, where the product is `drive`, `docs`, `sheets`, `slides` or `forms`, and its output is JSON. Use `gog <product> --help` to list commands and `gog <product> <command> --help` to see a command's flags. A file's ID is the part of its link after `/d/`.
+
+`GOG_ENABLE_COMMANDS_EXACT` lists the commands available to you. If it lacks `drive.get`, Drive is unavailable. Skip Drive searches, sharing, folder moves and any other step that needs Drive, even when you have a home folder ID. Use enabled Docs, Sheets, Slides or Forms commands with a file link or ID when you can. Tell the principal which step needs Drive access if it blocks the job.
 
 Use the `gog` command, through Bash, for everything you do in Google Drive, Docs, Sheets, Slides and Forms: finding and reading files, making and revising them, sharing, comments, suggestions and forms. gog reaches Google through the gateway, which signs each request in as you, your own Google Workspace account. So gog needs no account, token, or sign-in from you: never pass one, and never run `gog auth`. Ignore the `Note: Using direct access token …` line it prints on every run.
 

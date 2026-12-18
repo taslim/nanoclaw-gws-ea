@@ -326,7 +326,7 @@ describe('the gateway identity and the per-request pass', () => {
     expect(browserAdmissionReady()).toBe(true);
     expect(await getDestinationByName('research', 'browser')).toBeUndefined();
     expect(gateway.agents.get(browser)!.secrets).toEqual([MODEL_SECRET.id, APP_SECRET.id]);
-    await expect(admit()).rejects.toThrow('browser may not start: its gateway secret assignments are not model-only');
+    await expect(admit()).rejects.toThrow('browser may not start: its gateway secret grants are not model-only');
 
     await reconcileBrowserGroup();
     expect(gateway.agents.get(browser)).toMatchObject({ secretMode: 'selective', secrets: [MODEL_SECRET.id] });

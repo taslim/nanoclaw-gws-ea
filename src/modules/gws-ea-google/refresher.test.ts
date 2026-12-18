@@ -4,7 +4,12 @@ import type {
   GatewayCredentialTarget,
   GatewayRuntimeCredentialConnection,
 } from '../../gateway-providers/credential-connection.js';
-import { AGENT_GOOGLE_SERVICES, GOOGLE_SIGN_IN_CONSENTS, type GoogleGrant } from './grant.js';
+import {
+  AGENT_GOOGLE_SERVICES,
+  GOOGLE_SIGN_IN_CONSENTS,
+  ONECLI_GOOGLE_CREDENTIALS,
+  type GoogleGrant,
+} from './grant.js';
 import { createGoogleTokenRefresher } from './refresher.js';
 import { GOOGLE_TOKEN_ENDPOINT, RENEW_BEFORE_EXPIRY_MS } from './tokens.js';
 
@@ -385,5 +390,151 @@ describe('the Google token refresher', () => {
     expect(logged).not.toContain('ya29.');
     for (const consent of GRANT.consents) expect(logged).not.toContain(consent.refresh_token);
     expect(logged).not.toContain(GRANT.client_secret);
+  });
+
+  it('publishes and renews a distinct Calendar-only token for OneCLI, never granting Drive by association', async () => {
+    const w = world();
+    const clock = { now: 0 };
+    const r = createGoogleTokenRefresher({
+      readGrant: async () => GRANT,
+      connection: w.connection,
+      fetch: w.fetch,
+      now: () => clock.now,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      credentials: ONECLI_GOOGLE_CREDENTIALS,
+    });
+    await r.tick();
+    expect(w.asked()).toEqual([...FULL_SCOPES, CALENDAR]);
+    const limited = w.vault.get('google-calendar-only');
+    expect(limited?.host).toBe('www.googleapis.com');
+    expect(limited?.value).not.toBe(w.vault.get('google-calendar')?.value);
+    clock.now = renewalAfter(0);
+    await r.tick();
+    expect(w.asked().slice(-2)).toEqual([FULL_SCOPES.at(-1), CALENDAR]);
+    expect(w.vault.get('google-calendar-only')?.value).not.toBe(limited?.value);
+  });
+
+  it('repairs a replacement after losing the save reply even if the next Google mint fails', async () => {
+    let unavailable = false;
+    const w = world(() => (unavailable ? { status: 503 } : {}));
+    const clock = { now: 0 };
+    const sync = vi.fn(async () => undefined);
+    let loseReply = false;
+    const r = createGoogleTokenRefresher({
+      readGrant: async () => GRANT,
+      connection: (target) => {
+        const connection = w.connection(target);
+        return {
+          ...connection,
+          async save(value) {
+            await connection.save(value);
+            if (loseReply && target.name === 'google-calendar-only') throw new Error('connection lost after create');
+          },
+        };
+      },
+      fetch: w.fetch,
+      now: () => clock.now,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      credentials: ONECLI_GOOGLE_CREDENTIALS,
+      onPublished: sync,
+    });
+    await r.tick();
+    expect(sync).toHaveBeenCalledTimes(1);
+    clock.now = renewalAfter(0);
+    w.vault.delete('google-calendar-only');
+    loseReply = true;
+    await r.tick();
+    expect(w.vault.has('google-calendar-only')).toBe(true);
+    expect(sync).toHaveBeenCalledTimes(2);
+    const replacement = w.vault.get('google-calendar-only');
+    unavailable = true;
+    loseReply = false;
+    await r.tick();
+    expect(w.vault.get('google-calendar-only')).toBe(replacement);
+    expect(sync).toHaveBeenCalledTimes(2);
+    // Confirm the uncertain publication once, then resume ordinary renewal.
+    unavailable = false;
+    await r.tick();
+    expect(sync).toHaveBeenCalledTimes(3);
+    await r.tick();
+    expect(sync).toHaveBeenCalledTimes(3);
+  });
+
+  it('never publishes a Calendar-only credential if Google returns extra Drive access', async () => {
+    const w = world((scope) => (scope === CALENDAR ? { scope: CALENDAR + ' ' + DRIVE } : {}));
+    const r = createGoogleTokenRefresher({
+      readGrant: async () => GRANT,
+      connection: w.connection,
+      fetch: w.fetch,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      credentials: ONECLI_GOOGLE_CREDENTIALS,
+    });
+    await r.tick();
+    expect(w.asked()).toContain(CALENDAR);
+    expect(w.vault.has('google-calendar')).toBe(true);
+    expect(w.vault.has('google-calendar-only')).toBe(false);
+  });
+
+  it('recovers grants on startup and remembers a repair requested during a pass, even without a fresh token', async () => {
+    const w = world();
+    const onPublished = vi.fn(async () => {});
+    const r = createGoogleTokenRefresher({
+      readGrant: async () => undefined,
+      connection: w.connection,
+      fetch: w.fetch,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      onPublished,
+    });
+    onPublished.mockImplementationOnce(async () => r.requestGrantSync());
+    await r.tick();
+    expect(onPublished).toHaveBeenCalledTimes(1);
+    await r.tick();
+    expect(onPublished).toHaveBeenCalledTimes(2);
+    await r.tick();
+    expect(onPublished).toHaveBeenCalledTimes(2);
+    expect(w.fetch).not.toHaveBeenCalled();
+  });
+
+  it('invokes onPublished after publishing secrets and retries on the next tick when grant sync fails', async () => {
+    const w = world();
+    let grant = OLD_GRANT;
+    const clock = { now: Date.parse('2026-09-30T12:00:00.000Z') };
+    let failSync = true;
+    const onPublished = vi.fn(async () => {
+      if (failSync) throw new Error('temporary gateway error');
+    });
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const r = createGoogleTokenRefresher({
+      readGrant: async () => grant,
+      connection: w.connection,
+      fetch: w.fetch,
+      now: () => clock.now,
+      log,
+      onPublished,
+    });
+
+    // First tick publishes OLD_GRANT secrets; onPublished fails and logs a warning without failing the tick.
+    await r.tick();
+    expect(onPublished).toHaveBeenCalledTimes(1);
+    expect(log.warn).toHaveBeenCalledWith('Could not sync Google access grants for agents; retrying', {
+      error: 'temporary gateway error',
+    });
+
+    // Second tick (tokens still fresh) retries onPublished because the previous sync failed.
+    failSync = false;
+    clock.now += 60_000;
+    await r.tick();
+    expect(onPublished).toHaveBeenCalledTimes(2);
+
+    // Third tick (tokens fresh, sync succeeded, same grant) does not re-sync unnecessarily.
+    clock.now += 60_000;
+    await r.tick();
+    expect(onPublished).toHaveBeenCalledTimes(2);
+
+    // Grant updated with Workspace scopes: new secrets published -> onPublished runs again.
+    grant = { ...GRANT, granted_at: '2026-10-09T18:00:00.000Z' };
+    clock.now += 60_000;
+    await r.tick();
+    expect(onPublished).toHaveBeenCalledTimes(3);
   });
 });

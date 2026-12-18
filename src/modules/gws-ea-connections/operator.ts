@@ -11,7 +11,7 @@
 import type { GatewayCredentialRemoval, GatewayHostCredential } from '../../gateway-providers/credential-connection.js';
 import { getGatewayProvider } from '../../gateway-providers/index.js';
 import { log } from '../../log.js';
-import { AGENT_GOOGLE_CREDENTIALS } from '../gws-ea-google/grant.js';
+import { ONECLI_GOOGLE_CREDENTIALS } from '../gws-ea-google/grant.js';
 import { APP_CREDENTIAL_PREFIX, assistantProtectedHosts, hostOf } from './admit.js';
 import { MainServersUnreadableError, mainOperatorServers, removeOperatorServer, type OperatorServer } from './apply.js';
 import { withAppLock } from './locks.js';
@@ -47,7 +47,7 @@ export interface OperatorDisconnectDependencies {
 
 /** Google's credentials are the assistant's own, kept under these names whichever host they sit on. */
 const GOOGLE_CREDENTIAL_NAMES: ReadonlySet<string> = new Set(
-  AGENT_GOOGLE_CREDENTIALS.map((credential) => credential.secretName),
+  ONECLI_GOOGLE_CREDENTIALS.map((credential) => credential.secretName),
 );
 
 function assistantCredential(credential: GatewayHostCredential): boolean {

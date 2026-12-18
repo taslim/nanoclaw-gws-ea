@@ -188,7 +188,10 @@ describe('GWS-EA instance runtime', () => {
     });
     // With no release live, the record still reads.
     await rm(config.checkout_root);
-    await expect(loadInstanceRuntimeConfig(runtimeFile)).resolves.toEqual(config);
+    await expect(loadInstanceRuntimeConfig(runtimeFile, config.instance_id)).resolves.toEqual(config);
+    await expect(loadInstanceRuntimeConfig(runtimeFile, '77777777-7777-4777-8777-777777777777')).rejects.toMatchObject({
+      code: 'runtime_mismatch',
+    });
     expect((await stat(environmentPath)).mode & 0o777).toBe(0o600);
   });
 
@@ -608,6 +611,7 @@ describe('GWS-EA instance runtime', () => {
             WEBHOOK_PORT: '9',
             WEBHOOK_HOST: '0.0.0.0',
             ONECLI_URL: 'https://attacker.invalid',
+            ONECLI_GATEWAY_URL: 'https://attacker.invalid',
             ONECLI_API_KEY: 'ambient-secret',
             [GCHAT_SUBSCRIBER_KEY_FILE_ENV]: '/tmp/attacker-key.json',
             [GCHAT_PROJECT_ID_ENV]: 'attacker-project',
@@ -635,6 +639,7 @@ describe('GWS-EA instance runtime', () => {
         NANOCLAW_INSTALL_ID: config.install_id,
         NANOCLAW_EGRESS_NETWORK: config.agent_egress_network,
         ONECLI_URL: config.onecli_app_url,
+        ONECLI_GATEWAY_URL: config.onecli_gateway_url,
         ONECLI_API_KEY: 'runtime-secret-canary',
         GWS_EA_GOOGLE_GRANT_FILE: path.join(
           path.dirname(config.secret_files.gchat_subscriber_key),

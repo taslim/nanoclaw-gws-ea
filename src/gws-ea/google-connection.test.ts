@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   AGENT_GOOGLE_CREDENTIALS,
+  ONECLI_GOOGLE_CREDENTIALS,
   AGENT_GOOGLE_SERVICES,
   credentialScopes,
   GOOGLE_SIGN_IN_CONSENTS,
@@ -12,6 +13,7 @@ import {
   scopesOfGrant,
   type GoogleGrant,
 } from '../modules/gws-ea-google/grant.js';
+import { googleSecretMetadata } from '../modules/gws-ea-google/testing/onecli.js';
 import { GOOGLE_TOKEN_ENDPOINT } from '../modules/gws-ea-google/tokens.js';
 import type { AssistantGoogleSignInRequest } from './events.js';
 import { GOOGLE_WORKSPACE_APIS, type GcpProjectInput } from './gcloud.js';
@@ -26,6 +28,7 @@ import {
   PRIMARY_CALENDAR_URL,
   type GoogleConnectionContext,
 } from './google-connection.js';
+import type { OnecliAgent } from './onecli-admin.js';
 import type { Observation, ProvisionHumanPause, StepResource } from './phases.js';
 import type { SanitizedCommand, SanitizedCommandOutcome } from './process.js';
 import type { InstanceRuntimeConfig } from './service.js';
@@ -129,6 +132,9 @@ const GCP: GcpProjectInput = {
   cwd: ROOT,
 };
 
+const MAIN: OnecliAgent = { id: 'oc-main', identifier: 'ag-main', name: 'main', secretMode: 'selective' };
+const APP_BOOT = { id: 'app-1', startedAt: '2026-10-01T09:00:00.000Z', version: '1.45.0' };
+
 /**
  * Google Cloud, Google's OAuth, Calendar and Drive endpoints, and OneCLI's
  * secrets API, in memory. The vault is read-only to this step: only the
@@ -137,6 +143,10 @@ const GCP: GcpProjectInput = {
 class World {
   enabledApis = new Set<string>(['chat.googleapis.com']);
   secrets: { id: string; name: string; hostPattern: string }[] = [];
+  mainGroupId: string | null = MAIN.identifier;
+  agents: readonly OnecliAgent[] = [MAIN];
+  boot = APP_BOOT;
+  mainGrants = new Set<string>();
   calendarStatus = 200;
   calendarId = ACCOUNT;
   driveStatus = 200;
@@ -147,17 +157,21 @@ class World {
   /** The scopes of each access token Google minted. */
   readonly tokenScopes = new Map<string, readonly string[]>();
   readonly gcloudCalls: string[] = [];
-  /** Every request to OneCLI other than a read of its secret metadata. */
+  /** Every request to OneCLI other than a read of its secret or grant metadata. */
   readonly vaultWrites: string[] = [];
 
   revoked = false;
 
-  /** What the host's refresher does once it sees a sign-in: one secret per credential the grant holds scopes for. */
-  publish(granted: readonly string[] = GOOGLE_SIGN_IN_SCOPES): void {
-    for (const credential of AGENT_GOOGLE_CREDENTIALS) {
+  publish(granted: readonly string[] = GOOGLE_SIGN_IN_SCOPES, options: { grantMain?: boolean } = {}): void {
+    const grantMain = options.grantMain ?? true;
+    const credentials = this.boot.version === '1.42.0' ? AGENT_GOOGLE_CREDENTIALS : ONECLI_GOOGLE_CREDENTIALS;
+    for (const credential of credentials) {
       if (credentialScopes(credential, granted).length === 0) continue;
-      if (this.secrets.some((secret) => secret.name === credential.secretName)) continue;
-      this.secrets.push({ id: `sec-${credential.host}`, name: credential.secretName, hostPattern: credential.host });
+      const id = `sec-${credential.secretName}`;
+      if (!this.secrets.some((secret) => secret.name === credential.secretName)) {
+        this.secrets.push(googleSecretMetadata(credential, id));
+      }
+      if (grantMain && credential.secretName !== 'google-calendar-only') this.mainGrants.add(id);
     }
   }
 
@@ -205,6 +219,14 @@ class World {
     if (route === '/v1/secrets' && (init?.method ?? 'GET') === 'GET') {
       expect(init?.redirect).toBe('error');
       return json(this.secrets);
+    }
+    if (route === '/v1/agents' && (init?.method ?? 'GET') === 'GET') {
+      expect(init?.redirect).toBe('error');
+      return json(this.agents);
+    }
+    if (route === '/v1/agents/oc-main/grants' && (init?.method ?? 'GET') === 'GET') {
+      expect(init?.redirect).toBe('error');
+      return json({ secrets: [...this.mainGrants].map((secretId) => ({ secretId })) });
     }
     this.vaultWrites.push(`${init?.method ?? 'GET'} ${route}`);
     return json({}, 404);
@@ -266,12 +288,29 @@ async function connect(
   return undefined;
 }
 
+function connectionReport(world: World, onecliAppBoot = async () => world.boot) {
+  return observeGoogleConnection(runtime(), ACCOUNT, {
+    fetch: world.fetch,
+    onecliAppBoot,
+    ncl: async () => ({ main_agent_group_id: world.mainGroupId }),
+  });
+}
+
 /** The step's resources against `world`, where the host publishes once the step has waited `afterWaits` times. */
 function resourcesFor(world: World, afterWaits = 1): readonly StepResource<GoogleConnectionContext>[] {
   let waits = 0;
   return googleConnectionResources({
     gcloud: { runCommand: world.runCommand },
     fetch: world.fetch,
+    ncl: async (config, args) => {
+      expect(config.instance_id).toBe(GCP.instanceId);
+      expect(args).toEqual(['gws-ea-profile', 'get']);
+      return { main_agent_group_id: world.mainGroupId };
+    },
+    onecliAppBoot: async (layout) => {
+      expect(layout.appUrl).toBe(runtime().onecli_app_url);
+      return world.boot;
+    },
     sleep: async () => {
       waits += 1;
       if (waits >= afterWaits) world.publish();
@@ -401,7 +440,7 @@ describe("connecting the assistant's Google account", () => {
       status: 'absent',
       reason:
         'OneCLI has no google-calendar, google-gmail-read, google-directory, google-docs, google-sheets, ' +
-        'google-slides, or google-forms secret yet',
+        'google-slides, google-forms, or google-calendar-only secret yet',
     });
     await expect(access.apply(context(async () => grant()))).resolves.toBeUndefined();
 
@@ -419,6 +458,131 @@ describe("connecting the assistant's Google account", () => {
     expect(error).toBeInstanceOf(GwsEaError);
     expect(error).toMatchObject({ code: 'google_access_unpublished' });
     expect(String(error)).toMatch(/host has not published.*google-calendar.*host's log/su);
+    expect(world.vaultWrites).toEqual([]);
+  });
+
+  it.each([
+    ['no profile group', null, [MAIN]],
+    ['no OneCLI agent', MAIN.identifier, []],
+    ['an unrelated agent named main', 'ag-different', [MAIN]],
+    ['two agents claiming Main', MAIN.identifier, [MAIN, { ...MAIN, id: 'oc-other', name: 'other' }]],
+    ['a conflicting agent name', MAIN.identifier, [{ ...MAIN, name: 'other' }]],
+    ['legacy all-secrets mode on the current gateway', MAIN.identifier, [{ ...MAIN, secretMode: 'all' }]],
+  ] as const)('does not report Google access ready with %s', async (_label, mainGroupId, agents) => {
+    const world = new World();
+    world.publish();
+    world.mainGroupId = mainGroupId;
+    world.agents = agents;
+    fs.writeFileSync(path.join(SECRETS, 'google-grant.json'), JSON.stringify(grant()), { mode: 0o600 });
+
+    const observed = await resourcesFor(world)[3]!.observe(context(async () => grant()));
+
+    expect(observed).toMatchObject({ status: 'absent', reason: expect.stringMatching(/main/iu) });
+    expect(world.vaultWrites).toEqual([]);
+  });
+
+  it('checks the published group’s Google grants even when another OneCLI agent is also named main', async () => {
+    const world = new World();
+    world.agents = [
+      { ...MAIN, id: 'oc-other', identifier: 'ag-other' },
+      { ...MAIN, secretMode: undefined },
+    ];
+    world.publish();
+    world.mainGrants.delete('sec-google-calendar');
+    fs.writeFileSync(path.join(SECRETS, 'google-grant.json'), JSON.stringify(grant()), { mode: 0o600 });
+    const access = resourcesFor(world)[3]!;
+    const input = context(async () => grant());
+
+    expect(await access.observe(input)).toMatchObject({
+      status: 'absent',
+      reason: expect.stringContaining('google-calendar'),
+    });
+    world.publish();
+    expect(await access.observe(input)).toEqual({ status: 'present' });
+    expect(world.vaultWrites).toEqual([]);
+  });
+
+  it('requires separate Calendar publication on a grants app while Main retains only its seven Google grants', async () => {
+    const world = new World();
+    world.publish();
+    world.secrets = world.secrets.filter((secret) => secret.name !== 'google-calendar-only');
+    fs.writeFileSync(path.join(SECRETS, 'google-grant.json'), JSON.stringify(grant()), { mode: 0o600 });
+    const access = resourcesFor(world)[3]!;
+    const input = context(async () => grant());
+    expect(await access.observe(input)).toMatchObject({
+      status: 'absent',
+      reason: expect.stringContaining('google-calendar-only'),
+    });
+    const report = () => connectionReport(world);
+    expect(await report()).toMatchObject({
+      status: 'degraded',
+      reason: expect.stringContaining('google-calendar-only'),
+    });
+    world.boot = { ...APP_BOOT, version: '1.42.0' };
+    world.agents = [{ ...MAIN, secretMode: 'all' }];
+    expect(await report()).toMatchObject({ status: 'connected' });
+    world.boot = APP_BOOT;
+    world.agents = [MAIN];
+    world.publish();
+    expect(await access.observe(input)).toEqual({ status: 'present' });
+    expect(world.mainGrants.size).toBe(7);
+    expect(world.mainGrants.has('sec-google-calendar-only')).toBe(false);
+    expect(world.vaultWrites).toEqual([]);
+  });
+
+  it('requires all-secrets mode on a verified 1.42 app and never queries its grants endpoint', async () => {
+    const world = new World();
+    world.boot = { ...APP_BOOT, version: '1.42.0' };
+    world.publish();
+    world.agents = [{ ...MAIN, secretMode: 'selective' }];
+    fs.writeFileSync(path.join(SECRETS, 'google-grant.json'), JSON.stringify(grant()), { mode: 0o600 });
+    const access = resourcesFor(world)[3]!;
+    const input = context(async () => grant());
+
+    expect(await access.observe(input)).toMatchObject({ status: 'absent', reason: expect.stringContaining('all') });
+    expect(await connectionReport(world)).toMatchObject({ status: 'degraded', reason: expect.stringContaining('all') });
+    world.agents = [{ ...MAIN, secretMode: 'all' }];
+    expect(await access.observe(input)).toEqual({ status: 'present' });
+    expect(vi.mocked(world.fetch).mock.calls.some(([url]) => String(url).endsWith('/grants'))).toBe(false);
+    expect(world.vaultWrites).toEqual([]);
+  });
+
+  it('retries a starting host during the profile check without hiding a profile error', async () => {
+    const world = new World();
+    world.publish();
+    fs.writeFileSync(path.join(SECRETS, 'google-grant.json'), JSON.stringify(grant()), { mode: 0o600 });
+    const starting = new GwsEaError('command_failed', 'Command failed (exit code 2)', {
+      details: { exitCode: 2, stderrTail: 'ncl: cannot reach NanoClaw host (connect ECONNREFUSED /private/cli.sock).' },
+    });
+    const sleep = vi.fn(async () => undefined);
+    const ncl = vi.fn(async () => ({ main_agent_group_id: MAIN.identifier }));
+    const [access] = googleAccessResources({ fetch: world.fetch, ncl, onecliAppBoot: async () => APP_BOOT, sleep });
+    const input = context(async () => grant());
+    ncl.mockRejectedValueOnce(starting);
+    expect(await access!.observe(input)).toMatchObject({ status: 'unknown' });
+    ncl.mockRejectedValueOnce(starting);
+    await expect(access!.apply(input)).resolves.toBeUndefined();
+    expect(sleep).toHaveBeenCalledTimes(1);
+    const denied = new GwsEaError('ncl_failed', 'Profile access denied');
+    ncl.mockRejectedValueOnce(denied);
+    await expect(access!.apply(input)).rejects.toBe(denied);
+    expect(sleep).toHaveBeenCalledTimes(1);
+    expect(world.vaultWrites).toEqual([]);
+  });
+
+  it('waits for stable OneCLI access if the app restarts during the Google check', async () => {
+    const world = new World();
+    world.publish();
+    fs.writeFileSync(path.join(SECRETS, 'google-grant.json'), JSON.stringify(grant()), { mode: 0o600 });
+    const [access] = googleAccessResources({
+      fetch: world.fetch,
+      ncl: async () => ({ main_agent_group_id: MAIN.identifier }),
+      onecliAppBoot: vi.fn(async () => ({ ...APP_BOOT, id: 'app-2' })).mockResolvedValueOnce(APP_BOOT),
+    });
+    const input = context(async () => grant());
+
+    expect(await access!.observe(input)).toMatchObject({ status: 'unknown' });
+    expect(await access!.observe(input)).toEqual({ status: 'present' });
     expect(world.vaultWrites).toEqual([]);
   });
 
@@ -584,6 +748,64 @@ describe("connecting the assistant's Google account", () => {
 describe('observing the Google connection for status', () => {
   const repair = 'connect it with gws-ea connect-google --id 11111111-1111-4111-8111-111111111111';
 
+  it.each([true, false])('refuses mixed OneCLI boots during status with Calendar-only present=%s', async (present) => {
+    const world = new World();
+    if (!present) world.boot = { ...APP_BOOT, version: '1.42.0' };
+    world.publish();
+    fs.writeFileSync(path.join(SECRETS, 'google-grant.json'), JSON.stringify(grant()), { mode: 0o600 });
+    const onecliAppBoot = vi.fn(async () => ({ ...APP_BOOT, id: 'app-2' })).mockResolvedValueOnce(world.boot);
+    const report = () => connectionReport(world, onecliAppBoot);
+    expect(await report()).toMatchObject({ status: 'degraded', reason: expect.stringContaining('app changed') });
+    expect(onecliAppBoot).toHaveBeenCalledTimes(2);
+    expect(await report()).toMatchObject(
+      present
+        ? { status: 'connected' }
+        : {
+            status: 'degraded',
+            reason: expect.stringContaining('google-calendar-only'),
+          },
+    );
+    expect(world.vaultWrites).toEqual([]);
+  });
+
+  it.each(['google-calendar-only', 'google-calendar'])(
+    'rejects an unrelated path-limited %s in setup and status',
+    async (name) => {
+      const world = new World();
+      world.publish();
+      world.secrets = world.secrets.map((row) => (row.name === name ? { ...row, pathPattern: '/drive/v3' } : row));
+      fs.writeFileSync(path.join(SECRETS, 'google-grant.json'), JSON.stringify(grant()), { mode: 0o600 });
+      expect(await resourcesFor(world)[3]!.observe(context(async () => grant()))).toMatchObject({
+        status: 'absent',
+        reason: expect.stringContaining('pathPattern'),
+      });
+      expect(await connectionReport(world)).toMatchObject({
+        status: 'degraded',
+        reason: expect.stringContaining('pathPattern'),
+      });
+      expect(world.vaultWrites).toEqual([]);
+    },
+  );
+
+  it('reports a published vault without grants for Main as degraded, without writing grants', async () => {
+    const world = new World();
+    world.publish(undefined, { grantMain: false });
+    fs.writeFileSync(path.join(SECRETS, 'google-grant.json'), JSON.stringify(grant()), { mode: 0o600 });
+
+    expect(await connectionReport(world)).toMatchObject({
+      status: 'degraded',
+      reason: expect.stringMatching(/main has not been granted google-calendar/iu),
+    });
+    world.publish();
+    expect(await connectionReport(world)).toEqual({ status: 'connected', account: ACCOUNT });
+    world.mainGroupId = null;
+    expect(await connectionReport(world)).toMatchObject({
+      status: 'degraded',
+      reason: expect.stringContaining('main group'),
+    });
+    expect(world.vaultWrites).toEqual([]);
+  });
+
   it('reports a connected assistant by its account', async () => {
     const world = new World();
     const resources = resourcesFor(world);
@@ -592,7 +814,7 @@ describe('observing the Google connection for status', () => {
       context(async () => grant(), writeDownloadedClient()),
     );
 
-    await expect(observeGoogleConnection(runtime(), ACCOUNT, { fetch: world.fetch })).resolves.toEqual({
+    await expect(connectionReport(world)).resolves.toEqual({
       status: 'connected',
       account: ACCOUNT,
     });
@@ -600,7 +822,7 @@ describe('observing the Google connection for status', () => {
 
   it('names the command that connects an assistant that has not signed in, as one created before this', async () => {
     const world = new World();
-    await expect(observeGoogleConnection(runtime(), ACCOUNT, { fetch: world.fetch })).resolves.toEqual({
+    await expect(connectionReport(world)).resolves.toEqual({
       status: 'degraded',
       account: null,
       reason: `the assistant has not signed in to Google yet; ${repair}`,
@@ -611,14 +833,14 @@ describe('observing the Google connection for status', () => {
     const world = new World();
     fs.writeFileSync(path.join(SECRETS, 'google-grant.json'), JSON.stringify(grant()), { mode: 0o600 });
 
-    await expect(observeGoogleConnection(runtime(), ACCOUNT, { fetch: world.fetch })).resolves.toMatchObject({
+    await expect(connectionReport(world)).resolves.toMatchObject({
       status: 'degraded',
       reason:
         'agents have no Google access: OneCLI has no google-calendar, google-gmail-read, google-directory, ' +
-        `google-docs, google-sheets, google-slides, or google-forms secret yet; ${repair}`,
+        `google-docs, google-sheets, google-slides, google-forms, or google-calendar-only secret yet; ${repair}`,
     });
     world.revoked = true;
-    await expect(observeGoogleConnection(runtime(), ACCOUNT, { fetch: world.fetch })).resolves.toEqual({
+    await expect(connectionReport(world)).resolves.toEqual({
       status: 'degraded',
       account: ACCOUNT,
       reason: `Google no longer accepts the sign-in; ${repair}`,
@@ -632,7 +854,7 @@ describe('observing the Google connection for status', () => {
       mode: 0o600,
     });
 
-    await expect(observeGoogleConnection(runtime(), ACCOUNT, { fetch: world.fetch })).resolves.toEqual({
+    await expect(connectionReport(world)).resolves.toEqual({
       status: 'degraded',
       account: ACCOUNT,
       reason: `the sign-in lacks ${THIS_RELEASE_SCOPES.join(', ')}; ${repair}`,
@@ -646,7 +868,7 @@ describe('observing the Google connection for status', () => {
       mode: 0o600,
     });
 
-    await expect(observeGoogleConnection(runtime(), ACCOUNT, { fetch: world.fetch })).resolves.toEqual({
+    await expect(connectionReport(world)).resolves.toEqual({
       status: 'degraded',
       account: ACCOUNT,
       reason: `Google no longer accepts the sign-in; ${repair}`,
@@ -659,7 +881,7 @@ describe('observing the Google connection for status', () => {
     world.driveRefusal = 'invalid_scope';
     fs.writeFileSync(path.join(SECRETS, 'google-grant.json'), JSON.stringify(grant()), { mode: 0o600 });
 
-    await expect(observeGoogleConnection(runtime(), ACCOUNT, { fetch: world.fetch })).resolves.toEqual({
+    await expect(connectionReport(world)).resolves.toEqual({
       status: 'degraded',
       account: ACCOUNT,
       reason:
@@ -674,7 +896,7 @@ describe('observing the Google connection for status', () => {
     world.secrets = world.secrets.filter((secret) => secret.name !== 'google-docs');
     fs.writeFileSync(path.join(SECRETS, 'google-grant.json'), JSON.stringify(grant()), { mode: 0o600 });
 
-    await expect(observeGoogleConnection(runtime(), ACCOUNT, { fetch: world.fetch })).resolves.toEqual({
+    await expect(connectionReport(world)).resolves.toEqual({
       status: 'degraded',
       account: ACCOUNT,
       reason: `agents have only part of their Google access: OneCLI has no google-docs secret yet; ${repair}`,
@@ -690,7 +912,7 @@ describe('observing the Google connection for status', () => {
     world.secrets.push({ id: 'sec-modify', ...secret });
     fs.writeFileSync(path.join(SECRETS, 'google-grant.json'), JSON.stringify(grant()), { mode: 0o600 });
 
-    await expect(observeGoogleConnection(runtime(), ACCOUNT, { fetch: world.fetch })).resolves.toEqual({
+    await expect(connectionReport(world)).resolves.toEqual({
       status: 'degraded',
       account: ACCOUNT,
       reason:
@@ -705,7 +927,7 @@ describe('observing the Google connection for status', () => {
     world.secrets.push({ id: 'sec-other', name: 'drive', hostPattern: 'www.googleapis.com' });
     fs.writeFileSync(path.join(SECRETS, 'google-grant.json'), JSON.stringify(grant()), { mode: 0o600 });
 
-    await expect(observeGoogleConnection(runtime(), ACCOUNT, { fetch: world.fetch })).resolves.toEqual({
+    await expect(connectionReport(world)).resolves.toEqual({
       status: 'connected',
       account: ACCOUNT,
     });

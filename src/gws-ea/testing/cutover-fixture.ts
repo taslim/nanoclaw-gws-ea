@@ -22,6 +22,7 @@ import path from 'node:path';
 
 import Database from 'better-sqlite3';
 import { expect } from 'vitest';
+import { parse as parseYaml } from 'yaml';
 
 import { AGENT_IMAGE_KEY_LABEL } from '../agent-image.js';
 import { releaseImageKey, releaseImageTag } from '../agent-image-release.js';
@@ -29,7 +30,13 @@ import { runCli, type CliRuntime } from '../cli.js';
 import { deriveGcpClaims } from '../gcp-identity.js';
 import { acquireInstanceOperation, recordStepCompleted, reserveInstance } from '../journal.js';
 import { readKeptRelease } from '../kept-release.js';
-import { createOnecliRuntimeLayout, renderOnecliCompose, type OnecliRuntimeLayout } from '../onecli-compose.js';
+import { readOnecliBackup, writeOnecliBackup } from '../onecli-backup.js';
+import {
+  createOnecliRuntimeLayout,
+  parseOnecliComposeImages,
+  renderOnecliCompose,
+  type OnecliRuntimeLayout,
+} from '../onecli-compose.js';
 import { resolveWrapperGatewayImage, wrapperImageTag } from '../onecli-gateway-image.js';
 import { CONTROL_PLANE_ROOT, resolveControlPlanePaths, type ControlPlanePaths } from '../paths.js';
 import type { Observation } from '../phases.js';
@@ -328,6 +335,8 @@ export interface AssistantOptions {
   readonly nodePath?: string;
   /** The gateway its release's Compose file names, as an older tool rendered it. */
   readonly gateway?: string;
+  /** The OneCLI gateway version its release pinned (defaults to LAUNCHER_PINS.onecliGateway). */
+  readonly onecliGatewayVersion?: string;
   /** Its release's service definition, as an older tool rendered it. */
   readonly serviceDefinition?: string;
 }
@@ -406,10 +415,24 @@ export async function assistant(host: Machine, options: AssistantOptions = {}): 
   );
   const name = releaseName(host.first);
   const keptFiles = path.join(layout.kept(name));
-  if (options.gateway) {
-    await writeFile(path.join(keptFiles, 'onecli-compose.yaml'), renderOnecliCompose(onecli, PINS, options.gateway), {
-      mode: 0o600,
-    });
+  const gatewayPins = { gateway: options.onecliGatewayVersion ?? PINS.gateway };
+  if (options.gateway || options.onecliGatewayVersion) {
+    const gatewayImage = options.gateway ?? (await resolveWrapperGatewayImage(gatewayPins)).image;
+    await writeFile(
+      path.join(keptFiles, 'onecli-compose.yaml'),
+      renderOnecliCompose(onecli, gatewayPins, gatewayImage),
+      {
+        mode: 0o600,
+      },
+    );
+  }
+  if (options.onecliGatewayVersion) {
+    const receiptPath = path.join(keptFiles, 'release-preflight.json');
+    const receipt = JSON.parse(await readFile(receiptPath, 'utf8')) as { onecli: Record<string, string> };
+    receipt.onecli.gateway = options.onecliGatewayVersion;
+    await writeFile(receiptPath, `${JSON.stringify(receipt, null, 2)}\n`, { mode: 0o600 });
+    await mkdir(path.dirname(runtime.secret_files.onecli_admin_api_key), { recursive: true, mode: 0o700 });
+    await writeFile(runtime.secret_files.onecli_admin_api_key, `oc_${'a'.repeat(64)}`, { mode: 0o600 });
   }
   if (options.serviceDefinition) {
     await writeFile(path.join(keptFiles, 'service-definition'), options.serviceDefinition, { mode: 0o600 });
@@ -489,7 +512,7 @@ export function applying(...names: readonly string[]): Migrate {
  * isolation probe of the OneCLI project a switch brought up, `verify` the
  * wait for the started host, and `rebuild` an agent group's image rebuild.
  */
-export type HangPoint = 'build' | 'migrate' | 'stop' | 'stamp' | 'probe' | 'verify' | 'rebuild';
+export type HangPoint = 'build' | 'migrate' | 'stop' | 'stamp' | 'probe' | 'verify' | 'rebuild' | 'restore-onecli';
 
 /** What every faked boundary holds, and what reached it. */
 export interface World {
@@ -518,6 +541,17 @@ export interface World {
   readonly probes: string[];
   /** The isolation probe fails while the gateway runs this image. */
   failingGateway?: string;
+  /** Simulated OneCLI Postgres database content; updated on 1.45+ up and restored on rollback. */
+  onecliDbState: string;
+  readonly onecliBackups: string[];
+  readonly onecliRestores: string[];
+  /** Force verifyOnecliGrantConversion to see a failed conversion line. */
+  failGrantConversion?: boolean;
+  /** Active OneCLI project rule that the new version cannot enforce. */
+  incompatiblePolicy?: string;
+  /** Failure after recreating the database, before the import commits. */
+  failOnecliImport?: boolean;
+  missingModelCredential?: boolean;
   /** The serving runtime's re-verification before the fence fails. */
   reverifyFails?: boolean;
   readonly reverified: string[];
@@ -597,6 +631,9 @@ export function world(runtime: Pick<InstanceRuntimeConfig, 'install_id' | 'insta
     serviceCalls: [],
     gateways: new Map(),
     probes: [],
+    onecliDbState: '1.42-initial',
+    onecliBackups: [],
+    onecliRestores: [],
     reverified: [],
     rebuilds: [],
     skills: [],
@@ -721,7 +758,12 @@ async function docker(state: World, spec: SanitizedCommand): Promise<{ stdout: s
   if (first === 'compose') {
     const project = flagValues(spec.args, '--project-name')[0]!;
     if (spec.args.includes('up')) {
-      state.gateways.set(project, await readFile(flagValues(spec.args, '--file')[0]!, 'utf8'));
+      const compose = await readFile(flagValues(spec.args, '--file')[0]!, 'utf8');
+      state.gateways.set(project, compose);
+      if (compose.includes(`ghcr.io/onecli/onecli:${LAUNCHER_PINS.onecliGateway}`)) {
+        if (state.onecliDbState === '1.42-initial') state.onecliDbState = 'migrated-1.45';
+        if (state.onecliDbState === '1.42-later-writes') state.onecliDbState = 'migrated-1.45-later-writes';
+      }
       return { stdout: '', stderr: '' };
     }
     throw new Error(`unexpected compose command: ${joined}`);
@@ -729,6 +771,49 @@ async function docker(state: World, spec: SanitizedCommand): Promise<{ stdout: s
   if (first === 'container' && second === 'ls') {
     const project = flagValues(spec.args, '--filter')[0]!.replace('label=com.docker.compose.project=', '');
     return { stdout: projectContainers(state, project), stderr: '' };
+  }
+  if (first === 'container' && second === 'inspect' && spec.args.some((arg) => arg.startsWith('postgres-'))) {
+    const project = spec.args.find((arg) => arg.startsWith('postgres-'))!.slice('postgres-'.length);
+    const instanceId = `${project.slice(7, 15)}-${project.slice(15, 19)}-${project.slice(19, 23)}-${project.slice(23, 27)}-${project.slice(27)}`;
+    const compose = parseYaml(state.gateways.get(project) ?? '{}') as {
+      services?: { app: { image: string; ports: string[] } };
+    };
+    const app = compose.services?.app;
+    const entries = spec.args.slice(2).map((id) => {
+      const service = id.startsWith('postgres-') ? 'postgres' : id.startsWith('app-') ? 'app' : 'gateway';
+      return {
+        Id: id,
+        Config: {
+          Image: service === 'app' ? app?.image : undefined,
+          Labels: {
+            'com.docker.compose.project': project,
+            'com.docker.compose.service': service,
+            'com.docker.compose.config-hash': `hash-${service}`,
+            'dev.gws-ea.instance-id': instanceId,
+          },
+        },
+        State: { Running: true, StartedAt: '2026-11-26T12:00:00Z', Status: 'running', Health: { Status: 'healthy' } },
+        NetworkSettings: {
+          Ports:
+            service === 'app' && app
+              ? { '10254/tcp': [{ HostIp: '127.0.0.1', HostPort: app.ports[0]!.split(':')[1] }] }
+              : {},
+        },
+      };
+    });
+    return { stdout: JSON.stringify(entries), stderr: '' };
+  }
+  if (first === 'container' && second === 'logs') {
+    const line = state.failGrantConversion
+      ? '[grant-conversion] projects: 0 converted, 0 skipped, 1 failed, 0 preempted, 0 verify-failed; agents flipped: 0\n'
+      : '[grant-conversion] projects: 1 converted, 0 skipped, 0 failed, 0 preempted, 0 verify-failed; agents flipped: 1\n';
+    return { stdout: line, stderr: '' };
+  }
+  if (first === 'image' && second === 'pull') {
+    const id = imageId();
+    state.ids.add(id);
+    state.tags.set(last, id);
+    return { stdout: '', stderr: '' };
   }
   if (first === 'info') return { stdout: 'Docker Desktop\n', stderr: '' };
   if (first === 'run') {
@@ -1071,7 +1156,55 @@ export function dependencies(state: World, release: Release, runtime: InstanceRu
         if (state.reverifyFails) throw new GwsEaError('unhealthy_onecli', 'The OneCLI runtime is not serving.');
       },
       observe: async () => state.onecliObservation ?? { status: 'present' },
+      backupDatabase: async (
+        layout: OnecliRuntimeLayout,
+        backupFile: string,
+        purpose: 'grant_conversion' | 'archive',
+      ) => {
+        if (purpose === 'grant_conversion' && state.incompatiblePolicy) {
+          throw new GwsEaError('onecli_policy_loss', `Replace rule ${state.incompatiblePolicy} before upgrading.`);
+        }
+        parseOnecliComposeImages(await readFile(layout.composeFile, 'utf8'));
+        state.onecliBackups.push(backupFile);
+        await writeOnecliBackup(
+          backupFile,
+          layout.instanceId,
+          `${state.onecliDbState}\n-- PostgreSQL database dump complete\n`,
+        );
+      },
+      restoreDatabase: async (layout: OnecliRuntimeLayout, backupFile: string) => {
+        parseOnecliComposeImages(await readFile(layout.composeFile, 'utf8'));
+        const dump = await readOnecliBackup(backupFile, layout.instanceId);
+        state.onecliDbState = 'incomplete-import';
+        await hang(state, 'restore-onecli');
+        if (state.failOnecliImport) throw new GwsEaError('onecli_restore_failed', 'psql import interrupted');
+        state.onecliDbState = dump.split('\n')[0] ?? '';
+        state.onecliRestores.push(backupFile);
+      },
     },
+    fetch: (async (input: string | URL | Request) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/v1/user/api-key') return Response.json({ apiKey: `oc_${'a'.repeat(64)}` });
+      if (url.pathname === '/v1/agents') {
+        return Response.json([{ id: 'oc-main', identifier: 'ag-main', name: 'main', secretMode: 'selective' }]);
+      }
+      if (url.pathname === '/v1/agents/oc-main/grants') {
+        return Response.json({ secrets: [{ secretId: 'sec-anthropic' }] });
+      }
+      if (url.pathname === '/v1/secrets') {
+        if (state.missingModelCredential) return Response.json([]);
+        return Response.json([
+          {
+            id: 'sec-anthropic',
+            name: CREDENTIAL.name,
+            type: CREDENTIAL.type,
+            hostPattern: CREDENTIAL.hostPattern,
+            injectionConfig: { headerName: CREDENTIAL.headerName, valueFormat: '{value}' },
+          },
+        ]);
+      }
+      throw new Error(`unexpected OneCLI fetch: ${url.pathname}`);
+    }) as typeof globalThis.fetch,
     ncl: ncl(state),
   };
 }

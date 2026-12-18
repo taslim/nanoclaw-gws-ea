@@ -1,6 +1,6 @@
 /**
  * gws-ea's administration of an instance's OneCLI, over its REST API. Every
- * call goes to the app URL it is given with the key it is given, never to
+ * call goes to the supplied app or gateway URL with the supplied key, never to
  * anything the environment names; it refuses a redirect and has its own
  * timeout. No answer's body ever reaches an error or a log: a new secret's
  * answer previews its value, and the agent list carries each agent's access
@@ -19,15 +19,19 @@ const API_KEY_PATTERN = /^oc_[A-Za-z0-9_-]{20,}$/u;
 /** What OneCLI stores as the format of a header or parameter given none: the bare value. */
 const DEFAULT_INJECTION_FORMAT = '{value}';
 
-export type OnecliSecretMode = 'all' | 'selective';
-
 /** The agent's access token is never read. */
 export interface OnecliAgent {
   readonly id: string;
   readonly identifier: string;
   readonly name: string;
-  /** `all`, OneCLI's default, when OneCLI omits it, as releases from 1.43 on may. */
-  readonly secretMode: string;
+  /** Present when OneCLI reports it; absent when omitted on newer releases. */
+  readonly secretMode: string | undefined;
+}
+
+/** The two independent grants on a OneCLI agent, by target ID. */
+export interface OnecliAgentGrants {
+  readonly secrets: readonly string[];
+  readonly connections: readonly string[];
 }
 
 export type OnecliInjection =
@@ -42,14 +46,22 @@ export interface OnecliAdmin {
   listAgents(): Promise<readonly OnecliAgent[]>;
   /** One whose identifier exists already (409) is no failure: the list then names it. */
   createAgent(agent: { readonly name: string; readonly identifier: string }): Promise<void>;
-  setSecretMode(agentId: string, mode: OnecliSecretMode): Promise<void>;
-  /** Explicit secret assignments, as the pinned OneCLI exposes them; values are never read. */
-  listAgentSecretIds(agentId: string): Promise<readonly string[]>;
-  /** Replaces every assignment; retiring a host-owned agent sends an empty list. */
-  setAgentSecretIds(agentId: string, secretIds: readonly string[]): Promise<void>;
+  /** Explicit secret grant IDs from `/v1/agents/{id}/grants` (OneCLI 1.44+); values are never read. */
+  listAgentSecretGrants(agentId: string): Promise<readonly string[]>;
+  /** Both collections in one observation, required when verifying a sealed identity. */
+  listAgentGrants(agentId: string): Promise<OnecliAgentGrants>;
+  /** Grants one secret to an agent via `PUT /v1/agents/{id}/grants/secrets/{secretId}`. */
+  attachAgentSecretGrant(agentId: string, secretId: string): Promise<void>;
+  /** Revokes one secret grant from an agent via `DELETE /v1/agents/{id}/grants/secrets/{secretId}`. */
+  detachAgentSecretGrant(agentId: string, secretId: string): Promise<void>;
+  /** Detaches the agent's grant without deleting the underlying app connection. */
+  detachAgentConnectionGrant(agentId: string, connectionId: string): Promise<void>;
+  /** Flush the project's authorization cache on the gateway itself and require its acknowledgement. */
+  invalidateGatewayCache(): Promise<void>;
 }
 
 export interface OnecliAdminDependencies {
+  readonly gatewayUrl?: string;
   readonly fetch?: typeof globalThis.fetch;
 }
 
@@ -60,7 +72,7 @@ interface OnecliEndpoint {
 }
 
 interface OnecliCall {
-  readonly method: 'GET' | 'POST' | 'PATCH' | 'PUT';
+  readonly method: 'GET' | 'POST' | 'PUT' | 'DELETE';
   readonly route: string;
   readonly label: string;
   readonly body?: unknown;
@@ -90,9 +102,18 @@ async function send(endpoint: OnecliEndpoint, call: OnecliCall): Promise<Respons
     throw new GwsEaError(FAILED, `OneCLI did not answer ${call.label}`);
   }
   if (!response.ok && response.status !== call.accepted) {
+    await discard(response);
     throw new GwsEaError(FAILED, `OneCLI refused ${call.label} (HTTP ${response.status})`);
   }
   return response;
+}
+
+async function discard(response: Response): Promise<void> {
+  await response.body?.cancel().catch(() => undefined);
+}
+
+async function write(endpoint: OnecliEndpoint, call: OnecliCall): Promise<void> {
+  await discard(await send(endpoint, call));
 }
 
 async function read(endpoint: OnecliEndpoint, call: OnecliCall): Promise<unknown> {
@@ -111,12 +132,30 @@ function records(value: unknown, label: string): readonly Record<string, unknown
   return value;
 }
 
+function grantIds(value: unknown, kind: 'secret' | 'connection'): readonly string[] {
+  const ids = records(value, `agent ${kind} grant list`).map((entry) => {
+    const id = requireString(entry[`${kind}Id`], `OneCLI agent ${kind} grant ID`, INVALID_OUTPUT, 256);
+    // Each ID will be used as one URL path segment. URL normalizes dot segments even when escaped.
+    if (id.trim() !== id || id === '.' || id === '..') {
+      throw new GwsEaError(INVALID_OUTPUT, `OneCLI returned an invalid agent ${kind} grant ID`);
+    }
+    return id;
+  });
+  if (new Set(ids).size !== ids.length) {
+    throw new GwsEaError(INVALID_OUTPUT, `OneCLI returned duplicate agent ${kind} grants`);
+  }
+  return ids;
+}
+
 function parseAgent(agent: Record<string, unknown>): OnecliAgent {
   return {
     id: requireString(agent.id, 'OneCLI agent ID', INVALID_OUTPUT, 256),
     identifier: requireString(agent.identifier, 'OneCLI agent identifier', INVALID_OUTPUT, 256),
     name: requireString(agent.name, 'OneCLI agent name', INVALID_OUTPUT, 256),
-    secretMode: requireString(agent.secretMode ?? 'all', 'OneCLI agent secret mode', INVALID_OUTPUT, 32),
+    secretMode:
+      agent.secretMode === undefined
+        ? undefined
+        : requireString(agent.secretMode, 'OneCLI agent secret mode', INVALID_OUTPUT, 32),
   };
 }
 
@@ -160,6 +199,15 @@ export function createOnecliAdmin(
 ): OnecliAdmin {
   registerSecret(apiKey);
   const endpoint: OnecliEndpoint = { url, apiKey, fetch: dependencies.fetch ?? globalThis.fetch };
+  async function readAgentGrants(agentId: string): Promise<Record<string, unknown>> {
+    const grants = await read(endpoint, {
+      method: 'GET',
+      route: `/v1/agents/${encodeURIComponent(agentId)}/grants`,
+      label: `agent ${agentId}'s grants`,
+    });
+    if (!isRecord(grants)) throw new GwsEaError(INVALID_OUTPUT, 'OneCLI returned invalid agent grants');
+    return grants;
+  }
   return {
     async listSecrets() {
       return records(
@@ -191,7 +239,7 @@ export function createOnecliAdmin(
       return records(agents, 'agent list').map(parseAgent);
     },
     async createAgent(agent) {
-      await send(endpoint, {
+      await write(endpoint, {
         method: 'POST',
         route: '/v1/agents',
         label: `agent ${agent.identifier}`,
@@ -199,34 +247,52 @@ export function createOnecliAdmin(
         accepted: 409,
       });
     },
-    async setSecretMode(agentId, mode) {
-      await send(endpoint, {
-        method: 'PATCH',
-        route: `/v1/agents/${encodeURIComponent(agentId)}/secret-mode`,
-        label: `agent ${agentId}'s secret mode`,
-        body: { mode },
-      });
+    async listAgentSecretGrants(agentId) {
+      return grantIds((await readAgentGrants(agentId)).secrets, 'secret');
     },
-    async listAgentSecretIds(agentId) {
-      const ids = await read(endpoint, {
-        method: 'GET',
-        route: `/v1/agents/${encodeURIComponent(agentId)}/secrets`,
-        label: `agent ${agentId}'s secret assignments`,
-      });
-      if (
-        !Array.isArray(ids) ||
-        !ids.every((id): id is string => typeof id === 'string' && id.length > 0 && id.length <= 256) ||
-        new Set(ids).size !== ids.length
-      )
-        throw new GwsEaError(INVALID_OUTPUT, 'OneCLI returned invalid agent secret assignments');
-      return ids;
+    async listAgentGrants(agentId) {
+      const grants = await readAgentGrants(agentId);
+      if (grants.agentId !== agentId || grants.mode !== 'grants') {
+        throw new GwsEaError(INVALID_OUTPUT, 'OneCLI did not confirm the requested agent in grants mode');
+      }
+      return {
+        secrets: grantIds(grants.secrets, 'secret'),
+        connections: grantIds(grants.connections, 'connection'),
+      };
     },
-    async setAgentSecretIds(agentId, secretIds) {
-      await send(endpoint, {
+    async attachAgentSecretGrant(agentId, secretId) {
+      await write(endpoint, {
         method: 'PUT',
-        route: `/v1/agents/${encodeURIComponent(agentId)}/secrets`,
-        label: `agent ${agentId}'s secret assignments`,
-        body: { secretIds },
+        route: `/v1/agents/${encodeURIComponent(agentId)}/grants/secrets/${encodeURIComponent(secretId)}`,
+        label: `attaching secret ${secretId} to agent ${agentId}`,
+      });
+    },
+    async detachAgentSecretGrant(agentId, secretId) {
+      await write(endpoint, {
+        method: 'DELETE',
+        route: `/v1/agents/${encodeURIComponent(agentId)}/grants/secrets/${encodeURIComponent(secretId)}`,
+        label: `detaching secret ${secretId} from agent ${agentId}`,
+      });
+    },
+    async invalidateGatewayCache() {
+      // The app dispatches invalidation asynchronously. A successful DELETE only confirms storage.
+      const url = dependencies.gatewayUrl;
+      if (!url || !/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}\/?$/u.test(url) || !URL.canParse(url)) {
+        throw new GwsEaError(FAILED, 'OneCLI has no valid local gateway URL for grant verification');
+      }
+      const result = await read(
+        { ...endpoint, url },
+        { method: 'POST', route: '/v1/cache/invalidate', label: 'gateway cache invalidation' },
+      );
+      if (!isRecord(result) || result.invalidated !== true) {
+        throw new GwsEaError(INVALID_OUTPUT, 'OneCLI did not confirm gateway cache invalidation');
+      }
+    },
+    async detachAgentConnectionGrant(agentId, connectionId) {
+      await write(endpoint, {
+        method: 'DELETE',
+        route: `/v1/agents/${encodeURIComponent(agentId)}/grants/connections/${encodeURIComponent(connectionId)}`,
+        label: `detaching a connection from agent ${agentId}`,
       });
     },
   };

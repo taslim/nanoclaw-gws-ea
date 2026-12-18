@@ -7,12 +7,11 @@
  */
 import { afterEach, beforeEach, expect, it } from 'vitest';
 
-import type { ContainerConfig } from '../../container-config.js';
 import { assertSessionAdmitted, composeSessionSpec } from '../../container-runner.js';
 import { closeDb, createAgentGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
-import type { AgentGroup, Session } from '../../types.js';
+import type { AgentGroup } from '../../types.js';
+import { GOG_COMMANDS } from '../gws-ea-google/index.js';
 import { WORKSPACE_GOG_COMMANDS } from '../gws-ea-google/workspace-commands.js';
-import '../gws-ea-google/index.js';
 import './index.js';
 
 function group(id: string): AgentGroup {
@@ -20,13 +19,24 @@ function group(id: string): AgentGroup {
 }
 
 /** The gog commands a spawn of this group holding Workspace is given, from the real composition. */
-function gogCommandsAtSpawn(agentGroupId: string): readonly string[] | undefined {
+function gogCommandsAtSpawn(agentGroupId: string, includeCalendar = false): readonly string[] | undefined {
+  const capabilities = includeCalendar ? ['google-workspace', 'google-calendar'] : ['google-workspace'];
   const [agent] = composeSessionSpec({
     agentGroup: group(agentGroupId),
-    session: { id: 'session-1', agent_group_id: agentGroupId } as Session,
+    session: {
+      id: 'session-1',
+      agent_group_id: agentGroupId,
+      messaging_group_id: null,
+      thread_id: null,
+      agent_provider: null,
+      status: 'active',
+      container_status: 'stopped',
+      last_active: null,
+      created_at: '2026-10-10T09:00:00.000Z',
+    },
     containerName: `nanoclaw-v2-${agentGroupId}-1700000000000`,
     mounts: [],
-    containerConfig: { capabilities: ['google-workspace'] } as unknown as ContainerConfig,
+    containerConfig: { capabilities, mcpServers: {}, packages: { apt: [], npm: [] }, additionalMounts: [], skills: [] },
     mailboxEnvironment: {},
     contribution: {},
     gateway: { networkAccess: { endpoint: 'localhost', target: { kind: 'host' } } },
@@ -60,6 +70,11 @@ it("gives main its Workspace commands when a held message spawns it before the h
   expect(gogCommandsAtSpawn('ag-main')).toBeUndefined();
 
   await admit('create');
-  expect(gogCommandsAtSpawn('ag-main')).toEqual(WORKSPACE_GOG_COMMANDS);
+  const workspaceOnly = gogCommandsAtSpawn('ag-main');
+  expect(workspaceOnly).toEqual(
+    WORKSPACE_GOG_COMMANDS.filter((name) => !name.startsWith('drive.') && !name.startsWith('api.drive.')),
+  );
+  expect(gogCommandsAtSpawn('ag-main', true)).toEqual([...GOG_COMMANDS['google-calendar'], ...WORKSPACE_GOG_COMMANDS]);
   expect(gogCommandsAtSpawn('ag-research')).toBeUndefined();
+  expect(gogCommandsAtSpawn('ag-research', true)).toEqual(GOG_COMMANDS['google-calendar']);
 });

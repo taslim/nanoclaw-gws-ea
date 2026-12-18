@@ -327,7 +327,7 @@ function ensureAgentReady(identifier: string, name: string, provider: string | u
 async function ensureSession(input: GatewaySessionInput, signal: AbortSignal): Promise<GatewaySessionLease> {
   // The OneCLI agent identifier is always the agent group id — stable across
   // sessions and reversible via getAgentGroup() for approval routing.
-  if (input.disposition !== 'adopt') {
+  if (input.disposition !== 'adopt' && input.agentProvisioning !== 'existing') {
     await ensureAgentReady(input.key.agentGroupId, input.groupName, input.provider);
   }
   const config = await onecli.getContainerConfig({ agent: input.key.agentGroupId });

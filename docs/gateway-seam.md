@@ -100,6 +100,13 @@ runtime's input also names the agent `provider` it runs (the session's pinned
 provider, else the group's); a gateway that grants model credentials per agent
 keys on it.
 
+When a session admission policy owns a group's gateway identity and grants,
+core passes `agentProvisioning: 'existing'` even for a new runtime. The gateway
+must use the existing identity without creating it or changing grants. Core
+runs the owning policy's read-only identity check again after driver
+preparation, before starting the runtime. This keeps OneCLI's automatic
+provider grants out of host-managed, model-only groups.
+
 The signal stops the current host's observation. Existing install-scoped
 adapters can retain their signal cleanup. Adapters owning per-session resources
 implement the lease's awaited `release({ kind, reason })`: `session-ended`

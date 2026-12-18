@@ -26,6 +26,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WhatsAppAuthStore } from '../modules/gws-ea-whatsapp/auth-store.js';
 import { writeWhatsAppLink } from '../modules/gws-ea-whatsapp/paths.js';
 
+import { LAUNCHER_PINS } from './pins.js';
 import {
   ADDED_MIGRATION,
   applying,
@@ -69,12 +70,15 @@ import {
   type Release,
   type World,
 } from './testing/cutover-fixture.js';
+import { expectResultContract } from './testing/result-contract.js';
 import { openCutoverHost, switchTo } from './cutover.js';
 import { acquireInstanceOperation } from './journal.js';
+import * as operations from './operation.js';
 import { readOperationRecord, readRollbackPoint, type OperationPhase } from './operation.js';
 import type { SanitizedCommandRunner } from './process.js';
+import * as registry from './registry.js';
 import { getInstanceReservation } from './registry.js';
-import { releaseName } from './release-layout.js';
+import { fence, releaseName } from './release-layout.js';
 import type { RollbackPreview } from './rollback.js';
 import { launchInstanceHost, loadInstanceRuntimeConfig, type InstanceRuntimeConfig } from './service.js';
 import { GwsEaError, PROVISION_STEPS, releaseOf, type ReleaseCoordinates } from './types.js';
@@ -101,12 +105,25 @@ const records = vi.hoisted(() => ({
   killAtSnapshot: false,
   reached: undefined as (() => void) | undefined,
   failCommitted: false,
+  failClose: false,
+  switchFailures: [] as GwsEaError[],
 }));
 vi.mock('../community-portal/private-file.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../community-portal/private-file.js')>();
   const writePrivate: typeof actual.writePrivate = async (file, value) => {
     const phase = typeof value === 'object' && value !== null && 'phase' in value ? value.phase : undefined;
     const record = file.endsWith('/operation.json');
+    if (
+      record &&
+      records.failClose &&
+      typeof value === 'object' &&
+      value !== null &&
+      'closed' in value &&
+      value.closed === 'failed'
+    ) {
+      throw new GwsEaError('journal_write_failed', 'Cannot close the update.');
+    }
+    if (record && phase === 'switched' && records.switchFailures.length) throw records.switchFailures.shift();
     if (records.failCommitted && record && phase === 'committed') {
       records.failCommitted = false;
       throw Object.assign(new Error(`ENOSPC: no space left on device, write '${file}'`), { code: 'ENOSPC' });
@@ -127,7 +144,9 @@ afterEach(removeTemporaryRoots);
 afterEach(() => {
   records.killAfter = undefined;
   records.killAtSnapshot = false;
+  records.switchFailures.length = 0;
   records.failCommitted = false;
+  records.failClose = false;
 });
 
 /** Each case clones, fetches, and stages real Git repositories, which a loaded machine slows. */
@@ -201,7 +220,9 @@ describe('staging an update while the assistant serves', GIT_HEAVY, () => {
     const confirmUpdate = vi.fn(async () => true);
     const { run, out, err } = cli(host, state, next, runtime, { confirmUpdate });
     expect(await run(['update', '--id', runtime.instance_id, '--no-input', '--json'])).toBe(10);
-    expect(JSON.parse(out.join('\n'))).toMatchObject({
+    const result: unknown = JSON.parse(out.join('\n'));
+    expectResultContract('update', result);
+    expect(result).toMatchObject({
       outcome: 'paused',
       changed: true,
       data: {
@@ -212,6 +233,7 @@ describe('staging an update while the assistant serves', GIT_HEAVY, () => {
           from: release(host, host.first),
           to: release(host, next.commit),
           migrations: [ADDED_MIGRATION],
+          gateway: { currentVersion: LAUNCHER_PINS.onecliGateway, releaseVersion: LAUNCHER_PINS.onecliGateway },
         },
       },
       error: { code: 'confirmation_required' },
@@ -223,6 +245,24 @@ describe('staging an update while the assistant serves', GIT_HEAVY, () => {
     expect(await readlink(layout.current)).toBe(releaseName(host.first));
     expect(await exists(layout.receipt(releaseName(next.commit)))).toBe(true);
     expect(await readOperationRecord(host.paths, runtime.instance_id)).toBeUndefined();
+  });
+
+  it('includes the gateway versions in the published JSON result of a successful update', async () => {
+    const host = await machine();
+    const runtime = await assistant(host, { onecliGatewayVersion: '1.42.0' });
+    const next = await nextRelease(host);
+    const { run, out } = cli(host, world(runtime), next, runtime);
+
+    expect(await run(['update', '--id', runtime.instance_id, '--yes', '--json'])).toBe(0);
+    const result: unknown = JSON.parse(out.join('\n'));
+    expectResultContract('update', result);
+    expect(result).toMatchObject({
+      outcome: 'succeeded',
+      data: {
+        preview: { gateway: { currentVersion: '1.42.0', releaseVersion: LAUNCHER_PINS.onecliGateway } },
+        update: { kind: 'updated' },
+      },
+    });
   });
 
   it("stages the tool's release in its own folder, writing nothing into the assistant's state, and previews it", async () => {
@@ -241,7 +281,12 @@ describe('staging an update while the assistant serves', GIT_HEAVY, () => {
       from: release(host, host.first),
       to: release(host, next.commit),
       migrations: [ADDED_MIGRATION],
-      gateway: { current: DEPLOYED_GATEWAY, release: RELEASE_GATEWAY },
+      gateway: {
+        current: DEPLOYED_GATEWAY,
+        release: RELEASE_GATEWAY,
+        currentVersion: LAUNCHER_PINS.onecliGateway,
+        releaseVersion: LAUNCHER_PINS.onecliGateway,
+      },
       groupImages: [{ id: 'ag-research', name: 'research' }],
       agentRunnerLockChanged: false,
       sessionSchemaChanged: false,
@@ -1254,6 +1299,30 @@ describe('an update that fails once its release started', GIT_HEAVY, () => {
     expect(await readOperationRecord(host.paths, runtime.instance_id)).toBeUndefined();
   });
 
+  it('requires status if an update without a rollback target cannot close its failed operation', async () => {
+    const host = await machine();
+    const runtime = await assistant(host);
+    const next = await nextRelease(host);
+    const state = world(runtime);
+    state.chatDown = true;
+    const id = runtime.instance_id;
+    const { run, out } = cli(host, state, next, runtime);
+    expect(await run(['update', '--id', id, '--yes'])).toBe(1);
+    expect(await readOperationRecord(host.paths, id)).toMatchObject({ kind: 'rollback', closed: 'failed' });
+    records.failClose = true;
+    out.length = 0;
+    expect(await run(['update', '--id', id, '--yes', '--json'])).toBe(1);
+    const message = out.join('\n');
+    expect(JSON.parse(message)).toMatchObject({
+      error: { code: 'operation_recovery_unknown' },
+      next_actions: [{ kind: 'command', argv: ['gws-ea', 'status', '--id', id, '--details'] }],
+    });
+    expect(message).toContain('Google Chat is not receiving');
+    expect(message).toContain('Cannot close the update.');
+    expect(message).not.toContain('Fix it forward');
+    expect(await readOperationRecord(host.paths, id)).toMatchObject({ kind: 'update', no_rollback_target: true });
+  });
+
   it('closes for fix-forward when rolling back fails too, and a newer release supersedes it', async () => {
     const host = await machine();
     const runtime = await assistant(host);
@@ -1386,7 +1455,12 @@ describe('the update preview', () => {
       from: coordinates('a'),
       to: coordinates('b'),
       migrations: [],
-      gateway: { current: DEPLOYED_GATEWAY, release: DEPLOYED_GATEWAY },
+      gateway: {
+        current: DEPLOYED_GATEWAY,
+        release: DEPLOYED_GATEWAY,
+        currentVersion: LAUNCHER_PINS.onecliGateway,
+        releaseVersion: LAUNCHER_PINS.onecliGateway,
+      },
       groupImages: [{ id: 'ag-research', name: group }],
       agentRunnerLockChanged: true,
       sessionSchemaChanged: false,
@@ -1647,5 +1721,344 @@ describe('the switch', GIT_HEAVY, () => {
     expect(installed).toContain(oldNode);
     expect(installed).not.toContain(newNode);
     expect(state.loadedDefinition).toBe(installed);
+  });
+});
+
+describe('OneCLI 1.42.0 -> 1.45.0 gateway upgrade', GIT_HEAVY, () => {
+  it('returns to the old database when the upgraded vault has no model ID to record', async () => {
+    const host = await machine();
+    const runtime = await assistant(host, { onecliGatewayVersion: '1.42.0' });
+    const next = await nextRelease(host);
+    const state = world(runtime);
+    state.missingModelCredential = true;
+    const { run, err } = cli(host, state, next, runtime);
+    expect(await run(['update', '--id', runtime.instance_id, '--yes'])).toBe(1);
+    expect(err.join('\n')).toContain('no model credential for provider claude');
+    expect(state.onecliDbState).toBe('1.42-initial');
+    expect(await readlink(runtime.checkout_root)).toBe(releaseName(host.first));
+    expect(state.running).toBe(true);
+  });
+
+  it('keeps the first dump when resuming after migration inside the same fence, then rolls back to it', async () => {
+    const host = await machine();
+    const runtime = await assistant(host, { onecliGatewayVersion: '1.42.0' });
+    const next = await nextRelease(host);
+    const state = world(runtime);
+    state.hangAt = 'probe';
+    await killDuringUpdate(host, runtime, state, next);
+    delete state.hangAt;
+    expect((await readOperationRecord(host.paths, runtime.instance_id))?.phase).toBe('snapshotted');
+    expect(await exists(runtime.checkout_root)).toBe(false);
+    expect(state.onecliDbState).toBe('migrated-1.45');
+    const { run } = cli(host, state, next, runtime);
+    expect(await run(['update', '--id', runtime.instance_id, '--yes'])).toBe(0);
+    expect(state.onecliBackups).toHaveLength(1);
+    expect(await run(['rollback', '--id', runtime.instance_id, '--yes'])).toBe(0);
+    expect(state.onecliDbState).toBe('1.42-initial');
+    expect(await readlink(runtime.checkout_root)).toBe(releaseName(host.first));
+  });
+
+  it('never replaces a missing snapshot with the migrated database on the same fence', async () => {
+    const host = await machine();
+    const runtime = await assistant(host, { onecliGatewayVersion: '1.42.0' });
+    const next = await nextRelease(host);
+    const state = world(runtime);
+    state.hangAt = 'probe';
+    await killDuringUpdate(host, runtime, state, next);
+    delete state.hangAt;
+    expect(state.onecliDbState).toBe('migrated-1.45');
+    const snapshotDir = path.dirname(state.onecliBackups[0]!).replace(/\.building$/u, '');
+    await rm(snapshotDir, { recursive: true });
+    const { run, err } = cli(host, state, next, runtime);
+    expect(await run(['update', '--id', runtime.instance_id, '--yes'])).toBe(1);
+    expect(err.join('\n')).toContain('pre-upgrade OneCLI database backup');
+    expect(state.onecliBackups).toHaveLength(1);
+    expect(state.onecliRestores).toEqual([]);
+    expect(await exists(runtime.checkout_root)).toBe(false);
+    expect(state.running).toBe(false);
+  });
+
+  it('finishes an interrupted pre-switch import before retrying the upgrade', async () => {
+    const host = await machine();
+    const runtime = await assistant(host, { onecliGatewayVersion: '1.42.0' });
+    const next = await nextRelease(host);
+    const state = world(runtime);
+    state.failGrantConversion = true;
+    state.hangAt = 'restore-onecli';
+    await killDuringUpdate(host, runtime, state, next);
+    delete state.hangAt;
+    delete state.failGrantConversion;
+    expect(state.onecliDbState).toBe('incomplete-import');
+    const atStart: string[] = [];
+    state.onStart = () => atStart.push(state.onecliDbState);
+    const { run } = cli(host, state, next, runtime);
+    expect(await run(['update', '--id', runtime.instance_id, '--yes'])).toBe(0);
+    expect(atStart).toEqual(['migrated-1.45']);
+    expect(state.onecliBackups).toHaveLength(1);
+    expect(state.onecliRestores).toEqual([state.onecliBackups[0]!.replace('.building/', '/')]);
+  });
+
+  it('keeps the original switch failure when the recovery write also fails and never reverts a published link blindly', async () => {
+    const host = await machine();
+    const runtime = await assistant(host, { onecliGatewayVersion: '1.42.0' });
+    const next = await nextRelease(host);
+    const state = world(runtime);
+    const id = runtime.instance_id;
+    await killAfter('snapshotted', host, runtime, state, next);
+    const operation = await acquireInstanceOperation(host.paths, id, {
+      command: 'update',
+      target: release(host, next.commit),
+    });
+    if (!operation) throw new Error('The test instance operation was busy');
+    const cause = new GwsEaError('disk_full', 'No space to record the switch.');
+    records.switchFailures.push(cause, new GwsEaError('write_failed', 'Cannot advance the operation.'));
+    try {
+      const failure: unknown = await continueUpdate(operation, dependencies(state, next, runtime)).catch(
+        (error: unknown) => error,
+      );
+      expect(failure).toMatchObject({ cause, code: 'operation_recovery_unknown' });
+      if (!(failure instanceof GwsEaError)) throw new Error('Expected a recovery failure');
+      expect(failure.message).toContain(cause.message);
+      expect(failure.message).toContain('Cannot advance the operation.');
+      expect(failure.message).toContain(`gws-ea status --id ${id} --details`);
+      expect(failure.details?.continueWith).toBeUndefined();
+    } finally {
+      operation.release();
+    }
+    expect(await readlink(runtime.checkout_root)).toBe(releaseName(next.commit));
+    expect((await readOperationRecord(host.paths, id))?.phase).toBe('snapshotted');
+    expect(state.onecliRestores).toEqual([]);
+    expect(await cli(host, state, next, runtime).run(['update', '--id', id, '--yes'])).toBe(0);
+    expect(state.onecliBackups).toHaveLength(1);
+  });
+
+  it.each([false, true])(
+    'keeps the status command from automatic recovery when only the journal is readable (json=%s)',
+    async (json) => {
+      const host = await machine();
+      const runtime = await assistant(host, { onecliGatewayVersion: '1.42.0' });
+      const next = await nextRelease(host);
+      const state = world(runtime);
+      state.missingModelCredential = true;
+      state.failOnecliImport = true;
+      const id = runtime.instance_id;
+      const read = registry.getInstanceReservation;
+      const inspect = vi.spyOn(registry, 'getInstanceReservation').mockImplementation(async (...args) => {
+        if (state.onecliDbState === 'incomplete-import')
+          throw new GwsEaError('registry_unavailable', 'Registry unavailable.');
+        return read(...args);
+      });
+      const { run, err, out } = cli(host, state, next, runtime);
+      try {
+        expect(await run(['update', '--id', id, '--yes', ...(json ? ['--json'] : [])])).toBe(1);
+      } finally {
+        inspect.mockRestore();
+      }
+      if (json)
+        expect(JSON.parse(out.join('\n'))).toMatchObject({
+          next_actions: [{ kind: 'command', argv: ['gws-ea', 'status', '--id', id, '--details'] }],
+        });
+      const message = (json ? out : err).join('\n');
+      expect(message).toContain('no model credential for provider claude');
+      expect(message).toContain('psql import interrupted');
+      expect(message).toContain('Registry unavailable.');
+      expect(message).toContain(`gws-ea status --id ${id} --details`);
+      expect(message).not.toMatch(/gws-ea (update|rollback) --id/);
+      expect(await readOperationRecord(host.paths, id)).toMatchObject({ kind: 'rollback', phase: 'snapshotted' });
+    },
+  );
+
+  it.each([false, true])(
+    'reports the update and rollback errors when the pending continuation cannot be read (json=%s)',
+    async (json) => {
+      const host = await machine();
+      const runtime = await assistant(host, { onecliGatewayVersion: '1.42.0' });
+      const next = await nextRelease(host);
+      const state = world(runtime);
+      state.missingModelCredential = true;
+      state.failOnecliImport = true;
+      const read = operations.readOperationRecord;
+      const inspect = vi.spyOn(operations, 'readOperationRecord').mockImplementation(async (...args) => {
+        if (state.onecliDbState === 'incomplete-import')
+          throw new GwsEaError('invalid_operation', 'Cannot read the operation.');
+        return read(...args);
+      });
+      const { run, err, out } = cli(host, state, next, runtime);
+      try {
+        expect(await run(['update', '--id', runtime.instance_id, '--yes', ...(json ? ['--json'] : [])])).toBe(1);
+      } finally {
+        inspect.mockRestore();
+      }
+      if (json)
+        expect(JSON.parse(out.join('\n'))).toMatchObject({
+          error: { code: 'operation_recovery_unknown' },
+          next_actions: [{ kind: 'command', argv: ['gws-ea', 'status', '--id', runtime.instance_id, '--details'] }],
+        });
+      const message = (json ? out : err).join('\n');
+      expect(message).toContain('no model credential for provider claude');
+      expect(message).toContain('psql import interrupted');
+      expect(message).toContain('Cannot read the operation.');
+      expect(message).not.toContain('Retry with:');
+      expect(message).not.toContain('Resume it with');
+      expect(message).toContain(`gws-ea status --id ${runtime.instance_id} --details`);
+      expect(state.running).toBe(false);
+      expect(await readOperationRecord(host.paths, runtime.instance_id)).toMatchObject({
+        kind: 'rollback',
+        phase: 'snapshotted',
+      });
+    },
+  );
+
+  it.each([false, true])(
+    'keeps an automatic rollback resumable if importing the old database fails (json=%s)',
+    async (json) => {
+      const host = await machine();
+      const runtime = await assistant(host, { onecliGatewayVersion: '1.42.0' });
+      const next = await nextRelease(host);
+      const state = world(runtime);
+      state.missingModelCredential = true;
+      state.failOnecliImport = true;
+      const { run, err, out } = cli(host, state, next, runtime);
+      expect(await run(['update', '--id', runtime.instance_id, '--yes', ...(json ? ['--json'] : [])])).toBe(1);
+      expect(state.onecliDbState).toBe('incomplete-import');
+      expect(state.running).toBe(false);
+      if (json)
+        expect(JSON.parse(out.join('\n'))).toMatchObject({
+          error: { code: 'update_recovery_failed' },
+          next_actions: [{ kind: 'command', argv: ['gws-ea', 'rollback', '--id', runtime.instance_id] }],
+        });
+      expect((json ? out : err).join('\n')).toContain(`gws-ea rollback --id ${runtime.instance_id}`);
+      expect(err.join('\n')).not.toContain('Retry with: gws-ea update');
+      const pending = await readOperationRecord(host.paths, runtime.instance_id);
+      expect(pending).toMatchObject({ kind: 'rollback', phase: 'snapshotted', commit_point: 'record' });
+      expect(pending?.closed).toBeUndefined();
+      delete state.failOnecliImport;
+      expect(await run(['rollback', '--id', runtime.instance_id, '--yes'])).toBe(0);
+      expect(state.onecliDbState).toBe('1.42-initial');
+      expect(state.onecliBackups).toHaveLength(2);
+      expect(await readlink(runtime.checkout_root)).toBe(releaseName(host.first));
+      expect(state.running).toBe(true);
+      expect(await readOperationRecord(host.paths, runtime.instance_id)).toBeUndefined();
+    },
+  );
+
+  it('never restores an old dump after re-fencing a release that served and wrote again', async () => {
+    const host = await machine();
+    const runtime = await assistant(host, { onecliGatewayVersion: '1.42.0' });
+    const next = await nextRelease(host);
+    const state = world(runtime);
+    state.failGrantConversion = true;
+    state.startFails = true;
+    const { run } = cli(host, state, next, runtime);
+    expect(await run(['update', '--id', runtime.instance_id, '--yes'])).toBe(1);
+    expect(await readlink(runtime.checkout_root)).toBe(releaseName(host.first));
+    delete state.startFails;
+    delete state.failGrantConversion;
+    reboot(state, runtime);
+    state.onecliDbState = '1.42-later-writes';
+    // A second update removes the old link, then dies before refreshing the snapshot.
+    await fence(layoutOf(host, runtime));
+    reboot(state, runtime);
+    expect(await run(['rollback', '--id', runtime.instance_id, '--yes'])).toBe(0);
+    expect(state.onecliDbState).toBe('1.42-later-writes');
+    expect(state.onecliRestores).toHaveLength(1);
+    expect(state.running).toBe(true);
+  });
+
+  it('takes a fresh dump after the left release serves and writes under a new fence', async () => {
+    const host = await machine();
+    const runtime = await assistant(host, { onecliGatewayVersion: '1.42.0' });
+    const next = await nextRelease(host);
+    const state = world(runtime);
+    state.failGrantConversion = true;
+    state.startFails = true;
+    const { run } = cli(host, state, next, runtime);
+    expect(await run(['update', '--id', runtime.instance_id, '--yes'])).toBe(1);
+    expect(await readlink(runtime.checkout_root)).toBe(releaseName(host.first));
+    delete state.startFails;
+    delete state.failGrantConversion;
+    reboot(state, runtime);
+    state.onecliDbState = '1.42-later-writes';
+    expect(await run(['update', '--id', runtime.instance_id, '--yes'])).toBe(0);
+    expect(state.onecliBackups).toHaveLength(2);
+    expect(state.onecliDbState).toBe('migrated-1.45-later-writes');
+    expect(await run(['rollback', '--id', runtime.instance_id, '--yes'])).toBe(0);
+    expect(state.onecliDbState).toBe('1.42-later-writes');
+    expect(state.onecliRestores).toHaveLength(2);
+  });
+
+  it('returns to the legacy gateway without booting a conversion until the operator replaces an incompatible policy', async () => {
+    const host = await machine();
+    const runtime = await assistant(host, { onecliGatewayVersion: '1.42.0' });
+    const next = await nextRelease(host);
+    const state = world(runtime);
+    const { run, err } = cli(host, state, next, runtime);
+    const args = ['update', '--id', runtime.instance_id, '--yes'];
+    state.incompatiblePolicy = 'deny-drive';
+    expect(await run(args)).toBe(1);
+    expect(err.join(' ')).toContain('Replace rule deny-drive');
+    expect(state.running).toBe(true);
+    expect(await readlink(runtime.checkout_root)).toBe(releaseName(host.first));
+    expect(state.onecliDbState).toBe('1.42-initial');
+    expect(state.onecliBackups).toHaveLength(0);
+    expect(state.onecliRestores).toHaveLength(0);
+    expect(await readOperationRecord(host.paths, runtime.instance_id)).toBeUndefined();
+    delete state.incompatiblePolicy;
+    expect(await run(args)).toBe(0);
+    await expectUpdated(host, runtime, next, state);
+    expect(state.onecliDbState).toBe('migrated-1.45');
+  });
+
+  it('previews the version bump, snapshots Postgres under the fence, converts grants, and backfills provider-credentials.json', async () => {
+    const host = await machine();
+    const runtime = await assistant(host, { onecliGatewayVersion: '1.42.0' });
+    const next = await nextRelease(host);
+    const state = world(runtime);
+
+    const staged = await stage(host, runtime, dependencies(state, next, runtime));
+    expect(staged.preview.gateway).toMatchObject({
+      currentVersion: '1.42.0',
+      releaseVersion: LAUNCHER_PINS.onecliGateway,
+    });
+    const preview = updatePreviewLines(staged.preview).join('\n');
+    expect(preview).toContain(`Gateway version: 1.42.0 → ${LAUNCHER_PINS.onecliGateway}`);
+    expect(preview).toContain('converting agents to explicit grants');
+    expect(preview).toContain('publish pending policy changes or remove rate limits');
+
+    const { run } = cli(host, state, next, runtime);
+    expect(await run(['update', '--id', runtime.instance_id, '--yes'])).toBe(0);
+
+    await expectUpdated(host, runtime, next, state);
+    const point = await readRollbackPoint(host.paths, runtime.instance_id);
+    const backupFile = layoutOf(host, runtime).onecliSnapshotBackup(point!.snapshot);
+    expect(state.onecliBackups).toEqual([
+      path.join(`${layoutOf(host, runtime).snapshot(point!.snapshot)}.building`, 'onecli-db.sql'),
+    ]);
+    expect(await exists(state.onecliBackups[0]!)).toBe(false);
+    expect(await readFile(backupFile, 'utf8')).toContain('1.42-initial');
+    expect(state.onecliDbState).toBe('migrated-1.45');
+    const recorded = JSON.parse(
+      await readFile(path.join(runtime.state_root, 'data', 'onecli', 'provider-credentials.json'), 'utf8'),
+    ) as Record<string, unknown>;
+    expect(recorded).toMatchObject({ providers: { claude: ['sec-anthropic'] } });
+  });
+
+  it('restores the 1.42.0 Postgres backup before serving 1.42.0 again when 1.45.0 grant conversion fails', async () => {
+    const host = await machine();
+    const runtime = await assistant(host, { onecliGatewayVersion: '1.42.0' });
+    const next = await nextRelease(host);
+    const state = world(runtime);
+    state.failGrantConversion = true;
+
+    const { run, err } = cli(host, state, next, runtime);
+    expect(await run(['update', '--id', runtime.instance_id, '--yes'])).toBe(1);
+
+    expect(err.join('\n')).toContain('grant conversion did not succeed cleanly');
+    expect(state.onecliBackups).toHaveLength(1);
+    expect(state.onecliRestores).toEqual([state.onecliBackups[0]!.replace('.building/', '/')]);
+    expect(state.onecliDbState).toBe('1.42-initial');
+    expect(await readlink(runtime.checkout_root)).toBe(releaseName(host.first));
+    expect(state.running).toBe(true);
+    expect(await readOperationRecord(host.paths, runtime.instance_id)).toBeUndefined();
   });
 });

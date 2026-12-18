@@ -32,7 +32,7 @@ import {
   setBrowserAgentGroupId,
   setBrowserJudgeAgentGroupId,
 } from '../gws-ea-profile/db.js';
-import { sealedGatewayDrift } from '../gws-ea-sealed-gateway/gateway.js';
+import { sealedGatewayAdmission, sealedGatewayDrift } from '../gws-ea-sealed-gateway/gateway.js';
 
 /** The release template the host stamps the group from, and the plugin that stamp leaves in its folder. */
 export const BROWSER_TEMPLATE = 'gws-ea/browser';
@@ -268,6 +268,7 @@ registerSessionAdmissionPolicy('gws-ea-browser:stamped-reach', async ({ key }) =
     throw new Error('browser may not start outside an errand delegated by an agent with browser access');
   const problems = await browserGroupDrift(key.agentGroupId, { sessionProvider: session?.agent_provider ?? null });
   if (problems.length > 0) throw new Error(`browser may not start: ${problems.join('; ')}`);
+  return sealedGatewayAdmission(key.agentGroupId, BROWSER_NAME);
 });
 
 registerSessionAdmissionPolicy('gws-ea-browser-judge:stamped-reach', async ({ key }) => {
@@ -284,4 +285,5 @@ registerSessionAdmissionPolicy('gws-ea-browser-judge:stamped-reach', async ({ ke
     sessionProvider: session.agent_provider ?? null,
   });
   if (problems.length > 0) throw new Error(`browser-judge may not start: ${problems.join('; ')}`);
+  return sealedGatewayAdmission(key.agentGroupId, BROWSER_JUDGE_NAME);
 });

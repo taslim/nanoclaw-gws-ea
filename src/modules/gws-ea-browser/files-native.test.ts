@@ -196,12 +196,27 @@ describe.skipIf(!chromePath)('native Chrome file transfers', { timeout: 30_000 }
   });
 
   it('hands a real Content-Disposition invoice into the job inbox once, with exact private bytes', async () => {
+    const judge = vi.fn(allowFileTransferJudge);
+    const started = performance.now();
     const result = await executeBrowserBatch(
       context,
       { actions: [{ kind: 'download', ...(await target('Download invoice')) }] },
-      { record: false, evaluateJudge: allowFileTransferJudge },
+      { record: false, evaluateJudge: judge },
     );
-    expect(result.reason).toBeUndefined();
+    // Distinguish a failed trial click from a failed download without logging page content or screenshots.
+    const diagnostic =
+      result.status === 'stopped'
+        ? `Invoice download stopped: ${JSON.stringify({
+            reason: result.reason,
+            cause: result.cause,
+            judgeCalls: judge.mock.calls.length,
+            invoiceRequests,
+            elapsedMs: Math.round(performance.now() - started),
+            remainingMs: context.deadline - Date.now(),
+            pageClosed: page.isClosed(),
+          })}`
+        : undefined;
+    expect(result.reason, diagnostic).toBeUndefined();
     expect(result).toMatchObject({
       status: 'completed',
       actions: [

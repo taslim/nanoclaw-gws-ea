@@ -25,6 +25,7 @@ function assertOwnerOnlyStat(
   info: Awaited<ReturnType<Awaited<ReturnType<typeof open>>['stat']>>,
   file: string,
   refusals: OwnerOnlyRefusals = OWNER_ONLY_STATE,
+  maxBytes = MAX_PRIVATE_FILE_BYTES,
 ): void {
   const refuse = (rule: keyof OwnerOnlyRefusals): GwsEaError => {
     const [code, message] = refusals[rule];
@@ -33,10 +34,14 @@ function assertOwnerOnlyStat(
   if (!info.isFile()) throw refuse('file');
   if (typeof process.getuid === 'function' && Number(info.uid) !== process.getuid()) throw refuse('owner');
   if (!isOwnerOnlyMode(Number(info.mode))) throw refuse('mode');
-  if (Number(info.size) > MAX_PRIVATE_FILE_BYTES) throw refuse('size');
+  if (Number(info.size) > maxBytes) throw refuse('size');
 }
 
-export async function readOwnerOnlyFile(file: string, verifyOpened?: (stat: BigIntStats) => void): Promise<string> {
+export async function readOwnerOnlyFile(
+  file: string,
+  verifyOpened?: (stat: BigIntStats) => void,
+  maxBytes = MAX_PRIVATE_FILE_BYTES,
+): Promise<string> {
   let handle: Awaited<ReturnType<typeof open>>;
   try {
     handle = await open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | (fsConstants.O_NONBLOCK ?? 0));
@@ -48,7 +53,7 @@ export async function readOwnerOnlyFile(file: string, verifyOpened?: (stat: BigI
   }
   try {
     const info = await handle.stat({ bigint: true });
-    assertOwnerOnlyStat(info, file);
+    assertOwnerOnlyStat(info, file, OWNER_ONLY_STATE, maxBytes);
     verifyOpened?.(info);
     return await handle.readFile('utf8');
   } finally {

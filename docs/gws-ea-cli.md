@@ -423,9 +423,107 @@ and track. A busy target stops the rollout; results name completed, skipped,
 busy, and unattempted targets.
 
 Repeat `update` or `rollback` for their recorded continuation or receipt
-follow-ups. Rollback keeps post-update data unless changed schemas or an explicit
-`--snapshot` require restoration; the preview describes what is discarded and
-what is retained. Repeat `remove` to continue its teardown journal. External
+follow-ups. Rollback keeps the assistant's messages and memory unless changed
+schemas or an explicit `--snapshot` require restoration. The preview explains
+what the assistant retains.
+
+The OneCLI upgrade from 1.42.0 to 1.45.0 converts access to per-agent grants.
+Before the first 1.45 boot, the assistant stops all its OneCLI containers,
+including retired services. It starts only Postgres to check each project's
+policies and take the backup. Conversion publishes the draft.
+If the draft changes access, the upgrade stops. Review the pending edits in
+1.42 and publish or discard them before retrying. The check ignores renamed
+rules, the order of tools within a target and swaps of adjacent rules that
+make the same decision. Moving an Allow ahead of a Block or an approval
+requirement can change the first matching decision and stops the upgrade.
+
+The upgrade also stops if conversion would drop a request rate limit, a
+network or behavioral rule, a Block or approval requirement on a secret,
+or a blocking project default. The error lists the affected project and rule
+IDs. Verify an equivalent restriction is in force before retiring a rule.
+Publish the replacement in 1.42 and retry the update. If there is no
+equivalent protection, keep the assistant on 1.42.
+The [upstream converter](https://github.com/onecli/onecli/blob/v1.45.0/packages/api/src/services/policy-grant-conversion/convert.ts)
+retains blocklist entries and can report success after discarding other rules.
+
+The upgrade stops for provider-wide Blocks and approval requirements because
+they would no longer protect future connections. It also stops if a rule
+names a disconnected account or one outside the project's connection pool.
+Check the account and its scope in 1.42. A connected account in the project
+or shared by its organization can still have an individual tool Block.
+
+An explicit Allow rule for every secret in a project or organization, or
+every connection of a provider in that scope, also stops the upgrade. OneCLI
+would grant only the credentials present during conversion. Replace these
+rules with explicit grants in 1.42, publish them and retry. Grant future
+credentials individually. This check does not change Main's normal transition
+from all-secrets mode.
+
+Rolling back across this upgrade always restores the pre-upgrade OneCLI
+database. Credential and grant changes made after the upgrade no longer apply,
+even on a code-only rollback. **Previously revoked access can return.**
+Review the snapshot time and access changes before confirming. One prompt
+covers both databases when the assistant snapshot also goes back. A rollback
+that only changes the running code needs no confirmation.
+
+For automation, `rollback --id <instance_id> --json --no-input` executes a
+code-only switch immediately if neither database needs restoring. When a
+restore needs approval, the command pauses with exit code 10 and
+`input_required`. Check `data.preview.onecliDatabase` and the snapshot
+time before repeating the command with `--yes`. A preview with
+`reason: "onecli_database"` means the assistant keeps its conversations and
+memory. An already authorized import can resume without asking again.
+Automatic recovery from a failed update uses the update's confirmation.
+Use the launcher that performed the upgrade or a newer compatible one.
+Older launchers refuse the operation and its rollback point because they
+cannot check OneCLI restore progress. Ordinary updates and rollbacks keep
+their existing record formats.
+
+If a rollback fails and the return to the newer release is interrupted,
+repeat `rollback --id <instance_id>` when the command reports a pending return.
+If cleanup failed and the command cannot confirm that record, check
+`status --id <instance_id> --details` first. Repeating a completed rollback
+can start a new one. After the newer database is back, resuming a pending
+switch or restart does not import it again.
+If the newer release starts but fails verification, follow the reported
+`update` command to fix it forward.
+
+After a downgrade from a running release, the assistant keeps the replaced database in
+its newest private `quarantine/` as an owner-only SQL dump. A later quarantine
+replaces it when cleanup runs. Treat both the snapshot and quarantine dumps
+as sensitive. The quarantined credentials stay inactive. If an upgrade was
+interrupted before its release went live, the preview shows `keptAt: null`.
+Restoring OneCLI in that case discards the partial migration. After a code-only
+rollback, groups created since the upgrade still exist in NanoClaw. Their
+OneCLI identities and any grants added since the snapshot are absent from
+the restored database. Check each group's required access before resuming
+its work. A normal new session can create its identity and attach its model
+credential. Review any other grants under the restored release's policy.
+
+Main keeps its model and seven standard Google credentials. On OneCLI 1.45.0,
+a helper with Calendar access receives a separate Calendar-only token on
+`www.googleapis.com`. The shared Calendar and Drive credential is reserved
+for Main with both capabilities. Existing operator grants stay in place.
+The assistant's host continues to hold principal-added app credentials.
+Before committing a narrower selection the host confirms revocation with
+OneCLI and waits for the local gateway to acknowledge cache invalidation.
+Requests already in flight can finish. If the gateway cannot confirm the
+change, the saved selection stays in place and the host retries its grants.
+A sealed agent can use only the model credential recorded for its provider
+during setup or upgrade. It cannot have any app connections. The host
+checks both conditions when starting or adopting a session.
+
+An unfinished 1.42 setup expects Main to have all-secret access. If
+`onecli_secret_mode_mismatch` stops setup, use that assistant's **1.42**
+admin API to check the reported agent ID and group identifier in
+`GET /v1/agents`. Only if they identify Main and you trust it with every
+secret, send `PATCH /v1/agents/<agent-id>/secret-mode` with
+`{"mode":"all"}`, confirm `secretMode` is `all` on a fresh read and run
+`gws-ea resume --id <assistant-id>`. Keep the admin key on the host.
+If access was restricted intentionally, leave setup paused. Never use
+this recovery for another agent or a grants-based gateway.
+
+Repeat `remove` to continue its teardown journal. External
 resource abandonment needs the command's explicit `--abandon` selection.
 Busy results name the blocked command and offer read-only inspection.
 

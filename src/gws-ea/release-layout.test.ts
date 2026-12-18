@@ -48,6 +48,8 @@ import {
 const cut = vi.hoisted(() => ({
   at: undefined as number | undefined,
   changes: 0,
+  refuseRenameFrom: new Set<string>(),
+  refuseDirectorySync: undefined as string | undefined,
   killed: new Error('killed mid-change'),
 }));
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -61,6 +63,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   };
   const rename: typeof actual.rename = async (...args) => {
     change();
+    if (cut.refuseRenameFrom.has(String(args[0]))) throw cut.killed;
     return actual.rename(...args);
   };
   const rm: typeof actual.rm = async (...args) => {
@@ -79,13 +82,20 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     change();
     return actual.writeFile(...args);
   };
-  return { ...actual, symlink, rename, rm, unlink, link, writeFile };
+  const open: typeof actual.open = async (...args) => {
+    const handle = await actual.open(...args);
+    if (String(args[0]) === cut.refuseDirectorySync) vi.spyOn(handle, 'sync').mockRejectedValue(cut.killed);
+    return handle;
+  };
+  return { ...actual, open, symlink, rename, rm, unlink, link, writeFile };
 });
 
 const roots: string[] = [];
 
 afterEach(async () => {
   cut.at = undefined;
+  cut.refuseRenameFrom.clear();
+  cut.refuseDirectorySync = undefined;
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
 });
 
@@ -369,6 +379,13 @@ describe('pruning', STAGING, () => {
     for (const quarantined of [UPDATE, `${ROLLBACK}-returned`, ROLLBACK]) {
       await mkdir(path.join(layout.root, 'quarantine', quarantined, 'data'), { recursive: true });
     }
+    for (const file of [
+      layout.onecliQuarantineBackup(UPDATE),
+      layout.onecliQuarantineBackup(ROLLBACK),
+      layout.onecliReturnedBackup(ROLLBACK),
+    ]) {
+      await writeFile(file, 'private', { mode: 0o600 });
+    }
     const untagged: string[] = [];
 
     const pruned = await pruneInstance(
@@ -387,9 +404,32 @@ describe('pruning', STAGING, () => {
     for (const name of pruned) expect(left).not.toContain(name);
     expect((await readdir(path.join(layout.root, 'kept'))).sort()).toEqual([a, b, staging].sort());
     expect(await readdir(path.join(layout.root, 'snapshots'))).toEqual([LATER_UPDATE]);
-    expect(await readdir(path.join(layout.root, 'quarantine'))).toEqual([`${ROLLBACK}-returned`]);
+    expect((await readdir(path.join(layout.root, 'quarantine'))).sort()).toEqual([
+      path.basename(layout.onecliReturnedBackup(ROLLBACK)),
+      `${ROLLBACK}-returned`,
+    ]);
     expect(await readFile(path.join(layout.state, 'groups', 'memory.md'), 'utf8')).toBe('Juno Hale prefers mornings');
     expect(await readCurrent(layout)).toBe(b);
+  });
+
+  it('retains a private OneCLI-only quarantine until a later rollback replaces it', async () => {
+    const { layout, a } = await layoutWithReleases();
+    await pointCurrent(layout, a);
+    const quarantine = path.join(layout.root, 'quarantine');
+    await mkdir(layout.quarantine(UPDATE), { recursive: true });
+    const file = layout.onecliQuarantineBackup(LATER_UPDATE);
+    await writeFile(file, 'newer grants', { mode: 0o600 });
+    await writeFile(`${file}.pending`, 'partial', { mode: 0o600 });
+    await pruneInstance(layout, {}, async () => undefined);
+    expect(await readdir(quarantine)).toEqual([path.basename(file)]);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    await mkdir(layout.quarantine(ROLLBACK), { recursive: true });
+    await writeFile(layout.onecliQuarantineBackup(ROLLBACK), 'newest', { mode: 0o600 });
+    await pruneInstance(layout, {}, async () => undefined);
+    expect((await readdir(quarantine)).sort()).toEqual([
+      ROLLBACK,
+      path.basename(layout.onecliQuarantineBackup(ROLLBACK)),
+    ]);
   });
 
   it('prunes nothing while fenced, when the release going live is not settled', async () => {
@@ -526,6 +566,78 @@ describe('snapshots', STAGING, () => {
     expect(await readdir(path.join(layout.root, 'snapshots'))).toEqual([UPDATE]);
   });
 
+  it('cleans a failed private snapshot build and rethrows the dump failure', async () => {
+    const { layout, a } = await fencedForUpdate();
+    const prior = await takeSnapshot(layout, UPDATE, a, (file) => writeFile(file, 'original'));
+    await pointCurrent(layout, a);
+    await fence(layout);
+    const failure = new Error('dump interrupted');
+    await expect(
+      takeSnapshot(layout, UPDATE, a, async (file) => {
+        await writeFile(file, 'sensitive');
+        throw failure;
+      }),
+    ).rejects.toBe(failure);
+    expect(await readdir(path.dirname(prior))).toEqual([UPDATE]);
+    expect(await readFile(layout.onecliSnapshotBackup(UPDATE), 'utf8')).toBe('original');
+  });
+
+  it.each([false, true])(
+    'keeps the previous complete snapshot on failed publication (restore fails: %s)',
+    async (failRestore) => {
+      const { layout, a } = await fencedForUpdate();
+      const snapshot = await takeSnapshot(layout, UPDATE, a, (file) => writeFile(file, 'original'));
+      await pointCurrent(layout, a);
+      await writeFile(path.join(layout.state, 'data', 'v2.db'), 'later state');
+      await fence(layout);
+      cut.refuseRenameFrom.add(`${snapshot}.building`);
+      if (failRestore) cut.refuseRenameFrom.add(`${snapshot}.previous`);
+      await expect(takeSnapshot(layout, UPDATE, a, (file) => writeFile(file, 'replacement'))).rejects.toBe(cut.killed);
+      const kept = failRestore ? `${snapshot}.previous` : snapshot;
+      expect(await readFile(path.join(kept, 'onecli-db.sql'), 'utf8')).toBe('original');
+      expect(await readFile(path.join(kept, 'data', 'v2.db'), 'utf8')).toBe('central v1');
+      expect(await readdir(path.dirname(snapshot))).toEqual([path.basename(kept)]);
+
+      cut.refuseRenameFrom.clear();
+      await takeSnapshot(layout, UPDATE, a, async (file) => {
+        expect(await readFile(layout.onecliSnapshotBackup(UPDATE), 'utf8')).toBe('original');
+        await writeFile(file, 'replacement');
+      });
+      expect(await readdir(path.dirname(snapshot))).toEqual([UPDATE]);
+      expect(await readFile(layout.onecliSnapshotBackup(UPDATE), 'utf8')).toBe('replacement');
+      expect(await readFile(path.join(snapshot, 'data', 'v2.db'), 'utf8')).toBe('later state');
+    },
+  );
+
+  it('finishes an interrupted cleanup without replacing a published dump under the same fence', async () => {
+    const { layout, a } = await fencedForUpdate();
+    const snapshot = await takeSnapshot(layout, UPDATE, a, (file) => writeFile(file, 'old'));
+    await pointCurrent(layout, a);
+    await fence(layout);
+    const replacement = await takeSnapshot(layout, LATER_UPDATE, a, (file) => writeFile(file, 'current'));
+    // Publication finished just before a crash, leaving both the new snapshot and its private predecessor.
+    await rename(snapshot, `${snapshot}.previous`);
+    await rename(replacement, snapshot);
+
+    const backup = vi.fn(async (file: string) => writeFile(file, 'already migrated'));
+    await takeSnapshot(layout, UPDATE, a, backup);
+    expect(backup).not.toHaveBeenCalled();
+    expect(await readFile(layout.onecliSnapshotBackup(UPDATE), 'utf8')).toBe('current');
+    expect(await readdir(path.dirname(snapshot))).toEqual([UPDATE]);
+  });
+
+  it('retries an interrupted directory sync before accepting the first dump under the same fence', async () => {
+    const { layout, a } = await fencedForUpdate();
+    const backup = vi.fn(async (file: string) => writeFile(file, 'original'));
+    cut.refuseDirectorySync = path.dirname(layout.snapshot(UPDATE));
+    await expect(takeSnapshot(layout, UPDATE, a, backup)).rejects.toBe(cut.killed);
+    await expect(takeSnapshot(layout, UPDATE, a, backup)).rejects.toBe(cut.killed);
+    cut.refuseDirectorySync = undefined;
+    await expect(takeSnapshot(layout, UPDATE, a, backup)).resolves.toBe(layout.snapshot(UPDATE));
+    expect(backup).toHaveBeenCalledTimes(1);
+    expect(await readFile(layout.onecliSnapshotBackup(UPDATE), 'utf8')).toBe('original');
+  });
+
   it('keeps a snapshot taken under the fence still in force', async () => {
     const { layout, a } = await fencedForUpdate();
     const snapshot = await takeSnapshot(layout, UPDATE, a);
@@ -537,6 +649,30 @@ describe('snapshots', STAGING, () => {
 
     expect(inode(path.join(snapshot, 'data', 'v2.db'))).toBe(copied);
   });
+
+  it.each(['missing', 'corrupt', 'invalid epoch', 'different release', 'invalid time'])(
+    'preserves the pre-upgrade dump when the snapshot record is unsafe (%s)',
+    async (problem) => {
+      const { layout, a } = await fencedForUpdate();
+      const snapshot = await takeSnapshot(layout, UPDATE, a, (file) => writeFile(file, 'pre-upgrade'));
+      const file = path.join(snapshot, 'snapshot.json');
+      const record = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>;
+      if (problem === 'missing') await rm(file);
+      else if (problem === 'corrupt') await writeFile(file, '{"epoch":');
+      else {
+        if (problem === 'invalid epoch') record.epoch = 'invalid';
+        if (problem === 'different release') record.release = 'deadbeef';
+        if (problem === 'invalid time') record.taken_at = 'never';
+        await writeFile(file, JSON.stringify(record));
+      }
+      await pointCurrent(layout, a);
+      await fence(layout);
+      const backup = vi.fn(async (file: string) => writeFile(file, 'upgraded'));
+      await expect(takeSnapshot(layout, UPDATE, a, backup)).rejects.toMatchObject({ code: 'unsafe_release_layout' });
+      expect(backup).not.toHaveBeenCalled();
+      expect(await readFile(layout.onecliSnapshotBackup(UPDATE), 'utf8')).toBe('pre-upgrade');
+    },
+  );
 
   it('retakes a snapshot an earlier fence took, since the release that fence ended may have run since', async () => {
     const { layout, a } = await fencedForUpdate();
