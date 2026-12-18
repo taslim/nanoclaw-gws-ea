@@ -292,8 +292,8 @@ export const pay = requestTool({
 export const requestPrincipal = requestTool({
   name: 'request_principal',
   description:
-    'Ask the principal to make a decision (decide), step into the live browser (takeover — CAPTCHA, 2FA, manual payment, or unfamiliar wall), or settle an unknown post-takeover outcome (unknown_disposition). ' +
-    'Opens one synchronized card across chat and the principal’s live browser page. Wait for the host’s reply or handback notice before acting further. ' +
+    'Use only when you need the principal to answer a question (decide), act on the page (takeover), or settle an unknown post-takeover outcome (unknown_disposition). ' +
+    'Opens a decision on the browser page without sending a chat message. On awaiting_principal, use errand_report once with status blocked to tell the delegating agent what the principal needs to do, then wait for the host’s reply or handback notice. ' +
     'Outcomes: awaiting_principal (with decision_id and browser_url when web is ready, or web_unavailable=true), unavailable. ' +
     NO_REPEAT,
   properties: {

@@ -24,7 +24,7 @@ vi.mock('../../config.js', async (original) => ({
 
 import { closeDb, createAgentGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
 import { ensureContainerConfig, updateContainerConfigJson } from '../../db/container-configs.js';
-import { resolveSystemSession } from '../../session-manager.js';
+import { resolveSystemSession, withExistingMailboxSession } from '../../session-manager.js';
 import '../capabilities/index.js';
 import '../gws-ea-profile/index.js';
 import { addPrivateValue } from '../gws-ea-privacy/db.js';
@@ -1013,6 +1013,33 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
 });
 
 describe('typed atomic browser delegation & privilege enforcement', () => {
+  it('reports a blocker to main while keeping the takeover decision and direct errand link available', async () => {
+    const main = (await resolveSystemSession('main', 'system:test:main')).session;
+    const started = await handleStartBrowserErrand(
+      {
+        title: 'Check tickets',
+        goal: 'Find available dates',
+        identity_context: 'guest',
+        mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+      },
+      main,
+    );
+    const worker = (await resolveSystemSession('browser', String(started.thread_id))).session;
+    const summary = 'Complete the site security check to see available dates.';
+    const decision = await handleRequestPrincipal({ kind: 'takeover', title: 'Security check', summary }, worker);
+    expect(decision.status).toBe('awaiting_principal');
+    await handleErrandReport({ status: 'blocked', summary }, worker);
+
+    const inbox = await withExistingMailboxSession('main', main.id, (mailbox) => mailbox.getInboundHistory(20));
+    expect(inbox?.filter((message) => message.content.includes(summary))).toHaveLength(1);
+    const read = await handleManageBrowserErrand({ errand_id: started.errand_id, operation: 'read' }, main);
+    expect(read).toMatchObject({
+      controller: 'awaiting_decision',
+      open_decision: { id: decision.decision_id, kind: 'takeover_prompt' },
+      browser_url: `https://ea.example/browser/${String(started.errand_id)}`,
+    });
+  });
+
   it('immediately rejects non-main principal/up_to elevation, cross-group access, and identity_context mutation', async () => {
     const mainSession = (await resolveSystemSession('main', 'system:test:main')).session;
     const researchSession = (await resolveSystemSession('research', 'system:test:research')).session;
