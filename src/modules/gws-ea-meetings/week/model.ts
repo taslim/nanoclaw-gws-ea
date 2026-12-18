@@ -535,6 +535,25 @@ export type DisplayEvent = Pick<
   WeekEvent,
   'event' | 'key' | 'id' | 'calendarId' | 'start' | 'end' | 'zone' | 'allDay' | 'day' | 'lastDay' | 'copies'
 >;
+/** The event's own conference, so its link is read from the event rather than recalled from another one. */
+function conferenceLine(conference: DetailedEvent['conference']): string | null {
+  if (conference === undefined) return null;
+  switch (conference.status) {
+    case 'pending':
+      return 'Video call: Google is still creating its link';
+    case 'failure':
+      return 'Video call: Google could not create its link';
+    case 'success': {
+      if (conference.uri !== undefined) return `Video call: ${calendarText(conference.uri)}`;
+      const entry = conference.entryPoints[0];
+      return entry === undefined ? null : `Conference: ${entry.entryPointType} ${calendarText(entry.uri)}`;
+    }
+    default: {
+      const unreachable: never = conference.status;
+      throw new Error(`Unknown conference status ${String(unreachable)}`);
+    }
+  }
+}
 export function presentedEvent(e: DisplayEvent) {
   const event = e.event;
   return {
@@ -546,6 +565,7 @@ export function presentedEvent(e: DisplayEvent) {
     title: calendarText(event.summary ?? '(untitled)'),
     description: event.description ? calendarText(event.description, 2000) : null,
     location: event.location ? calendarText(event.location) : null,
+    conference: conferenceLine(event.conference),
     creator: event.creator
       ? {
           email: event.creator.email ? calendarText(event.creator.email) : null,

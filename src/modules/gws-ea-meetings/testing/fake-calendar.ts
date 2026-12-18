@@ -2,7 +2,8 @@
  * An in-memory Google Calendar, as the assistant's host token sees it, for
  * the scheduling tools' tests. It keeps what Google keeps: a deleted event
  * stays under its id as `cancelled`, an id is never issued twice, and a
- * Meet link is created once per request id, as `meetCreation` says it goes.
+ * Meet link is created once per request id, as `meetCreation` says it goes:
+ * a repeated id is ignored and a new one asks again.
  * A guest a write gives no answer awaits one, and the event's organizer is
  * flagged as such on its guest list, as the live Calendar showed
  * (2026-10-07). Every change to an event gives it a new etag, and a
@@ -15,6 +16,7 @@ import type {
   CalendarEntry,
   CalendarEvent,
   DetailedAttendee,
+  DetailedConference,
   DetailedEvent,
   EventAttendee,
   EventTime,
@@ -30,8 +32,9 @@ import type {
 } from '../calendar-api.js';
 
 /** An event as Google stores it, text included, on one calendar. */
-export interface StoredEvent extends Omit<CalendarEvent, 'organizer' | 'attendees'> {
+export interface StoredEvent extends Omit<CalendarEvent, 'organizer' | 'attendees' | 'conference'> {
   readonly calendarId: string;
+  readonly conference?: Omit<DetailedConference, 'entryPoints'>;
   readonly organizer?: { readonly email?: string; readonly self?: boolean };
   readonly attendees?: readonly DetailedAttendee[];
   readonly attendeesOmitted?: boolean;
@@ -132,14 +135,18 @@ function apply(written: StoredEvent, fields: EventWrite, meet: EventConference['
           isRecord(entry) && entry.entryPointType === 'video' && typeof entry.uri === 'string',
       )
     : undefined;
-  const conference: EventConference | undefined = fields.conferenceData
+  const requested = fields.conference;
+  const conference: StoredEvent['conference'] = fields.conferenceData
     ? { status: 'success', ...(typeof copiedVideo?.uri === 'string' ? { uri: copiedVideo.uri } : {}) }
-    : (event.conference ??
-      (fields.conference === undefined
-        ? undefined
-        : meet === 'success'
-          ? { status: 'success', uri: `https://meet.google.com/${fields.conference.requestId.slice(0, 10)}` }
-          : { status: meet }));
+    : requested === undefined || event.conference?.requestId === requested.requestId
+      ? event.conference
+      : meet === 'success'
+        ? {
+            status: 'success',
+            uri: `https://meet.google.com/${requested.requestId.slice(0, 10)}`,
+            requestId: requested.requestId,
+          }
+        : { status: meet, requestId: requested.requestId };
   return {
     ...event,
     ...(fields.status === undefined ? {} : { status: fields.status }),

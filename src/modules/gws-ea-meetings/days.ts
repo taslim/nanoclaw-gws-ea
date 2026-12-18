@@ -257,6 +257,7 @@ function eventLine(e: DisplayEvent): string {
     ),
     p.title,
     ...(p.location ? [`Place: ${p.location}`] : []),
+    ...(p.conference ? [p.conference] : []),
     ...(p.description ? [`Notes: ${p.description}`] : []),
     ...(p.creator ? [`Creator: ${p.creator.name ?? ''} ${p.creator.email ?? ''}`] : []),
     `Organizer: ${p.organizer ?? 'not shown'}`,

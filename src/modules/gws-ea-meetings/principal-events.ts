@@ -1143,7 +1143,19 @@ export function createPrincipalEventTools(deps: PrincipalEventToolsDeps) {
         : { visibility: flagOf(content.private, 'private') ? 'private' : 'default' }),
       ...(recurrence === undefined ? {} : { recurrence }),
       ...(content.reminders === undefined ? {} : { reminders: content.reminders as 'default' | 'none' }),
-      ...(content.video_call === true ? { conference: { requestId: eventIdFor('meet', String(content.event)) } } : {}),
+      ...(content.video_call === true
+        ? {
+            conference: {
+              // Google ignores a repeated id, so asking again after a failure names the failed request.
+              requestId: eventIdFor(
+                'meet',
+                before.conference?.status === 'failure'
+                  ? `${String(content.event)}:${before.conference.requestId ?? ''}`
+                  : String(content.event),
+              ),
+            },
+          }
+        : {}),
       tags: { ...before.tags, ...linkedTags(content) },
     };
   }
@@ -1168,7 +1180,13 @@ export function createPrincipalEventTools(deps: PrincipalEventToolsDeps) {
             ),
           )
         );
-      if (key === 'conference') return detail.conference !== undefined;
+      // A link that failed under an earlier request is no link, so asking again writes; one that failed under
+      // this request shows the write landed.
+      if (key === 'conference')
+        return (
+          detail.conference !== undefined &&
+          (detail.conference.status !== 'failure' || detail.conference.requestId === patch.conference?.requestId)
+        );
       return isDeepStrictEqual(detail[key as keyof DetailedEvent], value);
     });
   }
