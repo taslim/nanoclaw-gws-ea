@@ -109,12 +109,18 @@ export async function sendToPrincipal(
         sentAt,
         timezone: zoneAt(timeline, sentAt.getTime()) ?? TIMEZONE,
         text: anchor.mail.text,
+        html: anchor.mail.html,
       },
     });
     const from = await assistantMailbox(runtime);
     const visible = await visibleMessageIds(threadKey, 'principal');
     return {
       gmailThreadId: anchor.mail.threadId,
+      async checkRecipients() {
+        if (!(await loadPrincipalRecognizer()).has(anchor.from.address)) {
+          throw new OutboundRefusedError(REFUSED_BY, 'The reply address no longer belongs to the principal.');
+        }
+      },
       raw: async (rfcMessageId) =>
         encodeRaw(
           buildMime({

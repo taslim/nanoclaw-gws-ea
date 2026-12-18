@@ -59,6 +59,18 @@ const THREAD = {
   ],
 };
 
+it('authenticates before the final recipient check and submits without another await', async () => {
+  const sent = { id: 'g-1', threadId: 'g-thread-1' };
+  const { api, requests } = stubGmail(() => ({ status: 200, body: sent }));
+  const post = await api.prepareSend();
+  expect(requests).toHaveLength(0);
+  const result = post({ raw: 'bWFpbA', threadId: sent.threadId });
+  expect(requests).toHaveLength(1);
+  expect(requests[0]).toMatchObject({ method: 'POST', authorization: 'Bearer host-gmail-token' });
+  expect(requests[0].url.pathname).toBe('/gmail/v1/users/me/messages/send');
+  await expect(result).resolves.toEqual(sent);
+});
+
 it('searches Spam and the inbox only when the native caller asks for both', async () => {
   const { api, requests } = stubGmail(() => ({ status: 200, body: { messages: [] } }));
   await api.listMessages({ q: 'in:anywhere after:1792047600', maxResults: 100, includeSpamTrash: true });

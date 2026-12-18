@@ -75,7 +75,7 @@ import type { ResponseFrame } from '../../cli/frame.js';
 import { TIMEZONE } from '../../config.js';
 import { getDb } from '../../db/connection.js';
 import { closeDb, createAgentGroup, createMessagingGroup, initTestDb, runMigrations } from '../../db/index.js';
-import { findSessionForAgent } from '../../db/sessions.js';
+import { findSessionForAgent, updateSession } from '../../db/sessions.js';
 import { deliverSessionMessages, getDeliveryAction, setDeliveryAdapter } from '../../delivery.js';
 import { inboundDbPath, outboundDbPath } from '../../mailbox/sqlite/paths.js';
 import { requestWake } from '../../request-wake.js';
@@ -87,11 +87,12 @@ import '../permissions/index.js';
 import { upsertUserDm } from '../permissions/db/user-dms.js';
 import { upsertUser } from '../permissions/db/users.js';
 import '../gws-ea-profile/index.js';
-import { addPrincipalAddress, bindVerifiedPrincipalUser } from '../gws-ea-profile/db.js';
+import { addPrincipalAddress, bindVerifiedPrincipalUser, removePrincipalAddress } from '../gws-ea-profile/db.js';
 import { addPrivateValue } from '../gws-ea-privacy/db.js';
 import {
   createInbox,
   EMAIL_CHANNEL_DEFAULTS,
+  EMAIL_FORWARD_ACTION,
   EMAIL_SEND_ACTION,
   ensureInbox,
   ensurePrincipalConversation,
@@ -104,7 +105,17 @@ import {
   type GmailMessageRef,
   type Inbox,
 } from './index.js';
-import { emailMessagingGroupIds } from './db.js';
+import { browserSignInMigration, browserSignInAssistantOnlyMigration } from '../gws-ea-browser/sign-in-migration.js';
+import {
+  claimSignInMail,
+  cleanupSignInClaims,
+  createSignInClaim,
+  finishSignInClaim,
+  getSignInClaim,
+  SIGN_IN_CLAIM_LIFETIME_MS,
+} from './claims.js';
+import { parseGmailMessage } from './mime.js';
+import { emailMessagingGroupIds, reserveSignInMessage } from './db.js';
 import { createThread, findThreadFor, getThread, recordThreadAddresses, threadMessages } from './thread-map.js';
 import { LINKS_UNCHECKED } from '../gws-ea-workspace/link-access.js';
 import { FakeDrive } from '../gws-ea-workspace/testing/fake-drive.js';
@@ -134,6 +145,7 @@ interface IncomingMail {
   readonly cc?: readonly string[];
   readonly subject?: string;
   readonly body?: string;
+  readonly html?: string;
   readonly threadId?: string;
   readonly messageId?: string;
   readonly inReplyTo?: string;
@@ -264,7 +276,17 @@ class FakeGmail implements GmailApi {
       threadId,
       labelIds: ['INBOX', 'UNREAD'],
       internalDate: String(Date.now()),
-      payload: { mimeType: 'text/plain', headers, body: { data: b64(mail.body ?? 'Hi') } },
+      payload:
+        mail.html === undefined
+          ? { mimeType: 'text/plain', headers, body: { data: b64(mail.body ?? 'Hi') } }
+          : {
+              mimeType: 'multipart/alternative',
+              headers,
+              parts: [
+                { mimeType: 'text/plain', body: { data: b64(mail.body ?? 'Hi') } },
+                { mimeType: 'text/html', body: { data: b64(mail.html) } },
+              ],
+            },
     });
     this.historyId += 1;
     this.history.push({
@@ -308,6 +330,10 @@ class FakeGmail implements GmailApi {
     return undefined;
   }
 
+  async prepareSend() {
+    return this.send.bind(this);
+  }
+
   async send(input: { raw: string; threadId?: string }) {
     const failure = this.sendFailures.shift();
     if (failure?.thenDown) this.down = true;
@@ -341,6 +367,14 @@ let gmail: FakeGmail;
 let inbox: Inbox;
 let main: Session;
 let drive: FakeDrive;
+
+function revokeDuringAuthentication(address: string) {
+  vi.spyOn(gmail, 'prepareSend').mockImplementationOnce(async () => {
+    await removePrincipalAddress(address);
+    return gmail.send.bind(gmail);
+  });
+  return vi.spyOn(gmail, 'send');
+}
 
 function now(): string {
   return new Date().toISOString();
@@ -667,7 +701,9 @@ describe("external-email's reply by email_send", () => {
     await emailSend(await threadSession(key), { text: 'Thursday at 10 works for Pat.' });
     const sentAt = new Date(Number(gmail.messages.get(id)?.internalDate)).toISOString();
     expect(formatLocalTime(sentAt, trip)).not.toBe(formatLocalTime(sentAt, TIMEZONE));
-    expect(gmail.sent[0]?.text).toContain(`On ${formatLocalTime(sentAt, TIMEZONE)}, Sam <${SAM}> wrote:`);
+    expect(gmail.sent[0]?.text).toContain(
+      `On ${new Date(sentAt).toLocaleDateString('en-US', { timeZone: TIMEZONE, weekday: 'short' })}, ${formatLocalTime(sentAt, TIMEZONE).replace(/, (\d+:)/u, ' at $1')}, Sam <${SAM}> wrote:`,
+    );
   });
 
   it('goes to everyone the latest message placed, quoting it, and never touches a principal-only note', async () => {
@@ -919,6 +955,86 @@ describe('email_send from external-email', () => {
     expect(gmail.sent).toEqual([]);
   });
 
+  it.each([
+    '<div>12 Elm <b>Road</b>, Springfield</div>',
+    '<div>12 Elm <span hidden>noise</span>Road, Springfield</div>',
+    '<div>12 Elm <img alt="Road">, Springfield</div>',
+  ])('omits a quote that would reveal a private value to a new reader after rendering %s', async (html) => {
+    const { key, session } = await arrives({
+      threadId: 'g-html',
+      from: SAM,
+      body: 'Innocent',
+      html,
+    });
+    await recordThreadAddresses(key, [JANE], 'main', now());
+    expect(await emailSend(session, { to: [SAM, JANE], text: 'Here you go.' })).toMatchObject({ ok: true });
+    expect(gmail.sent[0].html).not.toMatch(/gmail_quote|Elm/u);
+    expect(gmail.sent[0].text).not.toContain('Innocent');
+  });
+
+  it('refuses a private HTML quote if a new Cc loses principal status during Gmail authentication', async () => {
+    await addPrincipalAddress(JANE);
+    const { key, session } = await arrives({
+      threadId: 'g-change',
+      from: SAM,
+      body: 'Innocent',
+      html: '<div>12 Elm <b>Road</b>, Springfield</div>',
+    });
+    await recordThreadAddresses(key, [JANE], 'main', now());
+    const post = revokeDuringAuthentication(JANE);
+    const reason = refusalOf(await emailSend(session, { to: [SAM], cc: [JANE], text: 'Here you go.' }));
+    expect(reason).toMatch(/private/iu);
+    expect(reason).not.toMatch(/elm|springfield/iu);
+    expect(post).not.toHaveBeenCalled();
+    expect(gmail.sent).toEqual([]);
+  });
+
+  it.each([false, true])(
+    'stops a retry after a principal address is revoked with Sent empty (accepted = %s)',
+    async (accepted) => {
+      await addPrincipalAddress(JANE);
+      const { key, session } = await arrives({
+        threadId: 'g-retry',
+        from: SAM,
+        body: 'Innocent',
+        html: `<b>${HOME}</b>`,
+      });
+      await recordThreadAddresses(key, [JANE], 'main', now());
+      const post = vi.spyOn(gmail, 'send');
+      gmail.sendFailures.push({ status: 503, accepted });
+      vi.spyOn(gmail, 'listMessages').mockResolvedValue([]);
+      vi.spyOn(gmail, 'getThread').mockImplementationOnce(async () => {
+        await removePrincipalAddress(JANE);
+        return [];
+      });
+      const reason = refusalOf(await emailSend(session, { to: [JANE], cc: [SAM], text: 'Here you go.' }));
+      expect(reason).toMatch(/may have gone out/iu);
+      expect(post).toHaveBeenCalledOnce();
+      expect(readSent(post.mock.calls[0][0].raw).html).toContain(HOME);
+      expect(gmail.sent).toHaveLength(accepted ? 1 : 0);
+    },
+  );
+
+  it('sends nested HTML quotes on both sides of the inbox, including older text-only history', async () => {
+    const html =
+      '<b>One</b><div class="gmail_quote"><blockquote class="gmail_quote">Two<br>\n&gt; Three</blockquote></div>';
+    const original = { body: 'One\n> Two\n> > Three', html };
+    const { session } = await arrives({ threadId: 'g-html-outside', from: SAM, ...original });
+    expect(await emailSend(session, { text: 'Thanks.' })).toMatchObject({ ok: true });
+    gmail.receive({ threadId: 'g-html-main', from: PRINCIPAL, principal: true, ...original });
+    await inbox.tick();
+    expect(await emailSend(main, { thread_key: await threadOf('g-html-main'), text: 'Understood.' })).toMatchObject({
+      ok: true,
+    });
+    expect(gmail.sent).toHaveLength(2);
+    for (const sent of gmail.sent) {
+      expect(sent.html).toContain('<b>One</b>');
+      expect(sent.html.match(/<blockquote class="gmail_quote"/gu)).toHaveLength(3);
+      expect(sent.html).not.toContain('&gt; Three');
+      expect(sent.text).toContain('> > > Three');
+    }
+  });
+
   it('leaves out the quote for someone the quoted message never reached when it holds a private value for them', async () => {
     await arrives({ threadId: 'g-1', from: SAM, cc: [JANE], body: 'Looping in Jane.' });
     // Sam writes on to the assistant alone.
@@ -1028,7 +1144,467 @@ describe('email_send from external-email', () => {
   });
 });
 
+describe('email_forward', () => {
+  async function forward(fields: Record<string, unknown>, caller = main, requestId = `act-forward-${++outgoing}`) {
+    const action = getDeliveryAction(EMAIL_FORWARD_ACTION);
+    if (!action) throw new Error('email_forward is not registered');
+    await action({ action: EMAIL_FORWARD_ACTION, requestId, ...fields }, caller);
+    return answerTo(caller, requestId);
+  }
+
+  function loseAnswer(requestId: string) {
+    const db = new Database(inboundDbPath(main.agent_group_id, main.id));
+    db.prepare('DELETE FROM messages_in WHERE id = ?').run(`action-resp-${requestId}`);
+    db.close();
+  }
+
+  function source(html: string, file = 'full') {
+    const id = gmail.receive({ from: `Sam <${SAM}>`, cc: [SALES], threadId: 'source', subject: 'Trip' });
+    const message = gmail.messages.get(id)!;
+    gmail.messages.set(id, {
+      ...message,
+      payload: {
+        mimeType: 'multipart/mixed',
+        headers: [...(message.payload?.headers ?? []), { name: 'Bcc', value: STRANGER }],
+        parts: [
+          {
+            mimeType: 'multipart/alternative',
+            parts: [
+              { mimeType: 'text/plain', body: { data: b64('Original text') } },
+              { mimeType: 'text/html', body: { data: b64(html) } },
+            ],
+          },
+          { filename: 'ticket.pdf', mimeType: 'application/pdf', body: { attachmentId: 'ticket', size: 4 } },
+          { filename: 'info.txt', mimeType: 'text/plain', body: { data: b64(file) } },
+        ],
+      },
+    });
+    vi.spyOn(gmail, 'getAttachment').mockResolvedValue(b64('file'));
+    return id;
+  }
+
+  it('sends the selected message alone as a fresh conversation with both files, safe formatting and exact recipients', async () => {
+    const id = source('<p>Original <strong>text</strong></p><script>bad()</script><img src="https://tracker.test/i">');
+    gmail.receive({ from: PRINCIPAL, principal: true, threadId: 'source', body: 'Keep this between us.' });
+    await inbox.tick();
+    const response = await forward({ message_id: id, to: [REMY, REMY], cc: [REMY, JANE], note: 'See **attached**.' });
+    expect(response).toMatchObject({ ok: true });
+    const [sent] = gmail.sent;
+    expect(sent.threadId).not.toBe('source');
+    expect(sent.to).toEqual([REMY]);
+    expect(sent.cc).toEqual([JANE]);
+    expect(header(sent.headers, 'From')).toBe(`Juno <${JUNO}>`);
+    expect(header(sent.headers, 'Subject')).toBe('Fwd: Trip');
+    for (const name of ['In-Reply-To', 'References', 'Bcc']) expect(header(sent.headers, name)).toBeUndefined();
+    expect(sent.text).toContain('See attached.\n\n---------- Forwarded message');
+    expect(sent.text).toContain(`From: Sam <${SAM}>`);
+    expect(sent.text).toContain(`Cc: ${SALES}`);
+    expect(sent.text).toContain('Original text');
+    expect(sent.html).toContain('<strong>attached</strong>');
+    expect(sent.html).toContain('Original <strong>text</strong>');
+    expect(sent.text + sent.html).not.toMatch(/Keep this|tracker|bad\(\)|someone@else/u);
+    expect(sent.files).toEqual([
+      { name: 'ticket.pdf', data: Buffer.from('file') },
+      { name: 'info.txt', data: Buffer.from('full') },
+    ]);
+    const key = await threadOf(sent.threadId);
+    expect(response).toMatchObject({ data: { thread_key: key, message: expect.stringContaining(key) } });
+    expect(await threadMessages(key, 'outside')).toMatchObject([{ gmailMessageId: sent.id }]);
+    const followUp = await arrives({ from: REMY, threadId: sent.threadId, body: 'Thanks!' });
+    expect(followUp.key).toBe(key);
+  });
+
+  it('can forward to the principal alone without a note and keeps the send on their side', async () => {
+    const id = gmail.receive({ from: SAM, body: HOME, subject: 'Fwd: Address' });
+    const response = await forward({ message_id: id, to: [PRINCIPAL] });
+    expect(response).toMatchObject({ ok: true });
+    const [sent] = gmail.sent;
+    expect(sent.text).toMatch(/^---------- Forwarded message/u);
+    expect(sent.text).toContain(HOME);
+    expect(header(sent.headers, 'Subject')).toBe('Fwd: Address');
+    expect(await threadMessages(await threadOf(sent.threadId), 'principal')).toHaveLength(1);
+  });
+
+  it('checks the recipient again if an address is revoked during the attachment download', async () => {
+    await addPrincipalAddress(JANE);
+    const id = source(HOME);
+    vi.mocked(gmail.getAttachment).mockImplementationOnce(async () => {
+      await removePrincipalAddress(JANE);
+      return b64('file');
+    });
+    expect(refusalOf(await forward({ message_id: id, to: [JANE] }))).toMatch(/recipient/iu);
+    expect(gmail.sent).toEqual([]);
+  });
+
+  it('checks the recipient after Gmail authentication before claiming a forward', async () => {
+    await addPrincipalAddress(JANE);
+    const id = gmail.receive({ from: SAM, body: HOME });
+    const post = revokeDuringAuthentication(JANE);
+    expect(refusalOf(await forward({ message_id: id, to: [JANE] }))).toMatch(/recipient/iu);
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('refuses to claim a forward if the requesting session closed during preparation', async () => {
+    const id = source('Original');
+    const post = vi.spyOn(gmail, 'send');
+    vi.mocked(gmail.getAttachment).mockImplementationOnce(async () => {
+      await updateSession(main.id, { status: 'closed' });
+      return b64('file');
+    });
+    expect(refusalOf(await forward({ message_id: id, to: [REMY] }))).toMatch(/conversation.*ended/iu);
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('keeps each mixed alternative intact across files without duplicating the other representation', async () => {
+    const id = gmail.receive({ from: SAM });
+    const message = gmail.messages.get(id)!;
+    gmail.messages.set(id, {
+      ...message,
+      payload: {
+        mimeType: 'multipart/alternative',
+        headers: message.payload?.headers,
+        parts: ['plain', 'html'].map((format) => ({
+          mimeType: 'multipart/mixed',
+          parts: [
+            { mimeType: `text/${format}`, body: { data: b64(`First ${format}`) } },
+            { mimeType: 'application/pdf', filename: `${format}.pdf`, body: { data: b64(format) } },
+            { mimeType: `text/${format}`, body: { data: b64(format === 'html' ? '<b>Last HTML</b>' : 'Last plain') } },
+          ],
+        })),
+      },
+    });
+    expect(await forward({ message_id: id, to: [REMY] })).toMatchObject({ ok: true });
+    const [sent] = gmail.sent;
+    expect(sent.text).toContain('First plain\n\nLast plain');
+    expect(sent.text).not.toMatch(/First html|Last HTML/u);
+    expect(sent.html).toContain('First html<br><br><b>Last HTML</b>');
+    expect(sent.html).not.toContain('plain');
+    expect(sent.files.map((file) => file.name)).toEqual(['plain.pdf', 'html.pdf']);
+  });
+
+  it('keeps text after an attachment together with the earlier plain and HTML alternatives', async () => {
+    const id = source('<b>Original</b>');
+    const message = gmail.messages.get(id)!;
+    const parts = [...message.payload!.parts!, { mimeType: 'text/plain', body: { data: b64('Last <line>') } }];
+    gmail.messages.set(id, { ...message, payload: { ...message.payload, parts } });
+    expect(await forward({ message_id: id, to: [JANE] })).toMatchObject({ ok: true });
+    const [sent] = gmail.sent;
+    expect(sent.text).toContain('Original text\n\nLast <line>');
+    expect(sent.html).toContain('<b>Original</b>');
+    expect(sent.html).toContain('Last &lt;line&gt;');
+    expect(sent.files.map((file) => file.name)).toEqual(['ticket.pdf', 'info.txt']);
+  });
+
+  it('keeps Gmail selection with main and rejects self, missing recipients, private routing fields and reserved messages', async () => {
+    const { session } = await handedOver([SAM]);
+    const id = gmail.receive({ from: SAM });
+    const fields = { message_id: id, to: [REMY] };
+    expect(refusalOf(await forward(fields, session))).toMatch(/only main/iu);
+    for (const extra of [
+      { to: [] },
+      { to: [JUNO] },
+      { cc: [JUNO] },
+      { to: ['bad'] },
+      { to: ['remy\u0000@friend.example'] },
+      { bcc: [JANE] },
+      { thread_key: 'mail-any' },
+      { message_id: 'missing' },
+    ]) {
+      expect(await forward({ ...fields, ...extra })).toMatchObject({ ok: false });
+    }
+    await reserveSignInMessage(id, now());
+    expect(refusalOf(await forward(fields))).toMatch(/sign-in/u);
+    expect(gmail.sent).toEqual([]);
+  });
+
+  it('protects an active sign-in message before the inbox poll can reserve it', async () => {
+    await browserSignInMigration.up(getDb());
+    await browserSignInAssistantOnlyMigration.up(getDb());
+    await createSignInClaim({
+      id: 'claim',
+      jobId: 'job',
+      origin: 'https://shop.example',
+      binding: { frame: 0, field: 'e1' },
+    });
+    const id = gmail.receive({ from: 'login@shop.example', body: 'Sign-in link' });
+    expect(refusalOf(await forward({ message_id: id, to: [REMY] }))).toMatch(/sign-in/iu);
+    expect((await getSignInClaim('claim'))?.gmail_message_id).toBeNull();
+    expect(gmail.sent).toEqual([]);
+  });
+
+  it('keeps resends out of forwards after the first code is reserved, used and cleaned up', async () => {
+    await browserSignInMigration.up(getDb());
+    await browserSignInAssistantOnlyMigration.up(getDb());
+    const at = new Date();
+    await createSignInClaim({
+      id: 'claim',
+      jobId: 'job',
+      origin: 'https://shop.example',
+      binding: { username: JUNO },
+      at,
+    });
+    const from = 'login@shop.example';
+    const first = gmail.receive({ from, body: 'First code' });
+    await claimSignInMail(parseGmailMessage(gmail.messages.get(first)!), at);
+    expect((await getSignInClaim('claim'))?.gmail_message_id).toBe(first);
+    const resend = gmail.receive({ from, body: 'Replacement code' });
+    const send = (id: string) => forward({ message_id: id, to: [REMY] });
+    expect(refusalOf(await send(resend))).toMatch(/sign-in/iu);
+    await finishSignInClaim('claim');
+    const link = gmail.receive({ from, body: 'Magic link' });
+    expect(refusalOf(await send(link))).toMatch(/sign-in/iu);
+    const expiry = at.getTime() + SIGN_IN_CLAIM_LIFETIME_MS;
+    await cleanupSignInClaims(new Date(expiry));
+    expect(await getSignInClaim('claim')).toBeUndefined();
+    const late = gmail.receive({ from, body: 'Delayed link' });
+    gmail.messages.set(late, { ...gmail.messages.get(late)!, internalDate: String(expiry + 1000) });
+    for (const id of [first, resend, link, late]) expect(refusalOf(await send(id))).toMatch(/sign-in/iu);
+    expect(gmail.sent).toEqual([]);
+    expect(await send(gmail.receive({ from, to: [JANE] }))).toMatchObject({ ok: true });
+    const later = gmail.receive({ from, body: 'Your receipt' });
+    gmail.messages.set(later, {
+      ...gmail.messages.get(later)!,
+      internalDate: String(expiry + SIGN_IN_CLAIM_LIFETIME_MS + 1),
+    });
+    expect(await send(later)).toMatchObject({ ok: true });
+  });
+
+  it('rejects drafts, self aliases, truncated and oversized parts before sending', async () => {
+    const id = gmail.receive({ from: SAM });
+    const mail = gmail.messages.get(id)!;
+    const fields = { message_id: id, to: [JANE] };
+    expect(await forward({ ...fields, to: [JUNO.replace('@', '+alias@')] })).toMatchObject({ ok: false });
+    gmail.messages.set(id, { ...mail, labelIds: ['DRAFT'] });
+    expect(await forward(fields)).toMatchObject({ ok: false });
+    const getAttachment = vi.spyOn(gmail, 'getAttachment');
+    for (const body of [
+      { data: b64('short'), size: 10 },
+      { size: 26 * 1024 * 1024, attachmentId: 'oversized' },
+    ]) {
+      gmail.messages.set(id, { ...mail, payload: { ...mail.payload, body } });
+      expect(await forward(fields)).toMatchObject({ ok: false });
+    }
+    expect(getAttachment).not.toHaveBeenCalled();
+    expect(gmail.sent).toEqual([]);
+  });
+
+  it('refuses leaks in HTML, links, attachments and notes even with the principal on To', async () => {
+    const { id } = await drive.createFile({ name: 'Private', mimeType: 'application/vnd.google-apps.document' });
+    for (const message_id of [
+      source('<div>12 Elm <b>Road</b>, Springfield</div>'),
+      source('Body', HOME),
+      source(`<a href="https://docs.google.com/document/d/${id}/edit">open</a>`),
+      gmail.receive({ from: SAM, subject: HOME }),
+    ]) {
+      expect(await forward({ message_id, to: [PRINCIPAL], cc: [JANE] })).toMatchObject({ ok: false });
+    }
+    expect(await forward({ message_id: source('ok'), to: [REMY], note: HOME })).toMatchObject({ ok: false });
+    expect(gmail.sent).toEqual([]);
+  });
+
+  it('allows unseen or view-only third-party Drive links in the original, never in a new note', async () => {
+    const id = drive.shareWithAssistant({ name: 'Travel', owner: SAM, role: 'reader' });
+    const deck = 'https://docs.google.com/presentation/d/1SamAcmeDeck/edit';
+    const doc = `https://docs.google.com/document/d/${id}/edit`;
+    const fields = { message_id: source(`<a href="${doc}">Agenda</a> ${deck}`), to: [REMY] };
+    expect(await forward(fields)).toMatchObject({ ok: true });
+    expect(gmail.sent[0].html).toContain(doc);
+    expect(gmail.sent[0].html).toContain(deck);
+    expect(workspace.visits).toEqual([]);
+    for (const link of [doc, deck]) {
+      expect(await forward({ ...fields, note: `[See here](${link})` })).toMatchObject({ ok: false });
+      const message_id = gmail.receive({ from: PRINCIPAL, principal: true, subject: link });
+      expect(await forward({ message_id, to: [REMY] })).toMatchObject({ ok: true });
+    }
+    expect(gmail.sent).toHaveLength(3);
+    expect(drive.writes).toEqual([]);
+  });
+
+  it('keeps private values and principal-owned links protected and gives advice specific to forwards', async () => {
+    const id = drive.shareWithAssistant({ name: 'Personal', owner: PRINCIPAL, role: 'reader' });
+    const url = `https://docs.google.com/document/d/${id}/edit`;
+    const reason = refusalOf(await forward({ message_id: source(url), to: [REMY] }));
+    expect(reason).toMatch(/forward/iu);
+    expect(reason).not.toMatch(/without the link/iu);
+    const privateReason = refusalOf(await forward({ message_id: source(HOME), to: [REMY] }));
+    expect(privateReason).toMatch(/forward.*themselves/iu);
+    expect(privateReason).not.toContain(HOME);
+    expect(gmail.sent).toEqual([]);
+  });
+
+  it('refuses an incomplete attachment without sending a partial message', async () => {
+    const id = source('ok');
+    vi.mocked(gmail.getAttachment).mockResolvedValue(undefined);
+    expect(refusalOf(await forward({ message_id: id, to: [REMY] }))).toMatch(/attachment/iu);
+    expect(gmail.sent).toEqual([]);
+  });
+
+  it('skips empty MIME containers and carries attached messages and calendar files as downloads', async () => {
+    const id = gmail.receive({ from: SAM });
+    const mail = gmail.messages.get(id)!;
+    const eml = 'From: sam@example.com\r\n\r\nAttached email';
+    const calendar = 'BEGIN:VCALENDAR\r\nEND:VCALENDAR';
+    gmail.messages.set(id, {
+      ...mail,
+      payload: {
+        mimeType: 'multipart/mixed',
+        headers: mail.payload?.headers,
+        parts: [
+          { mimeType: 'text/plain', body: { data: b64('Here you go') } },
+          { mimeType: 'multipart/alternative', body: { size: 0 }, parts: [] },
+          { mimeType: 'message/rfc822', body: { data: b64(eml) } },
+          { mimeType: 'text/calendar', body: { data: b64(calendar) } },
+          { mimeType: 'multipart/mixed', filename: 'archive.mime', body: { data: b64('container') } },
+        ],
+      },
+    });
+    const send = vi.spyOn(gmail, 'send');
+    expect(await forward({ message_id: id, to: [REMY] })).toMatchObject({ ok: true });
+    expect(gmail.sent[0].files).toEqual([
+      { name: 'attachment-1.eml', data: Buffer.from(eml) },
+      { name: 'attachment-2.ics', data: Buffer.from(calendar) },
+      { name: 'archive.mime', data: Buffer.from('container') },
+    ]);
+    const raw = Buffer.from(send.mock.calls[0][0].raw, 'base64url').toString('utf8');
+    const files = leaves(entity(raw)).filter((p) => header(p.headers, 'Content-Disposition')?.startsWith('attachment'));
+    for (const file of files) expect(header(file.headers, 'Content-Type')).toMatch(/^application\/octet-stream;/u);
+  });
+
+  it('fetches an attachment-backed HTML body and preserves referenced images with fresh inline ids', async () => {
+    const id = gmail.receive({ from: SAM });
+    const message = gmail.messages.get(id)!;
+    gmail.messages.set(id, {
+      ...message,
+      payload: {
+        ...message.payload,
+        mimeType: 'multipart/related',
+        parts: [
+          { mimeType: 'text/html', body: { attachmentId: 'big-html' } },
+          {
+            mimeType: 'image/png',
+            headers: [{ name: 'Content-Id', value: '<logo@example.com>' }],
+            body: { data: b64('image') },
+          },
+          {
+            mimeType: 'image/jpeg',
+            filename: 'unused.jpg',
+            headers: [{ name: 'Content-Id', value: '<unused>' }],
+            body: { data: b64('extra') },
+          },
+        ],
+      },
+    });
+    vi.spyOn(gmail, 'getAttachment').mockResolvedValue(
+      b64('<p>Logo</p><img src="cid:logo@example.com"><img src="cid:missing">'),
+    );
+    const send = vi.spyOn(gmail, 'send');
+    expect(await forward({ message_id: id, to: [REMY] })).toMatchObject({ ok: true });
+    const raw = Buffer.from(send.mock.calls[0][0].raw, 'base64url').toString('utf8');
+    const image = leaves(entity(raw)).find((part) => header(part.headers, 'Content-Disposition')?.startsWith('inline'));
+    expect(raw).toContain('multipart/related; type="text/html";');
+    expect(image).toBeDefined();
+    expect(bytesOf(image!)).toEqual(Buffer.from('image'));
+    const cid = header(image!.headers, 'Content-ID')?.slice(1, -1);
+    expect(gmail.sent[0].html).toContain(`<img src="cid:${cid}"`);
+    expect(gmail.sent[0].html).not.toMatch(/logo@example.com|cid:missing/u);
+    expect(gmail.sent[0].files).toEqual([{ name: 'unused.jpg', data: Buffer.from('extra') }]);
+  });
+
+  it('gives simultaneous deliveries of one request the same result while Gmail is still accepting it', async () => {
+    const fields = { message_id: gmail.receive({ from: SAM }), to: [REMY] };
+    const post = gmail.send.bind(gmail);
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const send = vi.spyOn(gmail, 'send').mockImplementation(async (input) => {
+      await pending;
+      return post(input);
+    });
+    const deliver = () => forward(fields, main, 'act-forward-concurrent');
+    const first = deliver();
+    await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+    const second = deliver();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    release();
+    const answers = await Promise.all([first, second]);
+    expect(send).toHaveBeenCalledOnce();
+    expect(answers[0]).toMatchObject({ ok: true });
+    expect(answers[1]).toEqual(answers[0]);
+  });
+
+  it('reports uncertainty if Gmail also fails during reconciliation', async () => {
+    const id = gmail.receive({ from: SAM });
+    gmail.sendFailures.push({ accepted: true, status: 503 });
+    vi.spyOn(gmail, 'listMessages').mockRejectedValue(new GoogleApiError(503, 'temporarily unavailable'));
+    expect(refusalOf(await forward({ message_id: id, to: [JANE] }))).toMatch(/confirm.*Sent/iu);
+    expect(gmail.sent).toHaveLength(1);
+  });
+
+  it('reconciles a lost response and replays without fetching the original again', async () => {
+    const id = gmail.receive({ from: SAM });
+    const fields = { message_id: id, to: [JANE] };
+    gmail.sendFailures.push({ accepted: true, status: 503 });
+    expect(await forward(fields, main, 'act-forward-replay')).toMatchObject({ ok: true });
+    gmail.messages.delete(id);
+    await addPrincipalAddress(JANE);
+    loseAnswer('act-forward-replay');
+    expect(await forward(fields, main, 'act-forward-replay')).toMatchObject({ ok: true });
+    expect(gmail.sent).toHaveLength(1);
+  });
+
+  it('remembers a definitive Gmail refusal even when the answer is lost', async () => {
+    const fields = { message_id: gmail.receive({ from: SAM }), to: [JANE] };
+    const requestId = 'act-forward-refused';
+    gmail.sendFailures.push({ accepted: false, status: 400 });
+    const post = vi.spyOn(gmail, 'send');
+    const search = vi.spyOn(gmail, 'listMessages');
+    const result = await forward(fields, main, requestId);
+    expect(refusalOf(result)).toMatch(/Gmail refused/iu);
+    loseAnswer(requestId);
+    expect(await forward(fields, main, requestId)).toEqual(result);
+    expect(post).toHaveBeenCalledOnce();
+    expect(search).not.toHaveBeenCalled();
+    expect(gmail.sent).toEqual([]);
+  });
+
+  it('reconciles a request timeout instead of treating it as a refusal', async () => {
+    const id = gmail.receive({ from: SAM });
+    gmail.sendFailures.push({ accepted: true, status: 408 });
+    const post = vi.spyOn(gmail, 'send');
+    expect(await forward({ message_id: id, to: [REMY] })).toMatchObject({ ok: true });
+    expect(post).toHaveBeenCalledOnce();
+    expect(gmail.sent).toHaveLength(1);
+  });
+
+  it('never retries a possibly accepted POST when Sent is not yet indexed', async () => {
+    const id = gmail.receive({ from: SAM });
+    gmail.sendFailures.push({ accepted: true, status: 503 });
+    const search = vi.spyOn(gmail, 'listMessages').mockResolvedValue([]);
+    const fields = { message_id: id, to: [JANE] };
+    const requestId = 'act-forward-indexing';
+    expect(refusalOf(await forward(fields, main, requestId))).toMatch(/confirm|uncertain/iu);
+    expect(gmail.sent).toHaveLength(1);
+    // Simulate a restart before the answer was persisted, with the source now gone.
+    loseAnswer(requestId);
+    gmail.messages.delete(id);
+    search.mockRestore();
+    expect(await forward(fields, main, requestId)).toMatchObject({ ok: true });
+    expect(gmail.sent).toHaveLength(1);
+  });
+});
+
 describe("main's email_send", () => {
+  it('stops a principal-only reply if the verified From address is revoked before submission', async () => {
+    await addPrincipalAddress(JANE);
+    gmail.receive({ threadId: 'g-revoked', from: PRINCIPAL, principal: true, body: 'Next week?' });
+    await inbox.tick();
+    const threadKey = await threadOf('g-revoked');
+    const post = revokeDuringAuthentication(PRINCIPAL);
+    expect(refusalOf(await emailSend(main, { thread_key: threadKey, text: 'Tuesday works.' }))).toMatch(/principal/iu);
+    expect(post).not.toHaveBeenCalled();
+  });
+
   it("writes to the principal in the thread main names: each forward in its own, a later outcome in its request's", async () => {
     for (const [threadId, subject] of [
       ['g-a', 'Fwd: Quote'],

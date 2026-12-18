@@ -154,24 +154,87 @@ describe('a reply', () => {
     text: 'Can we meet <next> week?\r\nTea & cake on me.\u0007\n\n> Earlier words',
   };
 
-  it("quotes only the anchor's sanitized text, under an On <date>, <name> wrote: line in the supplied timezone", () => {
+  it('turns plain-text quote levels into nested blockquotes with a Gmail attribution', () => {
     const email = renderEmail({ markdown: 'Tuesday works.\n\nBest,', quote });
 
-    const attribution = /On Oct 7, 2026, 10:00\sAM, Sam Lee <sam@acme\.example> wrote:/u;
+    const attribution = /On Wed, Oct 7, 2026 at 10:00\sAM, Sam Lee <sam@acme\.example> wrote:/u;
     const textQuote = email.text.slice(email.text.indexOf('\nOn ') + 1);
     expect(textQuote).toMatch(attribution);
     expect(textQuote.slice(textQuote.indexOf('\n'))).toBe(
       '\n\n> Can we meet <next> week?\n> Tea & cake on me.\n>\n> > Earlier words',
     );
 
-    const htmlQuote = email.html.slice(email.html.indexOf('<div class="gmail_quote">'));
-    expect(htmlQuote).toMatch(/On Oct 7, 2026, 10:00\sAM, Sam Lee &lt;sam@acme\.example&gt; wrote:/u);
+    const htmlQuote = email.html.slice(email.html.indexOf('<div class="gmail_quote gmail_quote_container">'));
     expect(htmlQuote).toContain(
-      '<blockquote class="gmail_quote" style="margin:0 0 0 .8ex;border-left:1px #ccc solid;padding-left:1ex">' +
-        'Can we meet &lt;next&gt; week?<br>\nTea &amp; cake on me.<br>\n<br>\n&gt; Earlier words</blockquote></div>',
+      'class="gmail_attr">On Wed, Oct 7, 2026 at 10:00 AM, Sam Lee &lt;<a href="mailto:sam@acme.example">sam@acme.example</a>&gt; wrote:',
     );
+    expect(htmlQuote.match(/<blockquote class="gmail_quote"/gu)).toHaveLength(2);
+    expect(htmlQuote).toContain('Can we meet &lt;next&gt; week?<br>\nTea &amp; cake on me.');
+    expect(htmlQuote).toContain('Earlier words</blockquote></blockquote></div>');
+    expect(htmlQuote).not.toContain('&gt; Earlier words');
     expect(email.html).not.toContain('\u0007');
     expect(email.text).not.toContain('\u0007');
+  });
+
+  it('keeps the original safe HTML across replies, with quote markers confined to the text alternative', () => {
+    const original =
+      '<div dir="ltr">See <a href="https://example.com/x?a=1&amp;b=2">details</a></div><table><tr><td><b>Gate 1</b></td></tr></table>';
+    const first = renderEmail({ markdown: 'Thanks.', quote: { ...quote, html: original, text: 'Gate 1' } });
+    const second = renderEmail({ markdown: 'Of course.', quote: { ...quote, ...first } });
+    expect(first.html).toContain('<td><b>Gate 1</b></td>');
+    expect(second.html).toContain('<a href="https://example.com/x?a=1&amp;b=2">details</a>');
+    expect(second.html.match(/class="gmail_quote gmail_quote_container"/gu)).toHaveLength(2);
+    expect(second.html.match(/<blockquote class="gmail_quote"/gu)).toHaveLength(2);
+    expect(second.html).not.toContain('&gt; Gate');
+    expect(second.text).toContain('> > Gate 1');
+  });
+
+  it('repairs flattened quoted lines in old HTML without changing comparisons in code', () => {
+    const html = '<div>Today<br>&gt; Yesterday<br>&gt; &gt; Older</div><pre>&gt; 10</pre>';
+    const email = renderEmail({ markdown: 'Hi', quote: { ...quote, html } });
+    expect(email.html).toContain('<pre>&gt; 10</pre>');
+    expect(email.html).not.toMatch(/&gt; (Yesterday|Older)/u);
+    expect(email.html.match(/<blockquote class="gmail_quote"/gu)).toHaveLength(3);
+  });
+
+  it.each(['pre', 'code'])('preserves literal comparisons in descendants of %s and repairs adjacent quotes', (tag) => {
+    const literal = '<div>Today<br>&gt; 10</div>';
+    const html = `<${tag}><span>${literal}</span></${tag}><div>Today<br>&gt; Yesterday</div>`;
+    const email = renderEmail({ markdown: 'Hi', quote: { ...quote, html } });
+    expect(email.html).toContain(`<${tag}><span>${literal}</span></${tag}>`);
+    expect(email.html).not.toContain('&gt; Yesterday');
+    expect(email.html.match(/<blockquote class="gmail_quote"/gu)).toHaveLength(2);
+  });
+
+  it('distinguishes a rendered break from a newline in the HTML source', () => {
+    const html = '<div>Today\n&gt; 10 items<br>Tomorrow<br>\n&gt; Yesterday</div>';
+    const email = renderEmail({ markdown: 'Hi', quote: { ...quote, html } });
+    expect(email.html).toMatch(/Today\s+&gt; 10 items<br>/u);
+    expect(email.html).not.toContain('&gt; Yesterday');
+    expect(email.html.match(/<blockquote class="gmail_quote"/gu)).toHaveLength(2);
+  });
+
+  it('keeps alternating deep quotes bounded and readable, including across separate HTML runs', () => {
+    const text = ('>'.repeat(64) + ' <sample>\nReply\n').repeat(600) + 'Last line';
+    const plain = renderEmail({ markdown: 'Hi', quote: { ...quote, text } });
+    expect(plain.html.length).toBeLessThan(300_000);
+    expect(plain.html).toContain('&lt;sample&gt;');
+    expect(plain.html).toContain('Last line');
+    const run = `<div>Reply<br>${'&gt; '.repeat(64)}&lt;sample&gt;</div>`;
+    const rich = renderEmail({ markdown: 'Hi', quote: { ...quote, html: run.repeat(600) + '<b>Last line</b>' } });
+    expect(rich.html.length).toBeLessThan(2_500_000);
+    expect(rich.html.match(/&lt;sample&gt;/gu)).toHaveLength(600);
+    expect(rich.html).toContain('<b>Last line</b>');
+  });
+
+  it('never replays tracking, active HTML, unsafe links or arbitrary attributes from quoted mail', () => {
+    const html =
+      '<style>bad</style><script>bad()</script><svg><script>bad</script></svg>' +
+      '<div onclick="bad()" style="background:url(https://bad)">ok <a href="java&#x73;cript:bad()">label</a>' +
+      '<img src="https://bad" alt="photo"><img src="cid:bad"><iframe>bad</iframe><span hidden>bad</span></div>';
+    const email = renderEmail({ markdown: 'Hi', quote: { ...quote, html } });
+    expect(email.html).toContain('ok labelphoto');
+    expect(email.html).not.toMatch(/bad|onclick|iframe|<img|<script|<svg/iu);
   });
 
   it('names the writer by address alone when its From gave no name', () => {
@@ -198,7 +261,7 @@ describe('the sign-off', () => {
       /^Tuesday works\.\n\nBest,\nJuno Hale \| EA to Morgan Ellery\n\nOn [^\n]+ wrote:\n\n> Hi$/u,
     );
     expect(email.html).toContain(
-      '<p>Tuesday works.</p>\n<p>Best,<br />\nJuno Hale | EA to Morgan Ellery</p>\n</div>\n<br>\n<div class="gmail_quote">',
+      '<p>Tuesday works.</p>\n<p>Best,<br />\nJuno Hale | EA to Morgan Ellery</p>\n</div>\n<br>\n<div class="gmail_quote gmail_quote_container">',
     );
     expect(tags(email.html)).not.toContain('table');
   });
@@ -222,5 +285,5 @@ it('writes the quote attribution on the supplied moment clock', () => {
       timezone: 'Europe/Brussels',
     },
   });
-  expect(mail.text).toContain('On Oct 7, 2026, 4:00 PM, juno@example.test wrote:');
+  expect(mail.text).toContain('On Wed, Oct 7, 2026 at 4:00 PM, juno@example.test wrote:');
 });

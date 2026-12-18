@@ -42,17 +42,16 @@ export function resolveTimezone(tz: string): string {
  * Uses the Intl API (no external dependencies).
  * Falls back to UTC if the timezone is invalid.
  */
-export function formatLocalTime(utcIso: string, timezone: string): string {
+export function formatLocalTime(utcIso: string, timezone: string, style: 'default' | 'email' = 'default'): string {
   const date = new Date(utcIso);
-  return date.toLocaleString('en-US', {
-    timeZone: resolveTimezone(timezone),
-    year: 'numeric',
-    month: 'short',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-    hour12: true,
-  });
+  const timeZone = resolveTimezone(timezone);
+  const day = { timeZone, year: 'numeric', month: 'short', day: 'numeric' } as const;
+  const clock = { timeZone, hour: 'numeric', minute: '2-digit', hour12: true } as const;
+  if (style === 'email') {
+    const when = date.toLocaleDateString('en-US', { ...day, weekday: 'short' });
+    return `${when} at ${date.toLocaleTimeString('en-US', clock)}`;
+  }
+  return date.toLocaleString('en-US', { ...day, ...clock });
 }
 
 /**

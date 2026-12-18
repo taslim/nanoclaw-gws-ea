@@ -11,9 +11,11 @@ import {
 } from './claims.js';
 import { parseGmailMessage } from './mime.js';
 import { gwsEaInboxMigration } from './migration.js';
+import { matchesSignInWindow, signInWindowsMigration } from './sign-in-windows.js';
 import { registerMigration } from '../../db/migrations/index.js';
 
 registerMigration(gwsEaInboxMigration);
+registerMigration(signInWindowsMigration);
 
 const at = new Date('2026-10-15T20:00:00.000Z');
 function mail(id: string, offset = 10, signer = 'shop.example', to?: string) {
@@ -57,10 +59,26 @@ it('reserves one message atomically before a tool turn and retains only that mes
   expect(await claimSignInMail(mail('second'), at)).toBeUndefined();
   expect(await claimSignInMail(mail('first'), new Date(at.getTime() + 180_001))).toBeUndefined();
 });
+it('preserves in-progress sign-in windows across an upgrade without copying browser bindings', async () => {
+  const db = getDb();
+  await createSignInClaim({ ...input, binding: { username: 'Morgan@example.com', attempt: 'verification' } });
+  await db.exec('DROP TABLE gws_ea_inbox_sign_in_windows');
+  await signInWindowsMigration.up(db);
+  await recoverSignInClaims(new Date(at.getTime() + 360_000));
+  expect(await getSignInClaim(input.id)).toBeUndefined();
+  const rows = await db.all('SELECT * FROM gws_ea_inbox_sign_in_windows');
+  expect(rows).toHaveLength(1);
+  expect(JSON.stringify(rows)).not.toMatch(/shop|morgan|verification/iu);
+  expect(await matchesSignInWindow(db, mail('late', 190_000, 'shop.example', 'morgan@example.com'))).toBe(true);
+  expect(await matchesSignInWindow(db, mail('other', 10, 'shop.example', 'juno@example.com'))).toBe(false);
+});
+
 it('ignores mail before the claim and from foreign domains', async () => {
   await createSignInClaim(input);
   expect(await claimSignInMail(mail('old', -1), at)).toBeUndefined();
   expect(await claimSignInMail(mail('foreign', 1, 'evil.example'), at)).toBeUndefined();
+  expect(await matchesSignInWindow(getDb(), mail('old', -1))).toBe(false);
+  expect(await matchesSignInWindow(getDb(), mail('foreign', 1, 'evil.example'))).toBe(false);
 });
 it("keeps the assistant's claims and drops principal ones when principal relays retire", async () => {
   await getDb().exec('DROP TABLE gws_ea_browser_sign_in_claims');

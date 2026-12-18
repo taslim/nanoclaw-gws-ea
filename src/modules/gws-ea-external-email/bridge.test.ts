@@ -112,7 +112,7 @@ import {
   threadPlacement,
 } from '../gws-ea-inbox/thread-map.js';
 import { FakeGmailThreads } from '../gws-ea-inbox/testing/fake-gmail-threads.js';
-import { MAX_ATTACHMENT_BYTES } from '../gws-ea-inbox/route-mail.js';
+import { MAX_ATTACHMENT_BYTES } from '../gws-ea-inbox/mime.js';
 import { closeMatter, getMatter, openMatter, placeInMatter, placeNowhere } from '../gws-ea-matters/db.js';
 import '../gws-ea-matters/index.js';
 import { hostSources } from '../gws-ea-matters/live.js';

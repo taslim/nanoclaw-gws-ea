@@ -11,6 +11,8 @@
  *   (principal-reply.ts), or through `email_send` at any time.
  *   `external-email` writes only with `email_send`, and only to the thread's
  *   addresses (outbound.ts, recipients.ts).
+ * - Only main may use `email_forward` to send one selected message in a
+ *   fresh conversation with explicit recipients (forward.ts).
  * - Mail is the principal's only when Gmail verified that the domain of one
  *   of their addresses sent it (authentication.ts). Mail in their name that
  *   Gmail could not verify is outside mail, and the principal hears of it
@@ -57,12 +59,14 @@ import {
   gwsEaInboxDropThreadHoldsMigration,
   gwsEaInboxEmailChannelMigration,
   gwsEaInboxMessageOriginMigration,
+  gwsEaInboxRefusedSendsMigration,
   gwsEaInboxMigration,
   gwsEaInboxRelativeFilePathsMigration,
   gwsEaInboxThreadAccountsMigration,
   gwsEaInboxThreadPlacementMigration,
   gwsEaInboxUnsignedNoticesMigration,
 } from './migration.js';
+import { EMAIL_FORWARD_ACTION, EMAIL_FORWARD_GUARD, emailForwardHandler } from './forward.js';
 import {
   EMAIL_SEND_ACTION,
   EMAIL_SEND_GUARD,
@@ -83,6 +87,7 @@ import {
 } from './thread-map.js';
 import { ensureInbox, ensurePrincipalConversation } from './wiring-policy.js';
 import { threadAuthenticationMigration } from './thread-authentication-migration.js';
+import { signInWindowsMigration } from './sign-in-windows.js';
 import '../gws-ea-whereabouts/index.js';
 
 registerMigration(gwsEaInboxMigration);
@@ -95,6 +100,8 @@ registerMigration(gwsEaInboxThreadAccountsMigration);
 registerMigration(gwsEaInboxThreadPlacementMigration);
 registerMigration(threadAuthenticationMigration);
 registerMigration(gwsEaInboxMessageOriginMigration);
+registerMigration(signInWindowsMigration);
+registerMigration(gwsEaInboxRefusedSendsMigration);
 
 let live: Inbox | undefined;
 
@@ -123,6 +130,7 @@ registerRecipientResolver(EMAIL_CHANNEL_TYPE, (send) =>
   send.platformId === PRINCIPAL_PLATFORM_ID ? principalRecipients(send) : [],
 );
 
+registerDeliveryAction(EMAIL_FORWARD_ACTION, emailForwardHandler, EMAIL_FORWARD_GUARD);
 registerDeliveryAction(EMAIL_SEND_ACTION, emailSendHandler, EMAIL_SEND_GUARD);
 registerOutboundGuard(OUTSIDE_EMAIL_GUARD_ID, judgeOutsideEmail);
 
@@ -296,6 +304,7 @@ export {
   type GmailMessageRef,
 } from './gmail-api.js';
 export { getInboxHealth, type InboxHealth } from './health.js';
+export { EMAIL_FORWARD_ACTION } from './forward.js';
 export { EMAIL_SEND_ACTION } from './outbound.js';
 export { EMAIL_CHANNEL_TYPE, INBOX_PLATFORM_ID, PRINCIPAL_PLATFORM_ID } from './runtime.js';
 export { ensureInbox, ensurePrincipalConversation, getInboxMessagingGroupId } from './wiring-policy.js';

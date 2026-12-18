@@ -237,7 +237,13 @@ const POLICY: Policy = {
     'gws-ea-chat/subscription.ts': {
       target_resource: "a field in the filter the host sends Google's Workspace Events API",
     },
+    'gws-ea-inbox/quoted-html.ts': {
+      gmail_quote: 'the quoted text class in Gmail markup',
+      gmail_quote_container: 'the outer container class in Gmail markup',
+      gmail_attr: 'the attribution class in Gmail markup',
+    },
     'gws-ea-inbox/render.ts': {
+      gmail_quote_container: 'the outer container class in Gmail markup',
       gmail_quote: 'an HTML class in the reply markup, as Gmail writes a quoted message',
       gmail_attr: 'an HTML class in the reply markup, as Gmail writes the line above a quote',
     },

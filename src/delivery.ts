@@ -473,7 +473,7 @@ export function registerOutboundGuard(id: string, guard: OutboundGuard): void {
 }
 
 /** Only an explicit allow from every guard lets a send through. */
-async function assertOutboundAllowed(send: OutboundSend): Promise<void> {
+export async function assertOutboundAllowed(send: OutboundSend): Promise<void> {
   for (const [id, guard] of outboundGuards) {
     let decision: OutboundGuardDecision;
     try {

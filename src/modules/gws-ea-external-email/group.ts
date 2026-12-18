@@ -41,7 +41,7 @@ export const EXTERNAL_EMAIL_TOOLS_CAPABILITY = 'gws-ea-email-external';
 
 registerCapability(MAIN_EMAIL_CAPABILITY, {
   description:
-    'email_handoff, email_principal: hand external-email work in an email thread, and email the principal in one of theirs',
+    'email_handoff, email_principal, email_forward for delegating replies, emailing the principal and forwarding selected Gmail messages',
   default: 'on',
   instructions: [MAIN_EMAIL_CAPABILITY],
 });

@@ -52,12 +52,14 @@ import type { GmailApi, GmailMessage } from '../gws-ea-inbox/gmail-api.js';
 import { setActiveInbox, type InboxRuntime } from '../gws-ea-inbox/runtime.js';
 import { getSignInClaim } from '../gws-ea-inbox/claims.js';
 import { gwsEaInboxMigration } from '../gws-ea-inbox/migration.js';
+import { signInWindowsMigration } from '../gws-ea-inbox/sign-in-windows.js';
 import { registerMigration } from '../../db/migrations/index.js';
 import '../gws-ea-profile/index.js';
 import { addPrincipalAddress } from '../gws-ea-profile/db.js';
 import { recordWebAlias } from '../gws-ea-profile/testing/web-alias.js';
 
 registerMigration(gwsEaInboxMigration);
+registerMigration(signInWindowsMigration);
 registerSignInMailDelivery();
 
 /** The assistant's web alias: its email on every site. */
@@ -712,6 +714,7 @@ describe('a signup waiting for its email verification', () => {
   });
 
   it("opens no wait for an account outside the assistant's mailbox, or without an inbox", async () => {
+    expect(await openSignupVerification({ ...signup, username: 'juno' })).toBe(false);
     expect(await openSignupVerification({ ...signup, username: 'morgan.ellery@elsewhere.example' })).toBe(false);
     setActiveInbox(undefined);
     expect(await openSignupVerification(signup)).toBe(false);

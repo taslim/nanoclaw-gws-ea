@@ -102,6 +102,7 @@ import {
   headerValues,
   htmlLinks,
   isBounceSenderAddress,
+  MAX_ATTACHMENT_BYTES,
   NON_FAILURE_DSN_ACTIONS,
   parseAddressList,
   splitQuoted,
@@ -127,8 +128,6 @@ import { cap, untrusted, untrustedLine } from './untrusted.js';
 
 /** Messages one sender may route per hour; the rest are dropped. The principal is never limited. */
 export const MESSAGES_PER_SENDER_PER_HOUR = 10;
-/** Gmail's largest attachment; a bigger file arrives as a note with its name and size. */
-export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 const BODY_LIMIT = 20_000;
 /** The most of an outsider's held email that main reads; external-email reads up to `BODY_LIMIT`. */
 const PLACEMENT_LIMIT = 4_000;

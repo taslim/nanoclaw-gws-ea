@@ -20,6 +20,9 @@ import type { OutboundFile } from '../../channels/adapter.js';
 import { EMAIL_PATTERN } from '../../gws-ea/validation.js';
 import { RECONCILIATION_HEADERS, type GmailMessage, type GmailMessagePart } from './gmail-api.js';
 
+/** Total decoded file budget when copying mail through the inbox. */
+export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+
 export interface MailHeader {
   readonly name: string;
   readonly value: string;
@@ -35,6 +38,7 @@ export interface MailAttachment {
   /** As the sender named it; empty when they named it nothing. */
   readonly filename: string;
   readonly mimeType: string;
+  readonly contentId?: string;
   /** Bytes, as Gmail reports it. */
   readonly size: number;
   /** What Gmail fetches it by, when its bytes are not inline. */
@@ -80,7 +84,7 @@ export interface ParsedMail {
    * is none, with what the HTML quotes marked `> ` so it stays apart.
    */
   readonly text: string;
-  /** The HTML part as sent, for links; shown only in isolated host sign-in tasks. */
+  /** Untrusted original HTML for host inspection and sanitized quotes. */
   readonly html: string | undefined;
   readonly attachments: readonly MailAttachment[];
   /** When Gmail received it, from `internalDate`; undefined when Gmail gave none. */
@@ -301,7 +305,7 @@ export function isDeliveryStatusReport(headers: readonly MailHeader[]): boolean 
   return /^\s*multipart\/report\b/iu.test(unfolded) && DELIVERY_STATUS_REPORT_TYPE.test(unfolded);
 }
 
-function partMimeType(part: GmailMessagePart): string {
+export function partMimeType(part: GmailMessagePart): string {
   const explicit = (part.mimeType ?? '').trim().toLowerCase();
   if (explicit !== '') return explicit;
   const fromHeader = headerValue(part.headers ?? [], 'Content-Type') ?? '';
@@ -532,10 +536,14 @@ function htmlBodyText(html: string): string {
 
 function attachmentOf(part: GmailMessagePart): MailAttachment {
   const { attachmentId, data } = part.body ?? {};
+  const contentId = headerValue(part.headers ?? [], 'Content-ID')
+    ?.trim()
+    .replace(/^<([^<>]+)>$/u, '$1');
   return {
     filename: part.filename ?? '',
     mimeType: (part.mimeType ?? 'application/octet-stream').toLowerCase(),
     size: part.body?.size ?? 0,
+    ...(contentId ? { contentId } : {}),
     ...(attachmentId === undefined ? {} : { attachmentId }),
     ...(attachmentId === undefined && data !== undefined ? { data } : {}),
   };
@@ -795,6 +803,11 @@ export function splitQuoted(text: string, subject = ''): { readonly own: string;
 // Outbound
 // ---------------------------------------------------------------------------
 
+export interface MailFile extends OutboundFile {
+  /** A fresh host-generated identifier for an inline image. */
+  readonly inlineId?: string;
+}
+
 export interface OutgoingMail {
   readonly from: Mailbox;
   /** The recipients, exactly as placed; together they are what the audience check saw. */
@@ -811,7 +824,7 @@ export interface OutgoingMail {
   /** The body as `renderEmail` made it: the plain text it was written in, and its HTML. */
   readonly text: string;
   readonly html: string;
-  readonly attachments?: readonly OutboundFile[];
+  readonly attachments?: readonly MailFile[];
   readonly date: Date;
 }
 
@@ -982,11 +995,19 @@ const ATTACHMENT_TYPES: Readonly<Record<string, string>> = {
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
   gif: 'image/gif',
+  webp: 'image/webp',
+  html: 'text/html',
+  eml: 'message/rfc822',
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
   zip: 'application/zip',
 };
+
+export function unnamedAttachment(type: string, index: number): string {
+  const extension = Object.keys(ATTACHMENT_TYPES).find((key) => ATTACHMENT_TYPES[key] === type);
+  return `attachment-${index}.${extension ?? 'bin'}`;
+}
 
 /** A file's name as a parameter: quoted when it is plain ASCII, RFC 2231 encoded when it is not. */
 function fileParameter(name: 'name' | 'filename', filename: string): string {
@@ -999,13 +1020,27 @@ function fileParameter(name: 'name' | 'filename', filename: string): string {
   return `${name}*=UTF-8''${encoded}`;
 }
 
-function attachmentEntity(file: OutboundFile): Entity {
+function attachmentEntity(file: MailFile): Entity {
   const extension = /\.([A-Za-z0-9]+)$/u.exec(file.filename)?.[1]?.toLowerCase() ?? '';
-  const type = ATTACHMENT_TYPES[extension] ?? 'application/octet-stream';
+  const declared =
+    file.mimeType && /^[a-z0-9][a-z0-9.+-]*\/[a-z0-9][a-z0-9.+-]*$/iu.test(file.mimeType)
+      ? file.mimeType
+      : (ATTACHMENT_TYPES[extension] ?? 'application/octet-stream');
+  // Base64 would be invalid on a message or multipart container. A copied
+  // calendar is a download, not a fresh invitation from the assistant.
+  const type =
+    /^(?:message\/|multipart\/)/iu.test(declared) || file.mimeType?.toLowerCase() === 'text/calendar'
+      ? 'application/octet-stream'
+      : declared;
+  if (file.inlineId && !/^[a-z0-9.-]+@[a-z0-9.-]+$/iu.test(file.inlineId)) throw new Error('Invalid inline image id');
   return {
     headers: [
       headerLine('Content-Type', `${type}; ${fileParameter('name', file.filename)}`),
-      headerLine('Content-Disposition', `attachment; ${fileParameter('filename', file.filename)}`),
+      headerLine(
+        'Content-Disposition',
+        `${file.inlineId ? 'inline' : 'attachment'}; ${fileParameter('filename', file.filename)}`,
+      ),
+      ...(file.inlineId ? [`Content-ID: <${file.inlineId}>`] : []),
       'Content-Transfer-Encoding: base64',
     ],
     body: (file.data.toString('base64').match(/.{1,76}/gu) ?? []).join('\r\n'),
@@ -1013,10 +1048,11 @@ function attachmentEntity(file: OutboundFile): Entity {
 }
 
 /** Parts under a fresh random boundary, which no part can contain by chance. */
-function multipart(subtype: 'alternative' | 'mixed', parts: readonly Entity[]): Entity {
+function multipart(subtype: 'alternative' | 'mixed' | 'related', parts: readonly Entity[]): Entity {
   const boundary = `=_${randomBytes(12).toString('hex')}`;
+  const rootType = subtype === 'related' ? ' type="text/html";' : '';
   return {
-    headers: [headerLine('Content-Type', `multipart/${subtype}; boundary="${boundary}"`)],
+    headers: [headerLine('Content-Type', `multipart/${subtype};${rootType} boundary="${boundary}"`)],
     body: `${parts.map((part) => `--${boundary}\r\n${serialize(part)}\r\n`).join('')}--${boundary}--`,
   };
 }
@@ -1028,8 +1064,11 @@ function multipart(subtype: 'alternative' | 'mixed', parts: readonly Entity[]): 
  */
 export function buildMime(mail: OutgoingMail): string {
   const headers = addressingHeaders(mail);
-  const body = multipart('alternative', [textEntity('plain', mail.text), textEntity('html', mail.html)]);
-  const files = mail.attachments ?? [];
+  const inline = (mail.attachments ?? []).filter((file) => file.inlineId);
+  const files = (mail.attachments ?? []).filter((file) => !file.inlineId);
+  const html = textEntity('html', mail.html);
+  const rich = inline.length ? multipart('related', [html, ...inline.map(attachmentEntity)]) : html;
+  const body = multipart('alternative', [textEntity('plain', mail.text), rich]);
   const root = files.length === 0 ? body : multipart('mixed', [body, ...files.map(attachmentEntity)]);
   return serialize({ headers: [...headers, ...root.headers], body: root.body });
 }

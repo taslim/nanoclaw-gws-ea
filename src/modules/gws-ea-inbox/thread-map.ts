@@ -126,7 +126,7 @@ export async function findThreadFor(message: MessageThreading): Promise<Thread |
   const rows = await db.all<{ rfc_message_id: string; thread_key: string }>(
     `SELECT rfc_message_id, thread_key FROM gws_ea_thread_messages WHERE rfc_message_id IN (${list})
      UNION
-     SELECT rfc_message_id, thread_key FROM gws_ea_thread_sends WHERE rfc_message_id IN (${list})`,
+     SELECT rfc_message_id, thread_key FROM gws_ea_thread_sends WHERE state <> 'refused' AND rfc_message_id IN (${list})`,
     ...answered,
     ...answered,
   );
@@ -180,7 +180,7 @@ async function findOutboundByMessageIds(ids: readonly string[]): Promise<Outboun
 
   const sendRows = await db.all<{ rfc_message_id: string; thread_key: string; side: ThreadSide }>(
     `SELECT rfc_message_id, thread_key, side FROM gws_ea_thread_sends
-      WHERE rfc_message_id IN (${list})
+      WHERE state <> 'refused' AND rfc_message_id IN (${list})
       ORDER BY created_at DESC, id DESC`,
     ...normalized,
   );
@@ -222,7 +222,7 @@ export async function findOutboundThreadForBounce(message: BounceThreading): Pro
 
   const sentRecord = await db.get<{ side: ThreadSide }>(
     `SELECT side FROM gws_ea_thread_sends
-      WHERE thread_key = ?
+      WHERE state <> 'refused' AND thread_key = ?
       ORDER BY created_at DESC, id DESC LIMIT 1`,
     thread.thread_key,
   );
@@ -707,6 +707,7 @@ export interface NewSend {
 export type SendRecord = NewSend &
   (
     | { readonly state: 'pending'; readonly gmailMessageId: null }
+    | { readonly state: 'refused'; readonly gmailMessageId: null }
     | { readonly state: 'sent'; readonly gmailMessageId: string }
   );
 
@@ -717,16 +718,15 @@ export interface SentMessage {
   readonly rfcMessageId: string;
 }
 
-interface SendRow {
+type SendRow = {
   id: string;
   content_hash: string;
   rfc_message_id: string;
-  gmail_message_id: string | null;
-}
+} & ({ state: 'pending' | 'refused'; gmail_message_id: null } | { state: 'sent'; gmail_message_id: string });
 
 export async function findSend(scope: SendScope, contentHash: string): Promise<SendRecord | undefined> {
   const row = await getDb().get<SendRow>(
-    `SELECT id, content_hash, rfc_message_id, gmail_message_id FROM gws_ea_thread_sends
+    `SELECT id, content_hash, rfc_message_id, state, gmail_message_id FROM gws_ea_thread_sends
       WHERE thread_key = ? AND side = ? AND content_hash = ?
       ORDER BY created_at, id LIMIT 1`,
     scope.threadKey,
@@ -735,10 +735,9 @@ export async function findSend(scope: SendScope, contentHash: string): Promise<S
   );
   if (!row) return undefined;
   const send: NewSend = { id: row.id, scope, contentHash: row.content_hash, rfcMessageId: row.rfc_message_id };
-  // The table ties a Gmail id to `sent`, and its absence to `pending`.
-  return row.gmail_message_id === null
-    ? { ...send, state: 'pending', gmailMessageId: null }
-    : { ...send, state: 'sent', gmailMessageId: row.gmail_message_id };
+  return row.state === 'sent'
+    ? { ...send, state: row.state, gmailMessageId: row.gmail_message_id }
+    : { ...send, state: row.state, gmailMessageId: null };
 }
 
 /** Written before Gmail is called. */
@@ -757,6 +756,16 @@ export async function insertPendingSend(send: NewSend, at: string): Promise<void
   );
 }
 
+/** A refused POST must never become another opportunity to send the same request. */
+export async function recordRefusal(id: string, at: string): Promise<void> {
+  const result = await getDb().run(
+    "UPDATE gws_ea_thread_sends SET state = 'refused', updated_at = ? WHERE id = ? AND state = 'pending'",
+    at,
+    id,
+  );
+  if (!result.changes) throw new Error('The send is no longer pending.');
+}
+
 /** Safe to repeat. */
 export async function recordSent(send: Pick<NewSend, 'id' | 'scope'>, sent: SentMessage, at: string): Promise<void> {
   const db = getDb();
@@ -766,12 +775,15 @@ export async function recordSent(send: Pick<NewSend, 'id' | 'scope'>, sent: Sent
       send.id,
     );
     const sentAt = existing?.created_at && existing.created_at < at ? existing.created_at : at;
-    await db.run(
-      "UPDATE gws_ea_thread_sends SET state = 'sent', gmail_message_id = ?, updated_at = ? WHERE id = ?",
+    const result = await db.run(
+      `UPDATE gws_ea_thread_sends SET state = 'sent', gmail_message_id = ?, updated_at = ?
+       WHERE id = ? AND (state = 'pending' OR (state = 'sent' AND gmail_message_id = ?))`,
       sent.gmailMessageId,
       at,
       send.id,
+      sent.gmailMessageId,
     );
+    if (!result.changes) throw new Error('The send cannot be recorded as sent.');
     await recordThreadMessage(
       {
         threadKey: send.scope.threadKey,
@@ -787,7 +799,7 @@ export async function recordSent(send: Pick<NewSend, 'id' | 'scope'>, sent: Sent
 }
 
 /** Forget a send of these words once delivery recorded it (`sent`) or gave up on it (`pending`). */
-export async function deleteSends(scope: SendScope, contentHash: string, state: SendRecord['state']): Promise<void> {
+export async function deleteSends(scope: SendScope, contentHash: string, state: 'pending' | 'sent'): Promise<void> {
   await getDb().run(
     'DELETE FROM gws_ea_thread_sends WHERE thread_key = ? AND side = ? AND content_hash = ? AND state = ?',
     scope.threadKey,

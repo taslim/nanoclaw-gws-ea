@@ -18,6 +18,7 @@ import {
   cancelBooking,
   changeBooking,
   EMAIL_REQUEST_TIMEOUT_MS,
+  emailForward,
   emailHandoff,
   emailSend,
   emailToPrincipal,
@@ -108,6 +109,11 @@ describe('the email tools', () => {
           people: ['sales@acme.example', 'ops@acme.example'],
           message: 'Ask sales for their quote, copying ops.',
         },
+      ],
+      [
+        emailForward,
+        'email_forward',
+        { message_id: 'm1', to: ['dana@acme.example'], cc: ['jane@acme.example'], note: 'For you.' },
       ],
       [emailToPrincipal, 'email_send', { thread_key: 'mail-inbound-2', text: 'Booked: Tuesday at 12:30.' }],
       [signInReply, 'sign_in_reply', { kind: 'code', value: '642981' }],
@@ -319,6 +325,9 @@ describe('the email tools', () => {
   it('refuse a call missing what it needs without sending anything, saying what is missing', async () => {
     const cases: Array<[McpToolDefinition, Record<string, unknown>, RegExp]> = [
       [emailHandoff, { people: ['remy@friend.example'] }, /message is required/],
+      [emailForward, { message_id: 'm1' }, /to is required/],
+      [emailForward, { to: ['dana@acme.example'] }, /message_id is required/],
+      [emailForward, { message_id: 'm1', to: ['dana@acme.example'], files: ['private.txt'] }, /files/],
       [emailToPrincipal, { text: 'Booked.' }, /thread_key is required/],
       [emailSend, { subject: 'Hello' }, /text is required/],
       [tellMain, {}, /account is required/],

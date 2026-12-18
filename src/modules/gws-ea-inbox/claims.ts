@@ -5,9 +5,9 @@ import { activeInbox } from './runtime.js';
 import { dkimAlignedToSite } from './authentication.js';
 import { reserveSignInMessage } from './db.js';
 import type { ParsedMail } from './mime.js';
+import { rememberSignInWindow, signInAccount, SIGN_IN_CLAIM_LIFETIME_MS } from './sign-in-windows.js';
 
-/** The host binding and withheld email expire together. */
-export const SIGN_IN_CLAIM_LIFETIME_MS = 180_000;
+export { SIGN_IN_CLAIM_LIFETIME_MS };
 export interface SignInClaim {
   readonly id: string;
   readonly job_id: string;
@@ -62,6 +62,7 @@ export async function createSignInClaim(input: {
       new Date(at.getTime() + SIGN_IN_CLAIM_LIFETIME_MS).toISOString(),
       'waiting',
     );
+    await rememberSignInWindow(getDb(), at.toISOString(), domain, input.binding);
   });
   activeInbox()?.wakeSignIn();
   return (await getSignInClaim(input.id))!;
@@ -69,10 +70,18 @@ export async function createSignInClaim(input: {
 
 /** A signup's verification claim names the account it created: it takes only mail addressed to that account. */
 function addressedTo(claim: SignInClaim, mail: ParsedMail): boolean {
-  const binding: unknown = JSON.parse(claim.binding_json);
-  if (!isRecord(binding) || typeof binding.username !== 'string') return true;
-  const account = binding.username.toLowerCase();
+  const account = signInAccount(JSON.parse(claim.binding_json));
+  if (account === undefined) return true;
   return [...mail.to, ...mail.cc].some((mailbox) => mailbox.address.toLowerCase() === account);
+}
+
+function matchesClaim(claim: SignInClaim, mail: ParsedMail): boolean {
+  return (
+    mail.receivedAt !== undefined &&
+    mail.receivedAt.getTime() >= Date.parse(claim.since_at) &&
+    dkimAlignedToSite(mail.headers, claim.domain) &&
+    addressedTo(claim, mail)
+  );
 }
 
 /** The inbox reserves the first verified fresh message, atomically. Replays return the same claim. */
@@ -85,12 +94,7 @@ export async function claimSignInMail(mail: ParsedMail, at = new Date()): Promis
       at.toISOString(),
     );
     for (const claim of claims) {
-      if (
-        mail.receivedAt!.getTime() < Date.parse(claim.since_at) ||
-        !dkimAlignedToSite(mail.headers, claim.domain) ||
-        !addressedTo(claim, mail)
-      )
-        continue;
+      if (!matchesClaim(claim, mail)) continue;
       if (claim.gmail_message_id !== null) {
         if (claim.gmail_message_id === mail.id) return claim;
         continue;
