@@ -6,7 +6,7 @@
  */
 import fs from 'node:fs';
 import http from 'node:http';
-import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core';
+import { chromium, errors, type Browser, type BrowserContext, type Page } from 'playwright-core';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const ROOT = await vi.hoisted(async () => {
@@ -68,6 +68,7 @@ import { setBrowserAdmissionReady } from './group.js';
 import { useAvailableBrowser } from './testing/browser-runtime.js';
 import { testLoginStore } from './testing/login-store.js';
 import { secureJobPage } from './connection.js';
+import { prepareClick } from './click.js';
 import {
   activateNativeActionControl,
   inspectNativeActionControl,
@@ -1554,6 +1555,8 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
     ['book', 'pointer up only'],
     ['book', 'document replaced'],
     ['book', 'changed after down'],
+    ['book', 'changed seat value'],
+    ['book', 'seat value changes on press'],
     ['book', 'missing currency'],
     ['choose', 'unparseable total'],
     ['book', 'unknown currency'],
@@ -1642,6 +1645,17 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       );
     if (scenario === 'title and text')
       await page.locator('button').evaluate((button) => button.setAttribute('title', 'Reserve a seat'));
+    if (scenario === 'changed seat value' || scenario === 'seat value changes on press') {
+      await setBody(
+        '<select name="seat"><option value="PRIVATE_A">Front row</option></select><button onclick="this.dataset.clicked=1">Reserve Tickets</button>',
+      );
+      if (scenario === 'seat value changes on press')
+        await page.locator('button').evaluate((button) => {
+          button.onpointerdown = () => {
+            button.ownerDocument.querySelector('option')!.value = 'PRIVATE_B';
+          };
+        });
+    }
     if (scenario.includes('during') || scenario === 'temporary overlay')
       await setBody(`<p>Total $75.00</p>
         <button onclick="this.dataset.clicked = 1" onpointerdown="this.dataset.down = 1">Reserve Tickets</button>`);
@@ -1791,6 +1805,7 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
     expect(card).toContain('Reserve Tickets');
     expect(card).toContain('tix.example');
     expect(card).not.toMatch(/PRIVATE_|https?:|\/browser\/|judge_confirm|errand-/u);
+    expect(decision!.binding_json).not.toContain('PRIVATE_A');
     expect(card).toContain('75.00');
     expect(await page.locator('button').getAttribute('data-clicked')).toBeNull();
     const reply = decisionReply(approval!.approval_id, 'approve');
@@ -1804,6 +1819,20 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       await page.locator('div').evaluate((clock) => {
         clock.textContent = 'Time remaining: 01:59';
       });
+    if (scenario === 'changed seat value' || scenario === 'seat value changes on press') {
+      if (scenario === 'changed seat value')
+        await page.locator('option').evaluate((option) => {
+          option.value = 'PRIVATE_B';
+        });
+      expect(await reserve()).toMatchObject({
+        status: 'stopped',
+        reason: 'needs_principal',
+        cause: scenario === 'changed seat value' ? 'judge_confirm' : 'effect_outcome_unknown',
+      });
+      expect((await coordinator.getDecision(decision!.id))?.status).toBe('superseded');
+      expect(await page.locator('[data-clicked]').count()).toBe(0);
+      return;
+    }
     if (scenario === 'changed after down') {
       expect(await reserve()).toMatchObject({
         status: 'stopped',
@@ -1938,8 +1967,19 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
     expect(deliver).toHaveBeenCalledTimes(2);
   });
 
-  it.each(['valid', 'expired', 'changed mandate', 'changed on focus', 'no ref'] as const)(
-    'enforces the web approval at Enter dispatch (%s)',
+  const keyScenarios = [
+    'valid',
+    'expired',
+    'changed mandate',
+    'changed on focus',
+    'no ref',
+    'unsupported key',
+    'select all',
+    'long label',
+    'changed label suffix',
+  ] as const;
+  it.each(keyScenarios)(
+    'enforces the web approval at key dispatch for the exact reviewed control (%s)',
     async (scenario) => {
       const { context, coordinator, errand } = await setupBrowserErrand({
         identityContext: 'principal',
@@ -1949,6 +1989,9 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       await setBody(
         `<p>Total $75.00</p><button onkeydown="if(event.key==='Enter' && event.isTrusted)this.dataset.submitted='yes'">Reserve Tickets</button>`,
       );
+      const label = 'Reserve Tickets ' + 'at this venue '.repeat(18);
+      if (scenario === 'long label' || scenario === 'changed label suffix')
+        await page.locator('button').evaluate((button, label) => button.setAttribute('aria-label', label + 'A'), label);
       const evaluateJudge = vi.fn(async () => ({
         ok: true,
         warm: true,
@@ -1965,14 +2008,14 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       }));
       const press = async () => {
         const obs = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
-        const ref = /button "Reserve Tickets"[^\n]*\[ref=(e\d+)\]/u.exec(obs.observation!.snapshot)![1]!;
+        const ref = /button "Reserve Tickets[^"\n]*"[^\n]*\[ref=(e\d+)\]/u.exec(obs.observation!.snapshot)![1]!;
         return executeBrowserBatch(
           context,
           {
             actions: [
               {
                 kind: 'key',
-                key: 'Enter',
+                key: scenario === 'unsupported key' ? 'ArrowDown' : scenario === 'select all' ? 'Control+a' : 'Enter',
                 effect: 'book',
                 ...(scenario === 'no ref' ? {} : { ref, generation: obs.observation!.generation }),
               },
@@ -1984,11 +2027,15 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       const offered = await press();
       expect(offered.reason).toBe('needs_principal');
       const d = (await coordinator.getOpenDecision(errand.id))!;
-      if (scenario === 'no ref') {
+      expect(offered.decision_id).toEqual(expect.any(String));
+      expect(offered.decision_id).toBe(d.id);
+      if (scenario === 'no ref' || scenario === 'unsupported key' || scenario === 'select all') {
+        if (scenario !== 'no ref') expect(evaluateJudge).not.toHaveBeenCalled();
         expect(d.binding_json).toBeNull();
         expect(JSON.parse(d.prompt_json).options).toEqual(['Stop']);
         return;
       }
+      expect(JSON.parse(d.prompt_json).options).toEqual(['Approve', 'Deny']);
       expect(
         (
           await answerErrandDecision({
@@ -2000,6 +2047,8 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
           })
         ).ok,
       ).toBe(true);
+      if (scenario === 'changed label suffix')
+        await page.locator('button').evaluate((button, label) => button.setAttribute('aria-label', label + 'B'), label);
       const consume = coordinator.consumeAnsweredJudgeConfirmDecision.bind(coordinator);
       const claim = vi
         .spyOn(ErrandControlCoordinator.prototype, 'consumeAnsweredJudgeConfirmDecision')
@@ -2021,7 +2070,7 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
         });
       const result = await press();
       expect(claim).toHaveBeenCalledOnce();
-      if (scenario === 'valid') {
+      if (scenario === 'valid' || scenario === 'long label') {
         expect(result.status).toBe('completed');
         expect(await page.locator('button').getAttribute('data-submitted')).toBe('yes');
       } else {
@@ -2030,6 +2079,155 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       }
     },
   );
+
+  it('distinguishes a stalled click-point search from a detached handle', async () => {
+    await page.goto(baseUrl);
+    await setBody('<button>Reserve</button>');
+    const button = await page.locator('button').elementHandle();
+    const detached = new Error('Element is not attached');
+    const evaluate = vi
+      .spyOn(button, 'evaluate')
+      .mockRejectedValueOnce(detached)
+      .mockImplementationOnce(() => new Promise<never>(() => {}));
+    await expect(prepareClick(button, 500)).rejects.toBe(detached);
+    await expect(prepareClick(button, 500)).rejects.toBeInstanceOf(errors.TimeoutError);
+    expect(evaluate).toHaveBeenCalledTimes(2);
+    await button.dispose();
+  });
+
+  it.each(['pointermove', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'keydown', 'keypress'] as const)(
+    'withholds remaining input when the document rewrites on %s',
+    async (phase) => {
+      await page.goto(baseUrl);
+      await setBody('<button>Reserve</button>');
+      const button = await page.locator('button').elementHandle();
+      await button.evaluate((node, phase) => {
+        node.addEventListener(
+          phase,
+          () => {
+            const doc = node.ownerDocument;
+            doc.open();
+            doc.write('<!doctype html><body></body>');
+            doc.close();
+            doc.body.append(node);
+            node.textContent = 'Changed terms';
+            for (const event of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'keypress', 'keyup']) {
+              doc.defaultView!.addEventListener(
+                event,
+                () => {
+                  node.dataset.received ??= event;
+                },
+                true,
+              );
+            }
+          },
+          { once: true },
+        );
+      }, phase);
+      const keyboard = phase === 'keydown' || phase === 'keypress';
+      if (keyboard) await button.focus();
+      const binding = await inspectNativeActionControl(button);
+      if (!binding) throw new Error('Missing reservation binding.');
+      const result = await activateNativeActionControl(
+        button,
+        binding,
+        Date.now() + 5000,
+        async () => true,
+        keyboard ? { kind: 'key', key: 'Enter' } : { kind: 'click' },
+      );
+      expect(await button.textContent()).toBe('Changed terms');
+      expect(await button.getAttribute('data-received')).toBeNull();
+      expect(result).toBe(phase === 'pointermove' ? 'changed' : 'uncertain');
+      expect(await inspectNativeActionControl(button)).toBeUndefined();
+      await button.dispose();
+      // Aborting a press must not poison the next protected document.
+      await page.goto(baseUrl);
+      await setBody('<button onclick="this.dataset.placed=event.isTrusted">Reserve</button>');
+      const next = await page.locator('button').elementHandle();
+      const fresh = await inspectNativeActionControl(next);
+      if (!fresh) throw new Error('Missing new reservation binding.');
+      expect(
+        await activateNativeActionControl(next, fresh, Date.now() + 5000, async () => true, { kind: 'click' }),
+      ).toBe('activated');
+      expect(await next.getAttribute('data-placed')).toBe('true');
+      await next.dispose();
+    },
+  );
+
+  it.each(['Enter', 'Space', 'Shift+Enter', 'Shift+Space'])(
+    'sends only the reviewed activation key and modifiers (%s)',
+    async (key) => {
+      await page.goto(baseUrl);
+      await setBody('<button>Reserve</button>');
+      const button = await page.locator('button').elementHandle();
+      await button.evaluate((node) => {
+        node.onkeydown =
+          node.onkeypress =
+          node.onkeyup =
+            (ev: Event & { shiftKey: boolean; code: string }) => {
+              if (ev.isTrusted)
+                node.dataset[ev.type] = (node.dataset[ev.type] ?? '') + (ev.shiftKey ? 'Shift+' : '') + ev.code;
+            };
+        node.onclick = (event: Event) => {
+          if (event.isTrusted) node.dataset.click = String(Number(node.dataset.click ?? 0) + 1);
+        };
+        node.focus();
+      });
+      const binding = await inspectNativeActionControl(button);
+      if (!binding) throw new Error('Missing reservation binding.');
+      const result = await activateNativeActionControl(button, binding, Date.now() + 5000, async () => true, {
+        kind: 'key',
+        key,
+      });
+      expect(result).toBe('activated');
+      expect(await button.evaluate((node) => ({ ...node.dataset }))).toEqual({
+        keydown: key,
+        keypress: key,
+        keyup: key,
+        click: '1',
+      });
+      await button.dispose();
+    },
+  );
+
+  it('respects a cancelled keydown without duplicating the site action', async () => {
+    await page.goto(baseUrl);
+    await setBody(`<button onkeydown="event.preventDefault();this.dataset.handled=1"
+      onkeypress="this.dataset.extra=1" onclick="this.dataset.extra=1"
+      onkeyup="this.dataset.released=1">Reserve</button>`);
+    const button = await page.locator('button').elementHandle();
+    await button.focus();
+    const binding = await inspectNativeActionControl(button);
+    if (!binding) throw new Error('Missing reservation binding.');
+    const result = await activateNativeActionControl(button, binding, Date.now() + 5000, async () => true, {
+      kind: 'key',
+      key: 'Enter',
+    });
+    expect(result).toBe('activated');
+    expect(await button.evaluate((node) => ({ ...node.dataset }))).toEqual({ handled: '1', released: '1' });
+    await button.dispose();
+  });
+
+  it('does not release after a takeover during the press', async () => {
+    await page.goto(baseUrl);
+    await setBody(
+      `<button onpointerdown="this.dataset.pressed=1;this.setPointerCapture(event.pointerId)"
+               onpointerup="this.dataset.released=1">Reserve</button>
+       <button onclick="this.dataset.received=event.isTrusted">Cancel</button>`,
+    );
+    const button = await page.getByRole('button', { name: 'Reserve' }).elementHandle();
+    const binding = await inspectNativeActionControl(button);
+    if (!binding) throw new Error('Missing reservation binding.');
+    const authorized = async () => !(await button.getAttribute('data-pressed'));
+    const result = await activateNativeActionControl(button, binding, Date.now() + 5000, authorized, { kind: 'click' });
+    expect(await button.getAttribute('data-pressed')).toBe('1');
+    expect(await button.getAttribute('data-released')).toBeNull();
+    expect(result).toBe('uncertain');
+    await page.getByRole('button', { name: 'Cancel' }).click({ timeout: 1500 });
+    expect(await page.getByRole('button', { name: 'Cancel' }).getAttribute('data-received')).toBe('true');
+    expect(await button.getAttribute('data-released')).toBeNull();
+    await button.dispose();
+  });
 
   it('blocks a reused node if the document removes the guard during the authority check', async () => {
     await page.goto(`${baseUrl}/event`);

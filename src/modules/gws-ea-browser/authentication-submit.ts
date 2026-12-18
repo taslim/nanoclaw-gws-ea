@@ -4,6 +4,14 @@ import { selectors, type BrowserContext, type CDPSession, type ElementHandle, ty
 import { ARM_INPUT_SOURCE, dispatchGuardedInput, type ApprovedInput, type InputOutcome } from './approved-input.js';
 import { attachFrameTarget, frameTreeFrames } from './page-targets.js';
 
+const exactNodeRootsSource = String.raw`
+  const exactNodeRoots = (doc = document) => {
+    const roots = [doc];
+    for (let index = 0; index < roots.length; index++)
+      for (const element of roots[index].querySelectorAll('*')) if (element.shadowRoot) roots.push(element.shadowRoot);
+    return roots;
+  };`;
+
 /**
  * Shared isolated-world root-match + WeakSet event filter for exact-node handoffs (`arm()`).
  * Slotted light-DOM elements cross both `document` and enclosing `<slot>` shadow roots during capture even with
@@ -11,12 +19,7 @@ import { attachFrameTarget, frameTreeFrames } from './page-targets.js';
  * instance eliminates slotted double-fire while still failing closed on forged second dispatches.
  */
 export const EXACT_NODE_HANDOFF_SOURCE = String.raw`
-  const exactNodeRoots = () => {
-    const roots = [document];
-    for (let index = 0; index < roots.length; index++)
-      for (const element of roots[index].querySelectorAll('*')) if (element.shadowRoot) roots.push(element.shadowRoot);
-    return roots;
-  };
+  ${exactNodeRootsSource}
   const exactNodeFilter = () => {
     const seen = new WeakSet();
     return (event) => {
@@ -581,6 +584,22 @@ const readActionNode = String.raw`(node, predictClick = false) => {
   const facts = readCredentialNode(node);
   if (!facts || facts.disabled || node.getAttribute('aria-disabled') === 'true' || !(node instanceof HTMLElement)) return null;
   const label = (${ACTION_LABEL_SOURCE})(node);
+  ${exactNodeRootsSource}
+  // Bind what each choice submits, including inherited fieldset and optgroup
+  // disabling. Only read values on options, radios and checkboxes.
+  const owner = formFor(node);
+  const choice = field => {
+    const identity = [field.type, field.name, field.form === owner, field.matches(':disabled')];
+    if (field.tagName === 'SELECT')
+      return [...identity, Array.from(field.selectedOptions, item => [item.index, item.label, item.value, item.matches(':disabled')])];
+    let checked = field.checked;
+    if (predictClick) {
+      if (field === node) checked = node.type === 'radio' || !checked;
+      else if (node.type === 'radio' && field.type === 'radio' && node.name && field.name === node.name &&
+          field.getRootNode() === node.getRootNode() && field.form === owner) checked = false;
+    }
+    return [...identity, checked, field.value];
+  };
   const hasPaymentField = root => {
     if (root.querySelector('input[autocomplete*="cc-" i],select[autocomplete*="cc-" i],iframe[title*="payment" i],iframe[title*="card number" i]')) return true;
     const cardField = /(?:card|cc)[_ -]?num|cvc|cvv/iu;
@@ -588,7 +607,7 @@ const readActionNode = String.raw`(node, predictClick = false) => {
   };
   // Totals and terms are often outside the form. Bind the rendered document
   // and its enclosing same-origin documents, including history-only URL changes.
-  // Never read editable field values. A cross-origin boundary fails closed.
+  // Never read free-text or password input values. A cross-origin boundary fails closed.
   // A ticking hold must not invalidate every review. Only elide a clock
   // with a countdown label, never event times, amounts or unlabelled numbers.
   const countdown = /\b(time (?:remaining|left)|(?:ends?|expires?) in)(\s*:?\s*)\d{1,3}:[0-5]\d(?::[0-5]\d)?(?=\s|$)/giu;
@@ -597,17 +616,13 @@ const readActionNode = String.raw`(node, predictClick = false) => {
   for (let view = window; ; view = view.parent) {
     const body = view.document.body;
     if (!body) return null;
-    paymentField ||= hasPaymentField(view.document);
+    const choices = [];
+    for (const root of exactNodeRoots(view.document)) {
+      paymentField ||= hasPaymentField(root);
+      for (const field of root.querySelectorAll('select, input[type=radio], input[type=checkbox]')) choices.push(choice(field));
+    }
     const terms = body.innerText.replace(countdown, '$1$2[countdown]');
-    documents.push([view.location.href, terms, Array.from(body.querySelectorAll('select, input[type=radio], input[type=checkbox]'),
-      field => {
-        if (field.tagName === 'SELECT') return Array.from(field.selectedOptions, item => item.index);
-        if (!predictClick) return field.checked;
-        if (field === node) return node.type === 'radio' || !field.checked;
-        if (node.type === 'radio' && field.type === 'radio' && node.name && field.name === node.name &&
-            field.getRootNode() === node.getRootNode() && formFor(field) === formFor(node)) return false;
-        return field.checked;
-      })]);
+    documents.push([view.location.href, terms, choices]);
     if (view === view.top) break;
   }
   const text = documents.map(([, rendered]) => rendered).join('\n');
@@ -616,8 +631,7 @@ const readActionNode = String.raw`(node, predictClick = false) => {
   const instrument = /[•*·x]{3,}\s*\d{4}|\b(?:visa|mastercard|amex|card)\s+(?:ending(?: in)?\s+)?\d{4}\b/iu;
   const paymentTerms = /\b(?:payment\s+(?:method|details)|pay\s+(?:now|with)|card\s+(?:ending|number|on file)|charge(?:d)?\s+(?:your|my|the)|credit card|debit card|auto[- ]?renew)\b/iu;
   const chargeAction = /\b(?:pay|paypal|purchase|subscribe|donate|buy now|place (?:your )?order|confirm (?:and )?payment)\b/iu;
-  const root = node.getRootNode();
-  const payment = paymentField || (root !== document && hasPaymentField(root)) ||
+  const payment = paymentField ||
     instrument.test(text) || paymentTerms.test(text) || chargeAction.test(label) || chargeAction.test(facts.label) ||
     chargeAction.test(node.innerText || '');
   return {document: JSON.stringify(documents), origin: globalThis.origin, label, tag: facts.tag.toLowerCase(), id: facts.id, name: facts.name,
@@ -633,7 +647,7 @@ export async function inspectNativeActionControl(element: ElementHandle): Promis
 
 export type NativeActionBinding = NativeBinding<NativeActionFacts>;
 
-/** Arm the exact reviewed control before asking Playwright for trusted input. */
+/** Arm the exact reviewed control before dispatching trusted input. */
 export async function activateNativeActionControl(
   handle: ElementHandle,
   binding: NativeActionBinding,
@@ -664,6 +678,6 @@ export async function activateNativeActionControl(
       })
       .catch(() => undefined);
     if (!armed?.result.objectId || armed.exceptionDetails) return 'changed';
-    return dispatchGuardedInput(session, armed.result.objectId, handle, input, deadline);
+    return dispatchGuardedInput(session, armed.result.objectId, handle, input, deadline, stillAuthorized);
   });
 }

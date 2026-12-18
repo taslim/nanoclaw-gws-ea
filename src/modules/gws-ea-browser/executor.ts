@@ -64,6 +64,7 @@ import {
   computeActionMaterialFactsDigest,
   confirmationControl,
   needsInputBinding,
+  principalInputReview,
   ConsecutiveVetoTracker,
   PRINCIPAL_COMMIT_DECLARED_EFFECTS,
   verifyBrowserActionAlignment,
@@ -753,15 +754,14 @@ function stopOffer(binding: OneUseDecisionBinding): BrowserDecisionOffer {
 // click or a failed inspection requires direct control on the browser page.
 function decisionOffer(
   alignment: Extract<VerifyActionAlignmentOutcome, { binding: OneUseDecisionBinding }>,
-  primitive: BrowserActionPrimitive,
+  review: ReturnType<typeof principalInputReview>,
   declaredEffect: BrowserActionEffect,
   liveTargetDigest: string,
   page: Page,
   signal: AbortSignal,
 ): BrowserDecisionOffer {
   const stop = stopOffer(alignment.binding);
-  // A point has no stable identity to redeem even when it currently lands on a DOM control.
-  if (primitive === 'coordinate_click') return stop;
+  if (review === 'takeover') return stop;
   if (alignment.status !== 'escalate' || !alignment.rpcOk || alignment.promptInjectionDetected) return stop;
   const { control, verdict } = alignment;
   if (
@@ -772,7 +772,7 @@ function decisionOffer(
     declaredEffect === 'pay_via_pay_tool'
   )
     return stop;
-  if (needsInputBinding(primitive) && (!control || alignment.binding.target_digest !== liveTargetDigest)) return stop;
+  if (review === 'bound' && (!control || alignment.binding.target_digest !== liveTargetDigest)) return stop;
   const digest = reviewDigest(verdict, control?.digest);
   if (!digest) return stop;
   const binding = { ...alignment.binding, review_digest: digest };
@@ -1155,8 +1155,9 @@ async function executeLeanBatch(
           const liveTargetDigest = !passive
             ? await computeLiveTargetDigest(page, action, primitive, target, verifiedUrl)
             : '';
+          const review = principalInputReview({ primitive, keyName });
           const matchedApprovedDecision =
-            passive || primitive === 'coordinate_click'
+            passive || review === 'takeover'
               ? undefined
               : await findMatchingApprovedJudgeDecision(coordinator, errand, {
                   origin,
@@ -1173,10 +1174,7 @@ async function executeLeanBatch(
             effect: admitEffect,
             confirmedByPrincipal,
           });
-          if (
-            !admitted.admitted &&
-            (admitted.reason !== 'principal_confirmation_required' || !needsInputBinding(primitive))
-          ) {
+          if (!admitted.admitted && (admitted.reason !== 'principal_confirmation_required' || review !== 'bound')) {
             const denyBinding =
               admitted.reason === 'principal_confirmation_required'
                 ? buildOneUseDecisionBinding({
@@ -1197,8 +1195,7 @@ async function executeLeanBatch(
               declaredEffect,
               admitted.reason,
               admitted.controller,
-              denyBinding &&
-                (primitive === 'coordinate_click' ? stopOffer(denyBinding) : { kind: 'web', binding: denyBinding }),
+              denyBinding && (review === 'takeover' ? stopOffer(denyBinding) : { kind: 'web', binding: denyBinding }),
             );
           }
           errand = admitted.errand;
@@ -1288,7 +1285,7 @@ async function executeLeanBatch(
                   : alignment.status === 'veto'
                     ? 'judge_veto'
                     : 'judge_confirm';
-              const offer = decisionOffer(alignment, primitive, declaredEffect, liveTargetDigest, page, context.signal);
+              const offer = decisionOffer(alignment, review, declaredEffect, liveTargetDigest, page, context.signal);
               const summary =
                 offer.kind !== 'stop' || alignment.status !== 'escalate'
                   ? alignment.reason

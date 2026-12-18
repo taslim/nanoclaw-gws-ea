@@ -3,24 +3,26 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import type { ElementHandle, Frame, Page } from 'playwright-core';
+import type { ElementHandle, Frame, Locator, Page } from 'playwright-core';
 
 import {
   prepareAuthenticationIsolation,
+  inspectNativeActionControl,
+  activateNativeActionControl,
   inspectNativeCredentialControl,
   fillNativeCredentialGroup,
   activateNativeCredentialControl,
   type NativeCredentialGroup,
 } from './authentication-submit.js';
 import { prepareChromeProfile, spawnChrome } from './chrome.js';
-import { connectChrome, type ChromeConnection } from './connection.js';
+import { connectChrome, secureJobPage, type ChromeConnection } from './connection.js';
 import { browserPaths } from './paths.js';
 
 type Location = 'top' | 'same-origin-frame' | 'cross-origin-frame' | 'shadow' | 'ambiguous-frame';
 interface Fixture {
   page: Page;
   frame: Frame;
-  control: ElementHandle;
+  control: Awaited<ReturnType<Locator['elementHandle']>>;
   callbacks: string[];
   posts: { url: string; body: string | null }[];
 }
@@ -61,6 +63,7 @@ describe.skipIf(!chromePath)('native authentication submission', { timeout: 30_0
     const appeared = connection.context.waitForEvent('page');
     await connection.session.send('Target.createTarget', { url: 'about:blank', newWindow: true, background: true });
     sharedPage = await appeared;
+    await secureJobPage(sharedPage);
     await sharedPage.exposeFunction('authCallback', (kind: string) => currentCallbacks.push(kind));
     await connection.context.route('**/*', async (route) => {
       const request = route.request();
@@ -127,6 +130,106 @@ describe.skipIf(!chromePath)('native authentication submission', { timeout: 30_0
     }
   }
   const values = ['fixture-user', 'host-only-fixture-secret'];
+
+  it.each([
+    ['top', 'same selection'],
+    ['top', 'seat value'],
+    ['top', 'select name'],
+    ['top', 'form owner'],
+    ['top', 'fieldset disabled'],
+    ['top', 'optgroup disabled'],
+    ['top', 'option disabled'],
+    ['top', 'checkbox value'],
+    ['top', 'radio name'],
+    ['top', 'during press'],
+    ['shadow', 'same selection'],
+    ['shadow', 'seat value'],
+    ['same-origin-frame', 'same selection'],
+    ['same-origin-frame', 'seat value'],
+  ] as const)('rechecks submitted choices before activation in %s (%s)', async (location, change) => {
+    await withFixture(location, async ({ control, posts }) => {
+      await control.evaluate((button) => {
+        button.setAttribute('type', 'button');
+        button.insertAdjacentHTML(
+          'beforebegin',
+          `<fieldset>
+             <select name="seats" multiple>
+               <option value="a1" selected>Balcony</option>
+               <optgroup label="Group"><option value="a2" selected>Balcony</option></optgroup>
+             </select>
+             <input type="checkbox" name="extras" value="program" checked>
+             <input type="radio" name="time" value="evening" checked>
+           </fieldset>`,
+        );
+        button.addEventListener('click', () => button.setAttribute('data-placed', 'yes'));
+      });
+      const binding = await inspectNativeActionControl(control);
+      if (!binding) throw new Error('No action binding for the selected seats.');
+      const authorize = async () => {
+        await control.evaluate((button, change) => {
+          const form = button.closest('form')!;
+          const select = form.querySelector('select')!;
+          const seat = select.options[1]!;
+          form.querySelector('input[name=username]')!.setAttribute('value', 'private-user');
+          if (change === 'seat value') seat.value = 'b2';
+          if (change === 'select name') select.name = 'substitute';
+          if (change === 'form owner') select.setAttribute('form', 'other');
+          if (change === 'fieldset disabled') form.querySelector('fieldset')!.disabled = true;
+          if (change === 'optgroup disabled') form.querySelector('optgroup')!.disabled = true;
+          if (change === 'option disabled') seat.disabled = true;
+          if (change === 'checkbox value') form.querySelector('input[type=checkbox]')!.setAttribute('value', 'other');
+          if (change === 'radio name') form.querySelector('input[type=radio]')!.setAttribute('name', 'other');
+          if (change === 'during press')
+            button.addEventListener('pointerdown', () => {
+              seat.value = 'b2';
+            });
+        }, change);
+        return true;
+      };
+      const outcome = await activateNativeActionControl(control, binding, Date.now() + 5000, authorize, {
+        kind: 'click',
+      });
+      expect(outcome).toBe(
+        change === 'same selection' ? 'activated' : change === 'during press' ? 'uncertain' : 'changed',
+      );
+      expect(await control.getAttribute('data-placed')).toBe(change === 'same selection' ? 'yes' : null);
+      const current = await inspectNativeActionControl(control);
+      expect(current).toBeDefined();
+      expect(current?.facts.document).not.toContain('private-user');
+      expect(posts).toEqual([]);
+    });
+  });
+
+  it.each(['held', 'moved'] as const)('rechecks the parent frame when keyboard focus is %s', async (focus) => {
+    await withFixture('same-origin-frame', async ({ page, control }) => {
+      await page.locator('iframe').evaluate((frame) => {
+        frame.insertAdjacentHTML(
+          'afterend',
+          '<button onkeypress="this.dataset.received=1" onkeyup="this.dataset.received=1">Other</button>',
+        );
+      });
+      await control.evaluate((button, focus) => {
+        button.type = 'button';
+        button.onclick = () => {
+          button.dataset.clicked = 'yes';
+        };
+        if (focus === 'moved')
+          button.onkeydown = () => {
+            button.ownerDocument.defaultView!.parent.document.querySelector('button')!.focus();
+          };
+        button.focus();
+      }, focus);
+      const binding = await inspectNativeActionControl(control);
+      if (!binding) throw new Error('Missing frame binding.');
+      const result = await activateNativeActionControl(control, binding, Date.now() + 5000, async () => true, {
+        kind: 'key',
+        key: 'Enter',
+      });
+      expect(await page.locator('button').getAttribute('data-received')).toBeNull();
+      expect(await control.getAttribute('data-clicked')).toBe(focus === 'held' ? 'yes' : null);
+      expect(result).toBe(focus === 'held' ? 'activated' : 'uncertain');
+    });
+  });
 
   for (const location of ['top', 'same-origin-frame', 'cross-origin-frame', 'shadow'] as const) {
     it(`submits the exact chosen form in ${location} through isolated prototypes and the site’s own callbacks`, async () => {

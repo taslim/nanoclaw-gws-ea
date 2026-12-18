@@ -2,13 +2,20 @@ import { randomUUID } from 'node:crypto';
 
 import type { CDPSession, ElementHandle } from 'playwright-core';
 
+import { isRecord } from '../../gws-ea/validation.js';
 import type { ClickPoint } from './click.js';
+import { bounded, withinTime } from './page-targets.js';
+import { buildKeyEventParams, CDP_MODIFIER_SHIFT, resolveKeyDescriptor } from './vendor/input-model.js';
 
 export type ApprovedInput =
   { readonly kind: 'click'; readonly position?: ClickPoint } | { readonly kind: 'key'; readonly key: string };
 
+export function isApprovedActivationKey(key: string | undefined): boolean {
+  return key !== undefined && /^(?:Shift\+)?(?:Enter|Space)$/u.test(key);
+}
+
 const events = {
-  click: ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'],
+  click: ['pointermove', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'],
   key: ['keydown', 'keypress', 'keyup', 'click'],
 };
 
@@ -48,7 +55,8 @@ export const ARM_INPUT_SOURCE = String.raw`
   const node = this;
   const types = key ? ${JSON.stringify(events.key)} : ${JSON.stringify(events.click)};
   const expectedKey = key && key.split('+').at(-1);
-  const sameKey = event => event.key === (expectedKey === 'Space' ? ' ' : expectedKey);
+  const sameKey = event => event.key === (expectedKey === 'Space' ? ' ' : expectedKey)
+    && event.shiftKey === key.startsWith('Shift+') && !event.altKey && !event.ctrlKey && !event.metaKey;
   // Chrome toggles checkboxes and switches radio groups before dispatching
   // click. Derive that one expected change from the original, verified DOM.
   const afterClick = node instanceof HTMLInputElement && (node.type === 'checkbox' || node.type === 'radio')
@@ -63,13 +71,40 @@ export const ARM_INPUT_SOURCE = String.raw`
   };
   if (!matches()) return null;
   let state = 'armed';
+  let hover;
+  let keyDown;
+  // Keep Playwright's actual hit-tested point. CDP expects viewport coordinates
+  // in the main frame, even when the approved control is inside an iframe.
+  const point = () => {
+    if (!hover) return null;
+    let {x, y} = hover;
+    let target = node;
+    for (let view = window; ; view = view.parent) {
+      const hit = target.getRootNode().elementFromPoint(x, y);
+      if (!hit || !target.contains(hit)) return null;
+      if (view === view.top) return {x, y};
+      target = view.frameElement;
+      if (!target) return null;
+      const box = target.getBoundingClientRect();
+      const style = view.parent.getComputedStyle(target);
+      x += box.left + target.clientLeft + parseFloat(style.paddingLeft);
+      y += box.top + target.clientTop + parseFloat(style.paddingTop);
+    }
+  };
   const guard = event => {
     if (!types.includes(event.type)) return;
+    if (event.type === 'pointermove') {
+      if (state === 'armed') hover = event.composedPath().includes(node) ? {x:event.clientX, y:event.clientY} : null;
+      return;
+    }
     try {
       if (state !== 'blocked' && state !== 'partial' && matches(event)) {
         if (key) {
-          if (event.key === 'Shift' && key.startsWith('Shift+')) return;
-          if (state === 'armed' && event.type === 'keydown' && sameKey(event)) { state = 'pressed'; return; }
+          if (state === 'armed' && event.type === 'keydown' && sameKey(event)) {
+            keyDown = event;
+            state = 'pressed';
+            return;
+          }
           if (state === 'pressed' && event.type === 'keypress' && sameKey(event)) return;
           if (state === 'pressed' && event.type === 'keyup' && sameKey(event)) { state = 'released'; return; }
           if (event.type === 'click' && (state === 'pressed' || state === 'released')) return;
@@ -86,13 +121,39 @@ export const ARM_INPUT_SOURCE = String.raw`
     event.preventDefault();
     event.stopImmediatePropagation();
   };
-  const remove = () => { if (input.active === guard) input.active = null; };
+  // A document.open() erases window listeners without destroying this world.
+  // Stop compatibility events that Chrome may emit within the same dispatch.
+  // Never reinstall the probe or authorize this replacement document.
+  const block = event => {
+    if (!event.isTrusted) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  };
+  const observer = new MutationObserver(() => {
+    if (input.ready()) return;
+    for (const type of types) window.addEventListener(type, block, {capture:true, passive:false});
+  });
+  observer.observe(document, {childList:true});
+  const remove = () => {
+    observer.disconnect();
+    for (const type of types) window.removeEventListener(type, block, true);
+    if (input.active === guard) input.active = null;
+  };
   input.active = guard;
   // Also clean up after a host crash or loss of the debugger connection.
   const timer = setTimeout(remove, Math.max(0, deadline - Date.now()) + 5000);
-  return () => {
+  return phase => {
+    if (phase !== 'finish') {
+      if (input.active !== guard || state !== (phase === 'press' ? 'armed' : 'pressed') || !matches()) return null;
+      // Chrome suppresses keypress when the page cancels keydown. Preserve
+      // that behavior when dispatching the character as a separate command.
+      if (phase === 'character' && keyDown.defaultPrevented) return 'skip';
+      return key ? true : point();
+    }
     clearTimeout(timer);
+    const intact = input.active === guard && input.ready();
     remove();
+    if (!intact) return 'uncertain';
     if (state === 'blocked') return 'changed';
     if (key ? state === 'released' : state === 'clicked') return 'activated';
     return 'uncertain';
@@ -100,33 +161,72 @@ export const ARM_INPUT_SOURCE = String.raw`
 `;
 
 export type InputOutcome = 'activated' | 'changed' | 'uncertain';
+const clickPhases = ['press', 'release'] as const;
+const keyPhases = ['press', 'character', 'release'] as const;
 
-/** A missing acknowledgement could mean that the site navigated in response.
- * Never send another input to find out. */
+/** A Playwright click can queue the release before the press handler has run.
+ * Use separate native commands so the isolated guard can veto each step.
+ * No synthetic release on failure. It could activate the replacement page. */
 export async function dispatchGuardedInput(
   session: CDPSession,
   guard: string,
   handle: ElementHandle,
   input: ApprovedInput,
   deadline: number,
+  stillAuthorized: () => Promise<boolean>,
 ): Promise<InputOutcome> {
-  const timeout = deadline - Date.now();
-  if (timeout > 0) {
-    const options = { timeout, noWaitAfter: true };
-    const send =
-      input.kind === 'key' ? handle.press(input.key, options) : handle.click({ ...options, position: input.position });
-    // A Playwright error can follow input. Only the guard can distinguish
-    // total rejection from a partial or complete sequence.
-    await send.catch(() => undefined);
-  }
-  const receipt = await session
-    .send('Runtime.callFunctionOn', {
+  const check = async (phase: (typeof keyPhases)[number] | 'finish'): Promise<unknown> => {
+    const response = await session.send('Runtime.callFunctionOn', {
       objectId: guard,
-      functionDeclaration: 'function() {return this();}',
+      functionDeclaration: 'function(phase) {return this(phase);}',
+      arguments: [{ value: phase }],
       returnByValue: true,
-    })
-    .catch(() => undefined);
-  if (!(timeout > 0)) return 'changed';
-  const value: unknown = receipt?.result.value;
-  return value === 'activated' || value === 'changed' ? value : 'uncertain';
+    });
+    return response.exceptionDetails ? undefined : response.result.value;
+  };
+  let fallback: InputOutcome = 'changed';
+  const remaining = () => Math.max(1, deadline - Date.now());
+  const dispatch = async () => {
+    const timeout = deadline - Date.now();
+    if (!(timeout > 0)) return;
+    if (input.kind === 'click') await handle.hover({ position: input.position, timeout });
+    for (const phase of input.kind === 'key' ? keyPhases : clickPhases) {
+      if (!(Date.now() < deadline) || !(await withinTime(stillAuthorized(), remaining()))) return;
+      const permit = await withinTime(check(phase), remaining());
+      if (!permit || !(Date.now() < deadline)) return;
+      const down = phase === 'press';
+      if (input.kind === 'key') {
+        if (phase === 'character' && permit === 'skip') continue;
+        if (permit !== true || !isApprovedActivationKey(input.key)) return;
+        const keyboard = resolveKeyDescriptor(input.key.split('+').at(-1));
+        if (!keyboard) return;
+        const modifiers = input.key.startsWith('Shift+') ? CDP_MODIFIER_SHIFT : 0;
+        const params = buildKeyEventParams(
+          down ? 'rawKeyDown' : phase === 'character' ? 'char' : 'keyUp',
+          keyboard,
+          modifiers,
+        );
+        fallback = 'uncertain';
+        await withinTime(session.send('Input.dispatchKeyEvent', params), remaining());
+      } else {
+        if (!isRecord(permit) || typeof permit.x !== 'number' || typeof permit.y !== 'number') return;
+        fallback = 'uncertain';
+        await withinTime(
+          session.send('Input.dispatchMouseEvent', {
+            type: down ? 'mousePressed' : 'mouseReleased',
+            x: permit.x,
+            y: permit.y,
+            button: 'left',
+            buttons: down ? 1 : 0,
+            clickCount: 1,
+          }),
+          remaining(),
+        );
+      }
+    }
+  };
+  await dispatch().catch(() => undefined);
+  const receipt = await bounded(check('finish')).catch(() => undefined);
+  if (fallback === 'changed') return 'changed';
+  return receipt === 'activated' || receipt === 'changed' ? receipt : 'uncertain';
 }

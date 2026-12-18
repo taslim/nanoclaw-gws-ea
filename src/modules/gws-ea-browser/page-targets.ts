@@ -22,12 +22,12 @@ export async function pageTargetsReady(page: Page): Promise<boolean> {
 
 export const PROTOCOL_READ_TIMEOUT_MS = 2_000;
 
-export function withinTime<T>(work: Promise<T>, ms: number): Promise<T> {
+export function withinTime<T>(work: Promise<T>, ms: number, timeoutError?: () => Error): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   return Promise.race([
     work,
     new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => reject(new Error(`No answer within ${ms}ms`)), ms);
+      timer = setTimeout(() => reject(timeoutError?.() ?? new Error(`No answer within ${ms}ms`)), ms);
     }),
   ]).finally(() => clearTimeout(timer));
 }

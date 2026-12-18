@@ -67,6 +67,7 @@ async function exposedPoint(control: ElementHandle, searchUntil: number): Promis
     const found = await withinTime(
       control.evaluate(FIND_CLICK_POINT, SCROLLS[attempt % SCROLLS.length]!),
       Math.max(1, searchUntil - Date.now()),
+      () => new errors.TimeoutError('Timed out locating an exposed click point.'),
     );
     if (found) return found;
     if (attempt >= SCROLLS.length - 1) await delay(Math.min(COVER_POLL_MS, Math.max(0, searchUntil - Date.now())));

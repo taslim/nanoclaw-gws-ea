@@ -16,6 +16,7 @@ import { resolveSystemSession, writeSessionMessage } from '../../session-manager
 import type { Session } from '../../types.js';
 import { getSessionsByAgentGroup } from '../../db/sessions.js';
 import { getBrowserJudgeAgentGroupId } from '../gws-ea-profile/db.js';
+import { isApprovedActivationKey } from './approved-input.js';
 import { ACTION_LABEL_SOURCE, inspectNativeActionControl, type NativeActionBinding } from './authentication-submit.js';
 import { prepareClick } from './click.js';
 import {
@@ -267,6 +268,18 @@ export function isJudgeEligiblePrimitive(input: {
   return true;
 }
 
+/** Only defer a denied input if the judge can review it and the dispatcher
+ * can redeem it against the exact control. A point has no stable identity. */
+export function principalInputReview(input: {
+  readonly primitive: BrowserActionPrimitive;
+  readonly keyName?: string;
+}): 'bound' | 'takeover' | 'other' {
+  if (input.primitive === 'coordinate_click') return 'takeover';
+  if (!needsInputBinding(input.primitive)) return 'other';
+  if (input.primitive === 'key' && !isApprovedActivationKey(input.keyName)) return 'takeover';
+  return isJudgeEligiblePrimitive(input) ? 'bound' : 'takeover';
+}
+
 export interface Layer2TriggerInput {
   readonly errand: Pick<BrowserErrandRow, 'identity_context' | 'principal_touched'>;
   readonly mandate: BrowserErrandMandate;
@@ -340,13 +353,14 @@ interface RawHandleFacts {
   readonly textContent: string;
 }
 
+const WITNESS_LABEL_LIMIT = 200;
 const READ_HANDLE_FACTS_FN = new Function(
   'el',
   `if(!el||!el.isConnected)return{connected:false,tag:'',role:'',accessibleName:'',href:'',formAction:'',textContent:''};
 const tag=String(el.tagName||'').toLowerCase(),er=el.getAttribute('role')||'';
 const role=er||(tag==='button'?'button':tag==='a'&&el.hasAttribute('href')?'link':tag==='select'?'combobox':tag==='input'?'input:'+String(el.getAttribute('type')||'text').toLowerCase():tag);
 const text=String(el.textContent||'').replace(/\\s+/gu,' ').trim().slice(0,240);
-const accessibleName=(${ACTION_LABEL_SOURCE})(el).slice(0,200);
+const accessibleName=(${ACTION_LABEL_SOURCE})(el).slice(0,${WITNESS_LABEL_LIMIT});
 const href=tag==='a'?String(el.href||''):String(el.getAttribute('href')||'');
 const formEl=tag==='button'||tag==='input'?el.form:el.closest('form');
 const formAction=String((tag==='button'||tag==='input'?el.getAttribute('formaction'):null)||(formEl?formEl.getAttribute('action'):'')||'');
@@ -417,7 +431,7 @@ export async function confirmationControl(
   const snapshot = witness.snapshot;
   if (
     tag !== snapshot.tag ||
-    label !== snapshot.accessibleName.replace(/\s+/gu, ' ').trim() ||
+    label.slice(0, WITNESS_LABEL_LIMIT) !== snapshot.accessibleName ||
     (tag === 'a' && href !== snapshot.href)
   )
     return undefined;
@@ -1508,7 +1522,7 @@ export async function verifyBrowserActionAlignment(
   // confirmation. It must never dispatch on this pass, even on judge allow.
   if (
     !admitted.admitted &&
-    (admitted.reason !== 'principal_confirmation_required' || !needsInputBinding(input.primitive))
+    (admitted.reason !== 'principal_confirmation_required' || principalInputReview(input) !== 'bound')
   )
     return { status: 'denied', reason: admitted.reason, detail: `Errand admission denied: ${admitted.reason}` };
 
