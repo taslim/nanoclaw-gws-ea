@@ -65,13 +65,8 @@ import { ALLOW, DENY, defineGuardedAction } from '../../guard/index.js';
 import { readOutboxFiles } from '../../session-manager.js';
 import type { Session } from '../../types.js';
 import { getExternalEmailAgentGroupId } from '../gws-ea-external-email/index.js';
-import {
-  audienceForAddresses,
-  checkOutbound,
-  privateValuesGivenAwayInHtml,
-  PRIVACY_GUARD_ID,
-} from '../gws-ea-privacy/index.js';
-import { getMainAgentGroupId } from '../gws-ea-profile/db.js';
+import { checkOutbound, privateValuesGivenAwayInHtml, PRIVACY_GUARD_ID } from '../gws-ea-privacy/index.js';
+import { getMainAgentGroupId, loadPrincipalRecognizer, type PrincipalRecognizer } from '../gws-ea-profile/db.js';
 import {
   checkLinksOpenable,
   LINK_ACCESS_REFUSER,
@@ -278,7 +273,8 @@ export function filesText(files: readonly OutboundFile[]): string[] {
  */
 async function carriedOver(
   anchor: ParsedMail,
-  placed: Recipients,
+  people: readonly string[],
+  principal: PrincipalRecognizer,
   runtime: InboxRuntime,
 ): Promise<QuotedMessage | undefined> {
   // The install's own clock: a quote header in the zone in effect would tell other people where the principal is.
@@ -297,10 +293,9 @@ async function carriedOver(
       ({ address }) => normalizeAddress(address) ?? [],
     ),
   );
-  const people = [...placed.to, ...placed.cc];
   const newcomers = people.filter((address) => !readers.has(address));
   if (newcomers.length === 0) return quote;
-  const audience = await audienceForAddresses(newcomers);
+  const audience = newcomers.every(principal.has) ? 'principal' : 'others';
   if (!(await checkOutbound([anchor.subject ?? '', ...people], audience)).allowed) {
     throw new OutboundRefusedError(
       PRIVACY_GUARD_ID,
@@ -341,17 +336,21 @@ export async function sendToOutside(
     }
     const placed = await threadRecipients(threadKey, recipients, await assistantAddresses());
     const attachments = await handedFiles(threadKey, message.files ?? []);
+    // The new words and the quote may have different readers. Check both
+    // against the same list of principal addresses, including everyone on Cc.
+    const people = [...placed.to, ...placed.cc];
+    const principal = await loadPrincipalRecognizer();
     // What the assistant wrote, for everyone the email reaches: both parts show only its words and its links.
     const written = await checkOutbound(
       [email.subject ?? '', email.text, ...(email.to ?? []), ...(email.cc ?? []), ...filesText(attachments)],
-      await audienceForAddresses([...placed.to, ...placed.cc]),
+      people.every(principal.has) ? 'principal' : 'others',
     );
     if (!written.allowed) throw new OutboundRefusedError(PRIVACY_GUARD_ID, written.reason);
-    const quote = anchor === undefined ? undefined : await carriedOver(anchor, placed, runtime);
+    const quote = anchor === undefined ? undefined : await carriedOver(anchor, people, principal, runtime);
     // Every Google link it wrote opens for everyone it reaches; the quote's links are its writer's.
     const links = await checkLinksOpenable({
       texts: [email.subject ?? '', email.text, ...filesText(attachments)],
-      recipients: [...placed.to, ...placed.cc],
+      recipients: people,
       writer: 'external-email',
     });
     if (!links.allowed) throw new OutboundRefusedError(LINK_ACCESS_REFUSER, links.reason);
@@ -361,15 +360,29 @@ export async function sendToOutside(
     });
     const from = await assistantMailbox(runtime);
     const visible = anchor === undefined ? [] : await visibleMessageIds(threadKey, 'outside');
+    const subject = anchor?.subject ?? email.subject ?? '';
     return {
       gmailThreadId: anchor?.threadId ?? null,
+      async checkRecipients() {
+        const current = await loadPrincipalRecognizer();
+        if (people.every((address) => current.has(address) === principal.has(address))) return;
+        // Dropping a quote alone cannot clear the subject, words, files or
+        // links for a changed audience. Refuse the entire prepared message.
+        if (!people.every(current.has) && (await privateValuesGivenAwayInHtml(body.html, subject)).length) {
+          throw new OutboundRefusedError(
+            PRIVACY_GUARD_ID,
+            'A recipient changed and the prepared reply contains private information. Check the recipients with main.',
+          );
+        }
+        throw refused('A recipient’s principal status changed. Check the recipients with main.');
+      },
       raw: async (rfcMessageId) =>
         encodeRaw(
           buildMime({
             from,
             ...placed,
             bcc: [],
-            subject: anchor?.subject ?? email.subject ?? '',
+            subject,
             messageId: rfcMessageId,
             ...(anchor?.rfcMessageId === undefined ? {} : { inReplyTo: anchor.rfcMessageId }),
             references: visible.filter((id) => id !== rfcMessageId).slice(-MAX_REFERENCES),

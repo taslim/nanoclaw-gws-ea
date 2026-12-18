@@ -106,16 +106,17 @@ function flattenedQuote(node: DefaultTreeAdapterMap['element']): string | undefi
 export function originalHtml(source: string | undefined, inline?: ReadonlyMap<string, string>): string | undefined {
   if (!source || source.length > 2_000_000) return undefined;
   let tooDeep = false;
-  function visit(node: DefaultTreeAdapterMap['node'], depth: number): string {
+  function visit(node: DefaultTreeAdapterMap['node'], depth: number, verbatim = false): string {
     if (depth > 128) {
       tooDeep = true;
       return '';
     }
     if ('value' in node) return escapeHtml(node.value);
     if (!('childNodes' in node)) return '';
+    const literal = verbatim || node.nodeName === 'pre' || node.nodeName === 'code';
     const children = () =>
-      ('tagName' in node ? flattenedQuote(node) : undefined) ??
-      node.childNodes.map((child) => visit(child, depth + 1)).join('');
+      (!literal && 'tagName' in node ? flattenedQuote(node) : undefined) ??
+      node.childNodes.map((child) => visit(child, depth + 1, literal)).join('');
     if (!('tagName' in node)) return children();
     const tag = node.tagName;
     if (node.namespaceURI !== 'http://www.w3.org/1999/xhtml' || SKIP.has(tag)) return '';

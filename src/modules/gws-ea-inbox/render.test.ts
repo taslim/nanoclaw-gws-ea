@@ -197,6 +197,15 @@ describe('a reply', () => {
     expect(email.html.match(/<blockquote class="gmail_quote"/gu)).toHaveLength(3);
   });
 
+  it.each(['pre', 'code'])('preserves literal comparisons in descendants of %s and repairs adjacent quotes', (tag) => {
+    const literal = '<div>Today<br>&gt; 10</div>';
+    const html = `<${tag}><span>${literal}</span></${tag}><div>Today<br>&gt; Yesterday</div>`;
+    const email = renderEmail({ markdown: 'Hi', quote: { ...quote, html } });
+    expect(email.html).toContain(`<${tag}><span>${literal}</span></${tag}>`);
+    expect(email.html).not.toContain('&gt; Yesterday');
+    expect(email.html.match(/<blockquote class="gmail_quote"/gu)).toHaveLength(2);
+  });
+
   it('never replays tracking, active HTML, unsafe links or arbitrary attributes from quoted mail', () => {
     const html =
       '<style>bad</style><script>bad()</script><svg><script>bad</script></svg>' +

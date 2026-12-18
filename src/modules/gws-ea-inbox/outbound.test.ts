@@ -330,6 +330,10 @@ class FakeGmail implements GmailApi {
     return undefined;
   }
 
+  async prepareSend() {
+    return this.send.bind(this);
+  }
+
   async send(input: { raw: string; threadId?: string }) {
     const failure = this.sendFailures.shift();
     if (failure?.thenDown) this.down = true;
@@ -363,6 +367,14 @@ let gmail: FakeGmail;
 let inbox: Inbox;
 let main: Session;
 let drive: FakeDrive;
+
+function revokeDuringAuthentication(address: string) {
+  vi.spyOn(gmail, 'prepareSend').mockImplementationOnce(async () => {
+    await removePrincipalAddress(address);
+    return gmail.send.bind(gmail);
+  });
+  return vi.spyOn(gmail, 'send');
+}
 
 function now(): string {
   return new Date().toISOString();
@@ -960,6 +972,49 @@ describe('email_send from external-email', () => {
     expect(gmail.sent[0].text).not.toContain('Innocent');
   });
 
+  it('refuses a private HTML quote if a new Cc loses principal status during Gmail authentication', async () => {
+    await addPrincipalAddress(JANE);
+    const { key, session } = await arrives({
+      threadId: 'g-change',
+      from: SAM,
+      body: 'Innocent',
+      html: '<div>12 Elm <b>Road</b>, Springfield</div>',
+    });
+    await recordThreadAddresses(key, [JANE], 'main', now());
+    const post = revokeDuringAuthentication(JANE);
+    const reason = refusalOf(await emailSend(session, { to: [SAM], cc: [JANE], text: 'Here you go.' }));
+    expect(reason).toMatch(/private/iu);
+    expect(reason).not.toMatch(/elm|springfield/iu);
+    expect(post).not.toHaveBeenCalled();
+    expect(gmail.sent).toEqual([]);
+  });
+
+  it.each([false, true])(
+    'stops a retry after a principal address is revoked with Sent empty (accepted = %s)',
+    async (accepted) => {
+      await addPrincipalAddress(JANE);
+      const { key, session } = await arrives({
+        threadId: 'g-retry',
+        from: SAM,
+        body: 'Innocent',
+        html: `<b>${HOME}</b>`,
+      });
+      await recordThreadAddresses(key, [JANE], 'main', now());
+      const post = vi.spyOn(gmail, 'send');
+      gmail.sendFailures.push({ status: 503, accepted });
+      vi.spyOn(gmail, 'listMessages').mockResolvedValue([]);
+      vi.spyOn(gmail, 'getThread').mockImplementationOnce(async () => {
+        await removePrincipalAddress(JANE);
+        return [];
+      });
+      const reason = refusalOf(await emailSend(session, { to: [JANE], cc: [SAM], text: 'Here you go.' }));
+      expect(reason).toMatch(/may have gone out/iu);
+      expect(post).toHaveBeenCalledOnce();
+      expect(readSent(post.mock.calls[0][0].raw).html).toContain(HOME);
+      expect(gmail.sent).toHaveLength(accepted ? 1 : 0);
+    },
+  );
+
   it('sends nested HTML quotes on both sides of the inbox, including older text-only history', async () => {
     const html =
       '<b>One</b><div class="gmail_quote"><blockquote class="gmail_quote">Two<br>\n&gt; Three</blockquote></div>';
@@ -1179,6 +1234,14 @@ describe('email_forward', () => {
     });
     expect(refusalOf(await forward({ message_id: id, to: [JANE] }))).toMatch(/recipient/iu);
     expect(gmail.sent).toEqual([]);
+  });
+
+  it('checks the recipient after Gmail authentication before claiming a forward', async () => {
+    await addPrincipalAddress(JANE);
+    const id = gmail.receive({ from: SAM, body: HOME });
+    const post = revokeDuringAuthentication(JANE);
+    expect(refusalOf(await forward({ message_id: id, to: [JANE] }))).toMatch(/recipient/iu);
+    expect(post).not.toHaveBeenCalled();
   });
 
   it('keeps text after an attachment together with the earlier plain and HTML alternatives', async () => {
@@ -1494,6 +1557,16 @@ describe('email_forward', () => {
 });
 
 describe("main's email_send", () => {
+  it('stops a principal-only reply if the verified From address is revoked before submission', async () => {
+    await addPrincipalAddress(JANE);
+    gmail.receive({ threadId: 'g-revoked', from: PRINCIPAL, principal: true, body: 'Next week?' });
+    await inbox.tick();
+    const threadKey = await threadOf('g-revoked');
+    const post = revokeDuringAuthentication(PRINCIPAL);
+    expect(refusalOf(await emailSend(main, { thread_key: threadKey, text: 'Tuesday works.' }))).toMatch(/principal/iu);
+    expect(post).not.toHaveBeenCalled();
+  });
+
   it("writes to the principal in the thread main names: each forward in its own, a later outcome in its request's", async () => {
     for (const [threadId, subject] of [
       ['g-a', 'Fwd: Quote'],

@@ -69,6 +69,11 @@ export interface GmailHistoryPage {
   readonly historyId: string;
 }
 
+export type GmailPost = (input: {
+  readonly raw: string;
+  readonly threadId?: string;
+}) => Promise<{ readonly id: string; readonly threadId: string }>;
+
 export interface GmailApi {
   getProfile(): Promise<{ readonly emailAddress: string; readonly historyId: string }>;
   /** Throws a `GoogleApiError` with status 404 when `startHistoryId` is too old. */
@@ -94,10 +99,8 @@ export interface GmailApi {
   getThread(id: string): Promise<GmailMessage[] | undefined>;
   /** One file a message carries, base64url, as Gmail stores it; undefined when it no longer exists. */
   getAttachment(messageId: string, attachmentId: string): Promise<string | undefined>;
-  send(input: {
-    readonly raw: string;
-    readonly threadId?: string;
-  }): Promise<{ readonly id: string; readonly threadId: string }>;
+  /** Authenticate first so the caller can check the recipients immediately before the POST. */
+  prepareSend(): Promise<GmailPost>;
 }
 
 /** The headers a sent message is found by: Gmail may keep a client's Message-ID or move it. */
@@ -111,6 +114,15 @@ export interface GoogleClientOptions {
 
 const REQUEST_TIMEOUT_MS = 30_000;
 
+interface GoogleRequest {
+  readonly method?: string;
+  readonly body?: unknown;
+  readonly content?: { readonly type: string; readonly data: Uint8Array };
+  readonly allowNotFound?: boolean;
+  readonly ifMatch?: string;
+  readonly signal?: AbortSignal;
+}
+
 /**
  * One JSON call to a Google API. With `allowNotFound`, a 404 returns
  * undefined; every other failure throws a `GoogleApiError`. With `ifMatch`,
@@ -121,17 +133,17 @@ const REQUEST_TIMEOUT_MS = 30_000;
 export async function googleJson(
   options: GoogleClientOptions,
   url: string,
-  init: {
-    readonly method?: string;
-    readonly body?: unknown;
-    readonly content?: { readonly type: string; readonly data: Uint8Array };
-    readonly allowNotFound?: boolean;
-    readonly ifMatch?: string;
-    readonly signal?: AbortSignal;
-  } = {},
+  init: GoogleRequest = {},
 ): Promise<unknown> {
-  const fetchImpl = options.fetch ?? globalThis.fetch;
-  const token = await options.token();
+  return authenticatedJson(options.fetch ?? globalThis.fetch, await options.token(), url, init);
+}
+
+async function authenticatedJson(
+  fetchImpl: typeof globalThis.fetch,
+  token: string,
+  url: string,
+  init: GoogleRequest,
+): Promise<unknown> {
   const sent =
     init.content ??
     (init.body === undefined ? undefined : { type: 'application/json', data: JSON.stringify(init.body) });
@@ -339,13 +351,16 @@ export function createGmailApi(options: GoogleClientOptions): GmailApi {
       return payload.data;
     },
 
-    async send(input) {
-      const payload = await googleJson(options, `${GMAIL}/messages/send`, {
-        method: 'POST',
-        body: { raw: input.raw, ...(input.threadId === undefined ? {} : { threadId: input.threadId }) },
-      });
-      const ref = toRef(payload);
-      return { id: ref.id, threadId: ref.threadId };
+    async prepareSend() {
+      const token = await options.token();
+      return async (input) => {
+        const payload = await authenticatedJson(options.fetch ?? globalThis.fetch, token, `${GMAIL}/messages/send`, {
+          method: 'POST',
+          body: { raw: input.raw, ...(input.threadId === undefined ? {} : { threadId: input.threadId }) },
+        });
+        const ref = toRef(payload);
+        return { id: ref.id, threadId: ref.threadId };
+      };
     },
   };
 }

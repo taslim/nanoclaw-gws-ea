@@ -116,6 +116,11 @@ export async function sendToPrincipal(
     const visible = await visibleMessageIds(threadKey, 'principal');
     return {
       gmailThreadId: anchor.mail.threadId,
+      async checkRecipients() {
+        if (!(await loadPrincipalRecognizer()).has(anchor.from.address)) {
+          throw new OutboundRefusedError(REFUSED_BY, 'The reply address no longer belongs to the principal.');
+        }
+      },
       raw: async (rfcMessageId) =>
         encodeRaw(
           buildMime({

@@ -14,7 +14,7 @@ import { createHash, randomUUID } from 'node:crypto';
 
 import { log } from '../../log.js';
 import { getGwsEaProfile } from '../gws-ea-profile/db.js';
-import { GoogleApiError, RECONCILIATION_HEADERS, type GmailApi } from './gmail-api.js';
+import { GoogleApiError, RECONCILIATION_HEADERS, type GmailApi, type GmailPost } from './gmail-api.js';
 import { domainOf, headerValues, messageIdsOf, newMessageId, type Mailbox } from './mime.js';
 import type { InboxRuntime } from './runtime.js';
 import {
@@ -114,20 +114,31 @@ async function findSent(...search: Parameters<typeof searchSent>): ReturnType<ty
 }
 
 /**
- * Retries Gmail's own failures briefly, and never sends twice once Gmail
- * holds the email. Only Gmail refusing the email says it was not sent; after
- * any other failure, the last included, Gmail is checked for it before the
- * send counts as failed, and the send is unconfirmed when that check fails.
+ * Retry Gmail's own failures briefly. Check Sent after an ambiguous POST
+ * and stop immediately if Gmail already holds the email. Each attempt needs
+ * fresh authorization for the exact recipients on the prepared message.
  */
 async function sendWithBackoff(
   runtime: InboxRuntime,
-  raw: string,
+  prepared: PreparedSend,
   rfcMessageId: string,
-  gmailThreadId: string | null,
+  delivery: 'new' | 'replay',
 ): Promise<{ readonly id: string; readonly threadId: string }> {
+  const { gmailThreadId } = prepared;
+  const raw = await prepared.raw(rfcMessageId);
   for (let attempt = 0; ; attempt += 1) {
+    let post: GmailPost;
     try {
-      return await runtime.gmail.send({ raw, ...(gmailThreadId === null ? {} : { threadId: gmailThreadId }) });
+      post = await runtime.gmail.prepareSend();
+      await prepared.checkRecipients();
+    } catch (error) {
+      // This attempt hasn't posted. An earlier one may have reached Gmail
+      // even if Sent hasn't indexed it yet.
+      if (delivery === 'replay' || attempt > 0) throw new SendUnconfirmedError(error);
+      throw error;
+    }
+    try {
+      return await post({ raw, ...(gmailThreadId === null ? {} : { threadId: gmailThreadId }) });
     } catch (error) {
       if (error instanceof GoogleApiError && !error.retryable) throw error;
       const delay = SEND_BACKOFF_MS[attempt];
@@ -175,6 +186,7 @@ async function completeSend(
 
 export interface PreparedSend {
   readonly gmailThreadId: string | null;
+  checkRecipients(): Promise<void>;
   raw(rfcMessageId: string): Promise<string>;
 }
 
@@ -211,11 +223,10 @@ export async function sendExactlyOnce(
     };
     await insertPendingSend(send, at);
   } else send = existing;
-  const raw = await prepared.raw(send.rfcMessageId);
   return completeSend(
     runtime,
     send,
-    await sendWithBackoff(runtime, raw, send.rfcMessageId, prepared.gmailThreadId),
+    await sendWithBackoff(runtime, prepared, send.rfcMessageId, existing === undefined ? 'new' : 'replay'),
     at,
   );
 }
@@ -262,11 +273,12 @@ export async function sendForwardOnce(
     rfcMessageId: newMessageId(domainOf(await runtime.gmailAddress())),
   };
   const prepared = await prepare(send.rfcMessageId);
+  const post = await runtime.gmail.prepareSend();
   const at = runtime.now().toISOString();
   if (!(await prepared.claim(send, at))) return reconcile();
   // Any failure after acceptance, including one saving the receipt, leaves a
   // recoverable pending send. Don't tell the caller to send a second copy.
-  const sent = await runtime.gmail.send({ raw: prepared.raw }).catch(async (error: unknown) => {
+  const sent = await post({ raw: prepared.raw }).catch(async (error: unknown) => {
     if (
       error instanceof GoogleApiError &&
       error.status >= 400 &&

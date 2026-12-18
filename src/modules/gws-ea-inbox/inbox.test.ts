@@ -517,6 +517,10 @@ class FakeGmail implements GmailApi {
     return this.files.get(attachmentId)?.toString('base64url');
   }
 
+  async prepareSend() {
+    return this.send.bind(this);
+  }
+
   async send(input: { raw: string; threadId?: string }) {
     const failure = this.sendFailures.shift();
     if (failure && !failure.accepted) throw new GoogleApiError(failure.status, 'unavailable');
