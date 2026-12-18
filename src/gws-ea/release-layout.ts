@@ -437,11 +437,9 @@ export async function takeSnapshot(
     if (record?.release !== release || !validEpoch(record.epoch) || !canonicalTimestamp(record.taken_at)) {
       throw unsafe(`Snapshot ${op} has no valid fence record and cannot be replaced safely.`);
     }
-    // A retry after publication must finish the directory sync before retiring the older copy.
-    if (await exists(previous)) {
-      await syncDirectory(path.dirname(snapshot));
-      await rm(previous, { recursive: true });
-    }
+    // A retry may see the rename before its directory sync, even on the first publication.
+    await syncDirectory(path.dirname(snapshot));
+    if (await exists(previous)) await rm(previous, { recursive: true });
     if (record.epoch === epoch) return snapshot;
   }
   await mkdir(snapshotsRoot(layout.root), { recursive: true, mode: 0o700 });

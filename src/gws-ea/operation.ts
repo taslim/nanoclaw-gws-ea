@@ -42,7 +42,11 @@ import {
 } from './types.js';
 import { isRecord, requireCanonicalTimestamp, requirePath, requireString } from './validation.js';
 
-const OPERATION_RECORD_SCHEMA_VERSION = 2 as const;
+/** Older launchers ignore unknown fields. They must refuse the whole record before
+ * a OneCLI import, including when a committed update leaves only its rollback point. */
+export type OnecliDatabase = 'current' | 'snapshot';
+const OPERATION_SCHEMA = { current: 2, snapshot: 3 } as const;
+const ROLLBACK_POINT_SCHEMA = { current: 1, snapshot: 2 } as const;
 
 export const OPERATION_PHASES = [
   'staged',
@@ -106,7 +110,7 @@ export interface OperationNodePathChange {
 }
 
 export interface OperationRecord {
-  readonly schema_version: typeof OPERATION_RECORD_SCHEMA_VERSION;
+  readonly schema_version: (typeof OPERATION_SCHEMA)[OnecliDatabase];
   readonly instance_id: string;
   readonly kind: OperationKind;
   readonly commit_point: OperationCommitPoint;
@@ -142,7 +146,10 @@ export type OperationFacts = Partial<
 >;
 
 export type OperationStart = Pick<OperationRecord, 'kind' | 'from' | 'to'> &
-  Partial<Pick<OperationRecord, 'manifest' | 'node_path' | 'no_rollback_target'>>;
+  Partial<Pick<OperationRecord, 'manifest' | 'node_path' | 'no_rollback_target'>> & {
+    /** What rolling back across this pair of releases does to OneCLI. */
+    readonly onecliDatabase?: OnecliDatabase;
+  };
 
 /**
  * A command the operation gate admits, and for `update` the release it would
@@ -297,12 +304,13 @@ function recreate(instanceId: string): string {
 /** For a record read from disk or about to be written; unknown fields are dropped. */
 function parseOperationRecord(value: unknown, instanceId: string): OperationRecord {
   if (!isRecord(value)) throw invalid('Operation record is invalid');
-  if (value.schema_version !== OPERATION_RECORD_SCHEMA_VERSION) {
+  const schema = value.schema_version;
+  if (schema !== OPERATION_SCHEMA.current && schema !== OPERATION_SCHEMA.snapshot) {
     const version = typeof value.schema_version === 'number' ? value.schema_version : 'unknown';
     throw new GwsEaError(
       'unsupported_operation',
       `This assistant's unfinished update or rollback was recorded by a different gws-ea ` +
-        `(operation record schema ${version}; this one reads ${OPERATION_RECORD_SCHEMA_VERSION}). ` +
+        `(operation record schema ${version}; this one reads ${OPERATION_SCHEMA.current} and ${OPERATION_SCHEMA.snapshot}). ` +
         `Continue it with that gws-ea, or ${recreate(instanceId)}.`,
     );
   }
@@ -326,7 +334,9 @@ function parseOperationRecord(value: unknown, instanceId: string): OperationReco
       : oneOf(ONECLI_UPGRADE_STATES, value.onecli_upgrade, 'OneCLI upgrade state');
   if (
     upgrade &&
-    (kind !== 'update' || rank(phase) < rank('snapshotted') || (phase !== 'snapshotted' && upgrade !== 'captured'))
+    (kind !== 'update' ||
+      rank(phase) < rank('snapshotted') ||
+      (upgrade !== 'captured' && (phase !== 'snapshotted' || schema !== OPERATION_SCHEMA.snapshot)))
   ) {
     throw invalid('OneCLI upgrade state is inconsistent with this operation');
   }
@@ -342,7 +352,7 @@ function parseOperationRecord(value: unknown, instanceId: string): OperationReco
   }
   if (returning && commitPoint === 'record') throw invalid('A rollback reverting an update never goes back to it');
   return {
-    schema_version: OPERATION_RECORD_SCHEMA_VERSION,
+    schema_version: schema,
     instance_id: instanceId,
     kind,
     commit_point: commitPoint,
@@ -393,7 +403,11 @@ async function writeRecord(
 }
 
 function parseRollbackPoint(value: unknown, instanceId: string): RollbackPoint {
-  if (!isRecord(value) || value.schema_version !== 1 || value.instance_id !== instanceId) {
+  if (
+    !isRecord(value) ||
+    value.instance_id !== instanceId ||
+    (value.schema_version !== ROLLBACK_POINT_SCHEMA.current && value.schema_version !== ROLLBACK_POINT_SCHEMA.snapshot)
+  ) {
     throw new GwsEaError('invalid_rollback_point', `Assistant ${instanceId}'s rollback point is not its own.`);
   }
   return {
@@ -436,7 +450,10 @@ async function settleRollbackPoint(paths: ControlPlanePaths, record: OperationRe
   }
   if (!record.manifest || !record.stop) throw invalid('A committed update must record its fence');
   await writePrivate(file, {
-    schema_version: 1,
+    schema_version:
+      record.schema_version === OPERATION_SCHEMA.snapshot
+        ? ROLLBACK_POINT_SCHEMA.snapshot
+        : ROLLBACK_POINT_SCHEMA.current,
     instance_id: record.instance_id,
     release: record.from,
     snapshot: operationName(record.started_at),
@@ -788,7 +805,7 @@ export async function beginOperation(operation: InstanceOperation, start: Operat
   return writeRecord(
     paths,
     {
-      schema_version: OPERATION_RECORD_SCHEMA_VERSION,
+      schema_version: OPERATION_SCHEMA[start.onecliDatabase ?? 'current'],
       instance_id: instanceId,
       kind: start.kind,
       commit_point: commitPoint,
@@ -892,7 +909,7 @@ export async function discardOperation(operation: InstanceOperation): Promise<vo
   if (record.phase === 'committed') throw new GwsEaError('operation_phase', 'A committed operation is not discarded');
   if (record.kind === 'rollback' && record.commit_point === 'registry' && record.follow_ups.length > 0) {
     await settleFollowUps(operation.paths, {
-      schema_version: OPERATION_RECORD_SCHEMA_VERSION,
+      schema_version: record.schema_version,
       instance_id: record.instance_id,
       kind: 'update',
       commit_point: 'registry',

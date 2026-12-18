@@ -213,7 +213,8 @@ describe('operation record', () => {
     const { paths, instanceId } = await fixture();
     const operation = await held(paths, instanceId, { command: 'update', target: TO });
     try {
-      await beginOperation(operation, { kind: 'update', from: FROM, to: TO });
+      await beginOperation(operation, { kind: 'update', from: FROM, to: TO, onecliDatabase: 'snapshot' });
+      expect((await rawRecord(paths, instanceId)).schema_version).toBe(3);
       await advanceOperation(operation, 'fenced', { stop: STOP });
       await expect(recordOperationFacts(operation, { onecli_upgrade: 'restoring' })).rejects.toMatchObject({
         code: 'invalid_operation',
@@ -266,6 +267,10 @@ describe('operation record', () => {
       taken_at: STOP.at,
     });
     expect((await stat(paths.rollbackPointFile(instanceId))).mode & 0o777).toBe(0o600);
+    // Ordinary updates keep rollback points readable by the launcher they replaced.
+    expect(JSON.parse(await readFile(paths.rollbackPointFile(instanceId), 'utf8'))).toMatchObject({
+      schema_version: 1,
+    });
 
     const operation = await held(paths, instanceId, { command: 'start' });
     try {

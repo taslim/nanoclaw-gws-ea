@@ -79,7 +79,7 @@ import {
   type SnapshotManifest,
 } from './operation.js';
 import { CONTROL_PLANE_ROOT, type ControlPlanePaths } from './paths.js';
-import { LAUNCHER_PINS, onecliUsesAgentGrants } from './pins.js';
+import { LAUNCHER_PINS, onecliRollbackRestoresDatabase, onecliUsesAgentGrants } from './pins.js';
 import { assertSupportedNode } from './prerequisites.js';
 import { resolvePersistedExecutable, runSanitizedCommand, type SanitizedCommandRunner } from './process.js';
 import { instanceOnecliLayout, readDeployedSetup } from './provision.js';
@@ -761,10 +761,12 @@ export async function confirmStagedUpdate(
   confirm: (preview: UpdatePreview) => Promise<boolean>,
 ): Promise<OperationRecord | undefined> {
   if (!(await confirm(staged.preview))) return undefined;
+  const { currentVersion, releaseVersion } = staged.preview.gateway;
   return beginOperation(operation, {
     kind: 'update',
     from: staged.from,
     to: staged.to,
+    onecliDatabase: onecliRollbackRestoresDatabase(releaseVersion, currentVersion) ? 'snapshot' : 'current',
     manifest: staged.manifest,
     ...(staged.nodePath ? { node_path: staged.nodePath } : {}),
   });
@@ -792,7 +794,7 @@ export function updatePreviewLines(preview: UpdatePreview): string[] {
           `Until rebuilt, ${groups} run the previous agent-runner dependencies, so their first turns may fail and retry.`,
         ]
       : []),
-    ...(!onecliUsesAgentGrants(gateway.currentVersion) && onecliUsesAgentGrants(gateway.releaseVersion)
+    ...(onecliRollbackRestoresDatabase(gateway.releaseVersion, gateway.currentVersion)
       ? [
           'The upgrade stops if conversion would publish pending policy changes or remove rate limits, network or behavioral rules, secret blocks or approvals, or a blocking project default.',
           'This release migrates the OneCLI database, converting agents to explicit grants. Rolling back restores the pre-upgrade database, undoing later credential and grant changes.',
@@ -928,7 +930,7 @@ async function snapshotUpdate(host: CutoverHost, record: OperationRecord): Promi
     await verifyGatewayBackup(host, op);
     return {};
   }
-  const conversion = !onecliUsesAgentGrants(fromPins.gateway) && onecliUsesAgentGrants(toPins.gateway);
+  const conversion = onecliRollbackRestoresDatabase(toPins.gateway, fromPins.gateway);
   const backup = async (file: string) =>
     cutoverOnecli(host).backupDatabase(
       await databaseGateway(host, record.from),

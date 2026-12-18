@@ -291,7 +291,7 @@ async function updateUnfinishedAt(
   if (!operation) throw new Error('The test instance operation was busy');
   try {
     await beginOperation(operation, { kind: 'update', from: releaseOf(reservation), to });
-    await advanceOperation(operation, phase, { stop: { at: NOW.toISOString(), graceful: true } });
+    await advanceOperation(operation, phase, { stop: { at: NOW.toISOString(), graceful: true }, manifest: MANIFEST });
   } finally {
     operation.release();
   }
@@ -1987,26 +1987,57 @@ describe('status', () => {
     expect(status.rollback).toMatchObject({ available: true, onecli_database: 'snapshot' });
   });
 
-  it('does not promise that credentials survive when the checkout moves during a rollback assessment', async () => {
+  it('compares a switched update to the release it left even when an older rollback point still exists', async () => {
     const host = await machine();
     const reservation = await assistant(host, { label: 'alpha', port: 36_001 });
     const state = world(reservation);
     const id = reservation.instance_id;
-    await keepRollbackPoint(host.paths, reservation, 'e'.repeat(40));
-    const { status } = await statusJson(host, state, id, {
-      ...healthyObservers(state),
-      schema: () => {
-        unlinkSync(liveOf(reservation));
-        return MANIFEST;
-      },
-    });
+    const target = await nextRelease(host);
+    await keepRollbackPoint(host.paths, reservation, 'e'.repeat(40), MANIFEST, '1.45.0');
+    await keepReleaseReceipt(host.paths, id, reservation.deployed_commit, '1.42.0');
+    await keepReleaseReceipt(host.paths, id, target, '1.45.0');
+    await updateUnfinishedAt(
+      host.paths,
+      reservation,
+      { ...releaseOf(reservation), deployed_commit: target },
+      'switched',
+    );
+    await rm(liveOf(reservation));
+    await symlink(target.slice(0, 8), liveOf(reservation));
+    const { status } = await statusJson(host, state, id);
     expect(status.rollback).toMatchObject({
       available: true,
+      previous_commit: reservation.deployed_commit,
       schema_moved: false,
-      onecli_database: null,
-      reason: expect.stringMatching(/changed|live release/i),
+      onecli_database: 'snapshot',
     });
   });
+
+  it.each(['readable', 'missing'])(
+    'reports both effects as unknown if the checkout moves with a %s gateway receipt',
+    async (pin) => {
+      const host = await machine();
+      const reservation = await assistant(host, { label: 'alpha', port: 36_001 });
+      const state = world(reservation);
+      const id = reservation.instance_id;
+      const previous = 'e'.repeat(40);
+      await keepRollbackPoint(host.paths, reservation, previous);
+      if (pin === 'missing') await rm(host.paths.releasePreflightFile(id, previous));
+      const { status } = await statusJson(host, state, id, {
+        ...healthyObservers(state),
+        schema: () => {
+          unlinkSync(liveOf(reservation));
+          return MANIFEST;
+        },
+      });
+      expect(status.rollback).toMatchObject({
+        available: true,
+        schema_moved: null,
+        onecli_database: null,
+        reason: expect.stringMatching(/changed|live release/i),
+      });
+    },
+  );
 
   it.each([false, true, null])(
     'reports the OneCLI database restore independently of the assistant schema (moved: %s)',

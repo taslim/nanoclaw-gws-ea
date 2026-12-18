@@ -721,7 +721,8 @@ export async function serveLeftRelease(
   },
   beforeSwitch?: () => Promise<void>,
 ): Promise<void> {
-  if (!beforeSwitch && (await readCurrent(host.layout)) === releaseName(move.from.deployed_commit)) {
+  const current = await readCurrent(host.layout);
+  if (!beforeSwitch && current === releaseName(move.from.deployed_commit)) {
     let definitionChanged = false;
     if (move.node_path) {
       const restored = await updateInstanceRuntimeNodePath(host.runtime, move.node_path.from);

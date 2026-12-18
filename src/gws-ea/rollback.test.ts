@@ -1134,7 +1134,13 @@ describe('OneCLI 1.45.0 -> 1.42.0 gateway rollback', GIT_HEAVY, () => {
 
   it('resumes a confirmed OneCLI-only restore without a second prompt after the decision was recorded', async () => {
     const { host, runtime, next, state } = await upgradedAssistant();
+    const point: unknown = JSON.parse(await readFile(host.paths.rollbackPointFile(runtime.instance_id), 'utf8'));
+    expect(point).toMatchObject({ schema_version: 2 });
     await killRollback(host, runtime, state, next, { after: 'snapshotted' });
+    expect(await readOperationRecord(host.paths, runtime.instance_id)).toMatchObject({
+      schema_version: 3,
+      kind: 'rollback',
+    });
     expect(state.onecliRestores).toEqual([]);
     reboot(state, runtime);
     const confirmRollback = vi.fn(async () => false);
@@ -1236,6 +1242,40 @@ describe('OneCLI 1.45.0 -> 1.42.0 gateway rollback', GIT_HEAVY, () => {
     expect(quarantine.some((name) => name.endsWith('-onecli-db.sql'))).toBe(false);
   });
 
+  it.each(['switch', 'start'])(
+    'resumes a failed return at %s without importing the newer database twice',
+    async (failure) => {
+      const { host, runtime, next, state } = await upgradedAssistant();
+      const id = runtime.instance_id;
+      state.onecliDbState = '1.45-with-revocations';
+      state.onStart = (root) => {
+        if (readlinkSync(root) !== releaseName(host.first)) return;
+        state.chatDown = true;
+        if (failure === 'start') state.startFails = true;
+        else
+          state.onStamp = () => {
+            throw new Error('interrupted switch');
+          };
+      };
+      const first = cli(host, state, next, runtime);
+      expect(await first.run(['rollback', '--id', id, '--yes'])).toBe(1);
+      expect(state.onecliDbState).toBe('1.45-with-revocations');
+      expect(state.onecliRestores).toHaveLength(2);
+      expect(await readOperationRecord(host.paths, id)).toMatchObject({ kind: 'rollback', returning: true });
+      expect(first.err.join('\n')).toContain(`Continue going back with gws-ea rollback --id ${id}`);
+      delete state.onStamp;
+      delete state.chatDown;
+      delete state.startFails;
+      const retry = cli(host, state, next, runtime);
+      expect(await retry.run(['rollback', '--id', id, '--no-input'])).toBe(1);
+      expect(retry.err.join('\n')).toContain('went back');
+      expect(state.onecliRestores).toHaveLength(2);
+      expect(await readlink(runtime.checkout_root)).toBe(releaseName(next.commit));
+      expect(state.running).toBe(true);
+      expect(await readOperationRecord(host.paths, id)).toBeUndefined();
+    },
+  );
+
   it('refuses a corrupt pre-upgrade dump with a valid completion marker before stopping the assistant', async () => {
     const { host, runtime, next, state } = await upgradedAssistant();
     const point = await readRollbackPoint(host.paths, runtime.instance_id);
@@ -1248,6 +1288,25 @@ describe('OneCLI 1.45.0 -> 1.42.0 gateway rollback', GIT_HEAVY, () => {
     expect(state.events).toEqual([]);
     expect(state.onecliRestores).toEqual([]);
     expect(state.onecliDbState).toBe('migrated-1.45');
+  });
+
+  it('rejects a broken live link before stopping the host to return quarantined grants', async () => {
+    const { host, runtime, next, state } = await upgradedAssistant();
+    state.onStart = (root) => {
+      state.chatDown = readlinkSync(root) === releaseName(host.first);
+    };
+    records.killReturning = true;
+    await killRollback(host, runtime, state, next, {});
+    await rm(runtime.checkout_root);
+    await writeFile(runtime.checkout_root, 'unexpected file');
+    state.events.length = 0;
+    const retry = cli(host, state, next, runtime);
+    expect(await retry.run(['rollback', '--id', runtime.instance_id, '--no-input'])).toBe(1);
+    expect(retry.err.join('\n')).toContain("is not the live release's link");
+    expect(state.events).toEqual([]);
+    expect(state.onecliRestores).toHaveLength(1);
+    expect(await exists(state.onecliBackups[1]!)).toBe(true);
+    expect(await readFile(runtime.checkout_root, 'utf8')).toBe('unexpected file');
   });
 
   it('restores quarantined grants before restarting even if the live link already points back', async () => {
@@ -1376,6 +1435,7 @@ describe('OneCLI 1.45.0 -> 1.42.0 gateway rollback', GIT_HEAVY, () => {
     delete state.hangAt;
     expect(state.onecliDbState).toBe('incomplete-import');
     expect(await readOperationRecord(host.paths, runtime.instance_id)).toMatchObject({
+      schema_version: 3,
       kind: 'update',
       onecli_upgrade: 'restoring',
     });

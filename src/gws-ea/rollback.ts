@@ -10,8 +10,8 @@
  *
  * Each phase is recorded as it completes, so a rollback cut short anywhere is
  * continued by the next `rollback --id`. One that fails goes back to the
- * release it left; when that fails too, the record is closed for fix-forward
- * once the state it replaced is back.
+ * release it left. The return stays resumable through restart. A release
+ * that starts and fails verification closes the record for fix-forward.
  */
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -65,6 +65,7 @@ import {
   targetMayHaveStarted,
   type OperationNodePathChange,
   type OperationRecord,
+  type OnecliDatabase,
   type RollbackMode,
   type SnapshotManifest,
 } from './operation.js';
@@ -121,7 +122,6 @@ export interface DiscardedRows {
 }
 
 export type SnapshotReason = 'central_schema' | 'session_schema' | 'requested';
-type OnecliDatabase = 'current' | 'snapshot';
 
 interface RestoreSource {
   readonly instanceId: string;
@@ -752,9 +752,10 @@ async function requireGatewayBackup(
   from: ReleaseCoordinates,
   to: ReleaseCoordinates,
   snapshot: string,
-): Promise<void> {
-  if (!(await rollbackRestoresOnecliDb(host, from, to))) return;
+): Promise<OnecliDatabase> {
+  if (!(await rollbackRestoresOnecliDb(host, from, to))) return 'current';
   await verifyGatewayBackup(host, snapshot);
+  return 'snapshot';
 }
 
 export async function verifyGatewayBackup(host: CutoverHost, snapshot: string): Promise<void> {
@@ -843,30 +844,55 @@ async function restoreOnecliForRollback(rollback: Rollback): Promise<void> {
  * Postgres dump is restored back before bringing the left release up. A record
  * that carried a committed update's follow-ups gives them back.
  */
-async function goBack(rollback: Rollback): Promise<void> {
+async function restoreAndStartLeftRelease(rollback: Rollback): Promise<void> {
   const { operation, layout } = rollback;
   await beginOperationReturn(operation);
   const quarantineBackup = layout.onecliQuarantineBackup(rollback.op);
+  const returnedBackup = layout.onecliReturnedBackup(rollback.op);
   const restore = async () => {
     await returnQuarantinedState(layout, rollback.op);
     if (await exists(quarantineBackup)) {
       await cutoverOnecli(rollback).restoreDatabase(await databaseGateway(rollback, rollback.from), quarantineBackup);
-      await rename(quarantineBackup, layout.onecliReturnedBackup(rollback.op));
+      await rename(quarantineBackup, returnedBackup);
       await syncDirectory(path.dirname(quarantineBackup));
     }
   };
+  // A crash after the rename can leave its directory sync unfinished. Never replay that import.
+  if (await exists(returnedBackup)) await syncDirectory(path.dirname(returnedBackup));
   const pending = (await exists(quarantineBackup)) || (await exists(layout.quarantine(rollback.op)));
   await serveLeftRelease(rollback, rollback, pending ? restore : undefined);
-  await runStep(rollback.reporter, { id: 'verify_release', label: 'Checking the release it left serves…' }, async () =>
-    verifyServingRelease(rollback, {
-      view: reservationAt(rollback.reservation, rollback.from),
-      pins: await releasePins(rollback, rollback.from),
-      // The return's fence may have killed the host the rollback started, whose lease then delays this one's.
-      leaseHeld: true,
-      subject: 'The release the rollback left',
-    }),
-  );
-  await discardOperation(operation);
+}
+
+/** Only a release that started and then failed verification needs a fix-forward.
+ * A failed restore, switch, start or journal cleanup is still a resumable return. */
+async function goBack(rollback: Rollback, why: string): Promise<void> {
+  let step: 'restore' | 'verify' | 'finish' = 'restore';
+  try {
+    await restoreAndStartLeftRelease(rollback);
+    step = 'verify';
+    await runStep(
+      rollback.reporter,
+      { id: 'verify_release', label: 'Checking the release it left serves…' },
+      async () =>
+        verifyServingRelease(rollback, {
+          view: reservationAt(rollback.reservation, rollback.from),
+          pins: await releasePins(rollback, rollback.from),
+          // The return's fence may have killed the host the rollback started, whose lease then delays this one's.
+          leaseHeld: true,
+          subject: 'The release the rollback left',
+        }),
+    );
+    step = 'finish';
+    await discardOperation(rollback.operation);
+  } catch (cause) {
+    if (step === 'verify') throw await closedForFixForward(rollback, cause, why);
+    const continueWith = `gws-ea rollback --id ${rollback.operation.instanceId}`;
+    throw new GwsEaError(
+      'rollback_return_unfinished',
+      `${safeErrorMessage(cause)} ${why} Continue going back with ${continueWith}.`,
+      { cause, details: { continueWith } },
+    );
+  }
 }
 
 function returned(rollback: Rollback, mode: RollbackMode | undefined, cause: unknown): GwsEaError {
@@ -892,32 +918,15 @@ async function closedForFixForward(rollback: Rollback, cause: unknown, why: stri
   );
 }
 
-/**
- * A rollback whose return failed too: closed for fix-forward once the state
- * its restore replaced is back, or when it restored none. Until the return
- * has put that state back, the record stays open and going back, so the next
- * `rollback --id` finishes the return, rather than a fix-forward building on
- * the restored snapshot while what the assistant recorded since stays in
- * quarantine.
- */
-async function returnFailed(rollback: Rollback, cause: unknown, why: string): Promise<GwsEaError> {
-  if (
-    !(await exists(rollback.layout.quarantine(rollback.op))) &&
-    !(await exists(rollback.layout.onecliQuarantineBackup(rollback.op)))
-  ) {
-    return closedForFixForward(rollback, cause, why);
-  }
-  const id = rollback.operation.instanceId;
-  return new GwsEaError(
-    'rollback_return_unfinished',
-    `${safeErrorMessage(cause)} ${why} The state it replaced is not back yet. Continue going back with gws-ea rollback --id ${id}.`,
-    { cause, details: { continueWith: `gws-ea rollback --id ${id}` } },
+/** Neither a refusal nor a failure handling one should start another return. */
+function handlingRefusal(error: unknown): boolean {
+  return (
+    error instanceof GwsEaError &&
+    (error.code === 'input_required' ||
+      error.code === 'rollback_declined' ||
+      error.code === 'rollback_return_unfinished' ||
+      error.code === 'rollback_return_failed')
   );
-}
-
-/** Refusals a rollback makes on purpose, which never send it back. */
-function deliberate(error: unknown): boolean {
-  return error instanceof GwsEaError && (error.code === 'input_required' || error.code === 'rollback_declined');
 }
 
 function unconfirmedRevert(refusal: Refusal): GwsEaError {
@@ -958,15 +967,10 @@ async function fenceForRollback(rollback: Rollback): Promise<OperationRecord> {
 async function runRollback(rollback: Rollback, start: OperationRecord): Promise<RollbackOutcome> {
   const { operation, layout, reporter } = rollback;
   if (start.returning) {
-    try {
-      await goBack(rollback);
-    } catch (error) {
-      throw await returnFailed(
-        rollback,
-        error,
-        `Going back from the rollback to ${releaseLine(rollback.to)} to ${releaseLine(rollback.from)} failed.`,
-      );
-    }
+    await goBack(
+      rollback,
+      `Going back from the rollback to ${releaseLine(rollback.to)} to ${releaseLine(rollback.from)} failed.`,
+    );
     throw returned(rollback, start.mode, undefined);
   }
   let record = start;
@@ -985,7 +989,7 @@ async function runRollback(rollback: Rollback, start: OperationRecord): Promise<
           const decision = await decideAndRestore(rollback, record);
           if (decision.kind !== 'accepted') {
             if (rollback.reverting) throw unconfirmedRevert(decision);
-            await goBack(rollback);
+            await goBack(rollback, `Could not restart ${releaseLine(rollback.from)} after the restore was declined.`);
             if (decision.kind === 'unconfirmable') throw confirmationRequired(decision.preview);
             return { kind: 'declined', release: rollback.from };
           }
@@ -1053,7 +1057,7 @@ async function runRollback(rollback: Rollback, start: OperationRecord): Promise<
       }
     }
   } catch (error) {
-    if (deliberate(error)) throw error;
+    if (handlingRefusal(error)) throw error;
     const failed = await operationForRecovery(operation, error);
     if (rollback.reverting) {
       // After quarantine, the database may be empty or partially imported. A fix-forward must never use it.
@@ -1071,15 +1075,10 @@ async function runRollback(rollback: Rollback, start: OperationRecord): Promise<
         `The rollback to ${releaseLine(rollback.to)} failed, and the update it reverts has no release to go back to.`,
       );
     }
-    try {
-      await goBack(rollback);
-    } catch (returnError) {
-      throw await returnFailed(
-        rollback,
-        returnError,
-        `The rollback to ${releaseLine(rollback.to)} failed (${safeErrorMessage(error)}), and going back to ${releaseLine(rollback.from)} failed too.`,
-      );
-    }
+    await goBack(
+      rollback,
+      `The rollback to ${releaseLine(rollback.to)} failed (${safeErrorMessage(error)}), and going back to ${releaseLine(rollback.from)} failed too.`,
+    );
     throw returned(rollback, failed.mode, error);
   }
 }
@@ -1139,12 +1138,13 @@ async function revertOpenUpdate(
     return { kind: 'update_discarded', release: update.from, discarded: update.to };
   }
   const plan = { from: update.to, to: update.from, snapshot: operationName(update.started_at), request };
-  await requireGatewayBackup(host, plan.from, plan.to, plan.snapshot);
+  const onecliDatabase = await requireGatewayBackup(host, plan.from, plan.to, plan.snapshot);
   await assertConfirmable(host, plan);
   const record = await beginOperation(operation, {
     kind: 'rollback',
     from: plan.from,
     to: plan.to,
+    onecliDatabase,
     ...(update.node_path ? { node_path: { from: update.node_path.to, to: update.node_path.from } } : {}),
   });
   const rollback = await rollbackOf(host, record, request);
@@ -1175,7 +1175,7 @@ async function rollBackCommitted(
   }
   const name = releaseName(to.deployed_commit);
   if (!(await isReleaseComplete(layout, name))) throw unavailable(`no longer keeps ${releaseLine(to)} whole`);
-  await requireGatewayBackup(host, from, to, point.snapshot);
+  const onecliDatabase = await requireGatewayBackup(host, from, to, point.snapshot);
   await assertConfirmable(host, { from, to, snapshot: point.snapshot, request });
   await runStep(
     host.reporter,
@@ -1198,6 +1198,7 @@ async function rollBackCommitted(
     kind: 'rollback',
     from,
     to,
+    onecliDatabase,
     ...(snapshotNodePath !== undefined && snapshotNodePath !== runtime.node_path
       ? { node_path: { from: runtime.node_path, to: snapshotNodePath } }
       : {}),

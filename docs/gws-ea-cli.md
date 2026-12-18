@@ -443,6 +443,13 @@ equivalent protection, keep the assistant on 1.42.
 The [upstream converter](https://github.com/onecli/onecli/blob/v1.45.0/packages/api/src/services/policy-grant-conversion/convert.ts)
 retains blocklist entries and can report success after discarding other rules.
 
+An explicit Allow rule for every secret in a project or organization, or
+every connection of a provider in that scope, also stops the upgrade. OneCLI
+would grant only the credentials present during conversion. Replace these
+rules with explicit grants in 1.42, publish them and retry. Grant future
+credentials individually. This check does not change Main's normal transition
+from all-secrets mode.
+
 Rolling back across this upgrade always restores the pre-upgrade OneCLI
 database. Credential and grant changes made after the upgrade no longer apply,
 even on a code-only rollback. **Previously revoked access can return.**
@@ -458,6 +465,16 @@ time before repeating the command with `--yes`. A preview with
 `reason: "onecli_database"` means the assistant keeps its conversations and
 memory. An already authorized import can resume without asking again.
 Automatic recovery from a failed update uses the update's confirmation.
+Use the launcher that performed the upgrade or a newer compatible one.
+Older launchers refuse the operation and its rollback point because they
+cannot check OneCLI restore progress. Ordinary updates and rollbacks keep
+their existing record formats.
+
+If a rollback fails and the return to the newer release is interrupted,
+repeat `rollback --id <instance_id>` to finish the return. After the newer
+database is back, retrying the switch or restart does not import it again.
+If the newer release starts but fails verification, follow the reported
+`update` command to fix it forward.
 
 After a downgrade from a running release, the assistant keeps the replaced database in
 its newest private `quarantine/` as an owner-only SQL dump. A later quarantine

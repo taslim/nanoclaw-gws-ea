@@ -49,6 +49,7 @@ const cut = vi.hoisted(() => ({
   at: undefined as number | undefined,
   changes: 0,
   refuseRenameFrom: new Set<string>(),
+  refuseDirectorySync: undefined as string | undefined,
   killed: new Error('killed mid-change'),
 }));
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -81,7 +82,12 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     change();
     return actual.writeFile(...args);
   };
-  return { ...actual, symlink, rename, rm, unlink, link, writeFile };
+  const open: typeof actual.open = async (...args) => {
+    const handle = await actual.open(...args);
+    if (String(args[0]) === cut.refuseDirectorySync) vi.spyOn(handle, 'sync').mockRejectedValue(cut.killed);
+    return handle;
+  };
+  return { ...actual, open, symlink, rename, rm, unlink, link, writeFile };
 });
 
 const roots: string[] = [];
@@ -89,6 +95,7 @@ const roots: string[] = [];
 afterEach(async () => {
   cut.at = undefined;
   cut.refuseRenameFrom.clear();
+  cut.refuseDirectorySync = undefined;
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
 });
 
@@ -619,6 +626,18 @@ describe('snapshots', STAGING, () => {
     expect(await readdir(path.dirname(snapshot))).toEqual([UPDATE]);
   });
 
+  it('retries an interrupted directory sync before accepting the first dump under the same fence', async () => {
+    const { layout, a } = await fencedForUpdate();
+    const backup = vi.fn(async (file: string) => writeFile(file, 'original'));
+    cut.refuseDirectorySync = path.dirname(layout.snapshot(UPDATE));
+    await expect(takeSnapshot(layout, UPDATE, a, backup)).rejects.toBe(cut.killed);
+    await expect(takeSnapshot(layout, UPDATE, a, backup)).rejects.toBe(cut.killed);
+    cut.refuseDirectorySync = undefined;
+    await expect(takeSnapshot(layout, UPDATE, a, backup)).resolves.toBe(layout.snapshot(UPDATE));
+    expect(backup).toHaveBeenCalledTimes(1);
+    expect(await readFile(layout.onecliSnapshotBackup(UPDATE), 'utf8')).toBe('original');
+  });
+
   it('keeps a snapshot taken under the fence still in force', async () => {
     const { layout, a } = await fencedForUpdate();
     const snapshot = await takeSnapshot(layout, UPDATE, a);
@@ -639,7 +658,7 @@ describe('snapshots', STAGING, () => {
       const file = path.join(snapshot, 'snapshot.json');
       const record = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>;
       if (problem === 'missing') await rm(file);
-      else if (problem === 'corrupt') await writeFile(file, '{"epoch":"invalid"}');
+      else if (problem === 'corrupt') await writeFile(file, '{"epoch":');
       else {
         if (problem === 'invalid epoch') record.epoch = 'invalid';
         if (problem === 'different release') record.release = 'deadbeef';

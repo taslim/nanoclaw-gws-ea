@@ -55,6 +55,7 @@ import {
   operationContinuationArgv,
   readRollbackPoint,
   recoveryCommandLine,
+  targetMayHaveStarted,
   type OperationFollowUp,
   type OperationInspection,
   type OperationKind,
@@ -70,7 +71,7 @@ import { instanceOnecliLayout, readDeployedSetup } from './provision.js';
 import { redact, safeErrorMessage } from './redact.js';
 import { assertInstanceId, readRegistry } from './registry.js';
 import { readReleaseReceipt } from './kept-release.js';
-import { readCurrent, releaseName } from './release-layout.js';
+import { operationName, readCurrent, releaseName } from './release-layout.js';
 import { sameSchema, type RollbackPreview } from './rollback.js';
 import {
   hostLogFiles,
@@ -1356,6 +1357,23 @@ function schemaView(read: SchemaRead): SchemaView {
   };
 }
 
+/** An open update owns its own snapshot. The retained point still belongs to an earlier update. */
+async function rollbackTarget(paths: ControlPlanePaths, instanceId: string, inspection: OperationInspection) {
+  if (inspection.state === 'unreadable') throw new Unobservable(inspection.message);
+  if (inspection.state === 'failed') throw new Unobservable('The failed operation needs a newer release.');
+  if (inspection.state === 'open') {
+    const { record } = inspection;
+    if (record.no_rollback_target) throw new Unobservable('This update has no rollback target.');
+    if (record.kind === 'rollback') throw new Unobservable('A rollback is already in progress.');
+    if (record.phase !== 'snapshotted' && !targetMayHaveStarted(record)) {
+      throw new Unobservable('Reverting this update discards it before the new release can start.');
+    }
+    if (!record.manifest) throw new Unobservable('The update did not record its pre-update schema.');
+    return { release: record.from, snapshot: operationName(record.started_at), manifest: record.manifest };
+  }
+  return readRollbackPoint(paths, instanceId);
+}
+
 async function observeRollback(
   { context, reservation, inspection, runtime, current }: Subject,
   live: SchemaRead,
@@ -1363,7 +1381,7 @@ async function observeRollback(
   const unavailable = { available: false, previous_commit: null, schema_moved: null, onecli_database: null };
   let point;
   try {
-    point = await readRollbackPoint(context.paths, reservation.instance_id);
+    point = await rollbackTarget(context.paths, reservation.instance_id, inspection);
     // eslint-disable-next-line no-catch-all/no-catch-all -- A rollback point that cannot be read is reported, never thrown.
   } catch (error) {
     return { ...unavailable, reason: failure(error).reason };
@@ -1374,18 +1392,19 @@ async function observeRollback(
       reason: `Assistant ${reservation.instance_id} keeps no rollback point, so there is nothing to roll back to.`,
     };
   }
-  const rollback = {
+  const rollback: RollbackView = {
     available: true,
     previous_commit: point.release.deployed_commit,
     schema_moved: 'error' in live ? null : sameSchema(live.manifest, point.manifest) !== 'same',
+    onecli_database: null,
     reason: 'error' in live ? failure(live.error).reason : null,
   };
+  let observed: RollbackView;
   try {
-    // The registry can still name the old release after the checkout switches. Match
-    // the live link to one recorded commit, then recheck both ends of the comparison.
+    // The registry can still name the old release after the checkout switches.
     const running = requireRuntime(runtime);
     const name = await current();
-    const record = inspection.state === 'open' || inspection.state === 'failed' ? inspection.record : undefined;
+    const record = inspection.state === 'open' ? inspection.record : undefined;
     const matches = liveCheckoutCommits(reservation, record).filter((commit) => releaseName(commit) === name);
     const [commit] = matches;
     if (!commit || matches.length !== 1 || commit === point.release.deployed_commit) {
@@ -1395,26 +1414,39 @@ async function observeRollback(
       readReleaseReceipt(context.paths, running, commit),
       readReleaseReceipt(context.paths, running, point.release.deployed_commit),
     ]);
-    const [latest, latestPoint] = await Promise.all([
-      readCurrent(context.paths.instanceLayout(reservation.instance_id)),
-      readRollbackPoint(context.paths, reservation.instance_id),
-    ]);
-    if (latest !== name || !isDeepStrictEqual(point, latestPoint)) {
-      throw new Unobservable('The live release or rollback point changed during inspection. Check status again.');
-    }
-    return {
+    observed = {
       ...rollback,
       onecli_database: onecliRollbackRestoresDatabase(from.onecli.gateway, to.onecli.gateway) ? 'snapshot' : 'current',
     };
     // eslint-disable-next-line no-catch-all/no-catch-all -- Unreadable gateway pins do not hide the assistant's schema comparison.
   } catch (error) {
-    return {
+    observed = {
       ...rollback,
-      onecli_database: null,
       reason: [rollback.reason, 'Could not compare OneCLI gateway versions.', failure(error).reason]
         .filter(Boolean)
         .join(' '),
     };
+  }
+  // Pin errors only obscure gateway effects. A moving checkout or operation invalidates
+  // both comparisons, including the schema sample taken before the receipt reads.
+  try {
+    const id = reservation.instance_id;
+    const [name, latest, operation] = await Promise.all([
+      current(),
+      readCurrent(context.paths.instanceLayout(id)),
+      inspect(context.paths, reservation),
+    ]);
+    if (
+      latest !== name ||
+      !isDeepStrictEqual(inspection, operation) ||
+      !isDeepStrictEqual(point, await rollbackTarget(context.paths, id, operation))
+    ) {
+      throw new Unobservable('The live release or rollback point changed during inspection. Check status again.');
+    }
+    return observed;
+    // eslint-disable-next-line no-catch-all/no-catch-all -- Missing evidence cannot confirm either effect.
+  } catch (error) {
+    return { ...rollback, schema_moved: null, reason: failure(error).reason };
   }
 }
 
