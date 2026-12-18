@@ -52,6 +52,18 @@ const consequences: Partial<Record<ObservedActionKind, string>> = {
 
 const containsLink = /(?:https?:|www\.|[?#]\S+=|\S+\.\w+\/\S*)/iu;
 
+/** Unknown or rounded amounts cannot authorize a booking on either surface. */
+export function confirmationAmount(
+  verdict: BrowserJudgeVerdict,
+): { readonly currency: string; readonly minor: number } | 'ambiguous' | undefined {
+  const total = verdict.visible_total;
+  const currency = verdict.visible_currency?.toUpperCase();
+  if (total == null && !currency) return undefined;
+  if (total == null || !currency || !/^[A-Z]{3}$/u.test(currency)) return 'ambiguous';
+  const minor = amountToMinor(total, currency);
+  return minor === undefined ? 'ambiguous' : { currency, minor };
+}
+
 export function describeConfirmation(
   origin: string,
   control: string,
@@ -67,12 +79,10 @@ export function describeConfirmation(
   const lowRisk = verdict.observed_action === 'browse_or_filter' || verdict.observed_action === 'form_fill_or_select';
   const consequence = (lowRisk && declaredConsequences[effect]) || observed;
   const site = url.hostname;
-  if (!verdict.visible_total) return { site, control, consequence };
-  const currency = verdict.visible_currency?.toUpperCase();
-  if (!currency || !/^[A-Z]{3}$/u.test(currency)) return undefined;
-  const minor = amountToMinor(verdict.visible_total, currency);
-  if (minor === undefined) return undefined;
-  return { site, control, consequence, total: `${formatMoney(minor, currency)} ${currency}` };
+  const amount = confirmationAmount(verdict);
+  if (amount === 'ambiguous') return undefined;
+  if (!amount) return { site, control, consequence };
+  return { site, control, consequence, total: `${formatMoney(amount.minor, amount.currency)} ${amount.currency}` };
 }
 
 async function currentRecipient(approval: PendingApproval): Promise<boolean> {
@@ -144,9 +154,11 @@ registerApprovalHandler(
 export async function retireClosedDecisionCards(errandId?: string): Promise<void> {
   const db = getDb();
   if (!(await db.hasTable('pending_approvals')) || !(await db.hasTable('gws_ea_browser_decisions'))) return;
-  const cards = await db.all<PendingApproval & { decision_status: BrowserDecisionRow['status'] }>(
+  // An unbound post can have a cleanup receipt after the decision has
+  // switched to web-only. The global sweep must still find that card.
+  const cards = await db.all<PendingApproval & { decision_status: BrowserDecisionRow['status'] | null }>(
     `SELECT p.*, d.status AS decision_status FROM pending_approvals p
-     JOIN gws_ea_browser_decisions d ON d.approval_id = p.approval_id
+     LEFT JOIN gws_ea_browser_decisions d ON d.approval_id = p.approval_id
      WHERE ((p.action = ? AND p.status = 'retiring') OR (p.status = 'pending' AND d.status <> 'open'))
      ${errandId ? ' AND d.errand_id = ?' : ''}`,
     BROWSER_CONFIRMATION,
@@ -205,7 +217,7 @@ export async function interruptedConfirmations(): Promise<BrowserDecisionRow[]> 
   const rows = await db.all<BrowserDecisionRow>(
     `SELECT d.* FROM gws_ea_browser_decisions d
      WHERE d.kind = 'judge_confirm' AND d.status = 'open' AND d.approval_id IS NOT NULL
-       AND NOT EXISTS (SELECT 1 FROM pending_approvals p WHERE p.approval_id = d.approval_id)`,
+       AND NOT EXISTS (SELECT 1 FROM pending_approvals p WHERE p.approval_id = d.approval_id AND p.status = 'pending')`,
   );
   return rows.filter((row) => !posting.has(row.id));
 }
@@ -262,7 +274,7 @@ export async function postBrowserConfirmation(
   await getDb().run(
     `UPDATE gws_ea_browser_decisions SET approval_id = NULL
      WHERE id = ? AND status = 'open' AND NOT EXISTS (
-       SELECT 1 FROM pending_approvals p WHERE p.approval_id = gws_ea_browser_decisions.approval_id)`,
+       SELECT 1 FROM pending_approvals p WHERE p.approval_id = gws_ea_browser_decisions.approval_id AND p.status = 'pending')`,
     decision.id,
   );
   return 'unavailable';

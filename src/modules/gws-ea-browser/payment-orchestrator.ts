@@ -1103,7 +1103,7 @@ export async function verifyPaymentCheckoutAlignment(input: {
     ...(input.watchBounds ? { isWakeToBook: true, watchBounds: input.watchBounds } : {}),
     isFormSubmitOrCheckout: true,
     declaredPayment: input.declaredPayment,
-    skipTrialClick: true,
+    skipClickCheck: true,
     ...(compositorPage ? { compositorPage } : {}),
     ...(input.judgeModel ? { evaluateJudge: input.judgeModel } : {}),
     signal: input.context.signal,

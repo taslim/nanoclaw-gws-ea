@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { selectors, type BrowserContext, type CDPSession, type ElementHandle, type Frame } from 'playwright-core';
 
-import { FIND_CLICK_POINT_SOURCE } from './click.js';
+import { ARM_INPUT_SOURCE, dispatchGuardedInput, type ApprovedInput, type InputOutcome } from './approved-input.js';
 import { attachFrameTarget, frameTreeFrames } from './page-targets.js';
 
 /**
@@ -28,7 +28,7 @@ export const EXACT_NODE_HANDOFF_SOURCE = String.raw`
   };
 `;
 
-const worldName = 'gws-ea-native-authentication';
+export const nativeWorldName = 'gws-ea-native-authentication';
 // Unlike ElementHandle.evaluate/dispatchEvent, a contentScript selector runs in
 // Playwright's isolated utility world. The selector receives the exact handle as
 // its root; its only input is an unpredictable host event name, never JavaScript.
@@ -176,7 +176,7 @@ async function withBoundNodes<T>(
       if (!selected || selected.loaderId !== document.loaderId) return refused;
       const { executionContextId } = await session.send('Page.createIsolatedWorld', {
         frameId: document.frameId,
-        worldName,
+        worldName: nativeWorldName,
       });
       for (const backendNodeId of backendNodeIds) {
         const resolved = await session.send('DOM.resolveNode', { backendNodeId, executionContextId, objectGroup });
@@ -462,7 +462,10 @@ async function inspectNativeNode<T>(
     const { frameTree } = await session.send('Page.getFrameTree');
     const selected = chosenFrame(frameTree, frame, owner);
     if (!selected?.frame.loaderId || (await element.ownerFrame()) !== frame) return undefined;
-    const isolated = await session.send('Page.createIsolatedWorld', { frameId: selected.frame.id, worldName });
+    const isolated = await session.send('Page.createIsolatedWorld', {
+      frameId: selected.frame.id,
+      worldName: nativeWorldName,
+    });
     contextId = isolated.executionContextId;
     await session.send('Runtime.evaluate', {
       contextId,
@@ -573,7 +576,8 @@ interface NativeActionFacts {
   readonly payment: boolean;
 }
 
-const readActionNode = String.raw`node => {
+const readActionNode = String.raw`(node, predictClick = false) => {
+  if (node.ownerDocument !== document || !globalThis.gwsEaInputGuard?.ready()) return null;
   const facts = readCredentialNode(node);
   if (!facts || facts.disabled || node.getAttribute('aria-disabled') === 'true' || !(node instanceof HTMLElement)) return null;
   const label = (${ACTION_LABEL_SOURCE})(node);
@@ -596,7 +600,14 @@ const readActionNode = String.raw`node => {
     paymentField ||= hasPaymentField(view.document);
     const terms = body.innerText.replace(countdown, '$1$2[countdown]');
     documents.push([view.location.href, terms, Array.from(body.querySelectorAll('select, input[type=radio], input[type=checkbox]'),
-      field => field.tagName === 'SELECT' ? Array.from(field.selectedOptions, item => item.index) : field.checked)]);
+      field => {
+        if (field.tagName === 'SELECT') return Array.from(field.selectedOptions, item => item.index);
+        if (!predictClick) return field.checked;
+        if (field === node) return node.type === 'radio' || !field.checked;
+        if (node.type === 'radio' && field.type === 'radio' && node.name && field.name === node.name &&
+            field.getRootNode() === node.getRootNode() && formFor(field) === formFor(node)) return false;
+        return field.checked;
+      })]);
     if (view === view.top) break;
   }
   const text = documents.map(([, rendered]) => rendered).join('\n');
@@ -614,7 +625,7 @@ const readActionNode = String.raw`node => {
     method: facts.override?.method || facts.form?.method || '', target: facts.override?.target || facts.form?.target || '', payment};
 }`;
 
-/** Inspect a potential one-use click with the same exact node handoff as a credential action. */
+/** Inspect an approval target using the same exact node handoff as a credential action. */
 export async function inspectNativeActionControl(element: ElementHandle): Promise<NativeActionBinding | undefined> {
   const frame = await element.ownerFrame().catch(() => null);
   return frame ? inspectNativeNode<NativeActionFacts>(element, frame, readActionNode) : undefined;
@@ -622,43 +633,37 @@ export async function inspectNativeActionControl(element: ElementHandle): Promis
 
 export type NativeActionBinding = NativeBinding<NativeActionFacts>;
 
-/**
- * Playwright has already completed the actionability trial. No further waits,
- * page-script getters or pointer events between the last checks and activation.
- * A lost protocol reply is never grounds to activate the control a second time.
- */
+/** Arm the exact reviewed control before asking Playwright for trusted input. */
 export async function activateNativeActionControl(
   handle: ElementHandle,
   binding: NativeActionBinding,
   deadline: number,
   stillAuthorized: () => Promise<boolean>,
-): Promise<'activated' | 'changed' | 'uncertain'> {
+  input: ApprovedInput,
+): Promise<InputOutcome> {
   const frame = await handle.ownerFrame().catch(() => null);
   if (!frame || binding.facts.payment) return 'changed';
   const nodes = [binding.controlBackendNodeId];
   if (binding.formBackendNodeId !== null) nodes.push(binding.formBackendNodeId);
-  return withBoundNodes(frame, binding, nodes, 'changed', async (session, [control, form]) => {
-    if (!(await stillAuthorized()) || !(Date.now() < deadline)) return 'changed';
-    try {
-      const result = await session.send('Runtime.callFunctionOn', {
+  return withBoundNodes<InputOutcome>(frame, binding, nodes, 'changed', async (session, [control, form]) => {
+    if (!(await stillAuthorized().catch(() => false)) || !(Date.now() < deadline)) return 'changed';
+    const armed = await session
+      .send('Runtime.callFunctionOn', {
         objectId: control,
-        returnByValue: true,
-        arguments: [{ value: binding.facts }, form ? { objectId: form } : { value: null }, { value: deadline }],
-        functionDeclaration: `function (expected, form, deadline) {
-          ${readControlSource}
-          const current = (${readActionNode})(this);
-          if (!current || current.payment || formFor(this) !== form ||
-              JSON.stringify(current) !== JSON.stringify(expected) ||
-              !(${FIND_CLICK_POINT_SOURCE})(this, null) || !(Date.now() < deadline)) return 'changed';
-          HTMLElement.prototype.click.call(this);
-          return 'activated';
-        }`,
-      });
-      const value: unknown = result.result.value;
-      return !result.exceptionDetails && (value === 'activated' || value === 'changed') ? value : 'uncertain';
-      // eslint-disable-next-line no-catch-all/no-catch-all -- A lost reply may follow a successful click. Never replay.
-    } catch (_error) {
-      return 'uncertain';
-    }
+        arguments: [
+          { value: binding.facts },
+          form ? { objectId: form } : { value: null },
+          { value: deadline },
+          { value: input.kind === 'key' ? input.key : null },
+        ],
+        functionDeclaration: `function (expected, form, deadline, key) {
+        ${readControlSource}
+        const readAction = ${readActionNode};
+        ${ARM_INPUT_SOURCE}
+      }`,
+      })
+      .catch(() => undefined);
+    if (!armed?.result.objectId || armed.exceptionDetails) return 'changed';
+    return dispatchGuardedInput(session, armed.result.objectId, handle, input, deadline);
   });
 }

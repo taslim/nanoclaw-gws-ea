@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 
-import type { ElementHandle } from 'playwright-core';
+import { errors, type ElementHandle } from 'playwright-core';
 
 import { withinTime } from './page-targets.js';
 
@@ -9,7 +9,7 @@ type ScrollTo = 'nearest' | 'center' | 'end' | 'start';
 const SCROLLS: readonly ScrollTo[] = ['nearest', 'center', 'end', 'start'];
 const COVER_POLL_MS = 100;
 
-interface ClickPoint {
+export interface ClickPoint {
   readonly x: number;
   readonly y: number;
 }
@@ -62,35 +62,41 @@ const FIND_CLICK_POINT = new Function('el', 'scrollTo', `return (${FIND_CLICK_PO
   scrollTo: ScrollTo,
 ) => 'center' | ClickPoint | null;
 
-/**
- * Playwright's own click, with its hit-target check, aimed at a part of the control nothing else covers: booking
- * sites lay a tiny native input over the exact centre of a full-size button. A control covered everywhere is given
- * half the wait to clear, and is then left for Playwright to refuse.
- */
-export async function clickControl(
-  control: ElementHandle,
-  options: { readonly timeout: number; readonly trial?: boolean },
-): Promise<void> {
-  const deadline = Date.now() + options.timeout;
-  const left = (): number => Math.max(1, deadline - Date.now());
-  const searchUntil = Date.now() + options.timeout / 2;
-  let position: ClickPoint | undefined;
+async function exposedPoint(control: ElementHandle, searchUntil: number): Promise<ClickPoint | 'center' | null> {
   for (let attempt = 0; Date.now() < searchUntil; attempt++) {
     const found = await withinTime(
       control.evaluate(FIND_CLICK_POINT, SCROLLS[attempt % SCROLLS.length]!),
       Math.max(1, searchUntil - Date.now()),
-      // The control is gone or its page is not answering; the click itself reports which.
-    ).catch(() => 'center' as const);
-    if (found) {
-      if (found !== 'center') position = found;
-      break;
-    }
+    );
+    if (found) return found;
     if (attempt >= SCROLLS.length - 1) await delay(Math.min(COVER_POLL_MS, Math.max(0, searchUntil - Date.now())));
   }
+  return null;
+}
+
+/** No trial clicks. Site capture listeners can see trusted pointer events
+ * before Playwright suppresses a trial, even without the user's approval. */
+export async function prepareClick(control: ElementHandle, timeout: number): Promise<ClickPoint | undefined> {
+  const deadline = Date.now() + timeout;
+  const left = () => Math.max(1, deadline - Date.now());
+  await control.waitForElementState('visible', { timeout: left() });
+  await control.waitForElementState('enabled', { timeout: left() });
+  const point = await exposedPoint(control, deadline);
+  if (!point) throw new errors.TimeoutError('Another element intercepts pointer events.');
+  await control.waitForElementState('stable', { timeout: left() });
+  return point === 'center' ? undefined : point;
+}
+
+/** Aim away from a covered centre, leaving at least half of the wait for
+ * Playwright's final actionability and hit-target checks. */
+export async function clickControl(control: ElementHandle, options: { readonly timeout: number }): Promise<void> {
+  const start = Date.now();
+  // If positioning fails, let Playwright perform its usual centre hit test
+  // and report a detached handle or an unresponsive page itself.
+  const point = await exposedPoint(control, start + options.timeout / 2).catch(() => null);
   await control.click({
-    timeout: left(),
-    ...(options.trial ? { trial: true } : {}),
-    ...(position ? { position } : {}),
+    timeout: Math.max(1, start + options.timeout - Date.now()),
+    ...(point && point !== 'center' ? { position: point } : {}),
   });
 }
 

@@ -160,6 +160,7 @@ export interface ErrandControlHooks {
     reason: string,
     payload?: Record<string, unknown>,
     messageId?: string,
+    supersededMessageId?: string,
   ) => Promise<void> | void;
   readonly onWakeWaitingErrands?: (errandIds: readonly string[]) => Promise<void> | void;
   readonly onSpawnPrincipalErrand?: (sourceErrand: BrowserErrandRow, startUrl: string) => Promise<BrowserErrandRow>;
@@ -1211,10 +1212,26 @@ async function deliverDecision(
         decision.status === 'answered' &&
         approvedDecisionAnswer(decision.answer_json);
       const deadline = grant ? decisionDeadline(decision) : null;
-      // The sweep cutoff can precede a slow card edit, lock, or earlier wake.
-      const deliveredAt =
-        source === 'recovery' ? Math.max(now?.getTime() ?? 0, Date.now()) : (now?.getTime() ?? Date.now());
-      if (decision.status === 'expired' || (grant && decisionExpired(decision, deliveredAt))) {
+      // A sweep cutoff can precede a slow card edit, lock, or worker wake.
+      const grantExpired = () =>
+        grant &&
+        decisionExpired(
+          decision,
+          source === 'recovery' ? Math.max(now?.getTime() ?? 0, Date.now()) : (now?.getTime() ?? Date.now()),
+        );
+      // An answer can already be durable in the mailbox even if waking its
+      // reader failed. Give the expiry its own ID and retire the unread grant.
+      const supersedeGrant = () =>
+        wake(
+          errand,
+          'decision_expired',
+          { decision_id: decision.id, source: 'expiry' },
+          `errand-decision-expired-${decision.id}`,
+          id,
+        );
+      if (grantExpired()) {
+        await supersedeGrant();
+      } else if (decision.status === 'expired') {
         await wake(errand, 'decision_expired', { decision_id: decision.id, source: 'expiry' }, id);
       } else if (decision.status === 'answered') {
         const answer: unknown = JSON.parse(decision.answer_json ?? '{}');
@@ -1224,6 +1241,10 @@ async function deliverDecision(
           { decision_id: decision.id, source, answer, ...(deadline ? { expires_at: deadline } : {}) },
           id,
         );
+        // The reader can redeem the grant before its wake completes. Only
+        // an outstanding answer can still need an expiry notification.
+        if (grantExpired() && (await coordinator.getDecision(decision.id))?.status === 'answered')
+          await supersedeGrant();
       } else {
         return false;
       }

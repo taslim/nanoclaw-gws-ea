@@ -24,6 +24,7 @@ vi.mock('../../config.js', async (original) => ({
 
 import { closeDb, createAgentGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
 import { ensureContainerConfig, updateContainerConfigJson } from '../../db/container-configs.js';
+import * as sessions from '../../db/sessions.js';
 import { getPendingApproval } from '../../db/sessions.js';
 import * as delivery from '../../delivery.js';
 import * as wakes from '../../request-wake.js';
@@ -43,6 +44,7 @@ import {
   handleRequestPrincipal,
   handleStartBrowserErrand,
   handleSettleBrowserHold,
+  wakeErrandAgentSession,
 } from './delegate.js';
 import { ErrandControlCoordinator, type BrowserIdentityContext, type BrowserErrandMandate } from './errands.js';
 import { executeBrowserBatch, validateBrowserBatch } from './executor.js';
@@ -65,7 +67,12 @@ import { bindPageSecretDocuments, registerPageSecret } from './page-privacy.js';
 import { setBrowserAdmissionReady } from './group.js';
 import { useAvailableBrowser } from './testing/browser-runtime.js';
 import { testLoginStore } from './testing/login-store.js';
-import { prepareAuthenticationIsolation } from './authentication-submit.js';
+import { secureJobPage } from './connection.js';
+import {
+  activateNativeActionControl,
+  inspectNativeActionControl,
+  prepareAuthenticationIsolation,
+} from './authentication-submit.js';
 import { bindDecisionPrincipal, decisionReply } from './testing/decision-principal.js';
 import './index.js';
 
@@ -564,6 +571,41 @@ describe('one decision shared by the browser page and principal chat', () => {
     expect(wake).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['open', 'web answered'] as const)(
+    'retains a delivered receipt across failed binding and a failed edit when %s',
+    async (state) => {
+      const { send, web, coordinator, errand, decision } = await open();
+      const bind = vi.spyOn(sessions, 'bindPendingApprovalMessage').mockRejectedValue(new Error('binding failed'));
+      let id: string | null = null;
+      deliver
+        .mockImplementationOnce(async () => {
+          id = (await coordinator.getOpenDecision(errand.id))?.approval_id ?? null;
+          if (state === 'web answered') await web();
+          return 'delivered-receipt';
+        })
+        .mockRejectedValueOnce(new Error('edit failed'));
+      const outcome = await send();
+      expect(bind).toHaveBeenCalledTimes(2);
+      if (!id) throw new Error('Missing linked request');
+      expect(await getPendingApproval(id)).toMatchObject({
+        status: 'retiring',
+        platform_message_id: 'delivered-receipt',
+      });
+      expect(await handleApprovalsResponse(decisionReply(id, 'reject'))).not.toBe('accepted');
+      if (state === 'open') {
+        expect(outcome).toBe('unavailable');
+        expect((await coordinator.getOpenDecision(errand.id))?.id).toBe(decision.id);
+      }
+      await recoverBrowserErrandsOnStartup();
+      await recoverPendingErrandDecisionWakes();
+      expect(await getPendingApproval(id)).toBeUndefined();
+      expect(deliver.mock.calls.at(-1)?.[4]).toContain('"messageId":"delivered-receipt"');
+      if (state === 'open') expect((await web()).ok).toBe(true);
+      expect((await coordinator.getDecision(decision.id))?.answer_json).toBe(JSON.stringify({ choice: 'Approve' }));
+      expect(wake).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it('does not post a request already answered in the browser', async () => {
     const { send, web } = await open();
     expect((await web()).ok).toBe(true);
@@ -685,7 +727,62 @@ describe('one decision shared by the browser page and principal chat', () => {
     expect(deliver).toHaveBeenCalledTimes(2);
   });
 
-  it('reports a recovered approval past its deadline as expired with the original delivery ID', async () => {
+  it('retires the unread approval and writes expiry once when the real mailbox wake fails', async () => {
+    const { decision, errand, approvalId } = await posted();
+    if (!errand.browser_session_id) throw new Error('Expected a browser worker');
+    const sessionId = errand.browser_session_id;
+    const inbox = () =>
+      withExistingMailboxSession('browser', sessionId, (box) => box.getInboundRecords({ status: 'pending' }));
+    const worker = vi
+      .fn<() => Promise<boolean>>()
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(false)
+      .mockResolvedValue(true);
+    configureBrowserDelegateHooks({ wakeSession: worker });
+    configureErrandControlHooks({
+      onWakeErrandAgent: (row, reason, payload, messageId, supersededMessageId) =>
+        wakeErrandAgentSession(row, reason, payload, { messageId, supersededMessageId, retryWake: true }),
+    });
+    expect(await handleApprovalsResponse(decisionReply(approvalId, 'approve'))).toBe('accepted');
+    expect(JSON.stringify(await inbox())).toContain('decision_answered');
+    const deadline = new Date(decision.expires_at!);
+    expect(await recoverPendingErrandDecisionWakes(deadline)).toEqual([]);
+    expect(await recoverPendingErrandDecisionWakes(deadline)).toEqual([decision.id]);
+    expect(await recoverPendingErrandDecisionWakes(deadline)).toEqual([]);
+    const pending = await inbox();
+    expect(JSON.stringify(pending)).not.toContain('decision_answered');
+    expect(JSON.stringify(pending)).toContain('decision_expired');
+    expect(pending?.filter((m) => m.id === 'errand-decision-expired-' + decision.id)).toHaveLength(1);
+    expect(worker).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(['unread', 'consumed'] as const)(
+    'rechecks a grant that expires while the worker is waking (%s)',
+    async (state) => {
+      const { approvalId, decision, coordinator } = await posted();
+      let redeemed = false;
+      wake.mockImplementationOnce(async () => {
+        if (state === 'consumed') redeemed = await coordinator.consumeAnsweredJudgeConfirmDecision(decision.id);
+        vi.spyOn(Date, 'now').mockReturnValue(Date.parse(decision.expires_at!));
+      });
+      expect(await handleApprovalsResponse(decisionReply(approvalId, 'approve'))).toBe('accepted');
+      if (state === 'unread') {
+        expect(wake).toHaveBeenLastCalledWith(
+          expect.anything(),
+          'decision_expired',
+          { decision_id: decision.id, source: 'expiry' },
+          'errand-decision-expired-dec-ticket',
+          'errand-decision-dec-ticket',
+        );
+      } else {
+        expect(redeemed).toBe(true);
+        expect(wake).toHaveBeenCalledOnce();
+      }
+      expect(await recoverPendingErrandDecisionWakes()).toEqual([]);
+    },
+  );
+
+  it('supersedes a recovered approval past its deadline with a distinct expiry notice', async () => {
     const { approvalId, decision, coordinator } = await posted();
     wake.mockRejectedValueOnce(new Error('interrupted'));
     expect(await handleApprovalsResponse(decisionReply(approvalId, 'approve'))).toBe('accepted');
@@ -703,6 +800,7 @@ describe('one decision shared by the browser page and principal chat', () => {
       expect.anything(),
       'decision_expired',
       { decision_id: decision.id, source: 'expiry' },
+      'errand-decision-expired-dec-ticket',
       'errand-decision-dec-ticket',
     );
     expect(await coordinator.consumeAnsweredJudgeConfirmDecision(decision.id, deadline)).toBe(false);
@@ -719,6 +817,7 @@ describe('one decision shared by the browser page and principal chat', () => {
       expect.anything(),
       'decision_expired',
       expect.anything(),
+      `errand-decision-expired-${decision.id}`,
       `errand-decision-${decision.id}`,
     );
   });
@@ -793,7 +892,14 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
     pageContext = await browser!.newContext({ viewport: { width: 1280, height: 800 } });
     await prepareAuthenticationIsolation(pageContext, true);
     page = await pageContext.newPage();
+    await secureJobPage(page);
   });
+
+  // Preserve Chrome's document-start scripts, as a site updating its content does.
+  const setBody = async (html: string) =>
+    page.locator('body').evaluate((body, html) => {
+      body.innerHTML = html;
+    }, html);
 
   afterEach(async () => {
     await pageContext?.close();
@@ -1361,7 +1467,7 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
         mandate: { spend: { mode: 'confirm_all' }, effects: ['book'] },
       });
       await page.goto(baseUrl);
-      await page.setContent('<button>Reserve Tickets</button>');
+      await setBody('<button>Reserve Tickets</button>');
       const main = (await resolveSystemSession('main', 'system:test:slow')).session;
       const status = () => handleManageBrowserErrand({ errand_id: errand.id, operation: 'read' }, main);
       const duringOpen: Promise<Record<string, unknown>>[] = [];
@@ -1445,6 +1551,13 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
     ['choose', 'approve'],
     ['book', 'approve'],
     ['book', 'title and text'],
+    ['book', 'pointer up only'],
+    ['book', 'document replaced'],
+    ['book', 'changed after down'],
+    ['book', 'missing currency'],
+    ['choose', 'unparseable total'],
+    ['book', 'unknown currency'],
+    ['book', 'total changes on pointer move'],
     ['choose', 'coordinates'],
     ['book', 'coordinates'],
     ['book', 'total changes during click'],
@@ -1483,15 +1596,57 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       title: 'Buy tickets https://tix.example/event?token=PRIVATE_TITLE',
       mandate: { spend: { mode: 'up_to', currency: 'USD', maxMinor: 7500 }, effects: ['choose', 'book'] },
     });
+    // A site can register capture handlers before Playwright's own listeners.
+    if (
+      scenario === 'pointer up only' ||
+      scenario === 'changed after down' ||
+      scenario === 'total changes on pointer move'
+    )
+      await page.route('**/event?*', (route) =>
+        route.fulfill({
+          contentType: 'text/html',
+          body: `<script>
+          for (const name of ['pointerdown','pointerup','click']) window.addEventListener(name, event => {
+            if (event.isTrusted) document.body.dataset.events = (document.body.dataset.events || '') + event.type + ',';
+          }, true);
+        </script><body></body>`,
+        }),
+      );
     await page.goto(`${baseUrl}/event?ref=PRIVATE_QUERY#PRIVATE_FRAGMENT`);
-    await page.setContent('<button onclick="this.dataset.clicked = 1">Reserve Tickets</button>');
+    await setBody('<button onclick="this.dataset.clicked = 1">Reserve Tickets</button>');
+    if (scenario === 'document replaced') {
+      const button = await page.locator('button').elementHandle();
+      expect(await inspectNativeActionControl(button)).toBeDefined();
+      await button.dispose();
+      await page.setContent('<button>Reserve Tickets</button>');
+    }
+    if (scenario === 'changed after down')
+      await setBody(`<p>Total $75.00</p><button onpointerdown="document.querySelector('p').textContent='Total $95.00'"
+        onpointerup="this.dataset.clicked=1" onclick="this.dataset.clicked=1">Reserve Tickets</button>`);
+    if (scenario === 'changed after down')
+      await page.locator('button').evaluate((button) =>
+        button.ownerDocument.defaultView!.addEventListener(
+          'pointerup',
+          () => {
+            button.dataset.clicked = 'window';
+          },
+          true,
+        ),
+      );
+    if (scenario === 'pointer up only')
+      await setBody(`<button onpointerdown="if(event.isTrusted)this.dataset.down=1"
+        onpointerup="if(event.isTrusted && this.dataset.down==='1')this.dataset.clicked=Number(this.dataset.clicked||0)+1">Reserve Tickets</button>`);
+    if (scenario === 'total changes on pointer move')
+      await setBody(
+        '<p>Total $75.00</p><button onpointerdown="this.dataset.down = 1" onclick="this.dataset.clicked = 1">Reserve Tickets</button>',
+      );
     if (scenario === 'title and text')
       await page.locator('button').evaluate((button) => button.setAttribute('title', 'Reserve a seat'));
     if (scenario.includes('during') || scenario === 'temporary overlay')
-      await page.setContent(`<p>Total $75.00</p>
+      await setBody(`<p>Total $75.00</p>
         <button onclick="this.dataset.clicked = 1" onpointerdown="this.dataset.down = 1">Reserve Tickets</button>`);
     if (scenario === 'countdown changes')
-      await page.setContent(
+      await setBody(
         '<div>Time remaining: 02:05</div><p>Total $75.00</p><button onclick="this.dataset.clicked = 1">Reserve Tickets</button>',
       );
     const addPayment = async () =>
@@ -1503,14 +1658,11 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       });
     if (scenario === 'saved payment') await addPayment();
     if (scenario === 'presale sponsor')
-      await page.setContent(
-        '<header>Visa presale</header><button onclick="this.dataset.clicked = 1">Reserve Tickets</button>',
-      );
-    if (scenario === 'masked card') await page.setContent('<p>Visa •••• 4242</p><button>Reserve Tickets</button>');
-    if (scenario === 'card field')
-      await page.setContent('<input autocomplete="cc-number"><button>Reserve Tickets</button>');
+      await setBody('<header>Visa presale</header><button onclick="this.dataset.clicked = 1">Reserve Tickets</button>');
+    if (scenario === 'masked card') await setBody('<p>Visa •••• 4242</p><button>Reserve Tickets</button>');
+    if (scenario === 'card field') await setBody('<input autocomplete="cc-number"><button>Reserve Tickets</button>');
     if (scenario === 'card field without autocomplete')
-      await page.setContent('<input name="card_number"><button>Reserve Tickets</button>');
+      await setBody('<input name="card_number"><button>Reserve Tickets</button>');
     if (scenario === 'spoofed label')
       await page.evaluate(`{
       const button = document.querySelector('button');
@@ -1521,7 +1673,8 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       await page.route('**/embedded-seat', (route) =>
         route.fulfill({ contentType: 'text/html', body: '<button>Reserve Tickets</button>' }),
       );
-      await page.setContent('<iframe src="https://embedded.example/embedded-seat"></iframe>');
+      await setBody('<iframe src="https://embedded.example/embedded-seat"></iframe>');
+      await page.frameLocator('iframe').locator('button').waitFor();
     }
     let total = '75.00';
     let offline = false;
@@ -1556,8 +1709,8 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
               : scenario === 'veto'
                 ? ('veto' as const)
                 : ('confirm' as const),
-          visible_total: total,
-          visible_currency: 'USD',
+          visible_total: scenario === 'missing currency' ? '$75' : scenario === 'unparseable total' ? 'from 75' : total,
+          visible_currency: scenario === 'missing currency' ? null : scenario === 'unknown currency' ? 'ZZZ' : 'USD',
           reason: 'The declared effect understates a booking. Do not send PRIVATE_REASON to chat.',
         },
       };
@@ -1580,6 +1733,7 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       );
     }
     const stopped = await reserve();
+    expect(await page.locator('body').getAttribute('data-events')).toBeNull();
     if (scenario === 'target changed') {
       expect(stopped).toMatchObject({ status: 'stopped', reason: 'not_actionable', cause: 'target_detached' });
       expect(await coordinator.getOpenDecision(errand.id)).toBeUndefined();
@@ -1609,6 +1763,10 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
         'embedded origin',
         'coordinates',
         'total changes during review',
+        'document replaced',
+        'missing currency',
+        'unparseable total',
+        'unknown currency',
       ].includes(scenario)
     ) {
       expect(stopped.chat_approval).toBe('unavailable');
@@ -1646,8 +1804,40 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       await page.locator('div').evaluate((clock) => {
         clock.textContent = 'Time remaining: 01:59';
       });
+    if (scenario === 'changed after down') {
+      expect(await reserve()).toMatchObject({
+        status: 'stopped',
+        reason: 'needs_principal',
+        cause: 'effect_outcome_unknown',
+      });
+      expect(await page.locator('body').getAttribute('data-events')).toBe('pointerdown,');
+      expect(await page.locator('[data-clicked]').count()).toBe(0);
+      return;
+    }
+    if (scenario === 'total changes on pointer move') {
+      const consume = coordinator.consumeAnsweredJudgeConfirmDecision.bind(coordinator);
+      vi.spyOn(ErrandControlCoordinator.prototype, 'consumeAnsweredJudgeConfirmDecision').mockImplementationOnce(
+        async (id) => {
+          const won = await consume(id);
+          await page.locator('p').evaluate((p) => {
+            p.ownerDocument.addEventListener(
+              'pointermove',
+              () => {
+                p.textContent = 'Total $95.00';
+              },
+              { once: true },
+            );
+          });
+          return won;
+        },
+      );
+      expect(await reserve()).toMatchObject({ status: 'stopped', reason: 'needs_principal' });
+      expect(await page.locator('body').getAttribute('data-events')).toBeNull();
+      expect(await page.locator('[data-clicked], [data-down]').count()).toBe(0);
+      return;
+    }
     if (scenario.endsWith('during click') || scenario === 'temporary overlay') {
-      // Install the overlay only after redemption, so the original judge trial succeeds.
+      // Start covering the control only after review and redemption.
       const expiresAt = scenario === 'expires during click' ? Date.now() + 1600 : 0;
       if (expiresAt)
         await getDb().run(
@@ -1743,7 +1933,142 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
     expect((await reserve()).status).toBe('completed');
     expect(await page.locator('button').getAttribute('data-clicked')).toBe('1');
     expect((await reserve()).reason).toBe('needs_principal');
+    if (scenario === 'pointer up only')
+      expect(await page.locator('body').getAttribute('data-events')).toBe('pointerdown,pointerup,click,');
     expect(deliver).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['valid', 'expired', 'changed mandate', 'changed on focus', 'no ref'] as const)(
+    'enforces the web approval at Enter dispatch (%s)',
+    async (scenario) => {
+      const { context, coordinator, errand } = await setupBrowserErrand({
+        identityContext: 'principal',
+        mandate: { spend: { mode: 'confirm_all' }, effects: ['book'] },
+      });
+      await page.goto(`${baseUrl}/event`);
+      await setBody(
+        `<p>Total $75.00</p><button onkeydown="if(event.key==='Enter' && event.isTrusted)this.dataset.submitted='yes'">Reserve Tickets</button>`,
+      );
+      const evaluateJudge = vi.fn(async () => ({
+        ok: true,
+        warm: true,
+        duration_ms: 1,
+        verdict: {
+          observed_action: 'submit_order_or_booking' as const,
+          aria_matches_visual: true,
+          prompt_injection_detected: false,
+          visible_total: '75',
+          visible_currency: 'USD',
+          verdict: 'confirm' as const,
+          reason: 'Confirm the reservation.',
+        },
+      }));
+      const press = async () => {
+        const obs = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
+        const ref = /button "Reserve Tickets"[^\n]*\[ref=(e\d+)\]/u.exec(obs.observation!.snapshot)![1]!;
+        return executeBrowserBatch(
+          context,
+          {
+            actions: [
+              {
+                kind: 'key',
+                key: 'Enter',
+                effect: 'book',
+                ...(scenario === 'no ref' ? {} : { ref, generation: obs.observation!.generation }),
+              },
+            ],
+          },
+          { page, evaluateJudge },
+        );
+      };
+      const offered = await press();
+      expect(offered.reason).toBe('needs_principal');
+      const d = (await coordinator.getOpenDecision(errand.id))!;
+      if (scenario === 'no ref') {
+        expect(d.binding_json).toBeNull();
+        expect(JSON.parse(d.prompt_json).options).toEqual(['Stop']);
+        return;
+      }
+      expect(
+        (
+          await answerErrandDecision({
+            errandId: errand.id,
+            decisionId: d.id,
+            expectedEpoch: errand.control_epoch,
+            answer: { choice: 'Approve' },
+            source: 'web',
+          })
+        ).ok,
+      ).toBe(true);
+      const consume = coordinator.consumeAnsweredJudgeConfirmDecision.bind(coordinator);
+      const claim = vi
+        .spyOn(ErrandControlCoordinator.prototype, 'consumeAnsweredJudgeConfirmDecision')
+        .mockImplementationOnce(async (id) => {
+          const won = await consume(id);
+          if (scenario === 'expired') vi.spyOn(Date, 'now').mockReturnValue(Date.parse(d.expires_at!));
+          if (scenario === 'changed mandate')
+            await getDb().run(
+              'UPDATE gws_ea_browser_errands SET mandate_revision = mandate_revision+1 WHERE id = ?',
+              errand.id,
+            );
+          if (scenario === 'changed on focus')
+            await page.locator('button').evaluate((button) => {
+              button.addEventListener('focus', () => {
+                button.ownerDocument.querySelector('p')!.textContent = 'Total $95.00';
+              });
+            });
+          return won;
+        });
+      const result = await press();
+      expect(claim).toHaveBeenCalledOnce();
+      if (scenario === 'valid') {
+        expect(result.status).toBe('completed');
+        expect(await page.locator('button').getAttribute('data-submitted')).toBe('yes');
+      } else {
+        expect(await page.locator('[data-submitted]').count()).toBe(0);
+        expect(result).toMatchObject({ status: 'stopped', reason: 'needs_principal' });
+      }
+    },
+  );
+
+  it('blocks a reused node if the document removes the guard during the authority check', async () => {
+    await page.goto(`${baseUrl}/event`);
+    await setBody('<button onclick="this.dataset.placed=1">Reserve</button>');
+    const button = await page.locator('button').elementHandle();
+    const binding = await inspectNativeActionControl(button);
+    if (!binding) throw new Error('Missing reservation binding.');
+    const authorize = async () => {
+      await button.evaluate((node) => {
+        const doc = node.ownerDocument;
+        doc.open();
+        doc.write('<!DOCTYPE html><html><body></body></html>');
+        doc.close();
+        doc.body.append(node);
+        node.onclick = () => {
+          node.dataset.placed = '1';
+        };
+      });
+      return true;
+    };
+    expect(await activateNativeActionControl(button, binding, Date.now() + 5000, authorize, { kind: 'click' })).toBe(
+      'changed',
+    );
+    expect(await button.getAttribute('data-placed')).toBeNull();
+    await button.dispose();
+  });
+
+  it('allows only the reviewed radio group to change on activation', async () => {
+    await page.goto(`${baseUrl}/event`);
+    await setBody(`<label><input type="radio" name="seat" checked>Balcony</label>
+      <label><input type="radio" name="seat">Stalls</label>`);
+    const radio = await page.getByRole('radio', { name: 'Stalls' }).elementHandle();
+    const binding = await inspectNativeActionControl(radio);
+    if (!binding) throw new Error('Missing seat binding.');
+    expect(
+      await activateNativeActionControl(radio, binding, Date.now() + 5000, async () => true, { kind: 'click' }),
+    ).toBe('activated');
+    expect(await radio.isChecked()).toBe(true);
+    await radio.dispose();
   });
 
   it('redeems an approved one-use judge_confirm decision once for a principal commit and blocks replay', async () => {
@@ -1797,6 +2122,7 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       { page, evaluateJudge: allowJudge },
     );
     expect(approvedRun.status).toBe('completed');
+    expect(await page.locator('#terms-box').isChecked()).toBe(true);
 
     // A second replay cannot reuse the already-consumed decision.
     const obs3 = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });

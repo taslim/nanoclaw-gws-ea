@@ -253,8 +253,12 @@ configureErrandControlHooks({
   onCleanPaymentDom: async (errandId) => {
     await cleanErrandPaymentDom(errandId, runtime);
   },
-  onWakeErrandAgent: (errand, reason, payload, messageId) =>
-    wakeErrandAgentSession(errand, reason, payload, { messageId, retryWake: messageId !== undefined }),
+  onWakeErrandAgent: (errand, reason, payload, messageId, supersededMessageId) =>
+    wakeErrandAgentSession(errand, reason, payload, {
+      messageId,
+      supersededMessageId,
+      retryWake: messageId !== undefined,
+    }),
   onWakeWaitingErrands: async (errandIds) => {
     await getBrowserQueue().wakeWaiters(errandIds, 'profile-lease-released');
   },

@@ -17,7 +17,7 @@ import type { Session } from '../../types.js';
 import { getSessionsByAgentGroup } from '../../db/sessions.js';
 import { getBrowserJudgeAgentGroupId } from '../gws-ea-profile/db.js';
 import { ACTION_LABEL_SOURCE, inspectNativeActionControl, type NativeActionBinding } from './authentication-submit.js';
-import { clickControl } from './click.js';
+import { prepareClick } from './click.js';
 import {
   ErrandControlCoordinator,
   type AdmitActor,
@@ -238,6 +238,11 @@ export function isPassiveActionPrimitive(primitive: BrowserActionPrimitive): pri
   return PASSIVE_SET.has(primitive);
 }
 
+/** Clicks and key presses need a bound control at review and again at input. */
+export function needsInputBinding(primitive: BrowserActionPrimitive): primitive is 'click' | 'key' {
+  return primitive === 'click' || primitive === 'key';
+}
+
 export function isActivationKey(keyName?: string): boolean {
   const trimmed = keyName?.trim();
   if (!trimmed) return true;
@@ -440,7 +445,7 @@ export type CapturePinnedHandleResult =
 export async function capturePinnedHandleWitness(
   page: Page,
   ref: string,
-  options: { readonly timeoutMs?: number; readonly skipTrialClick?: boolean } = {},
+  options: { readonly timeoutMs?: number; readonly skipClickCheck?: boolean } = {},
 ): Promise<CapturePinnedHandleResult> {
   const timeout = options.timeoutMs ?? 5_000;
   const locator = page.getByRef(ref);
@@ -452,9 +457,9 @@ export async function capturePinnedHandleWitness(
     return { ok: false, reason: 'target_detached', detail: error instanceof Error ? error.message : String(error) };
   }
   if (!handle) return { ok: false, reason: 'target_detached', detail: `Element ref ${ref} was not found.` };
-  if (!options.skipTrialClick) {
+  if (!options.skipClickCheck) {
     try {
-      await clickControl(handle, { trial: true, timeout });
+      await prepareClick(handle, timeout);
     } catch (error) {
       await handle.dispose().catch(() => undefined);
       return { ok: false, reason: 'not_actionable', detail: error instanceof Error ? error.message : String(error) };
@@ -1432,7 +1437,7 @@ export interface VerifyActionAlignmentInput {
   readonly evaluateJudge?: JudgeEvaluateFn;
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
-  readonly skipTrialClick?: boolean;
+  readonly skipClickCheck?: boolean;
 }
 
 export type VerifyActionAlignmentOutcome =
@@ -1499,9 +1504,12 @@ export async function verifyBrowserActionAlignment(
     effect: input.declaredEffect,
     confirmedByPrincipal: input.confirmedByPrincipal,
   });
-  // A denied principal click may be inspected to prepare an informed
+  // A denied principal input may be inspected to prepare an informed
   // confirmation. It must never dispatch on this pass, even on judge allow.
-  if (!admitted.admitted && (admitted.reason !== 'principal_confirmation_required' || input.primitive !== 'click'))
+  if (
+    !admitted.admitted &&
+    (admitted.reason !== 'principal_confirmation_required' || !needsInputBinding(input.primitive))
+  )
     return { status: 'denied', reason: admitted.reason, detail: `Errand admission denied: ${admitted.reason}` };
 
   const { errand, mandate } = admitted;
@@ -1555,7 +1563,7 @@ export async function verifyBrowserActionAlignment(
   if (input.targetRef) {
     const captured = await capturePinnedHandleWitness(input.page, input.targetRef, {
       timeoutMs: Math.min(5_000, input.timeoutMs ?? 5_000),
-      skipTrialClick: input.skipTrialClick,
+      skipClickCheck: input.skipClickCheck,
     });
     if (!captured.ok) return { status: 'not_actionable', reason: captured.reason, detail: captured.detail };
     witness = captured.witness;
@@ -1647,7 +1655,7 @@ export async function verifyBrowserActionAlignment(
     // Bind the rendered terms at the time of the judge image, never first
     // read them from a page that may already have changed during the RPC.
     const photographed =
-      input.primitive === 'click' && witness ? await confirmationControl(witness, origin) : undefined;
+      needsInputBinding(input.primitive) && witness ? await confirmationControl(witness, origin) : undefined;
     const rawScreenshot = await input.page.screenshot({ type: 'jpeg', quality: 65, scale: 'css' });
     const header: JudgeCompositeHeader = {
       verifiedUrl,

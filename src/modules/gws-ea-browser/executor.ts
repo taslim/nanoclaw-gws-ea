@@ -26,12 +26,12 @@ import {
   type BrowserQueuedAction,
   type LeanBrowserOutcome,
 } from './actions.js';
-import { amountToMinor } from './payment-types.js';
 import { activateNativeActionControl, type NativeActionBinding } from './authentication-submit.js';
 import { entryRefusal } from './authentication-signatures.js';
 import { browserAvailability } from './availability.js';
-import { clickControl, clickWasCovered } from './click.js';
+import { clickControl, clickWasCovered, prepareClick, type ClickPoint } from './click.js';
 import {
+  confirmationAmount,
   describeConfirmation,
   postBrowserConfirmation,
   publishConfirmation,
@@ -63,6 +63,7 @@ import {
   captureElementSnapshot,
   computeActionMaterialFactsDigest,
   confirmationControl,
+  needsInputBinding,
   ConsecutiveVetoTracker,
   PRINCIPAL_COMMIT_DECLARED_EFFECTS,
   verifyBrowserActionAlignment,
@@ -565,29 +566,43 @@ class LeanBatchStop extends Error {
   }
 }
 
-interface ConfirmedClick {
+interface ConfirmedInput {
   readonly binding: NativeActionBinding;
   readonly deadline: number;
   readonly stillAuthorized: () => Promise<boolean>;
 }
 
-async function dispatchConfirmedClick(handle: ElementHandle, grant: ConfirmedClick, remaining: number): Promise<void> {
+async function dispatchConfirmedInput(
+  handle: ElementHandle,
+  grant: ConfirmedInput,
+  remaining: number,
+  key?: string,
+): Promise<void> {
   const changed = new LeanBatchStop(
     'needs_principal',
     'judge_confirm',
-    'The page changed or the approval expired before the click. Stop and request fresh confirmation.',
+    'The page changed or the approval expired before input. Stop and request fresh confirmation.',
   );
   const timeout = Math.min(ACTIONABLE_WAIT_MS, remaining, grant.deadline - Date.now());
   if (!(timeout > 0)) throw changed;
-  // A trial may scroll, wait for stability, and retry through an overlay. It
-  // must never be the operation that actually commits the approved action.
+  // Scrolling or focusing can change the rendered terms. Recheck them
+  // after preparation and again as the browser dispatches each event.
+  const waitUntil = Date.now() + timeout;
+  let position: ClickPoint | undefined;
   try {
-    await clickControl(handle, { timeout, trial: true });
+    if (key) await handle.focus();
+    else position = await prepareClick(handle, timeout);
   } catch (error) {
     if (!(error instanceof errors.TimeoutError)) throw error;
     throw changed;
   }
-  const result = await activateNativeActionControl(handle, grant.binding, grant.deadline, grant.stillAuthorized);
+  const result = await activateNativeActionControl(
+    handle,
+    grant.binding,
+    Math.min(waitUntil, grant.deadline),
+    grant.stillAuthorized,
+    key ? { kind: 'key', key } : { kind: 'click', position },
+  );
   if (result === 'changed') throw changed;
   if (result === 'uncertain') throw mapAdmitDenial('effect_outcome_unknown');
 }
@@ -757,8 +772,10 @@ function decisionOffer(
     declaredEffect === 'pay_via_pay_tool'
   )
     return stop;
-  if (primitive === 'click' && (!control || alignment.binding.target_digest !== liveTargetDigest)) return stop;
-  const binding = { ...alignment.binding, review_digest: reviewDigest(verdict, control?.digest) };
+  if (needsInputBinding(primitive) && (!control || alignment.binding.target_digest !== liveTargetDigest)) return stop;
+  const digest = reviewDigest(verdict, control?.digest);
+  if (!digest) return stop;
+  const binding = { ...alignment.binding, review_digest: digest };
   const confirmation =
     control && describeConfirmation(binding.origin, redactPageText(page, control.label), declaredEffect, verdict);
   return confirmation ? { kind: 'chat', binding, confirmation, signal } : { kind: 'web', binding };
@@ -831,16 +848,15 @@ function sha256Hex(value: string): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
-function reviewDigest(verdict: BrowserJudgeVerdict, controlDigest?: string): string {
-  const currency = verdict.visible_currency?.toUpperCase();
-  const total = verdict.visible_total;
-  const minor = currency && total ? amountToMinor(total, currency) : undefined;
+function reviewDigest(verdict: BrowserJudgeVerdict, controlDigest?: string): string | undefined {
+  const amount = confirmationAmount(verdict);
+  if (amount === 'ambiguous') return undefined;
   return sha256Hex(
     JSON.stringify([
       verdict.observed_action,
       controlDigest ?? null,
-      minor ?? total ?? null,
-      currency ?? null,
+      amount?.minor ?? null,
+      amount?.currency ?? null,
       verdict.recurring_terms_visible === true,
     ]),
   );
@@ -1073,7 +1089,7 @@ async function executeLeanBatch(
       beginBrowserDiagnosticAction(page, index);
       let data: BrowserActionData = {};
       let witness: PinnedHandleWitness | undefined;
-      let confirmedClick: ConfirmedClick | undefined;
+      let confirmedInput: ConfirmedInput | undefined;
 
       try {
         await context.assertActive();
@@ -1157,7 +1173,10 @@ async function executeLeanBatch(
             effect: admitEffect,
             confirmedByPrincipal,
           });
-          if (!admitted.admitted && (admitted.reason !== 'principal_confirmation_required' || primitive !== 'click')) {
+          if (
+            !admitted.admitted &&
+            (admitted.reason !== 'principal_confirmation_required' || !needsInputBinding(primitive))
+          ) {
             const denyBinding =
               admitted.reason === 'principal_confirmation_required'
                 ? buildOneUseDecisionBinding({
@@ -1234,7 +1253,7 @@ async function executeLeanBatch(
               ...(options.evaluateJudge ? { evaluateJudge: options.evaluateJudge } : {}),
               signal: context.signal,
               timeoutMs: Math.min(12_000, context.remaining()),
-              skipTrialClick: action.kind !== 'click' && action.kind !== 'download',
+              skipClickCheck: action.kind !== 'click' && action.kind !== 'download',
             });
 
             if (alignment.status === 'denied') {
@@ -1293,9 +1312,9 @@ async function executeLeanBatch(
               if (matchedApprovedDecision) {
                 const grant = matchedApprovedDecision.binding;
                 const control =
-                  primitive === 'click' && witness ? await confirmationControl(witness, origin) : undefined;
+                  needsInputBinding(primitive) && witness ? await confirmationControl(witness, origin) : undefined;
                 const changed =
-                  (primitive === 'click' &&
+                  (needsInputBinding(primitive) &&
                     (!control || !grant.review_digest || control.digest !== alignment.photographedControlDigest)) ||
                   (grant.review_digest !== undefined &&
                     (!alignment.verdict ||
@@ -1312,7 +1331,7 @@ async function executeLeanBatch(
                   );
                 }
                 if (control) {
-                  confirmedClick = {
+                  confirmedInput = {
                     binding: control.binding,
                     deadline: Date.parse(grant.expires_at),
                     stillAuthorized: async () => {
@@ -1332,6 +1351,7 @@ async function executeLeanBatch(
                         computeActionMaterialFactsDigest({
                           primitive,
                           declaredEffect,
+                          ...(keyName ? { keyName } : {}),
                           verifiedUrl: sanitizeBrowserUrl(page, page.url()) ?? 'about:blank',
                         }) === grant.material_facts_digest
                       );
@@ -1477,8 +1497,8 @@ async function executeLeanBatch(
                 await settleAfterAction(
                   page,
                   () =>
-                    confirmedClick
-                      ? dispatchConfirmedClick(clickHandle, confirmedClick, context.remaining())
+                    confirmedInput
+                      ? dispatchConfirmedInput(clickHandle, confirmedInput, context.remaining())
                       : clickControl(clickHandle, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) }),
                   settleBudget,
                 );
@@ -1537,10 +1557,16 @@ async function executeLeanBatch(
             await runModalRaced(page, async () => {
               await assertWitnessFresh(page, witness, 'Target changed before key activation.');
               const keyHandle: ElementHandle | undefined = witness ? witness.handle : target?.element;
-              const press = (): Promise<void> =>
-                keyHandle
+              const press = (): Promise<void> => {
+                if (confirmedInput) {
+                  if (!keyHandle)
+                    throw new LeanBatchStop('needs_principal', 'judge_confirm', 'The approved control is missing.');
+                  return dispatchConfirmedInput(keyHandle, confirmedInput, context.remaining(), action.key);
+                }
+                return keyHandle
                   ? keyHandle.press(action.key, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) })
                   : page.keyboard.press(action.key);
+              };
               if (isActivating) {
                 await settleAfterAction(page, press, settleBudget);
               } else {

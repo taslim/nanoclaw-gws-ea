@@ -6,7 +6,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from 'playwright-core';
 
 import { prepareChromeRetirement, stopChrome, type OwnedChrome } from './chrome.js';
-import { prepareAuthenticationIsolation } from './authentication-submit.js';
+import { installApprovedInput } from './approved-input.js';
+import { nativeWorldName, prepareAuthenticationIsolation } from './authentication-submit.js';
 import { documentGate } from './document-gate.js';
 import { coverPageTargets } from './page-targets.js';
 import { ensurePrivateDirectory, type BrowserPaths } from './paths.js';
@@ -424,6 +425,7 @@ export async function secureJobPage(page: Page, options: { readonly captureModal
   await coverPageTargets(page, async (session) => {
     // Chrome intercepts a chooser only for a session whose Page domain is enabled.
     await session.send('Page.enable');
+    await installApprovedInput(session, nativeWorldName);
     await session.send('Page.setInterceptFileChooserDialog', { enabled: true });
   });
 }

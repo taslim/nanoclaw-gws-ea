@@ -37,6 +37,7 @@ import './index.js';
 import * as loginStoreModule from './login-store.js';
 import { PaymentIntentStore } from './payment-intent-store.js';
 import * as paymentOrchestrator from './payment-orchestrator.js';
+import * as takeoverApproval from './takeover-approval.js';
 import { configureBrowserAccess } from './testing/browser-access.js';
 import { useAvailableBrowser } from './testing/browser-runtime.js';
 import { testLoginStore } from './testing/login-store.js';
@@ -162,43 +163,50 @@ describe('browser errand delegation regressions', () => {
     expect(status).not.toHaveProperty('open_decision');
   });
 
-  it('reconciles revoked payments and wakes the worker when decision card retirement fails after amendment', async () => {
-    const { main, errand, decision } = await startWithConfirmation();
-    const now = new Date().toISOString();
-    await getDb().run(
-      `INSERT INTO gws_ea_browser_payment_intents (
+  it.each(['refresh', 'retirement'] as const)(
+    'reconciles revoked payments and wakes the worker when decision %s fails after amendment',
+    async (failure) => {
+      const { main, errand, decision } = await startWithConfirmation();
+      const now = new Date().toISOString();
+      await getDb().run(
+        `INSERT INTO gws_ea_browser_payment_intents (
          id, job_id, request_id, attempt_seq, site, provider_id, approval_mode, instrument_kind,
          state, cancel_requested, idempotency_key, facts_json, bounds_json, surface_json, created_at, updated_at
        ) VALUES ('pi-amend', ?, 'req-amend', 1, 'shop.example', 'link', 'host_card', 'card', 'approved_ready', 0, 'idem-amend', '{}', '{}', '{}', ?, ?)`,
-      errand.id,
-      now,
-      now,
-    );
-    const retire = vi.spyOn(decisionApproval, 'retireClosedDecisionCards').mockRejectedValueOnce(new Error('busy'));
-    const reconcile = vi.spyOn(paymentOrchestrator, 'reconcileRemotePaymentCancellation').mockResolvedValue({
-      cancelled: true,
-      alreadySubmitted: false,
-    });
-    const wake = vi.fn(async () => true);
-    configureBrowserDelegateHooks({ wakeSession: wake });
+        errand.id,
+        now,
+        now,
+      );
+      const refresh = vi.spyOn(takeoverApproval, 'refreshErrandDecision');
+      const retire = vi.spyOn(decisionApproval, 'retireClosedDecisionCards');
+      if (failure === 'refresh') refresh.mockRejectedValueOnce(new Error('refresh failed'));
+      else retire.mockRejectedValueOnce(new Error('busy'));
+      const reconcile = vi.spyOn(paymentOrchestrator, 'reconcileRemotePaymentCancellation').mockResolvedValue({
+        cancelled: true,
+        alreadySubmitted: false,
+      });
+      const wake = vi.fn(async () => true);
+      configureBrowserDelegateHooks({ wakeSession: wake });
 
-    const result = await handleManageBrowserErrand(
-      { errand_id: errand.id, operation: 'amend', mandate: { spend: { mode: 'none' }, effects: ['navigate'] } },
-      main,
-    );
-    expect(result).toMatchObject({
-      status: 'amended',
-      superseded_decision_ids: [decision.id],
-      revoked_intent_ids: ['pi-amend'],
-    });
-    expect(retire).toHaveBeenCalledWith(errand.id);
-    expect(reconcile).toHaveBeenCalledWith(
-      getDb(),
-      expect.objectContaining({ id: 'pi-amend', state: 'revoking' }),
-      errand.id,
-    );
-    expect(wake).toHaveBeenCalledWith(expect.objectContaining({ id: errand.browser_session_id }));
-  });
+      const result = await handleManageBrowserErrand(
+        { errand_id: errand.id, operation: 'amend', mandate: { spend: { mode: 'none' }, effects: ['navigate'] } },
+        main,
+      );
+      expect(result).toMatchObject({
+        status: 'amended',
+        superseded_decision_ids: [decision.id],
+        revoked_intent_ids: ['pi-amend'],
+      });
+      expect(refresh).toHaveBeenCalledWith(errand.id);
+      expect(retire).toHaveBeenCalledWith(errand.id);
+      expect(reconcile).toHaveBeenCalledWith(
+        getDb(),
+        expect.objectContaining({ id: 'pi-amend', state: 'revoking' }),
+        errand.id,
+      );
+      expect(wake).toHaveBeenCalledWith(expect.objectContaining({ id: errand.browser_session_id }));
+    },
+  );
 
   it('preserves a concurrently narrowed mandate when amend updates title only', async () => {
     const mainSession = (await resolveSystemSession('main', 'system:test:main-amend')).session;

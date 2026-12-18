@@ -385,7 +385,7 @@ export async function wakeErrandAgentSession(
   errand: BrowserErrandRow,
   reason: string,
   payload: Record<string, unknown> = {},
-  options?: { readonly messageId?: string; readonly retryWake?: boolean },
+  options?: { readonly messageId?: string; readonly supersededMessageId?: string; readonly retryWake?: boolean },
 ): Promise<void> {
   const browserSession = errand.browser_session_id ? await getSession(errand.browser_session_id) : undefined;
   if (!browserSession || browserSession.status !== 'active') {
@@ -393,6 +393,14 @@ export async function wakeErrandAgentSession(
     return;
   }
   const at = new Date().toISOString();
+  const superseded = options?.supersededMessageId;
+  if (superseded) {
+    // Retire an unread grant before inserting its expiry. A crash here
+    // leaves the decision unacknowledged, so the sweep repeats both steps.
+    await withExistingMailboxSession(browserSession.agent_group_id, browserSession.id, (mailbox) =>
+      mailbox.settleUnreadMessages([superseded]),
+    );
+  }
   const detail = Object.keys(payload).length > 0 ? `\nDetails: ${JSON.stringify(payload)}` : '';
   await sendAndWake(browserSession, {
     id: options?.messageId ?? `errand-wake-${errand.id}-${randomUUID().slice(0, 8)}`,
@@ -812,7 +820,9 @@ export async function handleManageBrowserErrand(
     if (!amended.ok)
       throw amended.code === 'invalid_mandate' ? invalidArgs(amended.message) : forbidden(amended.message);
     if (amended.supersededDecisionIds.length) {
-      await refreshErrandDecision(errand.id);
+      await refreshErrandDecision(errand.id).catch(() => {
+        log.warn('Could not refresh the browser view after amendment', { errandId: errand.id });
+      });
       await retireClosedDecisionCards(errand.id).catch(() => {
         log.warn('Browser decision card cleanup deferred after amendment', { errandId: errand.id });
       });

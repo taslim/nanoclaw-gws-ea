@@ -50,7 +50,7 @@ import { ensureUserDm } from '../permissions/user-dm.js';
 import { isVerifiedPrincipalUser, principalContact } from '../gws-ea-profile/db.js';
 import { combineDetails, recordRequestOutcome, recordRequestPosted, type RequestDetails } from './request-context.js';
 import { requestOrigin } from './request-text.js';
-import { detachApproval, finishApprovalWithdrawal, retireApprovalCard } from './lifecycle.js';
+import { detachApproval, finishApprovalWithdrawal, retireUnboundCard } from './lifecycle.js';
 
 // A linked decision can close elsewhere at any time. Only standalone
 // approvals may hold the next DM to capture a reason for declining.
@@ -520,11 +520,15 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<str
           // eslint-disable-next-line no-catch-all/no-catch-all -- retire the unanswered card if its durable binding cannot be saved
         } catch (err) {
           log.error('Failed to bind delivered approval card', { action, approvalId, err });
-          const approval = await detachApproval(approvalId);
+          if (linked) {
+            await retireUnboundCard(approval, messageId);
+            return failed('could not record the delivered approval request.');
+          }
+          const detached = await detachApproval(approvalId);
           // A response may already have claimed the row; its decision stands.
-          if (!approval) return approvalId;
+          if (!detached) return approvalId;
           await finishApprovalWithdrawal(
-            { ...approval, platform_message_id: messageId },
+            { ...detached, platform_message_id: messageId },
             'I couldn’t save this request, so I cancelled it.',
           );
           return failed('could not record the delivered approval request.');
@@ -533,8 +537,7 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<str
       // A web reply or expiry can win while the post is in flight. Only a
       // missed update leaves us responsible for closing the late card.
       if (linked && !bound) {
-        const receipt = { ...approval, platform_message_id: messageId, status: 'retiring' as const };
-        if (await createPendingApproval(receipt)) await retireApprovalCard(receipt, 'This request is closed.');
+        await retireUnboundCard(approval, messageId);
         return approvalId;
       }
     }

@@ -1069,7 +1069,7 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
       declaredEffect: 'choose',
       targetRef: 'e1',
       isFormSubmitOrCheckout: true,
-      skipTrialClick: true,
+      skipClickCheck: true,
       page: pageWithRef,
       tabId: 'tab-1',
       composeImage: async () => 'base64-mock',

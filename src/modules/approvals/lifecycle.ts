@@ -1,5 +1,6 @@
 import { getDb } from '../../db/index.js';
 import {
+  createPendingApproval,
   deletePendingApproval,
   getPendingApproval,
   getSession,
@@ -27,6 +28,27 @@ export async function detachApproval(approvalId: string): Promise<PendingApprova
     await deletePendingApproval(approvalId);
     return approval;
   });
+}
+
+/** A linked card reached the channel, but binding its message id lost a
+ * race or failed. Revoke it and retain its receipt even if a web answer
+ * already removed the request. Never touch the underlying decision. */
+export async function retireUnboundCard(approval: PendingApproval, messageId: string): Promise<void> {
+  const receipt: PendingApproval = { ...approval, platform_message_id: messageId, status: 'retiring' };
+  const db = getDb();
+  const saved = await db.transaction(async () => {
+    const updated = await db.run(
+      `UPDATE pending_approvals SET status = 'retiring', platform_message_id = ?
+       WHERE approval_id = ? AND action = ? AND status = 'pending'
+         AND (platform_message_id IS NULL OR platform_message_id = ?)`,
+      messageId,
+      approval.approval_id,
+      approval.action,
+      messageId,
+    );
+    return updated.changes === 1 || createPendingApproval(receipt);
+  });
+  if (saved) await retireApprovalCard(receipt, 'This request is closed.');
 }
 
 // The host has one writer. Concurrent recovery and interactive withdrawals
