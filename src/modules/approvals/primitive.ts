@@ -51,18 +51,16 @@ import { isVerifiedPrincipalUser, principalContact } from '../gws-ea-profile/db.
 import { combineDetails, recordRequestOutcome, recordRequestPosted, type RequestDetails } from './request-context.js';
 import { requestOrigin } from './request-text.js';
 import { detachApproval, finishApprovalWithdrawal } from './lifecycle.js';
+import { editApprovalCard } from './terminal-card.js';
 
-/**
- * Three-button approval UI. “Decline” takes effect immediately. “Decline with
- * a reason” opts into the reason-capture flow, which holds the row and captures
- * the approver's next DM as a one-line reason relayed to the requesting agent
- * (reason-capture.ts). Where requests are text, the reason follows the no
- * (answers.ts). Shared by every module approval. Gateway approvals use the
- * core gateway coordinator's two-button decision flow.
- */
-const APPROVAL_OPTIONS: RawOption[] = [
+// A linked decision can close elsewhere at any time. Only standalone
+// approvals may hold the next DM to capture a reason for declining.
+const BINARY_APPROVAL_OPTIONS: RawOption[] = [
   { label: 'Approve', selectedLabel: '✅ Approved', value: APPROVE_OPTION, style: 'primary' },
   { label: 'Decline', selectedLabel: '❌ Declined', value: REJECT_OPTION, style: 'danger' },
+];
+const APPROVAL_OPTIONS: RawOption[] = [
+  ...BINARY_APPROVAL_OPTIONS,
   { label: 'Decline with a reason', selectedLabel: '❌ Declined', value: REJECT_WITH_REASON_OPTION },
 ];
 
@@ -87,6 +85,20 @@ export interface ApprovalHandlerContext {
 }
 
 export type ApprovalHandler = (ctx: ApprovalHandlerContext) => Promise<void>;
+
+/**
+ * A card for a decision also answerable elsewhere. Both hooks run inside
+ * the pending row's transaction and must only do DB work. The module owns
+ * recovery and wakes through its durable decision and the resolved event.
+ */
+interface LinkedApprovalHandler {
+  bind(approval: PendingApproval): Promise<boolean>;
+  decide(
+    approval: PendingApproval,
+    userId: string,
+    choice: 'approve' | 'reject',
+  ): Promise<'accepted' | 'refused' | 'ignored'>;
+}
 
 /**
  * What the requesting agent reads when its request is rejected; `reason` is
@@ -114,7 +126,7 @@ export interface ApprovalHandlerOptions {
 }
 
 interface ApprovalHandlerRegistration extends ApprovalHandlerOptions {
-  handler: ApprovalHandler;
+  handler: ApprovalHandler | LinkedApprovalHandler;
   restartSafe: boolean;
 }
 
@@ -122,7 +134,7 @@ const approvalHandlers = new Map<string, ApprovalHandlerRegistration>();
 
 export function registerApprovalHandler(
   action: string,
-  handler: ApprovalHandler,
+  handler: ApprovalHandler | LinkedApprovalHandler,
   options: ApprovalHandlerOptions = {},
 ): void {
   if (approvalHandlers.has(action)) {
@@ -136,7 +148,13 @@ export function registerApprovalHandler(
 }
 
 export function getApprovalHandler(action: string): ApprovalHandler | undefined {
-  return approvalHandlers.get(action)?.handler;
+  const handler = approvalHandlers.get(action)?.handler;
+  return typeof handler === 'function' ? handler : undefined;
+}
+
+export function getLinkedApprovalHandler(action: string): LinkedApprovalHandler | undefined {
+  const handler = approvalHandlers.get(action)?.handler;
+  return typeof handler === 'object' ? handler : undefined;
 }
 
 export function requiresPrivateReview(approval: PendingApproval): boolean {
@@ -381,44 +399,44 @@ export interface RequestPicture extends OutboundFile {
  */
 export async function requestApproval(opts: RequestApprovalOptions): Promise<string | null> {
   const { session, action, payload, title, agentName, approverUserId } = opts;
+  const linked = getLinkedApprovalHandler(action);
+  // A linked caller reports its fallback directly. An extra generic wake would
+  // start a retry while its original decision is still open.
+  const failed = async (reason: string): Promise<null> => {
+    if (!linked) await notifyAgent(session, `${action} failed: ${reason}`);
+    return null;
+  };
 
   // The approver must see the whole request: refuse what a card can't show in full.
   const tooLong = cardQuestionTooLong(title, opts.question);
-  if (tooLong) {
-    await notifyAgent(session, `${action} failed: ${tooLong}. Shorten the request and try again.`);
-    return null;
-  }
+  if (tooLong) return failed(`${tooLong}. Shorten the request and try again.`);
 
   const approvers = approverUserId ? [approverUserId] : await pickApprover(session.agent_group_id);
-  if (approvers.length === 0) {
-    await notifyAgent(session, `${action} failed: no owner or admin configured to approve.`);
-    return null;
-  }
+  if (approvers.length === 0) return failed('no owner or admin configured to approve.');
 
   const origin = session.messaging_group_id ? await getMessagingGroup(session.messaging_group_id) : undefined;
   const originChannelType = origin?.channel_type ?? '';
 
   const target = await pickApprovalDelivery(approvers, originChannelType, origin?.instance);
-  if (!target) {
-    await notifyAgent(session, `${action} failed: no DM channel found for any eligible approver.`);
-    return null;
-  }
+  if (!target) return failed('no DM channel found for any eligible approver.');
 
   const pictures = opts.pictures ?? [];
   const taken = pictures.filter((picture): picture is RequestPicture => picture !== null);
   if (opts.requirePictures && (pictures.length === 0 || taken.length !== pictures.length)) {
-    await notifyAgent(session, `${action} failed: required screenshot could not be attached.`);
-    return null;
+    return failed('required screenshot could not be attached.');
   }
 
   const asking = await requestOrigin(session.agent_group_id, origin, target.messagingGroup, opts.originLine);
   const question = asking ? `${opts.question}\n\n${asking.line}` : opts.question;
   const approvalId = `appr-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const rawOptions = opts.options === undefined ? APPROVAL_OPTIONS : [...opts.options];
+  const rawOptions = opts.options ? [...opts.options] : linked ? BINARY_APPROVAL_OPTIONS : APPROVAL_OPTIONS;
   const normalizedOptions = normalizeOptions(rawOptions);
   const approver = target.userId;
-  await createPendingApproval({
+  const approval: PendingApproval = {
     approval_id: approvalId,
+    status: 'pending',
+    agent_group_id: null,
+    platform_message_id: null,
     session_id: session.id,
     request_id: approvalId,
     action,
@@ -434,7 +452,18 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<str
     // makes resolution exact — only that user may decide the row.
     approver_user_id: approver,
     expires_at: opts.expiresAt ?? null,
-  });
+  };
+  if (linked) {
+    const bound = await getDb().transaction(async () => {
+      if (!(await createPendingApproval(approval))) return false;
+      if (await linked.bind(approval)) return true;
+      await deletePendingApproval(approvalId);
+      return false;
+    });
+    if (!bound) return null;
+  } else if (!(await createPendingApproval(approval))) {
+    return failed('could not create a unique approval request.');
+  }
 
   const adapter = getDeliveryAdapter();
   if (adapter) {
@@ -458,6 +487,7 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<str
         taken.length === 0 ? undefined : taken,
         target.messagingGroup.instance,
       );
+      // eslint-disable-next-line no-catch-all/no-catch-all -- every adapter failure must retire the undelivered request
     } catch (err) {
       log.error('Failed to deliver approval card', { action, approvalId, err });
       // The single delivery target never saw the card — remove the row so it
@@ -468,17 +498,21 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<str
         err instanceof CardTooLongError
           ? `${err.message}. Shorten the request and try again.`
           : `could not deliver approval request to ${target.userId}.`;
-      await notifyAgent(session, `${action} failed: ${reason}`);
+      return failed(reason);
+    }
+    if (linked && !messageId) {
+      await detachApproval(approvalId);
       return null;
     }
+    let bound = false;
     if (messageId) {
       try {
-        await bindPendingApprovalMessage(approvalId, messageId);
+        bound = await bindPendingApprovalMessage(approvalId, messageId);
         // eslint-disable-next-line no-catch-all/no-catch-all -- binding is idempotent; retry a persistence failure once
       } catch (err) {
         log.warn('Retrying approval card binding', { action, approvalId, err });
         try {
-          await bindPendingApprovalMessage(approvalId, messageId);
+          bound = await bindPendingApprovalMessage(approvalId, messageId);
           // eslint-disable-next-line no-catch-all/no-catch-all -- retire the unanswered card if its durable binding cannot be saved
         } catch (err) {
           log.error('Failed to bind delivered approval card', { action, approvalId, err });
@@ -489,9 +523,16 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<str
             { ...approval, platform_message_id: messageId },
             'I couldn’t save this request, so I cancelled it.',
           );
-          await notifyAgent(session, `${action} failed: could not record the delivered approval request.`);
-          return null;
+          return failed('could not record the delivered approval request.');
         }
+      }
+      // A web reply or expiry can win while the post is in flight. Only a
+      // missed update leaves us responsible for closing the late card.
+      if (linked && !bound) {
+        await editApprovalCard(adapter, { ...approval, platform_message_id: messageId }, 'This request is closed.', {
+          recordOutcome: false,
+        });
+        return approvalId;
       }
     }
     await recordRequestPosted(
@@ -512,8 +553,7 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<str
     );
   } else {
     await deletePendingApproval(approvalId);
-    await notifyAgent(session, `${action} failed: no delivery adapter is available.`);
-    return null;
+    return failed('no delivery adapter is available.');
   }
 
   log.info('Approval requested', { action, approvalId, agentName, approver: target.userId });

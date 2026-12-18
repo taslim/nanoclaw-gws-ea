@@ -28,6 +28,8 @@ import { errandCockpit } from './errand-cockpit-session.js';
 import {
   BROWSER_ACTION_EFFECTS,
   ErrandControlCoordinator,
+  decisionDeadline,
+  decisionExpired,
   parseErrandMandate,
   resolveErrandJobIds,
   validateBrowserErrandMandate,
@@ -40,12 +42,13 @@ import {
   type BrowserIdentityContext,
   type BrowserSpendMandate,
 } from './errands.js';
+import { decisionChatApproval, retireClosedDecisionCards } from './decision-approval.js';
 import { ensureBrowserGroup } from './group.js';
 import { prewarmBrowserJudge } from './judge.js';
 import { registrableSite } from './navigation-guard.js';
 import { PaymentIntentStore } from './payment-intent-store.js';
 import { reconcilePaymentIntentOutcome, reconcileRemotePaymentCancellation } from './payment-orchestrator.js';
-import { answerErrandDecision, openErrandDecision } from './takeover-approval.js';
+import { answerErrandDecision, openErrandDecision, refreshErrandDecision } from './takeover-approval.js';
 
 export const START_BROWSER_ERRAND_ACTION = 'start_browser_errand';
 export const MANAGE_BROWSER_ERRAND_ACTION = 'manage_browser_errand';
@@ -738,38 +741,46 @@ export async function handleManageBrowserErrand(
   }
 
   if (operation === 'read') {
-    const [openDecision, readiness] = await Promise.all([
-      coordinator.getOpenDecision(errand.id),
-      (delegateHooks.resolveTakeoverUrl ?? resolveTakeoverReadiness)(errand.id),
-    ]);
-    return {
-      status: 'ok',
-      errand_id: errand.id,
-      thread_id: errand.thread_id,
-      title: errand.title,
-      goal: errand.goal,
-      identity_context: errand.identity_context,
-      mandate: parseErrandMandate(errand.mandate_json),
-      mandate_revision: errand.mandate_revision,
-      controller: errand.controller,
-      control_epoch: errand.control_epoch,
-      effect_state: errand.effect_state,
-      current_url: errand.private_mode === 1 ? null : errand.current_url,
-      waiting_for_profile: errand.waiting_for_profile === 1,
-      takeover_available: readiness.takeoverAvailable,
-      ...(readiness.browserUrl ? { browser_url: readiness.browserUrl } : {}),
-      ...(openDecision
-        ? {
-            open_decision: {
-              id: openDecision.id,
-              kind: openDecision.kind,
-              prompt: JSON.parse(openDecision.prompt_json) as unknown,
-            },
-          }
-        : {}),
-      ...(errand.latest_report_json ? { latest_report: frameStoredBrowserReport(errand.latest_report_json) } : {}),
-      ...(errand.latest_facts_json ? { latest_facts: frameStoredBrowserFacts(errand.latest_facts_json) } : {}),
-    };
+    // Resolve the web service before taking the snapshot. A reply or a
+    // takeover can finish while readiness is being checked.
+    const readiness = await (delegateHooks.resolveTakeoverUrl ?? resolveTakeoverReadiness)(errand.id);
+    return db.transaction(async () => {
+      const current = await coordinator.getErrand(errandId);
+      if (!current || current.source_agent_group_id !== errand.source_agent_group_id)
+        throw invalidArgs('Browser errand is no longer available.');
+      const decision = await coordinator.getOpenDecision(errandId);
+      const openDecision = decision && !decisionExpired(decision, Date.now()) ? decision : undefined;
+      return {
+        status: 'ok',
+        errand_id: current.id,
+        thread_id: current.thread_id,
+        title: current.title,
+        goal: current.goal,
+        identity_context: current.identity_context,
+        mandate: parseErrandMandate(current.mandate_json),
+        mandate_revision: current.mandate_revision,
+        controller: current.controller,
+        control_epoch: current.control_epoch,
+        effect_state: current.effect_state,
+        current_url: current.private_mode === 1 ? null : current.current_url,
+        waiting_for_profile: current.waiting_for_profile === 1,
+        takeover_available: readiness.takeoverAvailable,
+        ...(readiness.browserUrl ? { browser_url: readiness.browserUrl } : {}),
+        ...(openDecision
+          ? {
+              open_decision: {
+                id: openDecision.id,
+                kind: openDecision.kind,
+                chat_approval: await decisionChatApproval(openDecision),
+                expires_at: decisionDeadline(openDecision),
+                prompt: JSON.parse(openDecision.prompt_json) as unknown,
+              },
+            }
+          : {}),
+        ...(current.latest_report_json ? { latest_report: frameStoredBrowserReport(current.latest_report_json) } : {}),
+        ...(current.latest_facts_json ? { latest_facts: frameStoredBrowserFacts(current.latest_facts_json) } : {}),
+      };
+    });
   }
 
   if (operation === 'amend') {
@@ -799,6 +810,10 @@ export async function handleManageBrowserErrand(
     });
     if (!amended.ok)
       throw amended.code === 'invalid_mandate' ? invalidArgs(amended.message) : forbidden(amended.message);
+    if (amended.supersededDecisionIds.length) {
+      await refreshErrandDecision(errand.id);
+      await retireClosedDecisionCards(errand.id);
+    }
     const effectiveMandate = parseErrandMandate(amended.errand.mandate_json);
 
     const alreadySubmitted = await reconcileRevokedErrandIntents(

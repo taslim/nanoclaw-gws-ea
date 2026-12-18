@@ -8,6 +8,8 @@ import type { CDPSession, Dialog, FileChooser, Page } from 'playwright-core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket, WebSocketServer } from 'ws';
 
+import { resolveSystemSession } from '../../session-manager.js';
+import { handleManageBrowserErrand } from './delegate.js';
 import { TIMEZONE } from '../../config.js';
 import { closeDb, createAgentGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
 import { createPendingApproval, getPendingApproval } from '../../db/sessions.js';
@@ -1459,6 +1461,71 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
     expect(detail.body).toContain('You paused this errand.');
     expect(detail.body).toContain('Ask assistant to check');
     expect(detail.body).not.toContain('tab closed or the host restarted');
+  });
+
+  it('clears a superseded request for connected and reconnecting viewers', async () => {
+    const id = 'amended-decision';
+    await attachTestTab(id);
+    configureErrandControlHooks({
+      onDecisionChange: (errandId, decision) => errandCockpit.broadcastErrandDecision(errandId, decision),
+    });
+    const main = (await resolveSystemSession('main', 'system:test:amend')).session;
+    const opened = await openErrandDecision({
+      errandId: id,
+      expectedEpoch: 1,
+      kind: 'judge_confirm',
+      binding: { expires_at: new Date(Date.now() + 600_000).toISOString() },
+      prompt: { title: 'Confirm' },
+    });
+    if (!opened.ok) throw new Error(opened.reason);
+    const viewer = await openViewer(id);
+    try {
+      expect(viewer.messages.some((m) => m.type === 'decision')).toBe(true);
+      const result = await handleManageBrowserErrand(
+        { errand_id: id, operation: 'amend', goal: 'Look for a different seat' },
+        main,
+      );
+      expect(result.superseded_decision_ids).toEqual([opened.decision.id]);
+      await vi.waitFor(() => expect(viewer.messages.some((m) => m.type === 'decision_cleared')).toBe(true));
+      expect(viewer.messages.filter((m) => m.type === 'errand_state').at(-1)).toMatchObject({ controller: 'agent' });
+    } finally {
+      viewer.ws.close();
+    }
+    const next = await openViewer(id);
+    try {
+      expect(next.messages.map((m) => m.type)).toContain('decision_cleared');
+      expect(next.messages.map((m) => m.type)).not.toContain('decision');
+    } finally {
+      next.ws.close();
+    }
+  });
+
+  it('shows a decision deadline in the principal timezone on the page, status and live viewer', async () => {
+    const id = 'decision-zone';
+    await createControlErrand(id);
+    const deadline = new Date(Date.now() + 600_000).toISOString();
+    const expected = formatLocalTime(deadline, 'Asia/Tokyo');
+    await getDb().run("UPDATE gws_ea_profile SET principal_timezone = 'Asia/Tokyo' WHERE singleton = 1");
+    const opened = await coordinator.openDecision({
+      errandId: id,
+      expectedEpoch: 1,
+      kind: 'judge_confirm',
+      binding: { expires_at: deadline },
+      prompt: { title: 'Confirm', options: ['Approve', 'Deny'] },
+    });
+    expect(opened.ok).toBe(true);
+    errandCockpit.attachErrand(id, makeFakePage().page);
+    const get = (suffix: string) =>
+      httpCall(port, { path: '/browser/' + id + suffix, headers: { 'cf-access-jwt-assertion': PRINCIPAL } });
+    expect((await get('')).body).toContain('Expires ' + expected);
+    const expiry = { expiresAt: deadline, expiresLabel: expected };
+    expect(JSON.parse((await get('/status')).body)).toMatchObject({ openDecision: expiry });
+    const viewer = await openViewer(id);
+    try {
+      expect(viewer.messages.find((message) => message.type === 'decision')).toMatchObject({ decision: expiry });
+    } finally {
+      viewer.ws.close();
+    }
   });
 
   it('uses the principal clock for hold deadlines on the page, status and viewer', async () => {

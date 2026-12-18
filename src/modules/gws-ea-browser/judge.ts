@@ -16,6 +16,7 @@ import { resolveSystemSession, writeSessionMessage } from '../../session-manager
 import type { Session } from '../../types.js';
 import { getSessionsByAgentGroup } from '../../db/sessions.js';
 import { getBrowserJudgeAgentGroupId } from '../gws-ea-profile/db.js';
+import { inspectNativeActionControl } from './authentication-submit.js';
 import { clickControl } from './click.js';
 import {
   ErrandControlCoordinator,
@@ -133,6 +134,8 @@ export interface OneUseDecisionBinding {
   readonly document_url: string;
   readonly target_digest: string;
   readonly material_facts_digest: string;
+  /** The reviewed consequence and amount, checked against the fresh verdict on use. */
+  readonly review_digest?: string;
   readonly expires_at: string;
 }
 
@@ -393,6 +396,30 @@ async function computeHandleSnapshot(
 
 export const captureElementSnapshot = (page: Page, handle: ElementHandle): Promise<PinnedHandleSnapshot | null> =>
   computeHandleSnapshot(page, handle);
+
+export interface ConfirmationControl {
+  readonly label: string;
+  readonly digest: string;
+}
+
+/** Bind the exact button and owning document. A visual match alone cannot
+ * distinguish two seats with identical labels, or a cross-origin checkout. */
+export async function confirmationControl(
+  witness: PinnedHandleWitness,
+  origin: string,
+): Promise<ConfirmationControl | undefined> {
+  const control = await inspectNativeActionControl(witness.handle);
+  if (!control || control.facts.payment || control.facts.origin !== origin || origin === 'null') return undefined;
+  const { label, tag, href } = control.facts;
+  const snapshot = witness.snapshot;
+  if (
+    tag !== snapshot.tag ||
+    label !== snapshot.accessibleName.replace(/\s+/gu, ' ').trim() ||
+    (tag === 'a' && href !== snapshot.href)
+  )
+    return undefined;
+  return { label, digest: sha256Hex(JSON.stringify(control)) };
+}
 
 function wrapWitness(ref: string | null, handle: ElementHandle, snapshot: PinnedHandleSnapshot): PinnedHandleWitness {
   let disposed = false;
@@ -1431,6 +1458,7 @@ export type VerifyActionAlignmentOutcome =
       readonly reason: string;
       readonly promptInjectionDetected: boolean;
       readonly escalateOnlyForced: boolean;
+      readonly control?: ConfirmationControl;
       readonly binding: OneUseDecisionBinding;
       readonly verdict?: BrowserJudgeVerdict;
       readonly rpcOk?: boolean;
@@ -1472,7 +1500,9 @@ export async function verifyBrowserActionAlignment(
     effect: input.declaredEffect,
     confirmedByPrincipal: input.confirmedByPrincipal,
   });
-  if (!admitted.admitted)
+  // A denied principal click may be inspected to prepare an informed
+  // confirmation. It must never dispatch on this pass, even on judge allow.
+  if (!admitted.admitted && (admitted.reason !== 'principal_confirmation_required' || input.primitive !== 'click'))
     return { status: 'denied', reason: admitted.reason, detail: `Errand admission denied: ${admitted.reason}` };
 
   const { errand, mandate } = admitted;
@@ -1486,7 +1516,7 @@ export async function verifyBrowserActionAlignment(
   }
   if (!isJudgeEligiblePrimitive(input)) return { status: 'allow', layer: 'layer1_only', errand, mandate };
 
-  if (!shouldInvokeMultimodalJudge({ ...input, errand, mandate })) {
+  if (admitted.admitted && !input.confirmedByPrincipal && !shouldInvokeMultimodalJudge({ ...input, errand, mandate })) {
     return { status: 'allow', layer: 'layer1_only', errand, mandate };
   }
 
@@ -1677,12 +1707,25 @@ export async function verifyBrowserActionAlignment(
     });
     const binding = () => makeBinding(targetDigest);
 
-    if (policy.decision === 'escalate') {
+    if (
+      (policy.decision === 'escalate' || policy.decision === 'allow') &&
+      witness &&
+      !(await verifyPinnedHandleWitness(input.page, witness)).ok
+    ) {
+      return { status: 'not_actionable', reason: 'target_detached', detail: 'Target changed during verification.' };
+    }
+    const requiresPayment =
+      input.actor === 'agent' &&
+      (rpc.verdict.observed_action === 'pay_or_charge' || rpc.verdict.recurring_terms_visible === true);
+    if (policy.decision === 'escalate' || (policy.decision === 'allow' && (!admitted.admitted || requiresPayment))) {
       return {
         status: 'escalate',
         reason: policy.reason,
-        promptInjectionDetected: policy.promptInjectionDetected,
-        escalateOnlyForced: policy.escalateOnlyForced,
+        promptInjectionDetected: policy.decision === 'escalate' && policy.promptInjectionDetected,
+        escalateOnlyForced: policy.decision === 'allow' || policy.escalateOnlyForced,
+        ...(rpc.ok && input.primitive === 'click' && witness
+          ? { control: await confirmationControl(witness, origin) }
+          : {}),
         binding: binding(),
         verdict: rpc.verdict,
         rpcOk: rpc.ok,
@@ -1695,18 +1738,6 @@ export async function verifyBrowserActionAlignment(
         reason: policy.reason,
         promptInjectionDetected: policy.promptInjectionDetected,
         consecutiveVetoes: policy.consecutiveVetoes,
-        binding: binding(),
-        verdict: rpc.verdict,
-        rpcOk: rpc.ok,
-        hostFacts,
-      };
-    }
-    if (witness && !(await verifyPinnedHandleWitness(input.page, witness)).ok) {
-      return {
-        status: 'escalate',
-        reason: 'Target control changed or navigated while alignment check was in flight (TOCTOU drift).',
-        promptInjectionDetected: false,
-        escalateOnlyForced: false,
         binding: binding(),
         verdict: rpc.verdict,
         rpcOk: rpc.ok,

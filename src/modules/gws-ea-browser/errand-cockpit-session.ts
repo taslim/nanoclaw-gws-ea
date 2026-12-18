@@ -12,7 +12,12 @@ import type { WebUpgradeHandler } from '../gws-ea-web/mounts.js';
 import { readWebPolicy, webPolicyDigest, type WebPolicy, type WebPolicyFile } from '../gws-ea-web/policy.js';
 import { refuseUpgrade } from '../gws-ea-web/server.js';
 import { getModalController } from './vendor/modal-state.js';
-import { ErrandControlCoordinator, type BrowserDecisionRow, type BrowserErrandRow } from './errands.js';
+import {
+  ErrandControlCoordinator,
+  decisionExpired,
+  type BrowserDecisionRow,
+  type BrowserErrandRow,
+} from './errands.js';
 import { registrableSite, setPageTakeoverNavigation } from './navigation-guard.js';
 import { formatPrincipalTime, safePrincipalClock } from './takeover-clock.js';
 import type { PrincipalClock } from './watch-policy.js';
@@ -377,6 +382,7 @@ interface LiveErrandCockpit {
   privateMode: boolean;
   secretMasked: boolean;
   latestErrand: BrowserErrandRow | undefined;
+  latestDecisionEvent?: { readonly decision: BrowserDecisionRow | null };
   minControlEpoch: number;
   frameFenceGeneration: number;
   frameFenceAtMs: number;
@@ -440,7 +446,7 @@ function errandStatePayload(
   };
 }
 
-function decisionPayload(decision: BrowserDecisionRow): Record<string, unknown> {
+export function publicDecision(decision: BrowserDecisionRow, clock: PrincipalClock | undefined) {
   let prompt: Record<string, unknown> = {};
   /* eslint-disable no-catch-all/no-catch-all -- defensive parse of stored prompt JSON */
   try {
@@ -451,14 +457,12 @@ function decisionPayload(decision: BrowserDecisionRow): Record<string, unknown> 
   }
   /* eslint-enable no-catch-all/no-catch-all */
   return {
-    type: 'decision',
-    decision: {
-      id: decision.id,
-      kind: decision.kind,
-      controlEpoch: decision.control_epoch,
-      prompt,
-      expiresAt: decision.expires_at,
-    },
+    id: decision.id,
+    kind: decision.kind,
+    controlEpoch: decision.control_epoch,
+    prompt,
+    expiresAt: decision.expires_at,
+    expiresLabel: formatPrincipalTime(clock, decision.expires_at),
   };
 }
 
@@ -1140,9 +1144,20 @@ export class ErrandCockpitManager {
     this.schedulePushForAllClients(cockpit);
   }
 
+  private sendDecision(client: CockpitClient, decision: BrowserDecisionRow | null | undefined): void {
+    sendJson(
+      client,
+      decision && !decisionExpired(decision, Date.now())
+        ? { type: 'decision', decision: publicDecision(decision, client.clock) }
+        : { type: 'decision_cleared' },
+    );
+  }
+
   broadcastErrandDecision(errandId: string, decision: BrowserDecisionRow | null): void {
     const cockpit = this.cockpits.get(errandId);
-    if (cockpit) broadcast(cockpit, decision ? decisionPayload(decision) : { type: 'decision_cleared' });
+    if (!cockpit) return;
+    cockpit.latestDecisionEvent = { decision };
+    for (const client of cockpit.clients.values()) this.sendDecision(client, decision);
   }
 
   broadcastWatchAlert(alert: {
@@ -1283,6 +1298,9 @@ export class ErrandCockpitManager {
         wss.handleUpgrade(request, socket, head, (ws) => closeNonLiveWs(ws, errand));
         return;
       }
+      const priorEvent = initialCockpit.latestDecisionEvent;
+      // Keep the read outside a transaction. Control must be able to change
+      // while a viewer connects, so re-read it after the decision lookup.
       const openDecision = await coordinator.getOpenDecision(errandId);
       if (socket.destroyed) return;
       const freshErrand = await coordinator.getErrand(errandId);
@@ -1313,7 +1331,10 @@ export class ErrandCockpitManager {
             (known.control_epoch === freshErrand.control_epoch && known.updated_at > freshErrand.updated_at))
             ? known
             : freshErrand;
-        this.attachClient(liveCockpit, authoritative, openDecision, ws, identity, policyDigest, clock);
+        // A decision can be answered or replaced while the upgrade is in flight.
+        const latest = liveCockpit.latestDecisionEvent;
+        const decision = latest && latest !== priorEvent ? (latest.decision ?? undefined) : openDecision;
+        this.attachClient(liveCockpit, authoritative, decision, ws, identity, policyDigest, clock);
       });
     } catch {
       socket.off('error', ignoreErr);
@@ -1563,7 +1584,7 @@ export class ErrandCockpitManager {
     }
     const pausedForPrivacy = cockpit.privateMode || errand.private_mode === 1;
     sendJson(client, errandStatePayload(errand, clock, 'watch', pausedForPrivacy, { viewerId: client.viewerId }));
-    if (openDecision) sendJson(client, decisionPayload(openDecision));
+    this.sendDecision(client, openDecision);
     if (cockpit.secretMasked) sendJson(client, { type: 'mask', masked: true, reason: 'secret_fill' });
     if (!pausedForPrivacy && visibleToWatcher(cockpit)) sendJson(client, currentModal(cockpit));
 

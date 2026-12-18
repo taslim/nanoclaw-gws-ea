@@ -24,6 +24,11 @@ vi.mock('../../config.js', async (original) => ({
 
 import { closeDb, createAgentGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
 import { ensureContainerConfig, updateContainerConfigJson } from '../../db/container-configs.js';
+import { getPendingApproval } from '../../db/sessions.js';
+import * as delivery from '../../delivery.js';
+import * as wakes from '../../request-wake.js';
+import { dispatchResponse } from '../../response-registry.js';
+import { handleApprovalsResponse } from '../approvals/response-handler.js';
 import { resolveSystemSession, withExistingMailboxSession } from '../../session-manager.js';
 import '../capabilities/index.js';
 import '../gws-ea-profile/index.js';
@@ -41,7 +46,18 @@ import {
 } from './delegate.js';
 import { ErrandControlCoordinator, type BrowserIdentityContext, type BrowserErrandMandate } from './errands.js';
 import { executeBrowserBatch, validateBrowserBatch } from './executor.js';
-import type { BrowserJudgeRequestPayload } from './judge.js';
+import { buildOneUseDecisionBinding, type BrowserJudgeRequestPayload } from './judge.js';
+import { postBrowserConfirmation } from './decision-approval.js';
+import { expireApproval } from '../approvals/lifecycle.js';
+import {
+  beginErrandTakeoverClaim,
+  configureErrandControlHooks,
+  resetErrandControlHooks,
+  answerErrandDecision,
+  openErrandDecision,
+  recoverPendingErrandDecisionWakes,
+  recoverBrowserErrandsOnStartup,
+} from './takeover-approval.js';
 import * as loginStores from './login-store.js';
 import { readVaultSiteInfo } from './fill.js';
 import { observeErrandPage, resetPageObservation } from './observe.js';
@@ -49,6 +65,8 @@ import { bindPageSecretDocuments, registerPageSecret } from './page-privacy.js';
 import { setBrowserAdmissionReady } from './group.js';
 import { useAvailableBrowser } from './testing/browser-runtime.js';
 import { testLoginStore } from './testing/login-store.js';
+import { prepareAuthenticationIsolation } from './authentication-submit.js';
+import { bindDecisionPrincipal, decisionReply } from './testing/decision-principal.js';
 import './index.js';
 
 const chromePath = process.env.GWS_EA_BROWSER_TEST_CHROME;
@@ -177,6 +195,7 @@ let pageContext: BrowserContext | undefined;
 let page: Page;
 
 async function setupBrowserErrand(options: {
+  readonly title?: string;
   readonly id?: string;
   readonly identityContext?: BrowserIdentityContext;
   readonly mandate?: BrowserErrandMandate;
@@ -195,7 +214,7 @@ async function setupBrowserErrand(options: {
     browserSessionId: session.id,
     sourceAgentGroupId: options.sourceAgentGroupId ?? 'main',
     isMainDelegator: options.isMainDelegator ?? true,
-    title: 'Test Errand',
+    title: options.title ?? 'Test Errand',
     goal: 'Complete checkout safely',
     identityContext: options.identityContext ?? 'assistant',
     mandate: options.mandate ?? {
@@ -232,7 +251,7 @@ async function setupBrowserErrand(options: {
     markCommitStarted: async () => undefined,
     remaining: () => 60_000,
   };
-  return { coordinator, errand: created.errand, context, session };
+  return { coordinator, errand: created.errand, context, session, abortController };
 }
 
 beforeEach(async () => {
@@ -334,6 +353,302 @@ describe('lean browser validation & FK migration integrity', () => {
   });
 });
 
+describe('one decision shared by the browser page and principal chat', () => {
+  const deliver = vi.fn<delivery.ChannelDeliveryAdapter['deliver']>();
+  const wake = vi.fn<() => Promise<void>>();
+  const confirmation = { site: 'tix.example', control: 'Reserve Tickets', consequence: 'This may confirm a booking.' };
+
+  beforeEach(() => {
+    deliver.mockReset().mockResolvedValue('posted-card');
+    wake.mockReset().mockResolvedValue(undefined);
+    vi.spyOn(delivery, 'getDeliveryAdapter').mockReturnValue({ deliver });
+    configureErrandControlHooks({ onWakeErrandAgent: wake });
+    vi.spyOn(wakes, 'requestWake');
+  });
+  afterEach(() => resetErrandControlHooks());
+
+  async function open(withContact = true) {
+    if (withContact) await bindDecisionPrincipal();
+    const { coordinator, errand } = await setupBrowserErrand({ identityContext: 'principal' });
+    const opened = await openErrandDecision({
+      errandId: errand.id,
+      expectedEpoch: errand.control_epoch,
+      kind: 'judge_confirm',
+      prompt: { title: 'Confirm', options: ['Approve', 'Deny'] },
+      binding: {
+        ...buildOneUseDecisionBinding({
+          decisionId: 'dec-ticket',
+          actor: 'agent',
+          mandateRevision: errand.mandate_revision,
+          origin: 'https://tix.example',
+          tabId: 't1',
+          documentUrl: 'https://tix.example/event',
+          targetDigest: 'control',
+          materialFacts: { declaredEffect: 'choose' },
+        }),
+      },
+    });
+    if (!opened.ok) throw new Error(opened.reason);
+    const web = () =>
+      answerErrandDecision({
+        errandId: errand.id,
+        decisionId: opened.decision.id,
+        expectedEpoch: errand.control_epoch,
+        answer: { choice: 'Approve' },
+        source: 'web',
+      });
+    const send = () => postBrowserConfirmation(opened.errand, opened.decision, confirmation);
+    return { coordinator, errand, decision: opened.decision, web, send };
+  }
+
+  async function posted() {
+    const state = await open();
+    expect(await state.send()).toBe('sent');
+    const { approval_id } = (await state.coordinator.getOpenDecision(state.errand.id))!;
+    if (!approval_id) throw new Error('Expected posted approval');
+    const reply = () => handleApprovalsResponse(decisionReply(approval_id, 'reject'));
+    return { ...state, approvalId: approval_id, reply };
+  }
+
+  it('reads a coherent status after a principal replies during web readiness', async () => {
+    const { errand, reply } = await posted();
+    const main = (await resolveSystemSession('main', 'system:test:read')).session;
+    configureBrowserDelegateHooks({
+      resolveTakeoverUrl: async () => {
+        expect(await reply()).toBe('accepted');
+        return { takeoverAvailable: true };
+      },
+    });
+    const status = await handleManageBrowserErrand({ errand_id: errand.id, operation: 'read' }, main);
+    expect(status.controller).toBe('agent');
+    expect(status).not.toHaveProperty('open_decision');
+  });
+
+  it('recovers a post interrupted before its receipt without sending a second card', async () => {
+    const { errand, decision, approvalId, coordinator, web, reply } = await posted();
+    await getDb().run('UPDATE pending_approvals SET platform_message_id = NULL WHERE approval_id = ?', approvalId);
+    await recoverBrowserErrandsOnStartup();
+    await recoverBrowserErrandsOnStartup();
+    expect(await getPendingApproval(approvalId)).toBeUndefined();
+    expect(await coordinator.getOpenDecision(errand.id)).toMatchObject({ id: decision.id, approval_id: null });
+    const main = (await resolveSystemSession('main', 'system:test:read')).session;
+    expect(await handleManageBrowserErrand({ errand_id: errand.id, operation: 'read' }, main)).toMatchObject({
+      open_decision: { id: decision.id, chat_approval: 'unavailable' },
+    });
+    expect(await reply()).toBe(false);
+    expect(deliver).toHaveBeenCalledOnce();
+    expect((await web()).ok).toBe(true);
+  });
+
+  it('hides expired confirmations from main even before the sweep', async () => {
+    const { decision, errand } = await posted();
+    const main = (await resolveSystemSession('main', 'system:test:read')).session;
+    await getDb().run(
+      'UPDATE gws_ea_browser_decisions SET expires_at = NULL, binding_json = ? WHERE id = ?',
+      JSON.stringify({ expires_at: new Date(Date.now() - 1000).toISOString() }),
+      decision.id,
+    );
+    expect(await handleManageBrowserErrand({ errand_id: errand.id, operation: 'read' }, main)).not.toHaveProperty(
+      'open_decision',
+    );
+  });
+
+  it('delivers a decline to the browser once, with no second grant or generic approval wake', async () => {
+    const { coordinator, decision, errand, reply, approvalId } = await posted();
+    const main = (await resolveSystemSession('main', 'system:test:main')).session;
+    expect(await handleManageBrowserErrand({ errand_id: errand.id, operation: 'read' }, main)).toMatchObject({
+      open_decision: { id: decision.id, chat_approval: 'sent', expires_at: decision.expires_at },
+    });
+    expect(
+      await handleApprovalsResponse({ ...decisionReply(approvalId, 'approve'), value: 'reject_with_reason' }),
+    ).toBe('refused');
+    expect(await reply()).toBe('accepted');
+    expect(await reply()).toBe(false);
+    expect(await getPendingApproval(approvalId)).toBeUndefined();
+    expect((await coordinator.getDecision(decision.id))?.answer_json).toBe(JSON.stringify({ choice: 'Deny' }));
+    expect(wake).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ controller: 'agent' }),
+      'decision_answered',
+      expect.objectContaining({ source: 'chat', answer: { choice: 'Deny' } }),
+      'errand-decision-dec-ticket',
+    );
+    expect(wakes.requestWake).not.toHaveBeenCalled();
+    expect(await coordinator.consumeAnsweredJudgeConfirmDecision(decision.id)).toBe(false);
+    expect(await recoverPendingErrandDecisionWakes()).toEqual([]);
+  });
+
+  it('accepts a reaction through normal dispatch only for the posted DM and instance', async () => {
+    const { approvalId, coordinator, decision } = await posted();
+    const payload = { ...decisionReply(approvalId, 'approve'), instance: 'gchat', messageId: 'posted-card' };
+    for (const invalid of [{ instance: 'other' }, { platformId: 'public' }, { messageId: 'another-card' }]) {
+      expect(await dispatchResponse({ ...payload, ...invalid })).toBe('refused');
+    }
+    expect(await dispatchResponse(payload)).toBe('accepted');
+    expect((await coordinator.getDecision(decision.id))?.answer_json).toBe(JSON.stringify({ choice: 'Approve' }));
+    await vi.waitFor(() => expect(wake).toHaveBeenCalledTimes(1));
+    expect(await dispatchResponse(payload)).toBe('ignored');
+  });
+
+  it('settles only one of opposing simultaneous chat and web responses', async () => {
+    const { reply, web, coordinator, decision, approvalId } = await posted();
+    const [chatResult, webResult] = await Promise.all([reply(), web()]);
+    expect([chatResult === 'accepted', webResult.ok].filter(Boolean)).toHaveLength(1);
+    expect((await coordinator.getDecision(decision.id))?.answer_json).toEqual(
+      JSON.stringify({ choice: webResult.ok ? 'Approve' : 'Deny' }),
+    );
+    expect(await getPendingApproval(approvalId)).toBeUndefined();
+    expect(wake).toHaveBeenCalledTimes(1);
+  });
+
+  it('retires a late delivery when the web reply wins while its post is in flight', async () => {
+    const { coordinator, errand, web, send } = await open();
+    deliver.mockImplementationOnce(async () => {
+      const linked = await coordinator.getOpenDecision(errand.id);
+      expect(linked?.approval_id).toBeTruthy();
+      expect((await web()).ok).toBe(true);
+      return 'late-card';
+    });
+    expect(await send()).toBe('sent');
+    expect(deliver).toHaveBeenCalledTimes(2);
+    expect(deliver.mock.calls[1]?.[4]).toContain('"messageId":"late-card"');
+    expect(await coordinator.getOpenDecision(errand.id)).toBeUndefined();
+    expect(wake).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not post a request already answered in the browser', async () => {
+    const { send, web } = await open();
+    expect((await web()).ok).toBe(true);
+    expect(await send()).toBe('unavailable');
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
+  it.each(['missing DM', 'delivery failure', 'missing message ID'])(
+    'retains one answerable web decision after %s',
+    async (scenario) => {
+      const { send, web, errand, coordinator } = await open(scenario !== 'missing DM');
+      if (scenario === 'missing message ID') deliver.mockResolvedValueOnce(undefined);
+      else deliver.mockRejectedValueOnce(new Error('chat unavailable'));
+      expect(await send()).toBe('unavailable');
+      expect(deliver).toHaveBeenCalledTimes(scenario === 'missing DM' ? 0 : 1);
+      expect((await coordinator.getOpenDecision(errand.id))?.approval_id).toBeNull();
+      expect(await getDb().all('SELECT approval_id FROM pending_approvals')).toEqual([]);
+      expect(wakes.requestWake).not.toHaveBeenCalled();
+      expect(wake).not.toHaveBeenCalled();
+      expect((await web()).ok).toBe(true);
+      expect(wake).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('refuses a once-verified recipient whose principal identity was revoked', async () => {
+    const { reply, coordinator, errand } = await posted();
+    await getDb().run("DELETE FROM gws_ea_principal_users WHERE user_id = 'gchat:principal'");
+    expect(await reply()).toBe('refused');
+    expect((await coordinator.getOpenDecision(errand.id))?.status).toBe('open');
+    expect(wake).not.toHaveBeenCalled();
+  });
+
+  it('ignores a reply during takeover, then accepts it after the claim rolls back', async () => {
+    const { reply, coordinator, errand } = await posted();
+    const claim = await coordinator.requestTakeControl(errand.id, errand.control_epoch);
+    if (!claim.ok) throw new Error(claim.reason);
+    expect(await reply()).toBe('ignored');
+    expect(wake).not.toHaveBeenCalled();
+    expect((await coordinator.abortPrincipalClaim(errand.id, claim.errand.control_epoch, 'lost_viewer')).ok).toBe(true);
+    expect(await reply()).toBe('accepted');
+    expect(wake).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['takeover', 'cancellation', 'mandate change'] as const)(
+    'withdraws obsolete cards after %s, including recovery from a missed edit',
+    async (operation) => {
+      const { reply, coordinator, errand, approvalId } = await posted();
+      if (operation === 'takeover') {
+        const claim = await coordinator.requestTakeControl(errand.id, errand.control_epoch);
+        if (!claim.ok) throw new Error(claim.reason);
+        await coordinator.markInputDrained(errand.id);
+        expect((await coordinator.confirmPrincipalControl(errand.id, claim.errand.control_epoch)).ok).toBe(true);
+      } else if (operation === 'cancellation') {
+        expect((await coordinator.cancelErrand({ errandId: errand.id, callerAgentGroupId: 'main' })).ok).toBe(true);
+      } else {
+        expect(
+          (
+            await coordinator.amendMandate({
+              errandId: errand.id,
+              callerAgentGroupId: 'main',
+              isMainDelegator: true,
+              goal: 'A different goal',
+            })
+          ).ok,
+        ).toBe(true);
+      }
+      expect(await reply()).not.toBe('accepted');
+      await recoverPendingErrandDecisionWakes();
+      expect(await getPendingApproval(approvalId)).toBeUndefined();
+      expect(await coordinator.getOpenDecision(errand.id)).toBeUndefined();
+      expect(wake).not.toHaveBeenCalled();
+      expect(deliver.mock.calls.at(-1)?.[4]).toContain('"operation":"edit"');
+    },
+  );
+
+  it('settles card and decision expiry once even when both sweepers run', async () => {
+    const { coordinator, decision, approvalId, reply } = await posted();
+    const deadline = new Date(decision.expires_at!);
+    await Promise.all([
+      expireApproval(approvalId, deadline.toISOString()),
+      recoverPendingErrandDecisionWakes(deadline),
+    ]);
+    expect(await getPendingApproval(approvalId)).toBeUndefined();
+    expect((await coordinator.getDecision(decision.id))?.status).toBe('expired');
+    expect(await reply()).toBe(false);
+    expect(wake).toHaveBeenCalledExactlyOnceWith(
+      expect.anything(),
+      'decision_expired',
+      expect.anything(),
+      'errand-decision-dec-ticket',
+    );
+    expect(deliver).toHaveBeenCalledTimes(2);
+  });
+
+  it('reports a recovered approval past its deadline as expired with the original delivery ID', async () => {
+    const { approvalId, decision, coordinator } = await posted();
+    wake.mockRejectedValueOnce(new Error('interrupted'));
+    expect(await handleApprovalsResponse(decisionReply(approvalId, 'approve'))).toBe('accepted');
+    expect(wake).toHaveBeenCalledWith(
+      expect.anything(),
+      'decision_answered',
+      expect.objectContaining({ expires_at: decision.expires_at }),
+      'errand-decision-dec-ticket',
+    );
+    await getDb().run('UPDATE gws_ea_browser_decisions SET expires_at = NULL WHERE id = ?', decision.id);
+    const deadline = new Date(decision.expires_at!);
+    expect(await recoverPendingErrandDecisionWakes(deadline)).toEqual([decision.id]);
+    expect(await recoverPendingErrandDecisionWakes(deadline)).toEqual([]);
+    expect(wake).toHaveBeenLastCalledWith(
+      expect.anything(),
+      'decision_expired',
+      { decision_id: decision.id, source: 'expiry' },
+      'errand-decision-dec-ticket',
+    );
+    expect(await coordinator.consumeAnsweredJudgeConfirmDecision(decision.id, deadline)).toBe(false);
+  });
+
+  it('recovers a durable chat answer with the same delivery ID if the first wake failed', async () => {
+    const { reply, coordinator, decision } = await posted();
+    wake.mockRejectedValueOnce(new Error('interrupted'));
+    expect(await reply()).toBe('accepted');
+    expect((await coordinator.getDecision(decision.id))?.wake_delivered_at).toBeNull();
+    expect(await recoverPendingErrandDecisionWakes()).toEqual([decision.id]);
+    expect(await recoverPendingErrandDecisionWakes()).toEqual([]);
+    expect(wake).toHaveBeenCalledTimes(2);
+    expect(wake).toHaveBeenLastCalledWith(
+      expect.anything(),
+      'decision_answered',
+      expect.objectContaining({ answer: { choice: 'Deny' } }),
+      'errand-decision-dec-ticket',
+    );
+  });
+});
+
 describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
   beforeAll(async () => {
     server = http.createServer((req, res) => {
@@ -385,6 +700,7 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
 
   beforeEach(async () => {
     pageContext = await browser!.newContext({ viewport: { width: 1280, height: 800 } });
+    await prepareAuthenticationIsolation(pageContext, true);
     page = await pageContext.newPage();
   });
 
@@ -943,6 +1259,308 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
 
       expect(() => validateFillCredentials({ mode: 'unknown' })).toThrow();
     });
+  });
+
+  it.each(['sent', 'failed', 'taken over'] as const)(
+    'keeps live chat delivery separate from browser input (%s)',
+    async (outcome) => {
+      await bindDecisionPrincipal();
+      const { context, errand, coordinator, abortController } = await setupBrowserErrand({
+        identityContext: 'principal',
+        mandate: { spend: { mode: 'confirm_all' }, effects: ['book'] },
+      });
+      await page.goto(baseUrl);
+      await page.setContent('<button>Reserve Tickets</button>');
+      const main = (await resolveSystemSession('main', 'system:test:slow')).session;
+      const status = () => handleManageBrowserErrand({ errand_id: errand.id, operation: 'read' }, main);
+      const duringOpen: Promise<Record<string, unknown>>[] = [];
+      let finish!: () => void;
+      const delay = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      const deliver = vi.fn<delivery.ChannelDeliveryAdapter['deliver']>().mockImplementationOnce(async () => {
+        await delay;
+        if (outcome === 'failed') throw new Error('channel unavailable');
+        return 'late-card';
+      });
+      vi.spyOn(delivery, 'getDeliveryAdapter').mockReturnValue({ deliver });
+      const obs = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
+      const ref = /button "Reserve Tickets"[^\n]*\[ref=((?:f\d+)?e\d+)\]/u.exec(obs.observation!.snapshot)![1]!;
+      configureErrandControlHooks({
+        onDecisionChange: (_id, decision) => {
+          if (decision) duringOpen.push(status());
+        },
+      });
+      const batch = executeBrowserBatch(
+        context,
+        { actions: [{ kind: 'click', ref, generation: obs.observation!.generation, effect: 'book' }] },
+        {
+          page,
+          evaluateJudge: async () => ({
+            ok: true,
+            warm: true,
+            duration_ms: 1,
+            verdict: {
+              observed_action: 'submit_order_or_booking',
+              aria_matches_visual: true,
+              prompt_injection_detected: false,
+              verdict: 'confirm',
+              reason: 'Reservation',
+            },
+          }),
+        },
+      );
+      try {
+        await vi.waitFor(() => expect(deliver).toHaveBeenCalledOnce());
+        expect(await duringOpen[0]).toMatchObject({ open_decision: { chat_approval: 'sending' } });
+        expect(await status()).toMatchObject({ open_decision: { chat_approval: 'sending' } });
+        if (outcome === 'taken over') {
+          configureErrandControlHooks({
+            onYieldAgent: async () => {
+              abortController.abort();
+              await batch;
+            },
+          });
+          const claim = await beginErrandTakeoverClaim({ errandId: errand.id, expectedEpoch: 1 });
+          expect(claim.status).toBe('claimed');
+          expect((await coordinator.getErrand(errand.id))?.controller).toBe('principal');
+          expect(await status()).not.toHaveProperty('open_decision');
+        }
+      } finally {
+        finish();
+        resetErrandControlHooks();
+      }
+      const result = await batch;
+      if (outcome === 'taken over') {
+        await vi.waitFor(() => expect(deliver).toHaveBeenCalledTimes(2));
+        expect(deliver.mock.calls[1]?.[4]).toContain('"messageId":"late-card"');
+        expect(await getDb().all('SELECT approval_id FROM pending_approvals')).toEqual([]);
+      } else {
+        const expected = outcome === 'sent' ? 'sent' : 'unavailable';
+        expect(result.chat_approval).toBe(expected);
+        expect(await status()).toMatchObject({ open_decision: { chat_approval: expected } });
+      }
+    },
+  );
+
+  it.each([
+    ['choose', 'approve'],
+    ['book', 'approve'],
+    ['book', 'changed total'],
+    ['choose', 'changed total'],
+    ['book', 'veto'],
+    ['choose', 'injection'],
+    ['choose', 'target changed'],
+    ['book', 'target changed'],
+    ['book', 'denied retry'],
+    ['book', 'same total'],
+    ['book', 'different button'],
+    ['book', 'saved payment'],
+    ['book', 'presale sponsor'],
+    ['book', 'masked card'],
+    ['book', 'card field'],
+    ['book', 'card field without autocomplete'],
+    ['book', 'spoofed label'],
+    ['book', 'embedded origin'],
+    ['book', 'payment added'],
+    ['book', 'uncertain'],
+    ['book', 'charge'],
+    ['book', 'recurring'],
+  ] as const)('posts the real %s confirmation only when safe and redeems once (%s)', async (effect, scenario) => {
+    await bindDecisionPrincipal();
+    const deliver = vi.fn<delivery.ChannelDeliveryAdapter['deliver']>(async () => 'posted-card');
+    vi.spyOn(delivery, 'getDeliveryAdapter').mockReturnValue({ deliver });
+    const { context, coordinator, errand } = await setupBrowserErrand({
+      identityContext: 'principal',
+      title: 'Buy tickets https://tix.example/event?token=PRIVATE_TITLE',
+      mandate: { spend: { mode: 'up_to', currency: 'USD', maxMinor: 7500 }, effects: ['choose', 'book'] },
+    });
+    await page.goto(`${baseUrl}/event?ref=PRIVATE_QUERY#PRIVATE_FRAGMENT`);
+    await page.setContent('<button onclick="this.dataset.clicked = 1">Reserve Tickets</button>');
+    const addPayment = async () =>
+      page.locator('button').evaluate((button) => {
+        const form = button.ownerDocument.createElement('form');
+        button.before(form);
+        form.innerHTML = '<div>Total $75.00</div><span>Payment method: Visa ending in 4242</span>';
+        form.append(button);
+      });
+    if (scenario === 'saved payment') await addPayment();
+    if (scenario === 'presale sponsor')
+      await page.setContent(
+        '<header>Visa presale</header><button onclick="this.dataset.clicked = 1">Reserve Tickets</button>',
+      );
+    if (scenario === 'masked card') await page.setContent('<p>Visa •••• 4242</p><button>Reserve Tickets</button>');
+    if (scenario === 'card field')
+      await page.setContent('<input autocomplete="cc-number"><button>Reserve Tickets</button>');
+    if (scenario === 'card field without autocomplete')
+      await page.setContent('<input name="card_number"><button>Reserve Tickets</button>');
+    if (scenario === 'spoofed label')
+      await page.evaluate(`{
+      const button = document.querySelector('button');
+      const get = button.getAttribute.bind(button);
+      button.getAttribute = name => name === 'aria-label' ? 'See details' : get(name);
+    }`);
+    if (scenario === 'embedded origin') {
+      await page.route('**/embedded-seat', (route) =>
+        route.fulfill({ contentType: 'text/html', body: '<button>Reserve Tickets</button>' }),
+      );
+      await page.setContent('<iframe src="https://embedded.example/embedded-seat"></iframe>');
+    }
+    let total = '75.00';
+    let offline = false;
+    const evaluateJudge = vi.fn(async () => {
+      if (scenario === 'target changed')
+        await page.locator('button').evaluate((button) => {
+          button.textContent = 'Pay now';
+        });
+      return {
+        ok: !offline,
+        warm: true,
+        duration_ms: 1,
+        verdict: {
+          recurring_terms_visible: scenario === 'recurring',
+          observed_action:
+            scenario === 'uncertain'
+              ? ('uncertain' as const)
+              : scenario === 'charge'
+                ? ('pay_or_charge' as const)
+                : scenario === 'target changed' && effect === 'choose'
+                  ? ('browse_or_filter' as const)
+                  : ('submit_order_or_booking' as const),
+          aria_matches_visual: true,
+          prompt_injection_detected: scenario === 'injection',
+          verdict:
+            scenario === 'target changed' && effect === 'choose'
+              ? ('allow' as const)
+              : scenario === 'veto'
+                ? ('veto' as const)
+                : ('confirm' as const),
+          visible_total: total,
+          visible_currency: 'USD',
+          reason: 'The declared effect understates a booking. Do not send PRIVATE_REASON to chat.',
+        },
+      };
+    });
+    async function reserve() {
+      const obs = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
+      const ref = /button "Reserve Tickets"[^\n]*\[ref=((?:f\d+)?e\d+)\]/u.exec(obs.observation!.snapshot)![1]!;
+      return executeBrowserBatch(
+        context,
+        { actions: [{ kind: 'click', ref, generation: obs.observation!.generation, effect }] },
+        { page, evaluateJudge },
+      );
+    }
+    const stopped = await reserve();
+    if (scenario === 'target changed') {
+      expect(stopped).toMatchObject({ status: 'stopped', reason: 'not_actionable', cause: 'target_detached' });
+      expect(await coordinator.getOpenDecision(errand.id)).toBeUndefined();
+      expect(deliver).not.toHaveBeenCalled();
+      return;
+    }
+    expect(stopped).toMatchObject({ status: 'stopped', reason: 'needs_principal', decision_id: expect.any(String) });
+    const decision = await coordinator.getOpenDecision(errand.id);
+    if (scenario === 'veto' || scenario === 'injection') {
+      expect(stopped.cause).toBe('judge_veto');
+      expect(decision?.binding_json).toBeNull();
+      expect(JSON.parse(decision!.prompt_json)).toMatchObject({ options: ['Stop'] });
+      expect(decision?.approval_id).toBeNull();
+      expect(deliver).not.toHaveBeenCalled();
+      return;
+    }
+    if (
+      [
+        'saved payment',
+        'masked card',
+        'card field',
+        'card field without autocomplete',
+        'uncertain',
+        'charge',
+        'recurring',
+        'spoofed label',
+        'embedded origin',
+      ].includes(scenario)
+    ) {
+      expect(stopped.chat_approval).toBe('unavailable');
+      expect(decision?.binding_json).toBeNull();
+      expect(JSON.parse(decision!.prompt_json)).toMatchObject({ options: ['Stop'] });
+      expect(deliver).not.toHaveBeenCalled();
+      expect(await page.locator('[data-clicked]').count()).toBe(0);
+      return;
+    }
+    expect(decision?.approval_id).toBeTruthy();
+    const approval = await getPendingApproval(decision!.approval_id!);
+    expect(approval).toMatchObject({
+      status: 'pending',
+      session_id: context.session.id,
+      approver_user_id: 'gchat:principal',
+      platform_message_id: 'posted-card',
+      expires_at: decision!.expires_at,
+    });
+    expect(stopped).toMatchObject({ chat_approval: 'sent' });
+    expect(deliver).toHaveBeenCalledTimes(1);
+    const card = deliver.mock.calls[0]![4];
+    expect(card).toContain('Reserve Tickets');
+    expect(card).toContain('tix.example');
+    expect(card).not.toMatch(/PRIVATE_|https?:|\/browser\/|judge_confirm|errand-/u);
+    expect(card).toContain('75.00');
+    expect(await page.locator('button').getAttribute('data-clicked')).toBeNull();
+    const reply = decisionReply(approval!.approval_id, 'approve');
+    expect(await handleApprovalsResponse({ ...reply, userId: 'somebody-else' })).toBe('refused');
+    expect(await handleApprovalsResponse(reply)).toBe('accepted');
+    expect(await getPendingApproval(reply.questionId)).toBeUndefined();
+    expect(await coordinator.getOpenDecision(errand.id)).toBeUndefined();
+    expect(await page.locator('button').getAttribute('data-clicked')).toBeNull();
+    if (scenario === 'same total') total = '75';
+    if (scenario === 'payment added' || scenario === 'different button') {
+      if (scenario === 'payment added') await addPayment();
+      else
+        await page.locator('button').evaluate((button) => {
+          const other = button.cloneNode(true) as typeof button;
+          other.onclick = () => {
+            other.dataset.clicked = 'wrong';
+          };
+          button.before(other);
+        });
+      expect((await reserve()).status).toBe('stopped');
+      expect(await page.locator('[data-clicked]').count()).toBe(0);
+      expect((await coordinator.getDecision(decision!.id))?.status).toBe('superseded');
+      if (scenario === 'payment added') expect(deliver).toHaveBeenCalledTimes(1);
+      return;
+    }
+    if (scenario === 'denied retry') {
+      offline = true;
+      const retry = await reserve();
+      expect(retry.status).toBe('stopped');
+      const replacement = await coordinator.getOpenDecision(errand.id);
+      expect(replacement?.id).toEqual(retry.decision_id);
+      expect(
+        (
+          await answerErrandDecision({
+            errandId: errand.id,
+            decisionId: replacement!.id,
+            expectedEpoch: errand.control_epoch,
+            answer: { choice: 'Deny' },
+            source: 'web',
+          })
+        ).ok,
+      ).toBe(true);
+      offline = false;
+      expect((await reserve()).status).toBe('stopped');
+      expect(await page.locator('button').getAttribute('data-clicked')).toBeNull();
+      expect((await coordinator.getDecision(decision!.id))?.status).toBe('superseded');
+      return;
+    }
+    if (scenario === 'changed total') {
+      total = '85.00';
+      expect((await reserve()).status).toBe('stopped');
+      expect(await page.locator('button').getAttribute('data-clicked')).toBeNull();
+      expect((await coordinator.getDecision(decision!.id))?.status).toBe('superseded');
+      return;
+    }
+    expect((await reserve()).status).toBe('completed');
+    expect(await page.locator('button').getAttribute('data-clicked')).toBe('1');
+    expect((await reserve()).reason).toBe('needs_principal');
+    expect(deliver).toHaveBeenCalledTimes(2);
   });
 
   it('redeems an approved one-use judge_confirm decision once for a principal commit and blocks replay', async () => {

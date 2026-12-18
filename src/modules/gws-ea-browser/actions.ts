@@ -186,6 +186,8 @@ export type BrowserActionResult = { index: number } & (
 );
 
 /** Core batch outcomes are closed; domain tools keep their own native result contracts. */
+export type BrowserChatApproval = 'sending' | 'sent' | 'unavailable';
+
 export type BrowserBatchResult = (
   | { status: 'completed'; reason?: never; cause?: never; actions: BrowserActionResult[] }
   | {
@@ -204,6 +206,7 @@ export type BrowserBatchResult = (
   modal?: Record<string, unknown>;
   /** Synchronized principal Decision card id when alignment verifier or policy escalated. */
   decision_id?: string;
+  chat_approval?: BrowserChatApproval;
   browser_url?: string;
   detail?: string;
 };

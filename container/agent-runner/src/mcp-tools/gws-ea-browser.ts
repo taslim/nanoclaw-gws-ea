@@ -72,6 +72,7 @@ export const browser = requestTool({
     'Outcomes (8): completed; navigated (inspect observation); stale_ref (generation_mismatch, document_changed, frame_changed, ref_not_found, observation_raced, toctou_target_drifted — observe fresh); ' +
     'not_actionable (target_covered, target_hidden, target_disabled, target_detached, actionability_timeout — inspect screenshot/observation and resolve prerequisite); ' +
     'needs_principal (not_agent_controlled, principal_confirmation_required, effect_outcome_unknown, modal_dialog, modal_filechooser, judge_confirm, judge_veto, halted_repeated_veto — wait for principal or report); ' +
+    'With decision_id, never open another request. While chat_approval is sending or sent, wait for the host to return the card answer. Otherwise report the block once. Stop on decline or expiry. ' +
     'blocked_policy (undisclosed_private_value, spend_forbidden, effect_forbidden, reconciliation_required, errand_terminal — respect mandate/reconciliation boundary); ' +
     'waiting_for_profile (another errand holds the shared profile — wait for wake); transient_error (stale_epoch or transport error — observe before retrying). ' +
     'After principal takeover handback, only observe is allowed until you call exit_reconciliation with what you found. ' +
@@ -293,7 +294,7 @@ export const requestPrincipal = requestTool({
   name: 'request_principal',
   description:
     'Use only when you need the principal to answer a question (decide), act on the page (takeover), or settle an unknown post-takeover outcome (unknown_disposition). ' +
-    'Opens a decision on the browser page without sending a chat message. On awaiting_principal, use errand_report once with status blocked to tell the delegating agent what the principal needs to do, then wait for the host’s reply or handback notice. ' +
+    'Do not use this when browser already returned a decision_id. Opens a decision on the browser page without sending a chat message. On awaiting_principal, use errand_report once with status blocked to tell the delegating agent what the principal needs to do, then wait for the host’s reply or handback notice. ' +
     'Outcomes: awaiting_principal (with decision_id and browser_url when web is ready, or web_unavailable=true), unavailable. ' +
     NO_REPEAT,
   properties: {

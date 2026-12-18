@@ -117,6 +117,7 @@ export const manageBrowserErrand = requestTool({
   name: 'manage_browser_errand',
   description:
     'Read host-derived state (read), send a follow-up instruction (message), narrow or update the mandate/goal (amend), authorize an assistant signup or password change (authorize_credential), or cancel an errand (cancel). ' +
+    'Read open_decision.chat_approval before asking the principal. If sending or sent, wait for the answer. Skip any reminder if the request is closed. If unavailable, the principal may need the browser link before expires_at. ' +
     'Caller must own the errand (main may read or cancel errands from groups that lost browser access). ' +
     'identity_context is immutable: changing profiles requires starting a new errand. Narrowing spend mode atomically revokes pending pre-press payment authorizations and cancels over-bound watches. ' +
     'Outcomes: ok (read), sent (message), amended (amend), recorded (authorize_credential), cancelled / in_progress (cancel).',

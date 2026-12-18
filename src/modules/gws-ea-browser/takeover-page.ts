@@ -53,7 +53,7 @@ import {
   type OpenDecisionViewData,
   type TakeoverPageState,
 } from './takeover-page-view.js';
-import { ERRAND_ID_SOURCE, errandCockpit, stripUnsafeChars } from './errand-cockpit-session.js';
+import { ERRAND_ID_SOURCE, errandCockpit, publicDecision, stripUnsafeChars } from './errand-cockpit-session.js';
 import { applyPrincipalWatchAction } from './watches.js';
 import { formatPrincipalTime, safePrincipalClock } from './takeover-clock.js';
 import { watchSitePolicy, watchStartAt, type PrincipalClock } from './watch-policy.js';
@@ -276,6 +276,7 @@ function parseDecisionView(
     title,
     question,
     options,
+    expiresAt: decision.expires_at,
     expiresLabel: formatPrincipalTime(clock, decision.expires_at),
   };
 }
@@ -793,22 +794,15 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
           if (errand) {
             const [openDecision, clock, pendingPayment] = await Promise.all([
               coordinator.getOpenDecision(errand.id),
-              errand.hold_expires_at ? safePrincipalClock() : undefined,
+              errand.hold_expires_at ||
+              errand.controller === 'awaiting_decision' ||
+              errand.claim_return_to === 'awaiting_decision'
+                ? safePrincipalClock()
+                : undefined,
               errand.controller === 'principal_claiming'
                 ? getPendingPrePressPayment(errand.id)
                 : Promise.resolve(undefined),
             ]);
-            let decisionPrompt: Record<string, unknown> = {};
-            if (openDecision) {
-              /* eslint-disable no-catch-all/no-catch-all -- tolerate partial stored prompt JSON */
-              try {
-                const parsed = JSON.parse(openDecision.prompt_json);
-                if (isRecord(parsed)) decisionPrompt = parsed;
-              } catch {
-                decisionPrompt = {};
-              }
-              /* eslint-enable no-catch-all/no-catch-all */
-            }
             const payload = {
               kind: 'errand',
               errandId: errand.id,
@@ -820,14 +814,7 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
               holdExpiresAt: errand.hold_expires_at,
               holdExpiresLabel: formatPrincipalTime(clock, errand.hold_expires_at),
               ...(pendingPayment ? { pendingPaymentAmount: pendingPayment.amountSummary } : {}),
-              openDecision: openDecision
-                ? {
-                    id: openDecision.id,
-                    kind: openDecision.kind,
-                    prompt: decisionPrompt,
-                    expiresAt: openDecision.expires_at,
-                  }
-                : null,
+              openDecision: openDecision ? publicDecision(openDecision, clock) : null,
             };
             response.writeHead(200, {
               ...pageHeaders(),

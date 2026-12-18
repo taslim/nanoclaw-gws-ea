@@ -886,6 +886,80 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
     }
   });
 
+  it.each(['sweep', 'reply', 'abort takeover'] as const)(
+    'expires a browser confirmation at its one-use deadline, including previously undated rows (%s)',
+    async (path) => {
+      const main = await seedGroupsAndSession('bound', { groupId: 'main' });
+      const created = await coordinator.createErrand(baseCreate(main));
+      if (!created.ok) throw new Error(created.message);
+      const errandId = created.errand.id;
+      const at = new Date('2026-12-17T18:08:48.626Z');
+      const deadline = new Date(at.getTime() + 600_000);
+      const opened = await coordinator.openDecision({
+        errandId,
+        expectedEpoch: 1,
+        kind: 'judge_confirm',
+        prompt: { title: 'Reserve Tickets' },
+        binding: { expires_at: deadline.toISOString() },
+        now: at,
+      });
+      if (!opened.ok) throw new Error(opened.reason);
+      const decisionId = opened.decision.id;
+      expect.soft(opened.decision.expires_at).toBe(deadline.toISOString());
+      // Simulate a request opened by a host that stored only the binding deadline.
+      await db.run('UPDATE gws_ea_browser_decisions SET expires_at = NULL WHERE id = ?', decisionId);
+      if (path === 'sweep') {
+        expect(await coordinator.expireOpenDecisions(deadline)).toHaveLength(1);
+        expect(await coordinator.expireOpenDecisions(deadline)).toHaveLength(0);
+      } else if (path === 'reply') {
+        expect(
+          await coordinator.answerDecision({
+            errandId,
+            expectedEpoch: 1,
+            decisionId,
+            answer: { choice: 'Approve' },
+            now: deadline,
+          }),
+        ).toEqual({ ok: false, reason: 'decision_not_open' });
+      } else {
+        await coordinator.requestTakeControl(errandId, 1, at);
+        await coordinator.abortPrincipalClaim(errandId, 2, 'cancelled', deadline);
+      }
+      expect((await coordinator.getDecision(decisionId))?.status).toBe('expired');
+      expect((await coordinator.getErrand(errandId))?.controller).toBe('agent');
+      expect((await coordinator.listUndeliveredDecisionWakes()).map((d) => d.id)).toEqual([decisionId]);
+    },
+  );
+
+  it('will not consume a confirmation after its binding expires during page verification', async () => {
+    const main = await seedGroupsAndSession('consumption', { groupId: 'main' });
+    const created = await coordinator.createErrand(baseCreate(main));
+    if (!created.ok) throw new Error(created.message);
+    const errandId = created.errand.id;
+    const expires = new Date(Date.now() + 600_000);
+    const opened = await coordinator.openDecision({
+      errandId,
+      expectedEpoch: 1,
+      kind: 'judge_confirm',
+      prompt: { title: 'Reserve Tickets' },
+      binding: { expires_at: expires.toISOString() },
+      expiresAt: new Date(expires.getTime() + 60_000).toISOString(),
+    });
+    if (!opened.ok) throw new Error(opened.reason);
+    expect.soft(opened.decision.expires_at).toBe(expires.toISOString());
+    expect(
+      (
+        await coordinator.answerDecision({
+          errandId,
+          decisionId: opened.decision.id,
+          expectedEpoch: 1,
+          answer: { choice: 'Approve' },
+        })
+      ).ok,
+    ).toBe(true);
+    expect(await coordinator.consumeAnsweredJudgeConfirmDecision(opened.decision.id, expires)).toBe(false);
+  });
+
   it('rejects expired and malformed decision deadlines in answerDecision and supports idempotent same-answer replay until wake delivered', async () => {
     const main = await seedGroupsAndSession('dec-exp', { groupId: 'main' });
     const created = await coordinator.createErrand(baseCreate(main));

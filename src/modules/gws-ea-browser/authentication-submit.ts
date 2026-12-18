@@ -93,16 +93,17 @@ export interface NativeCredentialFacts {
   override: { action: string; method: string; target: string } | null;
   form: { action: string; method: string; target: string; fields: NativeFieldFacts[] } | null;
 }
-export interface NativeCredentialBinding {
+interface NativeBinding<T> {
   frameId: string;
   loaderId: string;
   controlBackendNodeId: number;
   /** Null for a field or control outside any form: a JS-controlled, no-form flow. */
   formBackendNodeId: number | null;
-  facts: NativeCredentialFacts;
+  facts: T;
 }
+export type NativeCredentialBinding = NativeBinding<NativeCredentialFacts>;
 interface NativeFrameTree {
-  frame: { id: string; loaderId: string; url: string };
+  frame: { id: string; loaderId: string; url: string; urlFragment?: string };
   childFrames?: NativeFrameTree[];
 }
 
@@ -425,17 +426,23 @@ function chosenFrame(tree: NativeFrameTree, frame: Frame, owner: Frame): NativeF
     path.unshift(current.url());
     current = current.parentFrame();
   }
-  if (current !== owner || tree.frame.url !== owner.url()) return undefined;
+  // CDP splits fragments out of frame.url, Playwright includes them.
+  const frameUrl = ({ frame: node }: NativeFrameTree) => node.url + (node.urlFragment ?? '');
+  if (current !== owner || frameUrl(tree) !== owner.url()) return undefined;
   let candidates = [tree];
   for (const url of path)
     candidates = candidates.flatMap(
-      (candidate) => candidate.childFrames?.filter((child) => child.frame.url === url) ?? [],
+      (candidate) => candidate.childFrames?.filter((child) => frameUrl(child) === url) ?? [],
     );
   return candidates.length === 1 ? candidates[0] : undefined;
 }
 
 /** Transfer exact DOM identity between public APIs without mutable DOM markers. */
-async function inspectNativeNode(element: ElementHandle, frame: Frame): Promise<NativeCredentialBinding | undefined> {
+async function inspectNativeNode<T>(
+  element: ElementHandle,
+  frame: Frame,
+  readNode: string,
+): Promise<NativeBinding<T> | undefined> {
   const registered = contextSelectors.get(frame.page().context());
   if (!registered) return undefined;
   const selectorName = await registered;
@@ -481,10 +488,10 @@ async function inspectNativeNode(element: ElementHandle, frame: Frame): Promise<
       expression: `(() => {
         ${readControlSource}
         const slot = globalThis[${JSON.stringify(eventName)}];
-        return slot.count === 1 && slot.control ? readCredentialNode(slot.control) : null;
+        return slot.count === 1 && slot.control ? (${readNode})(slot.control) : null;
       })()`,
     });
-    const facts = factsResult.result.value as NativeCredentialFacts | null | undefined;
+    const facts = factsResult.result.value as T | null | undefined;
     if (factsResult.exceptionDetails || !facts) return undefined;
     const ids: Array<number | null> = [];
     for (const name of ['control', 'form'] as const) {
@@ -493,7 +500,6 @@ async function inspectNativeNode(element: ElementHandle, frame: Frame): Promise<
         objectGroup: eventName,
         expression: `globalThis[${JSON.stringify(eventName)}].${name}`,
       });
-      // Only a credential node may stand outside any form.
       if (name === 'form' && captured.result.subtype === 'null') {
         ids.push(null);
         continue;
@@ -535,5 +541,54 @@ export function inspectNativeCredentialControl(
   element: ElementHandle,
   frame: Frame,
 ): Promise<NativeCredentialBinding | undefined> {
-  return inspectNativeNode(element, frame);
+  return inspectNativeNode<NativeCredentialFacts>(element, frame, 'readCredentialNode');
+}
+
+// The page cannot supply the name or hide payment fields by overriding DOM
+// accessors. Only the boolean payment signal leaves this isolated world.
+interface NativeActionFacts {
+  readonly origin: string;
+  readonly label: string;
+  readonly tag: string;
+  readonly id: string;
+  readonly name: string;
+  readonly type: string;
+  readonly href: string;
+  readonly action: string;
+  readonly method: string;
+  readonly target: string;
+  readonly payment: boolean;
+}
+
+const readActionNode = String.raw`node => {
+  const facts = readCredentialNode(node);
+  if (!facts || facts.disabled) return null;
+  const labelled = (node.getAttribute('aria-labelledby') || '').split(/\s+/u)
+    .map(id => id && node.getRootNode().getElementById(id)?.textContent?.trim()).filter(Boolean).join(' ');
+  const label = (node.getAttribute('aria-label') || labelled || facts.label || node.title || '').replace(/\s+/gu, ' ').trim();
+  const hasPaymentField = root => {
+    if (root.querySelector('input[autocomplete*="cc-" i],select[autocomplete*="cc-" i],iframe[title*="payment" i],iframe[title*="card number" i]')) return true;
+    const cardField = /(?:card|cc)[_ -]?num|cvc|cvv/iu;
+    return Array.from(root.querySelectorAll('input')).some(input => cardField.test(input.name) || cardField.test(input.id));
+  };
+  const text = document.body?.innerText || '';
+  // A brand name alone is common in presale or sponsorship copy. Look for
+  // an actual payment field, an instrument, a charge or a paying action.
+  const instrument = /[•*·x]{3,}\s*\d{4}|\b(?:visa|mastercard|amex|card)\s+(?:ending(?: in)?\s+)?\d{4}\b/iu;
+  const paymentTerms = /\b(?:payment\s+(?:method|details)|pay\s+(?:now|with)|card\s+(?:ending|number|on file)|charge(?:d)?\s+(?:your|my|the)|credit card|debit card|auto[- ]?renew)\b/iu;
+  const chargeAction = /\b(?:pay|paypal|purchase|subscribe|donate|buy now|place (?:your )?order|confirm (?:and )?payment)\b/iu;
+  const root = node.getRootNode();
+  const payment = hasPaymentField(document) || (root !== document && hasPaymentField(root)) ||
+    instrument.test(text) || paymentTerms.test(text) || chargeAction.test(label);
+  return {origin: globalThis.origin, label, tag: facts.tag.toLowerCase(), id: facts.id, name: facts.name,
+    type: facts.type, href: facts.href, action: facts.override?.action || facts.form?.action || '',
+    method: facts.override?.method || facts.form?.method || '', target: facts.override?.target || facts.form?.target || '', payment};
+}`;
+
+/** Inspect a potential one-use click with the same exact node handoff as a credential action. */
+export async function inspectNativeActionControl(
+  element: ElementHandle,
+): Promise<NativeBinding<NativeActionFacts> | undefined> {
+  const frame = await element.ownerFrame().catch(() => null);
+  return frame ? inspectNativeNode<NativeActionFacts>(element, frame, readActionNode) : undefined;
 }
