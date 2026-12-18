@@ -1044,12 +1044,14 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
       const onFrame = scenario === 'frame inset' || scenario === 'covered frame';
       const button = (inFrame ? page.frameLocator('iframe') : page).locator('#book');
       const target = onFrame ? page.locator('iframe') : button;
-      await target.evaluate((el) => {
+      await target.evaluate((el, nativeInset) => {
         const box = el.getBoundingClientRect();
-        const dot = el.ownerDocument.createElement('div');
-        dot.style.cssText = `position:fixed;left:${box.x + box.width / 2 - 2}px;top:${box.y + box.height / 2 - 2}px;width:4px;height:4px;background:orange`;
+        // Booking widgets often place a native checkbox over a custom button.
+        const dot = el.ownerDocument.createElement(nativeInset ? 'input' : 'div');
+        if (nativeInset) dot.setAttribute('type', 'checkbox');
+        dot.style.cssText = `position:fixed;left:${box.x + box.width / 2 - 2}px;top:${box.y + box.height / 2 - 2}px;width:4px;height:4px;margin:0;background:orange`;
         el.after(dot);
-      });
+      }, scenario === 'button inset');
       // Cover the button while leaving the rest of the frame clear. A
       // pointer-transparent cover can fool the document's elementFromPoint.
       const coverButton = async () => {

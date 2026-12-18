@@ -523,7 +523,9 @@ async function captureReviewImage(
   witness: PinnedHandleWitness | undefined,
   origin: string,
 ): Promise<ReviewImage | undefined> {
-  const screenshot = () => input.page.screenshot({ type: 'jpeg', quality: 65, scale: 'css' });
+  // Hiding the caret temporarily rewrites the inline style of every input,
+  // including checkboxes. A review must leave the observed document intact.
+  const screenshot = () => input.page.screenshot({ type: 'jpeg', quality: 65, scale: 'css', caret: 'initial' });
   if (!witness) return { jpeg: await screenshot() };
 
   // Geometry is deliberately absent from the semantic digest. Re-sample it
