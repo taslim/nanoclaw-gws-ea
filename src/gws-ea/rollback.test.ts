@@ -57,6 +57,7 @@ import { readOperationRecord, readRollbackPoint, type OperationPhase, type Rollb
 import { getInstanceReservation } from './registry.js';
 import { pointCurrent, releaseName } from './release-layout.js';
 import { rollBack, rollbackPreviewLines, summarizeDiscard, type RollbackPreview } from './rollback.js';
+import * as secrets from './secrets.js';
 import { loadInstanceRuntimeConfig, type InstanceRuntimeConfig } from './service.js';
 import { releaseOf } from './types.js';
 import { readCentralMigrations } from './verify.js';
@@ -68,7 +69,7 @@ import { readCentralMigrations } from './verify.js';
 const records = vi.hoisted(() => ({
   killAfter: undefined as string | undefined,
   killBefore: undefined as string | undefined,
-  killReturning: false,
+  returnFault: undefined as 'kill' | 'refuse' | undefined,
   reached: undefined as (() => void) | undefined,
 }));
 vi.mock('../community-portal/private-file.js', async (importOriginal) => {
@@ -81,12 +82,13 @@ vi.mock('../community-portal/private-file.js', async (importOriginal) => {
       records.reached?.();
       await new Promise(() => undefined);
     }
-    await actual.writePrivate(file, value);
     const returning =
       record && typeof value === 'object' && value !== null && 'returning' in value && value.returning === true;
-    if ((record && phase === records.killAfter) || (returning && records.killReturning)) {
+    if (returning && records.returnFault === 'refuse') throw new Error('return claim failed');
+    await actual.writePrivate(file, value);
+    if ((record && phase === records.killAfter) || (returning && records.returnFault === 'kill')) {
       records.killAfter = undefined;
-      records.killReturning = false;
+      records.returnFault = undefined;
       records.reached?.();
       await new Promise(() => undefined);
     }
@@ -98,7 +100,7 @@ afterEach(removeTemporaryRoots);
 afterEach(() => {
   records.killAfter = undefined;
   records.killBefore = undefined;
-  records.killReturning = false;
+  records.returnFault = undefined;
 });
 
 /** Each case stages and switches real Git releases twice, which a loaded machine slows. */
@@ -737,7 +739,7 @@ describe('a rollback killed at each phase', GIT_HEAVY, () => {
     state.onStart = (root) => {
       state.chatDown = readlinkSync(root) === releaseName(host.first);
     };
-    records.killReturning = true;
+    records.returnFault = 'kill';
     await killRollback(host, runtime, state, next, {});
     expect(await readOperationRecord(host.paths, runtime.instance_id)).toMatchObject({ returning: true });
     const { run, err } = cli(host, state, next, runtime);
@@ -1158,6 +1160,62 @@ describe('OneCLI 1.45.0 -> 1.42.0 gateway rollback', GIT_HEAVY, () => {
     expect(await readOperationRecord(host.paths, id)).toBeUndefined();
   });
 
+  it('does not suggest a retry after a declined restore if it could not record the return', async () => {
+    const { host, runtime, next, state } = await upgradedAssistant();
+    const id = runtime.instance_id;
+    records.returnFault = 'refuse';
+    const { run, err } = cli(host, state, next, runtime, { confirmRollback: async () => false });
+    expect(await run(['rollback', '--id', id])).toBe(1);
+    expect(err.join('\n')).toContain(`gws-ea status --id ${id} --details`);
+    expect(err.join('\n')).not.toContain(`gws-ea rollback --id ${id}`);
+    expect((await readOperationRecord(host.paths, id))?.returning).toBeUndefined();
+    expect(state.onecliRestores).toEqual([]);
+  });
+
+  it.each(['before', 'after'])(
+    'only advises resuming a return if the journal remains when cleanup fails %s unlink',
+    async (failure) => {
+      const { host, runtime, next, state } = await upgradedAssistant();
+      const id = runtime.instance_id;
+      const journal = host.paths.operationFile(id);
+      state.onecliDbState = '1.45-with-revocations';
+      state.onStart = (root) => {
+        state.chatDown = readlinkSync(root) === releaseName(host.first);
+      };
+      const remove = secrets.removePrivateFile;
+      const fault = vi.spyOn(secrets, 'removePrivateFile').mockImplementation(async (file) => {
+        if (file !== journal) return remove(file);
+        if (failure === 'after') await remove(file);
+        throw new Error('return journal cleanup failed');
+      });
+      const { run, out } = cli(host, state, next, runtime);
+      try {
+        expect(await run(['rollback', '--id', id, '--yes', '--json'])).toBe(1);
+      } finally {
+        fault.mockRestore();
+      }
+      const response: unknown = JSON.parse(out.join('\n'));
+      const record = await readOperationRecord(host.paths, id);
+      if (failure === 'after') {
+        expect(record).toBeUndefined();
+        expect(response).toMatchObject({
+          error: { code: 'operation_recovery_unknown', message: expect.stringContaining('is serving again') },
+          next_actions: [{ kind: 'command', argv: ['gws-ea', 'status', '--id', id, '--details'] }],
+        });
+      } else {
+        expect(record).toMatchObject({ kind: 'rollback', returning: true });
+        expect(response).toMatchObject({
+          error: { code: 'rollback_return_unfinished' },
+          next_actions: [{ kind: 'command', argv: ['gws-ea', 'rollback', '--id', id] }],
+        });
+      }
+      expect(state.onecliRestores).toHaveLength(2);
+      expect(state.onecliDbState).toBe('1.45-with-revocations');
+      expect(state.running).toBe(true);
+      expect(await readlink(runtime.checkout_root)).toBe(releaseName(next.commit));
+    },
+  );
+
   it('resumes a confirmed OneCLI-only restore without a second prompt after the decision was recorded', async () => {
     const { host, runtime, next, state } = await upgradedAssistant();
     const point: unknown = JSON.parse(await readFile(host.paths.rollbackPointFile(runtime.instance_id), 'utf8'));
@@ -1321,7 +1379,7 @@ describe('OneCLI 1.45.0 -> 1.42.0 gateway rollback', GIT_HEAVY, () => {
     state.onStart = (root) => {
       state.chatDown = readlinkSync(root) === releaseName(host.first);
     };
-    records.killReturning = true;
+    records.returnFault = 'kill';
     await killRollback(host, runtime, state, next, {});
     await rm(runtime.checkout_root);
     await writeFile(runtime.checkout_root, 'unexpected file');
@@ -1341,7 +1399,7 @@ describe('OneCLI 1.45.0 -> 1.42.0 gateway rollback', GIT_HEAVY, () => {
     state.onStart = (root) => {
       state.chatDown = readlinkSync(root) === releaseName(host.first);
     };
-    records.killReturning = true;
+    records.returnFault = 'kill';
     await killRollback(host, runtime, state, next, {});
     expect(state.onecliDbState).toBe('1.42-initial');
     const layout = layoutOf(host, runtime);

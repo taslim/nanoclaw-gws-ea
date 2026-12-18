@@ -332,12 +332,8 @@ function parseOperationRecord(value: unknown, instanceId: string): OperationReco
     value.onecli_upgrade === undefined
       ? undefined
       : oneOf(ONECLI_UPGRADE_STATES, value.onecli_upgrade, 'OneCLI upgrade state');
-  if (
-    upgrade &&
-    (kind !== 'update' ||
-      rank(phase) < rank('snapshotted') ||
-      (upgrade !== 'captured' && (phase !== 'snapshotted' || schema !== OPERATION_SCHEMA.snapshot)))
-  ) {
+  const hasImport = upgrade === 'restoring' || upgrade === 'restored';
+  if (upgrade && (kind !== 'update' || rank(phase) < rank('snapshotted') || (hasImport && phase !== 'snapshotted'))) {
     throw invalid('OneCLI upgrade state is inconsistent with this operation');
   }
   const noRollbackTarget = flag(value.no_rollback_target, 'rollback target');
@@ -352,7 +348,9 @@ function parseOperationRecord(value: unknown, instanceId: string): OperationReco
   }
   if (returning && commitPoint === 'record') throw invalid('A rollback reverting an update never goes back to it');
   return {
-    schema_version: schema,
+    // Earlier builds recorded imports in schema 2. Keep their claim and protect
+    // the next write even if it replaces 'restored' with a new capture.
+    schema_version: hasImport ? OPERATION_SCHEMA.snapshot : schema,
     instance_id: instanceId,
     kind,
     commit_point: commitPoint,
@@ -629,7 +627,7 @@ export async function admitInstanceCommand(
 /** Recovery owns the next safe command. Retrying the initiating command can contradict the durable phase. */
 export class OperationRecoveryError extends GwsEaError {
   constructor(
-    code: 'operation_recovery_unknown' | 'update_recovery_failed',
+    code: 'operation_recovery_unknown' | 'update_recovery_failed' | 'rollback_return_unfinished',
     message: string,
     readonly nextCommand: readonly string[],
     options: GwsEaErrorOptions,

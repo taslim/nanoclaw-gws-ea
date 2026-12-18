@@ -51,16 +51,20 @@ import { assertInstanceCreated, loadCreatedRuntime, type InstanceOperation } fro
 import { readOnecliBackup } from './onecli-backup.js';
 import {
   advanceOperation,
-  operationForRecovery,
   beginOperation,
   beginOperationReturn,
   closeOperationFailed,
   commitOperationRelease,
   discardOperation,
+  inspectOperation,
+  operationContinuationArgv,
+  operationForRecovery,
+  OperationRecoveryError,
   planFollowUps,
   readContinuingOperation,
   readRollbackPoint,
   recordOperationFacts,
+  recoveryUnavailable,
   reservationAt,
   targetMayHaveStarted,
   type OperationNodePathChange,
@@ -886,10 +890,19 @@ async function goBack(rollback: Rollback, why: string): Promise<void> {
     await discardOperation(rollback.operation);
   } catch (cause) {
     if (step === 'verify') throw await closedForFixForward(rollback, cause, why);
-    const continueWith = `gws-ea rollback --id ${rollback.operation.instanceId}`;
-    throw new GwsEaError(
+    const { paths, instanceId } = rollback.operation;
+    // The return claim may have failed, or unlink or replacement may have
+    // succeeded before directory sync failed. Only a recorded return can resume.
+    const current = await inspectOperation(paths, rollback.reservation);
+    const failure = step === 'finish' ? `${releaseLine(rollback.from)} is serving again, but cleanup failed.` : why;
+    if (current.state !== 'open' || !current.record.returning) {
+      throw recoveryUnavailable(instanceId, cause, failure, cause);
+    }
+    const { continueWith } = current.next;
+    throw new OperationRecoveryError(
       'rollback_return_unfinished',
-      `${safeErrorMessage(cause)} ${why} Continue going back with ${continueWith}.`,
+      `${safeErrorMessage(cause)} ${failure} Continue going back with ${continueWith}.`,
+      operationContinuationArgv(instanceId, current.record),
       { cause, details: { continueWith } },
     );
   }
@@ -920,12 +933,10 @@ async function closedForFixForward(rollback: Rollback, cause: unknown, why: stri
 
 /** Neither a refusal nor a failure handling one should start another return. */
 function handlingRefusal(error: unknown): boolean {
+  if (error instanceof OperationRecoveryError) return true;
   return (
     error instanceof GwsEaError &&
-    (error.code === 'input_required' ||
-      error.code === 'rollback_declined' ||
-      error.code === 'rollback_return_unfinished' ||
-      error.code === 'rollback_return_failed')
+    (error.code === 'input_required' || error.code === 'rollback_declined' || error.code === 'rollback_return_failed')
   );
 }
 

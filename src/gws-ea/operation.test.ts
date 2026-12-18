@@ -232,6 +232,28 @@ describe('operation record', () => {
     }
   });
 
+  it.each(['restoring', 'restored'] as const)(
+    'resumes a schema 2 import marked %s and protects its next write',
+    async (onecli_upgrade) => {
+      const { paths, instanceId } = await fixture();
+      const operation = await held(paths, instanceId, { command: 'update', target: TO });
+      try {
+        await beginOperation(operation, { kind: 'update', from: FROM, to: TO });
+        await advanceOperation(operation, 'fenced', { stop: STOP });
+        await advanceOperation(operation, 'snapshotted');
+        const record = await rawRecord(paths, instanceId);
+        expect(record.schema_version).toBe(2);
+        await writeFile(paths.operationFile(instanceId), JSON.stringify({ ...record, onecli_upgrade }));
+        expect((await readOperationRecord(paths, instanceId))?.onecli_upgrade).toBe(onecli_upgrade);
+        await expect(advanceOperation(operation, 'switched')).rejects.toMatchObject({ code: 'invalid_operation' });
+        await recordOperationFacts(operation, { stop: STOP });
+        expect(await rawRecord(paths, instanceId)).toMatchObject({ onecli_upgrade, schema_version: 3 });
+      } finally {
+        operation.release();
+      }
+    },
+  );
+
   it('begins only from the release the registry names, toward a different commit, with no other record', async () => {
     const { paths, instanceId } = await fixture();
     const operation = await held(paths, instanceId, { command: 'update', target: TO });

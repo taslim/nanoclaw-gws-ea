@@ -473,8 +473,11 @@ cannot check OneCLI restore progress. Ordinary updates and rollbacks keep
 their existing record formats.
 
 If a rollback fails and the return to the newer release is interrupted,
-repeat `rollback --id <instance_id>` to finish the return. After the newer
-database is back, retrying the switch or restart does not import it again.
+repeat `rollback --id <instance_id>` when the command reports a pending return.
+If cleanup failed and the command cannot confirm that record, check
+`status --id <instance_id> --details` first. Repeating a completed rollback
+can start a new one. After the newer database is back, resuming a pending
+switch or restart does not import it again.
 If the newer release starts but fails verification, follow the reported
 `update` command to fix it forward.
 
