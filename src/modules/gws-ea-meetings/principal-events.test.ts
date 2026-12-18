@@ -85,6 +85,7 @@ import { GoogleApiError } from '../gws-ea-inbox/gmail-api.js';
 import { closeMatter, getMatter, openMatter } from '../gws-ea-matters/db.js';
 import '../gws-ea-matters/index.js';
 import './index.js';
+import { eventIdFor } from './calendar-actions.js';
 import { FakeCalendar, type StoredEvent } from './testing/fake-calendar.js';
 import { FakeDrive } from '../gws-ea-workspace/testing/fake-drive.js';
 
@@ -1741,9 +1742,11 @@ describe('change_event and cancel_event over the version read', () => {
   });
 
   it('asks Google again for a Meet link it failed to create, under a new request id', async () => {
+    // The id an earlier video_call request derived for this event, which Google would ignore if sent again.
+    const failed = eventIdFor('meet', 'teamsync01');
     calendar.put({
       ...teamSync([PRINCIPAL_GUEST, { email: REMY, responseStatus: 'accepted' }]),
-      conference: { status: 'failure', requestId: 'meet-first' },
+      conference: { status: 'failure', requestId: failed },
     });
     const days = data(
       await send(main, 'days', { start: '2026-10-09T00:00:00-07:00', end: '2026-10-10T00:00:00-07:00' }),
@@ -1761,10 +1764,35 @@ describe('change_event and cancel_event over the version read', () => {
     expect(answer.message).toContain('Changed the event.');
     const requested = calendar.writes[0]?.fields?.conference?.requestId;
     expect(requested).toBeDefined();
-    expect(requested).not.toBe('meet-first');
+    expect(requested).not.toBe(failed);
     const link = calendar.event(PRINCIPAL, 'teamsync01')?.conference;
     expect(link).toMatchObject({ status: 'success', requestId: requested });
     expect(answer.message).toContain(String(link?.uri));
+  });
+
+  it('confirms a write whose reply was lost when Google failed the link it asked for', async () => {
+    calendar.put({
+      ...teamSync([PRINCIPAL_GUEST]),
+      conference: { status: 'failure', requestId: eventIdFor('meet', 'teamsync01') },
+    });
+    calendar.meetCreation = 'failure';
+    calendar.failNext({
+      op: 'patch',
+      afterApplying: true,
+      error: new GoogleApiError(0, 'Google could not be reached'),
+    });
+    const answer = data(
+      await send(main, 'change_event', {
+        calendar: PRINCIPAL,
+        event: 'teamsync01',
+        title: 'Team sync (video)',
+        video_call: true,
+        send_updates: 'none',
+      }),
+    );
+    expect(answer.message).toContain('Changed the event.');
+    expect(answer.message).toContain('Video call: Google could not create its link');
+    expect(calendar.writes.map((write) => write.op)).toEqual(['patch']);
   });
 
   it('keeps every stored guest, with their answers and notes, when it only moves the event', async () => {

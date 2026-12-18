@@ -1180,8 +1180,13 @@ export function createPrincipalEventTools(deps: PrincipalEventToolsDeps) {
             ),
           )
         );
-      // A link Google failed to create is no link: asking for one asks again.
-      if (key === 'conference') return detail.conference !== undefined && detail.conference.status !== 'failure';
+      // A link that failed under an earlier request is no link, so asking again writes; one that failed under
+      // this request shows the write landed.
+      if (key === 'conference')
+        return (
+          detail.conference !== undefined &&
+          (detail.conference.status !== 'failure' || detail.conference.requestId === patch.conference?.requestId)
+        );
       return isDeepStrictEqual(detail[key as keyof DetailedEvent], value);
     });
   }
