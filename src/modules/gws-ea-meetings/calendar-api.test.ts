@@ -586,6 +586,11 @@ it('round-trips existing conference data, custom reminders and restricted guest 
   }));
   const original = await api.getEventDetail('morgan@ellery.example', 'original');
   if (!original) throw new Error('Original event missing');
+  expect(original.conference).toMatchObject({
+    status: 'success',
+    uri: 'https://meet.google.com/existing-meet',
+    requestId: 'original-request',
+  });
   await api.insertEvent(
     'morgan@ellery.example',
     'following',

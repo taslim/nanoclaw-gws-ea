@@ -65,6 +65,8 @@ export interface LocatedEvent extends ListedEvent {
 
 export interface DetailedConference extends EventConference {
   readonly entryPoints: readonly { readonly entryPointType: string; readonly uri: string; readonly label?: string }[];
+  /** The id the link was requested under: Google ignores a repeat of it, so asking again needs another. */
+  readonly requestId?: string;
 }
 
 export interface DetailedAttendee extends EventAttendee {
@@ -459,7 +461,8 @@ function toDetailedConference(value: unknown): DetailedConference | undefined {
     : [];
   const conference = toConference(value) ?? (entryPoints.length ? { status: 'success' as const } : undefined);
   if (!conference) return undefined;
-  return { ...conference, entryPoints };
+  const requestId = isRecord(value.createRequest) ? optionalString(value.createRequest.requestId) : undefined;
+  return { ...conference, entryPoints, ...(requestId === undefined ? {} : { requestId }) };
 }
 
 function toListedEvent(value: unknown): ListedEvent {
