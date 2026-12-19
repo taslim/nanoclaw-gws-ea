@@ -1205,10 +1205,7 @@ export async function verifyPaymentCheckoutAlignment(input: {
       detail: PAY_MESSAGES.notACheckoutAction(verdict.observed_action.replaceAll('_', ' ')),
     };
   }
-  let terms = checkPaymentVerdictAlignment(verdict, input.expectedTerms);
-  if (terms.ok && (!terms.totalVerified || input.expectedTerms.totalMinor === 0)) {
-    terms = checkPaymentVerdictAlignment(verdict, input.expectedTerms, await readCheckoutText(input.page));
-  }
+  const terms = checkPaymentVerdictAlignment(verdict, input.expectedTerms, await readCheckoutText(input.page));
   return terms.ok ? terms : { ok: false, kind: 'drift', reason: terms.reason, detail: terms.detail };
 }
 

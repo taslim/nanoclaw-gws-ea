@@ -578,8 +578,8 @@ type PaymentVerdictAlignment =
 
 /**
  * Checks a judge verdict's structured payment fields against declared or approved terms. A missing verdict, another
- * currency, a higher total or undeclared recurring billing fails. A total the judge could not read is looked up in
- * the page's own text, and failing that reported as unverified.
+ * currency, a higher total or undeclared recurring billing fails. The page's own text stands in for a total the judge could
+ * not read, and reports any higher total it labels. A total found in neither is unverified.
  */
 export function checkPaymentVerdictAlignment(
   verdict: BrowserJudgeVerdict | undefined,
@@ -640,7 +640,9 @@ export function checkPaymentVerdictAlignment(
       detail: `Checkout total (${visibleTotal}) exceeds declared/approved total (${formatMoney(expected.totalMinor, expectedCurrency)} ${expectedCurrency}).`,
     };
   }
-  return free ? fromText(true) : { ok: true, totalVerified: true };
+  if (free) return fromText(true);
+  const { higherTotalMinor } = readTotal(pageText, expected);
+  return { ok: true, totalVerified: true, ...(higherTotalMinor === undefined ? {} : { higherTotalMinor }) };
 }
 
 /**

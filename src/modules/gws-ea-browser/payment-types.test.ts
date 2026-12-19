@@ -25,6 +25,16 @@ describe('payment-types checkPaymentVerdictAlignment total parsing', () => {
     },
   );
 
+  it('reports a higher total the page labels, though the read one matches', () => {
+    const read = { ...BASE_VERDICT, visible_total: '$75.00', visible_currency: 'USD' };
+    const charge = { currency: 'USD', totalMinor: 7_500 };
+    expect(checkPaymentVerdictAlignment(read, charge, 'Total $75.00\nAmount due $79.00')).toEqual({
+      ok: true,
+      totalVerified: true,
+      higherTotalMinor: 7_900,
+    });
+  });
+
   it('takes a bare $ as dollars of some kind, never as a currency written another way', () => {
     const shown = { ...BASE_VERDICT, visible_total: '$12.99', visible_currency: null };
     expect(checkPaymentVerdictAlignment(shown, { currency: 'KWD', totalMinor: 75_500 })).toMatchObject({

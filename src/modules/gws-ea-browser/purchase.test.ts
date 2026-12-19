@@ -1539,6 +1539,7 @@ describe.skipIf(!chromePath)('lean pay tool end-to-end in real Chromium on arbit
         '',
         '<p>Your booking is confirmed</p><p>Your card was declined</p><p>Payment received</p>',
       ],
+      ['an older booking on an account page', '', '<h2>Recent orders</h2><p>Your booking is confirmed</p>'],
       ['a step that still asks for payment', '', '<h1>You’re all set. Please pay in full.</h1>'],
       [
         'an older notice that outlives another one',

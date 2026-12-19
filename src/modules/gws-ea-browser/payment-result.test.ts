@@ -120,6 +120,23 @@ describe('payment-result checkout frame scoping', () => {
     expect(waited).toEqual({ kind: 'unconfirmed' });
   });
 
+  it.each([
+    ['', 'Your booking is confirmed'],
+    ['Processing your payment', undefined],
+  ])('takes a placed notice only once the payment is no longer moving (%s)', async (status, line) => {
+    const checkout = { site: 'atelier.example', origin: 'https://shop.atelier.example' };
+    const frame = fakeFrame('https://shop.atelier.example/checkout', `Your booking is confirmed\n${status}`);
+    Object.assign(frame, { parentFrame: () => null });
+    const waited = await waitForPaymentResult(
+      { remaining: () => 50, signal: new AbortController().signal, assertActive: async () => undefined },
+      fakePage([frame]),
+      checkout,
+      { kind: 'quiet' },
+      async (_confirmations, notices) => notices[0]?.line,
+    );
+    expect(waited).toEqual(line ? { kind: 'placed', placed: line } : { kind: 'unconfirmed' });
+  });
+
   it('uses single-snapshot button state without a second frame read when provided by readFrameDocument', async () => {
     const checkout = {
       site: 'atelier.example',

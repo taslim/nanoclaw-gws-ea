@@ -469,11 +469,19 @@ async function captureReviewImage(
   return undefined;
 }
 
-// Both look through open shadow roots, whose host would otherwise stand in for every control inside it.
+const ACTIVATES =
+  'button, a[href], summary, input, select, textarea, [role=button], [role=link], [role=checkbox], [role=radio], [role=switch], [role=tab], [role=option], [role^=menuitem]';
+// Both look through open shadow roots, whose host would otherwise stand in for every control inside it. A point on a
+// label or icon stands for the control around it, whose name says what pressing there does.
 const HIT_AT_FN = new Function(
   'p',
   `let hit = p && document.elementFromPoint(p.x, p.y);
   for (let inner; (inner = hit?.shadowRoot?.elementFromPoint(p.x, p.y)) && inner !== hit; ) hit = inner;
+  if (!hit || /^i?frame$/i.test(hit.tagName)) return hit;
+  for (let n = hit; n; n = n.getRootNode().host) {
+    const control = n.closest('${ACTIVATES}');
+    if (control) return control;
+  }
   return hit`,
 ) as (p: { readonly x: number; readonly y: number } | null) => unknown;
 const FOCUSED_FN = new Function(

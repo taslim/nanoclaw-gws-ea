@@ -1877,16 +1877,19 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       expect(await button.getAttribute('data-pressed')).toBeNull();
     });
 
-    it('names the control itself inside a web component, for a point and for what has focus', async () => {
+    it.each(['a point', 'focus'])('names the whole control for %s inside a web component', async (by) => {
       const state = await asking('<div id="app"></div>');
       await page.evaluate(`document.querySelector('#app').attachShadow({ mode: 'open' }).innerHTML =
-        '<button id="other">Cancel booking</button><button id="book">Book now</button>'`);
-      const { x, y } = (await page.locator('#book').boundingBox())!;
-      await state.act({ kind: 'click', effect: 'book', x: Math.round(x + 5), y: Math.round(y + 5) });
-      expect(deliver.mock.calls[0]![4]).toContain('Book now');
+        '<button id="other">Cancel booking</button><button id="book">Confirm booking for <b>June 15</b></button>'`);
+      const { x, y } = (await page.locator('#book b').boundingBox())!;
       await page.locator('#book').focus();
-      await state.act({ kind: 'key', key: 'Enter', effect: 'book' });
-      expect(deliver.mock.calls.at(-1)![4]).toContain('Book now');
+      await state.act(
+        by === 'focus'
+          ? { kind: 'key', key: 'Enter', effect: 'book' }
+          : { kind: 'click', effect: 'book', x: Math.round(x + 5), y: Math.round(y + 5) },
+      );
+      expect(deliver).toHaveBeenCalledOnce();
+      expect(deliver.mock.calls[0]![4]).toContain('Confirm booking for June 15');
     });
 
     it('binds a bare Enter to whatever has focus when it asks', async () => {
@@ -1969,8 +1972,45 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       expect(stopped).toMatchObject({ cause: 'judge_confirm', detail: expect.stringContaining('without saying') });
       expect(stopped.chat_approval).not.toBe('sent');
       expect(deliver).not.toHaveBeenCalled();
-      const binding = (await state.coordinator.getDecision(stopped.decision_id!))!.binding_json!;
-      expect(JSON.parse(binding)).toMatchObject({ confirm_dialog: '' });
+      const answered = await answerErrandDecision({
+        errandId: state.errand.id,
+        decisionId: stopped.decision_id!,
+        expectedEpoch: state.errand.control_epoch,
+        answer: { choice: 'Approve' },
+        source: 'web',
+      });
+      expect(answered.ok).toBe(true);
+      const done = await executeConfirmedAction(
+        state.context,
+        { decision_id: stopped.decision_id! },
+        { evaluateJudge: judged({ observed_action: 'browse_or_filter', verdict: 'allow' }) },
+      );
+      expect(done).toMatchObject({ status: 'completed', dialogs: [{ answer: 'ok' }] });
+      expect(await pressed()).toBe('1');
+    });
+
+    it('keeps the possible effect of an approved choice on record until the page has settled', async () => {
+      const state = await asking(
+        `<select id="plan" aria-label="Confirm booking" onchange="if(confirm('Switch plans?'))this.dataset.pressed=1">
+          <option value="a">A</option><option value="b">B</option></select>`,
+      );
+      const ref = { ...state.at, kind: 'select', value: 'b' };
+      const stopped = await state.act(ref);
+      const card = (await state.coordinator.getDecision(stopped.decision_id!))!.approval_id!;
+      expect(await handleApprovalsResponse(decisionReply(card, 'approve'))).toBe('accepted');
+      const effects: Promise<unknown>[] = [];
+      page.once('dialog', () => {
+        effects.push(state.coordinator.getErrand(state.errand.id).then((errand) => errand?.effect_state));
+      });
+      const done = await executeConfirmedAction(
+        state.context,
+        { decision_id: stopped.decision_id! },
+        { evaluateJudge: judged() },
+      );
+      expect(await Promise.all(effects)).toEqual(['unknown']);
+      // The site asked something the approval did not cover, so the host declines and asks again.
+      expect(done).toMatchObject({ dialogs: [{ message: 'Switch plans?', answer: 'cancel' }] });
+      expect(await page.locator('#plan').getAttribute('data-pressed')).toBeNull();
     });
 
     it('waits out a screenshot check that fails once', async () => {

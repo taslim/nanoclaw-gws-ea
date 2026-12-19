@@ -569,7 +569,7 @@ const APPROVAL_LAPSED =
   'The page or the action changed after the principal approved it, so nothing was pressed. Observe, then try the action again to ask for a fresh approval.';
 
 /**
- * Presses a control the principal approved, at most once. The approval is spent and the possible effect is on record
+ * Performs an input the principal approved, at most once. The approval is spent and the possible effect is on record
  * before the press; a press whose delivery is uncertain leaves that record for the agent to settle.
  */
 async function pressApproved(
@@ -1111,9 +1111,10 @@ async function executeLeanBatch(
       let witness: PinnedHandleWitness | undefined;
       let approved: ApprovedPress | undefined;
       let askWith: ((question: string) => Promise<LeanBatchStop>) | undefined;
+      const clicks = action.kind === 'click' || action.kind === 'download';
       // Settling belongs to the press: a site may ask its question late, and its answer needs the same effect record.
       const press = async (
-        input: () => Promise<void>,
+        input: () => Promise<unknown>,
         settle?: Parameters<typeof settleAfterAction>[2],
       ): Promise<void> => {
         const pressAndSettle = async () => {
@@ -1121,7 +1122,7 @@ async function executeLeanBatch(
           else await input();
         };
         if (!approved) return pressAndSettle();
-        return pressApproved(page, approved, witness, action.kind !== 'key', async () => {
+        return pressApproved(page, approved, witness, clicks, async () => {
           dialogs.arm();
           try {
             await pressAndSettle();
@@ -1236,7 +1237,7 @@ async function executeLeanBatch(
               ...(options.composeJudgeImage ? { composeImage: options.composeJudgeImage } : {}),
               ...(options.evaluateJudge ? { evaluateJudge: options.evaluateJudge } : {}),
               signal: context.signal,
-              skipClickCheck: action.kind !== 'click' && action.kind !== 'download',
+              skipClickCheck: !clicks,
             } satisfies Omit<VerifyActionAlignmentInput, 'timeoutMs'>;
             const stopFor = async (
               outcome: Exclude<VerifyActionAlignmentOutcome, { status: 'allow' }>,
@@ -1269,25 +1270,21 @@ async function executeLeanBatch(
               if (!alignment.binding || !approvalCovers(approval, alignment.binding)) {
                 throw new LeanBatchStop('needs_principal', 'judge_confirm', APPROVAL_LAPSED);
               }
-              if (primitive === 'click' || primitive === 'coordinate_click' || primitive === 'key') {
-                approved = {
-                  coordinator,
-                  request: {
-                    errandId: errand.id,
-                    expectedEpoch: errand.control_epoch,
-                    mandateRevision: approval.mandate_revision,
-                    decisionId: approval.decision_id,
-                    effect: declaredEffect,
-                  },
-                  current: () =>
-                    !context.signal.aborted &&
-                    context.remaining() > 0 &&
-                    activeTabId() === currentTabId &&
-                    navigatedCount === verifiedNavCount,
-                };
-              } else if (!(await coordinator.consumeAnsweredJudgeConfirmDecision(approval.decision_id))) {
-                throw new LeanBatchStop('needs_principal', 'judge_confirm', APPROVAL_LAPSED);
-              } else dialogs.arm();
+              approved = {
+                coordinator,
+                request: {
+                  errandId: errand.id,
+                  expectedEpoch: errand.control_epoch,
+                  mandateRevision: approval.mandate_revision,
+                  decisionId: approval.decision_id,
+                  effect: declaredEffect,
+                },
+                current: () =>
+                  !context.signal.aborted &&
+                  context.remaining() > 0 &&
+                  activeTabId() === currentTabId &&
+                  navigatedCount === verifiedNavCount,
+              };
             }
           }
         }
@@ -1386,8 +1383,7 @@ async function executeLeanBatch(
             }
             await runModalRaced(page, async () => {
               try {
-                await settleAfterAction(
-                  page,
+                await press(
                   () => page.goto(action.url, { waitUntil: 'domcontentloaded', timeout: context.remaining() }),
                   settleBudget,
                 );
@@ -1439,8 +1435,7 @@ async function executeLeanBatch(
               await runModalRaced(page, async () => {
                 await assertWitnessFresh(page, witness, 'Target changed before typing.');
                 const typeHandle: ElementHandle = witness ? witness.handle : target.element;
-                await settleAfterAction(
-                  page,
+                await press(
                   () => typeHandle.fill(action.text, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) }),
                   { ...settleBudget, settleMs: 150 },
                 );
@@ -1455,8 +1450,7 @@ async function executeLeanBatch(
               await runModalRaced(page, async () => {
                 await assertWitnessFresh(page, witness, 'Target changed before select.');
                 const selectHandle: ElementHandle = witness ? witness.handle : target.element;
-                await settleAfterAction(
-                  page,
+                await press(
                   () =>
                     selectHandle.selectOption(action.value, {
                       timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()),
@@ -1541,7 +1535,11 @@ async function executeLeanBatch(
                   if (!matchingChooser) {
                     throw modalStopFromEntry(openChoosers[0]!);
                   }
-                  const resolved = await modalCtrl.resolveFileChooser(matchingChooser.id, [staged.path]);
+                  const chooserId = matchingChooser.id;
+                  let resolved = false;
+                  await press(async () => {
+                    resolved = await modalCtrl.resolveFileChooser(chooserId, [staged.path]);
+                  });
                   if (!resolved) {
                     throw new LeanBatchStop(
                       'not_actionable',
@@ -1551,11 +1549,10 @@ async function executeLeanBatch(
                   }
                 } else {
                   await runModalRaced(page, () =>
-                    settleAfterAction(
-                      page,
-                      () => uploadHandle.setInputFiles(staged.path, { timeout: context.remaining() }),
-                      { ...settleBudget, settleMs: 150 },
-                    ),
+                    press(() => uploadHandle.setInputFiles(staged.path, { timeout: context.remaining() }), {
+                      ...settleBudget,
+                      settleMs: 150,
+                    }),
                   );
                 }
                 retainBrowserUpload(page, staged);
@@ -1579,7 +1576,9 @@ async function executeLeanBatch(
                 async () => {
                   const clickHandle = witness ? witness.handle : target.element;
                   await assertWitnessFresh(page, witness, 'Target changed before download click.');
-                  await clickControl(clickHandle, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) });
+                  await press(() =>
+                    clickControl(clickHandle, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) }),
+                  );
                 },
               );
             }
@@ -1587,7 +1586,6 @@ async function executeLeanBatch(
           }
         }
 
-        dialogs.disarm();
         if (dialogs.stoppedHalfway) throw mapAdmitDenial('effect_outcome_unknown');
         const question = dialogs.takeDeclined();
         if (question && INPUT_KINDS.has(action.kind)) throw await declinedQuestionStop(question, askWith);

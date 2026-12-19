@@ -100,13 +100,12 @@ function isOrderHistoryUrl(rawUrl: string): boolean {
   return ORDER_HISTORY_QUERY_RE.test(parsed.search);
 }
 
+const showsOrderHistory = (lines: readonly string[]): boolean =>
+  lines.some((line) => ORDER_HISTORY_HEADING_RE.test(line.trim()));
+
 function isOrderHistoryDocument(entry: PaymentConfirmationEvidence): boolean {
   const lines = entry.documentText !== undefined ? entry.documentText.split('\n') : entry.summary.split(/\n|\s+·\s+/u);
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (line && ORDER_HISTORY_HEADING_RE.test(line)) return true;
-  }
-  return false;
+  return showsOrderHistory(lines);
 }
 
 /**
@@ -740,7 +739,10 @@ async function observeFrame(
   }
   const isMainFrame = typeof frame.parentFrame === 'function' ? frame.parentFrame() === null : false;
   const placedLines =
-    scope.confirmationAllowed && (isMainFrame || !scope.merchant) && !isOrderHistoryUrl(url)
+    scope.confirmationAllowed &&
+    (isMainFrame || !scope.merchant) &&
+    !isOrderHistoryUrl(url) &&
+    !showsOrderHistory(doc.text.split('\n'))
       ? placedNoticeLines(doc.text)
       : [];
   return {
@@ -850,9 +852,9 @@ export async function waitForPaymentResult<T>(
     if (context.remaining() > 0 || (context.signal.aborted && context.signal.reason !== 'timeout')) {
       await context.assertActive();
     }
-    // A page that declined, has a step left, or contradicts itself has placed nothing that a mere notice can prove.
-    const unsettled = progress.kind === 'declined' || progress.kind === 'details' || progress.kind === 'unreadable';
-    const placed = await receipt(confirmations, unsettled ? [] : notices);
+    // While the payment is still moving, declined or unclear, a mere notice proves nothing.
+    const settled = progress.kind === 'quiet' || progress.kind === 'paid';
+    const placed = await receipt(confirmations, settled ? notices : []);
     if (placed) {
       if (context.remaining() > 0 || (context.signal.aborted && context.signal.reason !== 'timeout')) {
         await context.assertActive();
