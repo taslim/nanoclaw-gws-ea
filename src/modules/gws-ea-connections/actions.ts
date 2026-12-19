@@ -8,7 +8,14 @@
  * its MCP servers no other way: the policy here refuses its raw config commands and self-modification requests.
  */
 import { quoteForCard } from '../../card-text.js';
-import { ActionRefusal, forbidden, invalidArgs, requestIdOf, writeActionResponse } from '../../cli/delivery-action.js';
+import {
+  ActionRefusal,
+  actionOf,
+  forbidden,
+  invalidArgs,
+  requestIdOf,
+  writeActionResponse,
+} from '../../cli/delivery-action.js';
 import type { ResponseFrame } from '../../cli/frame.js';
 import { registerMcpServerPolicy } from '../../cli/guard.js';
 import { getDb } from '../../db/connection.js';
@@ -275,8 +282,8 @@ function refusal(requestId: string, error: ActionRefusal): ResponseFrame {
 }
 
 /** The outbox is cleared only after the answer, as every answering action does. */
-async function answer(session: Session, requestId: string, frame: ResponseFrame): Promise<void> {
-  await writeActionResponse(session, requestId, frame);
+async function answer(session: Session, requestId: string, action: string, frame: ResponseFrame): Promise<void> {
+  await writeActionResponse(session, requestId, action, frame);
   clearOutbox(session.agent_group_id, session.id, requestId);
 }
 
@@ -408,7 +415,7 @@ export function createAppActions(dependencies: AppActionDependencies) {
         return true;
       } catch (error) {
         if (!(error instanceof ActionRefusal)) throw error;
-        await answer(session, requestId, refusal(requestId, error));
+        await answer(session, requestId, actionOf(content), refusal(requestId, error));
         return false;
       }
     };
@@ -416,7 +423,8 @@ export function createAppActions(dependencies: AppActionDependencies) {
 
   async function onDeny(content: Record<string, unknown>, session: Session, reason: string): Promise<void> {
     const requestId = requestIdOf(content);
-    if (requestId !== undefined) await answer(session, requestId, refusal(requestId, forbidden(reason)));
+    if (requestId !== undefined)
+      await answer(session, requestId, actionOf(content), refusal(requestId, forbidden(reason)));
   }
 
   async function hold(
@@ -444,12 +452,13 @@ export function createAppActions(dependencies: AppActionDependencies) {
         await answer(
           session,
           request.requestId,
+          action,
           refusal(request.requestId, forbidden('The request could not reach the principal, so nothing changed.')),
         );
         return;
       }
     }
-    await answer(session, request.requestId, {
+    await answer(session, request.requestId, action, {
       id: request.requestId,
       ok: true,
       data: { status: 'awaiting_principal' },
@@ -487,7 +496,7 @@ export function createAppActions(dependencies: AppActionDependencies) {
     const request = addRequest(content, requestIdOf(content) ?? '');
     if (await alreadyAnswered(session, request.requestId)) return;
     const refuse = (reason: AddAnswer) =>
-      answer(session, request.requestId, refusal(request.requestId, forbidden(ADD_REFUSED[reason])));
+      answer(session, request.requestId, ADD_APP_ACTION, refusal(request.requestId, forbidden(ADD_REFUSED[reason])));
     const context = await dependencies.context();
     if (typeof context === 'string') return refuse(context);
     if ((await context.store.apps()).some((app) => nameKey(app.name) === nameKey(request.name)))
@@ -554,7 +563,12 @@ export function createAppActions(dependencies: AppActionDependencies) {
     const request = deleteRequest(content, requestIdOf(content) ?? '');
     if (await alreadyAnswered(session, request.requestId)) return;
     const refuse = (reason: DeleteAnswer) =>
-      answer(session, request.requestId, refusal(request.requestId, forbidden(DELETE_REFUSED[reason])));
+      answer(
+        session,
+        request.requestId,
+        DELETE_APP_ACTION,
+        refusal(request.requestId, forbidden(DELETE_REFUSED[reason])),
+      );
     const context = await dependencies.context();
     if (typeof context === 'string') return refuse(context);
     const app = await context.store.byServerKey(request.app);
@@ -596,7 +610,12 @@ export function createAppActions(dependencies: AppActionDependencies) {
     const request = toolAskRequest(content, requestIdOf(content) ?? '');
     if (await alreadyAnswered(session, request.requestId)) return;
     const refuse = (reason: ToolAskAnswer) =>
-      answer(session, request.requestId, refusal(request.requestId, forbidden(TOOL_ASK_REFUSED[reason])));
+      answer(
+        session,
+        request.requestId,
+        APP_TOOL_ASK_ACTION,
+        refusal(request.requestId, forbidden(TOOL_ASK_REFUSED[reason])),
+      );
     const context = await dependencies.context();
     if (typeof context === 'string') return refuse(context);
     const app = await context.store.byServerKey(request.app);

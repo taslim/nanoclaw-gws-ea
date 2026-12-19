@@ -41,7 +41,10 @@ export interface AnswerRecord extends RecordBase {
   readonly role: AgentRole;
   readonly action: string;
   readonly ok: boolean;
+  /** Why it was refused, failed or stopped. */
   readonly code?: string;
+  /** How it ended, when the tool names its endings. */
+  readonly status?: string;
   readonly durationMs?: number;
 }
 
@@ -149,6 +152,8 @@ export function toRecord(value: unknown, catalog: DiagnosticsCatalog): Diagnosti
     case 'answer': {
       const { durationMs, ok } = input;
       if (typeof ok !== 'boolean') return undefined;
+      // Many answers hold a row whose own status says nothing about the call, so an unlisted one is no signal.
+      const status = allowedCode(input.status, catalog);
       return {
         ...base,
         kind: 'answer',
@@ -156,6 +161,7 @@ export function toRecord(value: unknown, catalog: DiagnosticsCatalog): Diagnosti
         action: matching(ACTION, input.action) ?? UNLISTED,
         ok,
         ...(code && { code }),
+        ...(status && status !== UNLISTED && { status }),
         ...(typeof durationMs === 'number' && Number.isSafeInteger(durationMs) && durationMs >= 0 && { durationMs }),
       };
     }

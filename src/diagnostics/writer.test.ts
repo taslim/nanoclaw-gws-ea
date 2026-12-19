@@ -115,6 +115,12 @@ describe('the diagnostics writer', () => {
     expect(await entries()).toMatchObject([{ errorClass: 'TypeError', code: 'ECONNRESET' }]);
   });
 
+  it('prefers a code it may show over words logged beside it', async () => {
+    const error = Object.assign(new Error('x'), { code: 'it broke on Friday' });
+    writerAt(directory).log('warn', 'The inbox poll could not finish', { error, reason: 'invalid_grant' });
+    expect(await entries()).toMatchObject([{ errorClass: 'Error', code: 'invalid_grant' }]);
+  });
+
   it('names the source line behind compiled code, and ignores an error message that imitates a frame', async () => {
     const root = path.join(path.dirname(directory), '0123abcd');
     await mkdir(path.join(root, 'dist'), { recursive: true });

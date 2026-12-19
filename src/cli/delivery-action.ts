@@ -15,12 +15,14 @@
 import { isUniqueViolation } from '../db/errors.js';
 import type { DeliveryGuardSpec, GuardedDeliveryHandler } from '../delivery-guard.js';
 import { registerDeliveryAction } from '../delivery.js';
+import { recordActionAnswer } from '../diagnostics/answers.js';
 import { unguarded, type GuardedAction } from '../guard/index.js';
 import { log } from '../log.js';
 import { clearOutbox, withExistingMailboxSession, writeSessionMessage } from '../session-manager.js';
 import type { Session } from '../types.js';
 import { dispatch } from './dispatch.js';
 import type { ErrorCode, RequestFrame, ResponseFrame } from './frame.js';
+import { lookup } from './registry.js';
 
 /**
  * Answer a request in the calling session's inbound mailbox, without waking
@@ -29,7 +31,12 @@ import type { ErrorCode, RequestFrame, ResponseFrame } from './frame.js';
  *
  * Opens its own mailbox session, so it never runs inside one.
  */
-export async function writeActionResponse(session: Session, requestId: string, frame: ResponseFrame): Promise<void> {
+export async function writeActionResponse(
+  session: Session,
+  requestId: string,
+  action: string,
+  frame: ResponseFrame,
+): Promise<void> {
   try {
     await writeSessionMessage(session.agent_group_id, session.id, {
       id: answerId(requestId),
@@ -41,7 +48,9 @@ export async function writeActionResponse(session: Session, requestId: string, f
   } catch (err) {
     if (!isUniqueViolation(err)) throw err;
     log.info('Action already answered; keeping the first answer', { requestId, sessionId: session.id });
+    return;
   }
+  await recordActionAnswer(session, requestId, action, frame);
 }
 
 function answerId(requestId: string): string {
@@ -72,6 +81,11 @@ const REQUEST_ID = /^[A-Za-z0-9._:-]{1,128}$/u;
 export function requestIdOf(content: Record<string, unknown>): string | undefined {
   const id = content.requestId;
   return typeof id === 'string' && REQUEST_ID.test(id) ? id : undefined;
+}
+
+/** The delivery action a request came in as. */
+export function actionOf(content: Record<string, unknown>): string {
+  return typeof content.action === 'string' ? content.action : '';
 }
 
 /** Returns the answer's data, or throws an `ActionRefusal` or a failure. */
@@ -105,8 +119,8 @@ function errorFrame(requestId: string, error: unknown): ResponseFrame {
 }
 
 /** The outbox is cleared only after the answer, so until then a replay finds the staged files. */
-async function writeAnswer(session: Session, requestId: string, frame: ResponseFrame): Promise<void> {
-  await writeActionResponse(session, requestId, frame);
+async function writeAnswer(session: Session, requestId: string, action: string, frame: ResponseFrame): Promise<void> {
+  await writeActionResponse(session, requestId, action, frame);
   clearOutbox(session.agent_group_id, session.id, requestId);
 }
 
@@ -145,13 +159,17 @@ export function answeringAction(action: string, answer: DeferredActionAnswer): G
       frame = errorFrame(requestId, error);
     }
     /* eslint-enable no-catch-all/no-catch-all */
-    await writeAnswer(session, requestId, frame);
+    await writeAnswer(session, requestId, action, frame);
   };
 }
 
 async function refuse(content: Record<string, unknown>, session: Session, message: string): Promise<void> {
   const requestId = requestIdOf(content) ?? '';
-  await writeAnswer(session, requestId, { id: requestId, ok: false, error: { code: 'forbidden', message } });
+  await writeAnswer(session, requestId, actionOf(content), {
+    id: requestId,
+    ok: false,
+    error: { code: 'forbidden', message },
+  });
 }
 
 /**
@@ -173,6 +191,14 @@ export function answeredGuard(guardAction: GuardedAction): DeliveryGuardSpec {
     requestHold: (content, session) => refuse(content, session, 'This request cannot wait for an approval.'),
     onDeny: (content, session, reason) => refuse(content, session, reason),
   };
+}
+
+/** A command arrives with any target ID joined to it, so only the registered part of its name is recorded. */
+function registeredCommand(command: string): string {
+  for (let name = command; name; name = name.slice(0, Math.max(0, name.lastIndexOf('-')))) {
+    if (lookup(name)) return name;
+  }
+  return 'unknown-command';
 }
 
 registerDeliveryAction(
@@ -209,7 +235,7 @@ registerDeliveryAction(
 
     // Dispatch above may already have opened (and closed) sessions on this
     // key; nothing here holds one across calls.
-    await writeActionResponse(session, requestId, response);
+    await writeActionResponse(session, requestId, registeredCommand(command), response);
 
     log.info('CLI response written', { requestId, ok: response.ok, sessionId: session.id });
   },

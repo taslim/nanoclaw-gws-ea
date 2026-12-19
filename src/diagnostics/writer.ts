@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 
 import type { LogSink } from '../log.js';
 import type { DiagnosticsCatalog } from './catalog.js';
-import { toRecord, type AgentRole, type OutcomeArea } from './record.js';
+import { allowedCode, toRecord, UNLISTED, type AgentRole, type OutcomeArea } from './record.js';
 
 const KEPT_DAYS = 30;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -44,6 +44,7 @@ export interface AnswerEntry {
   readonly action: string;
   readonly ok: boolean;
   readonly code?: unknown;
+  readonly status?: unknown;
   readonly durationMs?: number;
 }
 
@@ -63,18 +64,17 @@ function field(value: unknown, key: string): unknown {
   return typeof value === 'object' && value !== null ? (value as Record<string, unknown>)[key] : undefined;
 }
 
-/** The first code found, the error's own before one its caller added. */
-function codeOf(data: Readonly<Record<string, unknown>>): unknown {
-  const { err } = data;
-  const candidates = [
+/** The first code that may be shown, the error's own before one its caller added. */
+function codeOf(data: Readonly<Record<string, unknown>>, err: unknown, catalog: DiagnosticsCatalog): unknown {
+  const codes = [
     field(err, 'code'),
     field(field(err, 'cause'), 'code'),
     field(err, 'status'),
     data.code,
     data.reason,
     data.status,
-  ];
-  return candidates.find((value) => typeof value === 'string' || typeof value === 'number');
+  ].filter((value) => typeof value === 'string' || typeof value === 'number');
+  return codes.find((code) => allowedCode(code, catalog) !== UNLISTED) ?? codes[0];
 }
 
 /** Compiled positions are translated back to source, so a line number means something to whoever reads it. */
@@ -146,14 +146,14 @@ export function createDiagnosticsWriter(options: DiagnosticsWriterOptions): Diag
       if (level !== 'warn' && level !== 'error' && level !== 'fatal') return;
       const caller = new Error().stack;
       write(() => {
-        const { err } = data;
+        const err = data.err ?? data.error;
         return {
           kind: 'log',
           level,
           text,
           at: locate(caller) ?? (err instanceof Error ? locate(err.stack) : undefined),
           errorClass: err instanceof Error ? err.constructor.name : undefined,
-          code: codeOf(data),
+          code: codeOf(data, err, catalog),
           session: data.sessionId,
         };
       });

@@ -6,6 +6,10 @@ export function setDiagnostics(writer: DiagnosticsWriter | undefined): void {
   installed = writer;
 }
 
+export function diagnosticsInstalled(): boolean {
+  return installed !== undefined;
+}
+
 export function recordAnswer(entry: AnswerEntry): void {
   installed?.answer(entry);
 }

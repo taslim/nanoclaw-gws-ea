@@ -558,7 +558,7 @@ export class BrowserQueue {
     if (!session) return;
     try {
       const frame = JSON.parse(request.answer_json) as ResponseFrame;
-      await writeActionResponse(session, request.request_id, frame);
+      await writeActionResponse(session, request.request_id, request.action, frame);
       await this.action(request.action)?.deliverAnswer?.(request, frame);
       // eslint-disable-next-line no-catch-all/no-catch-all -- persisted answer stays queued for next mailbox delivery retry
     } catch (_error) {

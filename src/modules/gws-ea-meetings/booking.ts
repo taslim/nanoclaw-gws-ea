@@ -88,6 +88,11 @@ const MAX_RANGE_DAYS = 60;
 const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
 const TOOL_WAIT_MS = 120_000;
+const BOOKING_TOOL: Readonly<Record<BookingRequest['action'], string>> = {
+  book: 'book',
+  change: 'change_booking',
+  cancel: 'cancel_booking',
+};
 const RATE_LIMITS: readonly string[] = [
   'rateLimitExceeded',
   'userRateLimitExceeded',
@@ -241,8 +246,14 @@ export function createBookingTools(deps: BookingToolsDeps) {
   }
 
   /** A mailbox that already holds an answer keeps it, and any wake repeats that answer. */
-  async function deliverAnswer(session: Session, requestId: string, since: string, frame: ResponseFrame) {
-    await writeActionResponse(session, requestId, frame);
+  async function deliverAnswer(
+    session: Session,
+    requestId: string,
+    action: BookingRequest['action'],
+    since: string,
+    frame: ResponseFrame,
+  ) {
+    await writeActionResponse(session, requestId, BOOKING_TOOL[action], frame);
     const answer = await answeredMessage(session, requestId, since);
     if (answer && pastToolWait(since, Date.parse(answer.timestamp)))
       await wakeLateAnswer(session, requestId, answer.content);
@@ -297,7 +308,7 @@ export function createBookingTools(deps: BookingToolsDeps) {
       refusal = error;
       frame = { id: requestId, ok: false, error: { code: error.code, message: error.message } };
     }
-    await deliverAnswer(session, requestId, view.startedAt, frame);
+    await deliverAnswer(session, requestId, action, view.startedAt, frame);
     if (refusal) throw refusal;
     return result;
   }
@@ -1464,7 +1475,7 @@ export function createBookingTools(deps: BookingToolsDeps) {
               if (!(error instanceof ActionRefusal)) throw error;
               frame = { id: row.requestId, ok: false, error: { code: error.code, message: error.message } };
             }
-            if (session) await deliverAnswer(session, row.requestId, row.createdAt, frame);
+            if (session) await deliverAnswer(session, row.requestId, row.action, row.createdAt, frame);
             await deleteBookingRequest(row.sessionId, row.requestId);
             ownChanges.delete(key);
           }),
