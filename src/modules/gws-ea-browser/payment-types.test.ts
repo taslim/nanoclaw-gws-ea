@@ -160,6 +160,11 @@ describe('a question the site asks while the host pays', () => {
     ['Charge €1,250.00?', false],
     ['Pay 11 250,00 USD?', false],
     ['Pay 1300?', false],
+    ['Confirm payment of 1300?', false],
+    ['Confirm payment of 13?', false],
+    ['Place this order for 2 guests?', true],
+    ['Book for 1300?', false],
+    ['Pay $1,250.00 with Visa ending 4242?', true],
     ['Pay ١٣٠٠ USD?', false],
     ['Pay $1,250.00 every 2 weeks?', false],
   ])('%s', (question, covered) => {
@@ -174,6 +179,10 @@ describe('a question the site asks while the host pays', () => {
     ['Pay $1,250.00 every 3 months?', false],
     ['Pay $1,250.00 every other month?', false],
     ['Pay $1,250.00 quarterly?', false],
+    ['Pay $1,250.00 five times a month?', false],
+    ['Pay $1,250.00 every third month?', false],
+    ['Pay $1,250.00 semi-monthly?', false],
+    ['Pay $1,250.00/mo?', true],
   ])('for an approved monthly charge: %s', (question, covered) => {
     const recurring = { interval: 'month', intervalCount: 1 } as const;
     expect(asksOnlyForCharge(question, { totalMinor: 125_000, currency: 'USD', recurring })).toBe(covered);

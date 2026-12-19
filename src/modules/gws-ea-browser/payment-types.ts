@@ -471,15 +471,14 @@ function textShowsTotal(text: string, expected: { readonly currency: string; rea
 
 const RENEWS =
   /\b(?:renew\w*|recurring|subscri\w+|daily|weekly|(?:bi-?|semi-?)?(?:monthly|weekly|annual\w*)|yearly|quarterly|fortnightly|(?:per|every|each) (?:\w+ )?(?:days?|weeks?|months?|quarters?|years?)|a (?:day|week|month|quarter|year))\b|\/\s*(?:day|week|wk|month|mo|year|yr)\b/iu;
-const CADENCE: Readonly<Record<PaymentRecurringTerms['interval'], RegExp>> = {
-  day: /\b(?:days?|daily)\b/iu,
-  week: /\b(?:weeks?|weekly|wk)\b/iu,
-  month: /\b(?:months?|monthly|mo)\b/iu,
-  year: /\b(?:years?|yearly|annual\w*|yr)\b/iu,
+const CADENCE: Readonly<Record<PaymentRecurringTerms['interval'], readonly [unit: string, adverb: string]>> = {
+  day: ['days?', 'daily'],
+  week: ['(?:weeks?|wk)', 'weekly'],
+  month: ['(?:months?|mo)', 'monthly'],
+  year: ['(?:years?|yr)', '(?:yearly|annual|annually)'],
 };
-/** A rhythm the plain interval words cannot state. */
-const OTHER_CADENCE =
-  /\b(?:(?:bi|semi)-?(?:weekly|monthly|annual\w*)|quarter\w*|fortnight\w*|every other|twice|two|three|four|six)\b/iu;
+const NAMES_A_RHYTHM =
+  /\b(?:days?|daily|weeks?|wk|months?|mo|years?|yr|yearly|annual\w*|\w*(?:weekly|monthly)|quarter\w*|fortnight\w*|once|twice|times?|bi|semi|other)\b/iu;
 const ADDS_TO_ORDER =
   /\b(?:add|adding|include|upgrade|protect\w*|insur\w*|warranty|tip|donat\w*|join|member\w*|trial|another|again|already|duplicate|plus)\b|%/iu;
 
@@ -487,14 +486,32 @@ const GOES_AHEAD =
   /\b(?:orders?|pay\w*|purchase|buy|book(?:ing)?|reserv\w+|check\s?out|charged?|confirm\w*|proceed|continue|submit|place|sure)\b/iu;
 const UNDOES =
   /(?<!(?:not|n['’]t|never) )\b(?:cancel|delete|remove|replace|discard|leave|change|lose)\s+(?:your|the|this|that|my|an?|all|any|existing|current|previous|page)\b/iu;
-/** A number offered as a price without a currency, or in digits the sums above cannot read. */
-const BARE_PRICE = /\b(?:pay|charged?|total|amount)\s*:?\s*\d|[^\P{Nd}0-9]/iu;
+const PRICE_WORD = /\b(?:pay\w*|charged?|total|amount|costs?|price|fees?)\b/iu;
+const PRICE_WORD_THEN_NUMBER = /\b(?:pay\w*|charged?|total|amount|costs?|price|fees?)\s*:?\s*(?:of\s+)?\d/iu;
+const UNREAD_DIGIT = /[^\P{Nd}0-9]/u;
 
+/** Whether the question bills no differently: once the approved rhythm is taken out, no other may remain. */
 function sameCadence(question: string, { interval, intervalCount }: PaymentRecurringTerms): boolean {
-  const named = Object.entries(CADENCE).filter(([, words]) => words.test(question));
-  if (OTHER_CADENCE.test(question) || named.some(([unit]) => unit !== interval)) return false;
-  const counts = [...question.matchAll(/(\d+)[\s-]*(?:day|week|month|year)s?\b/giu)].map((match) => Number(match[1]));
-  return counts.every((count) => count === intervalCount) && (intervalCount === 1 || !named.length || !!counts.length);
+  const [unit, adverb] = CADENCE[interval];
+  const approved =
+    intervalCount === 1
+      ? `\\b(?:per|every|each|a)\\s+(?:1\\s+)?${unit}\\b|/\\s*${unit}\\b|(?<![\\w-])${adverb}\\b`
+      : `\\bevery\\s+${intervalCount}\\s+${unit}\\b`;
+  return !NAMES_A_RHYTHM.test(question.replace(new RegExp(approved, 'giu'), ' '));
+}
+
+/** Whether every number in the question is either the approved charge or plainly not a price. */
+function namesOnlyTheCharge(
+  question: string,
+  charge: { readonly totalMinor: number; readonly currency: string },
+): boolean {
+  if (UNREAD_DIGIT.test(question)) return false;
+  const sums = sumsIn(question, charge.currency);
+  const rest = question.replace(MONEY_PATTERN, ' ');
+  if (sums.length > 0) {
+    return !PRICE_WORD_THEN_NUMBER.test(rest) && sums.every(({ minor }) => minor === charge.totalMinor);
+  }
+  return !/\d/u.test(rest) || !(PRICE_WORD.test(rest) || /\d{3}|\d[.,]\d/u.test(rest));
 }
 
 /** Whether a site's own "are you sure" asks for the charge the principal approved and nothing else. */
@@ -504,10 +521,7 @@ export function asksOnlyForCharge(
 ): boolean {
   if (!GOES_AHEAD.test(question) || UNDOES.test(question) || ADDS_TO_ORDER.test(question)) return false;
   if (charge.recurring ? !sameCadence(question, charge.recurring) : RENEWS.test(question)) return false;
-  return (
-    !BARE_PRICE.test(question.replace(MONEY_PATTERN, '')) &&
-    sumsIn(question, charge.currency).every(({ minor }) => minor === charge.totalMinor)
-  );
+  return namesOnlyTheCharge(question, charge);
 }
 
 /**

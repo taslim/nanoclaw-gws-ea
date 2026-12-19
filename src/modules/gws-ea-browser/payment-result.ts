@@ -59,7 +59,7 @@ const PLACED_LINE_PATTERNS: readonly RegExp[] = [
   /^(?:your\s+)?(?:order|booking|reservation|appointment)\s+(?:confirmed|placed|received|complete)[.!]?$/iu,
 ];
 const CONDITIONAL_LINE_PATTERN =
-  /\b(?:sorry|unfortunately|already|by\s+(?:another|someone|others)|once|when|after|until|unless|if|before|while|not|never|unable|cannot|could|pending|will|must|to\s+be|next|continue|proceed|ready)\b|n['’]t\b/iu;
+  /\b(?:sorry|unfortunately|already|by\s+(?:another|someone|others)|once|when|after|until|unless|if|before|while|not|never|unable|cannot|could|pending|will|must|to\s+be|next|continue|proceed|ready|check\s?out|finish|finali[sz]e|complete\s+your|payment\s+(?:is\s+)?(?:due|required|needed)|pay(?!\s+(?:at|on|upon|in|when|later)\b))\b|n['’]t\b/iu;
 
 export interface PlacedNotice {
   readonly source: string;

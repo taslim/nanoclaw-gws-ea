@@ -1508,9 +1508,23 @@ describe.skipIf(!chromePath)('lean pay tool end-to-end in real Chromium on arbit
       30_000,
     );
 
+    it('says yes to the site once, not to the same question again', async () => {
+      const question = 'Charge $50.97 to your Visa?';
+      includePage = {
+        '/review': `<!doctype html><body><p>Total $50.97</p><button onclick="if (confirm('${question}')) { ${placing('')}; if (confirm('${question}')) ${placing('')} }">Confirm and chat</button></body>`,
+      };
+      await act([{ kind: 'navigate', url: 'https://books.example/review' }]);
+      const judge = makeJudgeVerdict({ ...charged, visible_total: '$50.97' });
+      const asked = await pay('Confirm and chat', '50.97', judge, { payment_method: 'Visa ending in 4242' });
+      await answer('approve');
+      expect(await commit(asked.intent_id)).toMatchObject({ status: 'unconfirmed', declined_question: question });
+      expect(orders).toBe(1);
+    }, 30_000);
+
     it.each([
       ['a slot lost to someone else', '', '<p>Sorry, this table has been booked by another guest.</p>'],
-      ['a step that still asks for payment', '', '<h1>You’re all set to pay</h1>'],
+      ['a step that is ready for payment', '', '<h1>You’re all set to pay</h1>'],
+      ['a step that still asks for payment', '', '<h1>You’re all set. Please pay now.</h1>'],
       [
         'an older notice that outlives another one',
         '<p>Your booking is confirmed</p><p>Your visit is booked</p>',

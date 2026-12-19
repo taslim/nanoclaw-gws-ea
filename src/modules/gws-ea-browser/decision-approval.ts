@@ -25,7 +25,7 @@ import {
   type BrowserErrandRow,
 } from './errands.js';
 import type { BrowserJudgeVerdict, ObservedActionKind } from './judge.js';
-import { pageMayShowSecret } from './page-privacy.js';
+import { browserDocumentIdentity, pageMayShowSecret } from './page-privacy.js';
 import { ERRAND_PAYMENT_ORIGIN_LINE } from './payment-types.js';
 import { formatPrincipalTime, safePrincipalClock } from './takeover-clock.js';
 
@@ -88,9 +88,12 @@ export function describeConfirmation(
 
 /** The page as the principal would see it, for an approval card. */
 export async function captureViewportPicture(page: Page, site: string): Promise<RequestPicture | null> {
-  if (page.isClosed() || (await pageMayShowSecret(page))) return null;
+  if (page.isClosed()) return null;
+  const document = browserDocumentIdentity(page);
+  if (await pageMayShowSecret(page)) return null;
   try {
     const data = await page.screenshot({ type: 'png' });
+    if (browserDocumentIdentity(page) !== document || (await pageMayShowSecret(page))) return null;
     return { filename: `${site}.png`, mimeType: 'image/png', data };
     // eslint-disable-next-line no-catch-all/no-catch-all -- The card says when its picture is missing.
   } catch {

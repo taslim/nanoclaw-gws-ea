@@ -1910,17 +1910,20 @@ export async function executeProviderPaymentCommit(
     }
 
     const approvedControl = press;
-    // The approval covers this charge, so it also answers a site that only asks whether to go ahead with it.
+    // The approval covers one charge, so it also answers a site that asks, once, whether to go ahead with it.
+    let answeredOk = false;
     releaseDialogs = await attachModalController(page).answerDialogs(({ type, message }) => {
-      const accept =
-        type === 'alert' ||
-        type === 'beforeunload' ||
-        (type === 'confirm' &&
-          asksOnlyForCharge(message, {
-            totalMinor: approvedFacts.totalMinor,
-            currency: approvedFacts.currency,
-            recurring: approvedFacts.paymentEntry?.recurring,
-          }));
+      const goesAhead =
+        !answeredOk &&
+        pressAttempted &&
+        type === 'confirm' &&
+        asksOnlyForCharge(message, {
+          totalMinor: approvedFacts.totalMinor,
+          currency: approvedFacts.currency,
+          recurring: approvedFacts.paymentEntry?.recurring,
+        });
+      if (goesAhead) answeredOk = true;
+      const accept = goesAhead || type === 'alert' || type === 'beforeunload';
       if (!accept) declinedQuestion ??= redactPageText(page, message).slice(0, 500);
       return accept;
     });
