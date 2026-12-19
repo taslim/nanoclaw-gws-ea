@@ -436,42 +436,78 @@ function parseVisibleTotalMinor(visibleTotal: string, currency: string): number 
   return amountToMinor(normalized, currency);
 }
 
-const MONEY_PATTERN =
-  /(?:\p{Sc}|\b[A-Z]{3})\s?(\d(?:[\d.,'\u00A0]*\d)?)|(\d(?:[\d.,'\u00A0]*\d)?)\s?(?:\p{Sc}|[A-Z]{3}\b)/gu;
+// A thousands group may be set off by a space, so "1 250,00" is one number and never 250,00.
+const NUMBER = String.raw`\d{1,3}(?:[ \u00A0\u202F]\d{3})+(?:[.,]\d+)?(?!\d)|\d(?:[\d.,'\u00A0\u202F]*\d)?`;
+const MONEY_PATTERN = new RegExp(
+  String.raw`(?:\p{Sc}|\b[A-Z]{3})\s?(${NUMBER})|(${NUMBER})\s?(?:\p{Sc}|[A-Z]{3}\b)`,
+  'gu',
+);
 
-/** Every sum of money in the text, in minor units of the given currency. One that cannot be read is undefined. */
+/** Every sum of money in the text, in minor units. One that is unreadable or in another currency is undefined. */
 function sumsIn(text: string, currency: string): { readonly minor: number | undefined; readonly label: string }[] {
   let end = 0;
   return [...text.matchAll(MONEY_PATTERN)].map((match) => {
     const label = text.slice(end, match.index);
     end = match.index + match[0].length;
-    return { minor: parseVisibleTotalMinor(match[1] ?? match[2] ?? '', currency), label };
+    const minor = detectConflictingCurrencyHint(match[0], currency.toUpperCase())
+      ? undefined
+      : parseVisibleTotalMinor(match[1] ?? match[2] ?? '', currency);
+    return { minor, label };
   });
 }
 
 const TOTAL_LABEL =
   /(?<!sub[\s-]?)\b(?:total|totale|totaal|gesamt\w*|summe|montant|importe|amount|due|to\s+pay|pay|charged?)\b(?:(?!\b(?:before|excluding|excl|savings|saved)\b)[^\d\n]){0,40}\n?[^\d\n]{0,10}$/iu;
 
-/** Whether the page's text labels this sum as what will be paid. An item price or subtotal is no such proof. */
+/** Whether the page's text labels this sum, and nothing above it, as what will be paid. An item price is no such proof. */
 function textShowsTotal(text: string, expected: { readonly currency: string; readonly totalMinor: number }): boolean {
+  const totals = sumsIn(text, expected.currency).filter(({ label }) => TOTAL_LABEL.test(label));
   return (
     expected.totalMinor !== 0 &&
-    sumsIn(text, expected.currency).some(({ minor, label }) => minor === expected.totalMinor && TOTAL_LABEL.test(label))
+    totals.some(({ minor }) => minor === expected.totalMinor) &&
+    totals.every(({ minor }) => minor !== undefined && minor <= expected.totalMinor)
   );
 }
 
 const RENEWS =
-  /\b(?:renew\w*|recurring|subscri\w+|monthly|yearly|annual\w*|(?:per|every|each|a) (?:day|week|month|year))\b|\/\s*(?:day|week|wk|month|mo|year|yr)\b/iu;
+  /\b(?:renew\w*|recurring|subscri\w+|daily|weekly|(?:bi-?|semi-?)?(?:monthly|weekly|annual\w*)|yearly|quarterly|fortnightly|(?:per|every|each) (?:\w+ )?(?:days?|weeks?|months?|quarters?|years?)|a (?:day|week|month|quarter|year))\b|\/\s*(?:day|week|wk|month|mo|year|yr)\b/iu;
+const CADENCE: Readonly<Record<PaymentRecurringTerms['interval'], RegExp>> = {
+  day: /\b(?:days?|daily)\b/iu,
+  week: /\b(?:weeks?|weekly|wk)\b/iu,
+  month: /\b(?:months?|monthly|mo)\b/iu,
+  year: /\b(?:years?|yearly|annual\w*|yr)\b/iu,
+};
+/** A rhythm the plain interval words cannot state. */
+const OTHER_CADENCE =
+  /\b(?:(?:bi|semi)-?(?:weekly|monthly|annual\w*)|quarter\w*|fortnight\w*|every other|twice|two|three|four|six)\b/iu;
 const ADDS_TO_ORDER =
   /\b(?:add|adding|include|upgrade|protect\w*|insur\w*|warranty|tip|donat\w*|join|member\w*|trial|another|again|already|duplicate|plus)\b|%/iu;
 
-/** Whether a site's own "are you sure" asks for nothing beyond the charge the principal approved. */
+const GOES_AHEAD =
+  /\b(?:orders?|pay\w*|purchase|buy|book(?:ing)?|reserv\w+|check\s?out|charged?|confirm\w*|proceed|continue|submit|place|sure)\b/iu;
+const UNDOES =
+  /(?<!(?:not|n['’]t|never) )\b(?:cancel|delete|remove|replace|discard|leave|change|lose)\s+(?:your|the|this|that|my|an?|all|any|existing|current|previous|page)\b/iu;
+/** A number offered as a price without a currency, or in digits the sums above cannot read. */
+const BARE_PRICE = /\b(?:pay|charged?|total|amount)\s*:?\s*\d|[^\P{Nd}0-9]/iu;
+
+function sameCadence(question: string, { interval, intervalCount }: PaymentRecurringTerms): boolean {
+  const named = Object.entries(CADENCE).filter(([, words]) => words.test(question));
+  if (OTHER_CADENCE.test(question) || named.some(([unit]) => unit !== interval)) return false;
+  const counts = [...question.matchAll(/(\d+)[\s-]*(?:day|week|month|year)s?\b/giu)].map((match) => Number(match[1]));
+  return counts.every((count) => count === intervalCount) && (intervalCount === 1 || !named.length || !!counts.length);
+}
+
+/** Whether a site's own "are you sure" asks for the charge the principal approved and nothing else. */
 export function asksOnlyForCharge(
   question: string,
-  charge: { readonly totalMinor: number; readonly currency: string; readonly recurring: boolean },
+  charge: { readonly totalMinor: number; readonly currency: string; readonly recurring?: PaymentRecurringTerms },
 ): boolean {
-  if ((!charge.recurring && RENEWS.test(question)) || ADDS_TO_ORDER.test(question)) return false;
-  return sumsIn(question, charge.currency).every(({ minor }) => minor === charge.totalMinor);
+  if (!GOES_AHEAD.test(question) || UNDOES.test(question) || ADDS_TO_ORDER.test(question)) return false;
+  if (charge.recurring ? !sameCadence(question, charge.recurring) : RENEWS.test(question)) return false;
+  return (
+    !BARE_PRICE.test(question.replace(MONEY_PATTERN, '')) &&
+    sumsIn(question, charge.currency).every(({ minor }) => minor === charge.totalMinor)
+  );
 }
 
 /**
@@ -592,6 +628,7 @@ export function showsCharge(verdict: BrowserJudgeVerdict): boolean {
   if (verdict.observed_action === 'pay_or_charge') return true;
   return (
     (verdict.observed_action === 'submit_order_or_booking' || verdict.observed_action === 'uncertain') &&
-    (verdict.recurring_terms_visible === true || /[1-9]/u.test(verdict.visible_total ?? ''))
+    // Digits of another script count even for a zero, which the pay tool settles as a free order.
+    (verdict.recurring_terms_visible === true || /[1-9]|[^\P{Nd}0-9]/u.test(verdict.visible_total ?? ''))
   );
 }

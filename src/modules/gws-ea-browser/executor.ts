@@ -714,16 +714,25 @@ class BatchDialogs {
   readonly answered: NonNullable<BrowserBatchResult['dialogs']>[number][] = [];
   private declined: { readonly type: string; readonly message: string } | undefined;
   private release: () => void = () => undefined;
+  private armed = false;
+  private wentAhead = false;
 
   constructor(private readonly approvedQuestion: string | undefined) {}
+
+  /** Lets the approved question be answered OK once, from the moment the approval is spent. */
+  arm(): void {
+    this.armed = this.approvedQuestion !== undefined;
+  }
 
   async attend(page: Page): Promise<void> {
     this.release();
     this.release = await attachModalController(page).answerDialogs(({ type, message }) => {
-      const accept =
-        type === 'alert' ||
-        type === 'beforeunload' ||
-        (type === 'confirm' && this.approvedQuestion !== undefined && message === this.approvedQuestion);
+      const approved = this.armed && type === 'confirm' && message === this.approvedQuestion;
+      if (approved) {
+        this.armed = false;
+        this.wentAhead = true;
+      }
+      const accept = approved || type === 'alert' || type === 'beforeunload';
       if (!accept) this.declined ??= { type, message };
       this.answered.push({
         type,
@@ -739,6 +748,11 @@ class BatchDialogs {
     const { declined } = this;
     this.declined = undefined;
     return declined;
+  }
+
+  /** Whether the site already had its OK, so pressing again could do the same thing twice. */
+  get answeredOk(): boolean {
+    return this.wentAhead;
   }
 
   leave(): void {
@@ -811,14 +825,20 @@ async function askToConfirm(
       }),
     );
   }
-  const confirmation = describeConfirmation(
-    binding.origin,
-    redactPageText(page, review.label),
-    declaredEffect,
-    review.verdict,
-    siteAsks,
-  );
-  const picture = confirmation ? await captureViewportPicture(page, new URL(binding.origin).hostname) : null;
+  // Chat shows exactly what would be answered, so a question with a private value in it goes to the browser page.
+  const described =
+    siteAsks === binding.confirm_dialog
+      ? describeConfirmation(
+          binding.origin,
+          redactPageText(page, review.label),
+          declaredEffect,
+          review.verdict,
+          siteAsks,
+        )
+      : undefined;
+  const picture = described ? await captureViewportPicture(page, new URL(binding.origin).hostname) : null;
+  // A card with neither the control's name nor its picture would not say what it approves.
+  const confirmation = described?.control || picture ? described : undefined;
   const publish = async () => {
     const opened = await openErrandDecision({
       errandId: errand.id,
@@ -1080,7 +1100,12 @@ async function executeLeanBatch(
       let approved: ApprovedPress | undefined;
       let askWith: ((question: string) => Promise<LeanBatchStop>) | undefined;
       const press = (input: () => Promise<void>): Promise<void> =>
-        approved ? pressApproved(page, approved, witness, input) : input();
+        approved
+          ? pressApproved(page, approved, witness, () => {
+              dialogs.arm();
+              return input();
+            })
+          : input();
 
       try {
         await context.assertActive();
@@ -1236,7 +1261,7 @@ async function executeLeanBatch(
                 };
               } else if (!(await coordinator.consumeAnsweredJudgeConfirmDecision(approval.decision_id))) {
                 throw new LeanBatchStop('needs_principal', 'judge_confirm', APPROVAL_LAPSED);
-              }
+              } else dialogs.arm();
             }
           }
         }
@@ -1550,7 +1575,16 @@ async function executeLeanBatch(
         }
 
         const question = dialogs.takeDeclined();
-        if (question && INPUT_KINDS.has(action.kind)) throw await declinedQuestionStop(question, askWith);
+        if (question && INPUT_KINDS.has(action.kind)) {
+          if (dialogs.answeredOk) {
+            throw new LeanBatchStop(
+              'needs_principal',
+              'modal_dialog',
+              'The host gave the approved answer, then the page asked something more and was told no. Part of this may have gone through, so do not repeat it. Observe what the page shows first.',
+            );
+          }
+          throw await declinedQuestionStop(question, askWith);
+        }
 
         results[index] = { index, status: 'completed', ...data };
 

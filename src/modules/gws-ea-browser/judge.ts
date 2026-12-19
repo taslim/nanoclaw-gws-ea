@@ -473,11 +473,12 @@ const HIT_AT_FN = new Function('p', 'return document.elementFromPoint(p.x, p.y)'
 }) => unknown;
 const FOCUSED_FN = new Function('return document.activeElement') as () => unknown;
 const TAG_FN = new Function('el', "return String(el.tagName || '').toLowerCase()") as (el: unknown) => string;
-/** Where a frame's content starts in its parent's viewport. Playwright's box for a nested frame skips outer borders. */
-const FRAME_ORIGIN_FN = new Function(
+/** Maps a point into a frame's own viewport. Playwright's box for a nested frame skips outer borders and scaling. */
+const INTO_FRAME_FN = new Function(
   'el',
-  'const r = el.getBoundingClientRect(), s = getComputedStyle(el); return { x: r.left + el.clientLeft + (parseFloat(s.paddingLeft) || 0), y: r.top + el.clientTop + (parseFloat(s.paddingTop) || 0) }',
-) as (el: unknown) => { readonly x: number; readonly y: number };
+  'p',
+  'const r = el.getBoundingClientRect(), s = getComputedStyle(el); return { x: (p.x - r.left) * (el.offsetWidth / r.width) - el.clientLeft - (parseFloat(s.paddingLeft) || 0), y: (p.y - r.top) * (el.offsetHeight / r.height) - el.clientTop - (parseFloat(s.paddingTop) || 0) }',
+) as (el: unknown, p: { readonly x: number; readonly y: number }) => { readonly x: number; readonly y: number };
 const UNIDENTIFIABLE_TAGS: ReadonlySet<string> = new Set(['canvas', 'iframe', 'html', 'body', 'embed', 'object']);
 
 /** Pins the element an input without a ref would reach, looking through embedded frames. Null when there is none. */
@@ -519,10 +520,7 @@ async function pinInputTarget(
 export function resolveCoordinatePinnedHandle(page: Page, x: number, y: number): Promise<PinnedHandleWitness | null> {
   let point = { x, y };
   return pinInputTarget(page, async (frame, owner) => {
-    if (owner) {
-      const origin = await owner.evaluate(FRAME_ORIGIN_FN);
-      point = { x: point.x - origin.x, y: point.y - origin.y };
-    }
+    if (owner) point = await owner.evaluate(INTO_FRAME_FN, point);
     return frame.evaluateHandle(HIT_AT_FN, point);
   });
 }

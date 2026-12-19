@@ -37,6 +37,7 @@ export interface BrowserConfirmation {
   readonly control?: string;
   /** What the site asks in a pop-up of its own once the control is pressed. */
   readonly siteAsks?: string;
+  readonly recurring?: true;
   readonly consequence: string;
 }
 
@@ -80,6 +81,7 @@ export function describeConfirmation(
     site: url.hostname,
     ...(quotable ? { control: label } : {}),
     ...(siteAsks ? { siteAsks } : {}),
+    ...(verdict.recurring_terms_visible ? { recurring: true } : {}),
     consequence: (slight && declaredConsequences[effect]) || observed,
   };
 }
@@ -307,12 +309,13 @@ async function sendConfirmation(
   const approverUserId = await principalApproverUserId();
   if (!approverUserId || session?.status !== 'active') return null;
   const deadline = formatPrincipalTime(await safePrincipalClock(), decision.expires_at);
-  const { site, control, siteAsks, consequence } = confirmation;
+  const { site, control, siteAsks, recurring, consequence } = confirmation;
   const lead = containsLink.test(errand.title) ? 'May' : `For ${quoted(errand.title, 120)}, may`;
   const question = [
     `${lead} I press ${control ? quoted(control, 100) : 'the button shown'} on ${site}?`,
     ...(siteAsks ? [`The site then asks ${quoted(siteAsks, SITE_QUESTION_LIMIT)} and I'd answer OK.`] : []),
     consequence,
+    ...(recurring ? ['The page mentions a charge that repeats.'] : []),
     `If you approve by ${deadline}, I'll do it once. I'll ask separately before paying for anything.`,
   ].join('\n');
   return requestApproval({

@@ -1508,16 +1508,28 @@ describe.skipIf(!chromePath)('lean pay tool end-to-end in real Chromium on arbit
       30_000,
     );
 
-    it('does not take a slot lost to someone else, or a countdown, for an order', async () => {
-      includePage = {
-        '/review': `<!doctype html><body><p>Your tickets are reserved for 07:59</p><p>Total $50.97</p><button onclick="${placing("document.body.innerHTML = '<p>Sorry, this table has been booked by another guest.</p>'")}">Confirm and chat</button></body>`,
-      };
-      await act([{ kind: 'navigate', url: 'https://books.example/review' }]);
-      const judge = makeJudgeVerdict({ ...charged, visible_total: '$50.97' });
-      const asked = await pay('Confirm and chat', '50.97', judge, { payment_method: 'Visa ending in 4242' });
-      await answer('approve');
-      expect(await commit(asked.intent_id)).toMatchObject({ status: 'unconfirmed' });
-    }, 30_000);
+    it.each([
+      ['a slot lost to someone else', '', '<p>Sorry, this table has been booked by another guest.</p>'],
+      ['a step that still asks for payment', '', '<h1>You’re all set to pay</h1>'],
+      [
+        'an older notice that outlives another one',
+        '<p>Your booking is confirmed</p><p>Your visit is booked</p>',
+        '<p>Your visit is booked</p>',
+      ],
+    ])(
+      'does not take %s for an order',
+      async (_name, before, after) => {
+        includePage = {
+          '/review': `<!doctype html><body>${before}<p>Your tickets are reserved for 07:59</p><p>Total $50.97</p><button onclick="${placing(`document.body.innerHTML = '${after}'`)}">Confirm and chat</button></body>`,
+        };
+        await act([{ kind: 'navigate', url: 'https://books.example/review' }]);
+        const judge = makeJudgeVerdict({ ...charged, visible_total: '$50.97' });
+        const asked = await pay('Confirm and chat', '50.97', judge, { payment_method: 'Visa ending in 4242' });
+        await answer('approve');
+        expect(await commit(asked.intent_id)).toMatchObject({ status: 'unconfirmed' });
+      },
+      30_000,
+    );
 
     it('keeps one open request, and tells the agent when the principal says no', async () => {
       includePage = {

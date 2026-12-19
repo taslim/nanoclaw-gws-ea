@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { asksOnlyForCharge, checkPaymentVerdictAlignment } from './payment-types.js';
+import { asksOnlyForCharge, checkPaymentVerdictAlignment, showsCharge } from './payment-types.js';
 
 const BASE_VERDICT = {
   observed_action: 'pay_or_charge' as const,
@@ -128,6 +128,8 @@ describe('payment-types checkPaymentVerdictAlignment total parsing', () => {
     ['Concert ticket $75.00', false],
     ['Total before tax $75.00', false],
     ['Subtotal $70.00\nTax $5.00\nAmount due\n$75.00', true],
+    ['Order total $75.00\nAmount due $79.00', false],
+    ['Total €75.00', false],
   ])('looks an unread total up in the page text (%s)', (text, totalVerified) => {
     expect(
       checkPaymentVerdictAlignment(
@@ -151,7 +153,40 @@ describe('a question the site asks while the host pays', () => {
     ['Add trip protection to your order?', false],
     ['You already have this order. Place another one?', false],
     ['Charge $1,250.00 plus a 3% surcharge?', false],
+    ['Are you sure? You cannot cancel this order.', true],
+    ['Cancel your existing reservation?', false],
+    ['Leave this page?', false],
+    ['Share your location?', false],
+    ['Charge €1,250.00?', false],
+    ['Pay 11 250,00 USD?', false],
+    ['Pay 1300?', false],
+    ['Pay ١٣٠٠ USD?', false],
+    ['Pay $1,250.00 every 2 weeks?', false],
   ])('%s', (question, covered) => {
-    expect(asksOnlyForCharge(question, { totalMinor: 125_000, currency: 'USD', recurring: false })).toBe(covered);
+    expect(asksOnlyForCharge(question, { totalMinor: 125_000, currency: 'USD' })).toBe(covered);
+  });
+
+  it.each([
+    ['Pay $1,250.00 every month?', true],
+    ['Start your monthly subscription?', false],
+    ['Confirm your monthly subscription?', true],
+    ['Pay $1,250.00 every day?', false],
+    ['Pay $1,250.00 every 3 months?', false],
+    ['Pay $1,250.00 every other month?', false],
+    ['Pay $1,250.00 quarterly?', false],
+  ])('for an approved monthly charge: %s', (question, covered) => {
+    const recurring = { interval: 'month', intervalCount: 1 } as const;
+    expect(asksOnlyForCharge(question, { totalMinor: 125_000, currency: 'USD', recurring })).toBe(covered);
+  });
+});
+
+describe('a button that would charge', () => {
+  it.each([
+    ['12.50', true],
+    ['١٢٫٥٠', true],
+    ['0.00', false],
+    [null, false],
+  ])('shows a total of %s', (visible_total, charges) => {
+    expect(showsCharge({ ...BASE_VERDICT, observed_action: 'submit_order_or_booking', visible_total })).toBe(charges);
   });
 });

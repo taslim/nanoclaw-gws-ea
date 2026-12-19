@@ -1667,6 +1667,80 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       expect((await state.coordinator.getErrand(state.errand.id))?.effect_state).toBe('none');
     });
 
+    it('answers the approved question once, and only for its own press', async () => {
+      const state = await asking(
+        `<button id="confirm" onclick="if(confirm('Go on?'))this.dataset.pressed=1;
+          if(this.dataset.pressed&&confirm('Go on?'))this.dataset.second=1">Confirm booking</button>`,
+      );
+      const stopped = await state.act(click(state.at));
+      expect(stopped).toMatchObject({ cause: 'judge_confirm', chat_approval: 'sent' });
+      const approve = async (decisionId: string) => {
+        const card = (await state.coordinator.getDecision(decisionId))!.approval_id!;
+        expect(await handleApprovalsResponse(decisionReply(card, 'approve'))).toBe('accepted');
+      };
+      await approve(stopped.decision_id!);
+      const asked = await executeConfirmedAction(
+        state.context,
+        { decision_id: stopped.decision_id! },
+        { evaluateJudge: judged() },
+      );
+      expect(asked).toMatchObject({ status: 'stopped', chat_approval: 'sent' });
+      expect(await pressed()).toBeNull();
+
+      await approve(String(asked.decision_id));
+      const early = judged();
+      early.mockImplementationOnce(async () => {
+        await page.evaluate("document.querySelector('#confirm').dataset.early = String(confirm('Go on?'))");
+        return { ok: true, warm: true, duration_ms: 1, verdict: verdict() };
+      });
+      const done = await executeConfirmedAction(
+        state.context,
+        { decision_id: String(asked.decision_id) },
+        { evaluateJudge: early },
+      );
+      // The site already went ahead once, so the second question must not lead to another press.
+      expect(done).toMatchObject({
+        status: 'stopped',
+        cause: 'modal_dialog',
+        detail: expect.stringContaining('do not repeat'),
+        dialogs: [{ answer: 'cancel' }, { answer: 'ok' }, { answer: 'cancel' }],
+      });
+      expect(await page.locator('#confirm').getAttribute('data-early')).toBe('false');
+      expect(await pressed()).toBe('1');
+      expect(await page.locator('#confirm').getAttribute('data-second')).toBeNull();
+      expect(deliver).toHaveBeenCalledTimes(2);
+    });
+
+    it('keeps a control it can neither name nor picture out of chat', async () => {
+      const privacy = await import('./page-privacy.js');
+      vi.spyOn(privacy, 'pageMayShowSecret').mockResolvedValue(true);
+      const unnamed = await asking(
+        BOOKING.replace('Confirm booking', '<i></i>').replace(
+          'id="confirm"',
+          'id="confirm" style="width:90px;height:30px"',
+        ),
+      );
+      const { x, y } = (await page.locator('#confirm').boundingBox())!;
+      const stopped = await unnamed.act({
+        kind: 'click',
+        x: Math.round(x + 20),
+        y: Math.round(y + 10),
+        effect: 'book',
+      });
+      expect(stopped).toMatchObject({ cause: 'judge_confirm' });
+      expect(stopped.chat_approval).not.toBe('sent');
+      expect(deliver).not.toHaveBeenCalled();
+    });
+
+    it('says on the card when the page mentions a repeating charge', async () => {
+      const state = await asking(
+        BOOKING,
+        judged({ observed_action: 'accept_terms_or_consent', recurring_terms_visible: true }),
+      );
+      await state.act(click(state.at));
+      expect(deliver.mock.calls[0]![4]).toContain('a charge that repeats');
+    });
+
     it('asks again when the site asks something the principal has not seen', async () => {
       const { perform, coordinator, errand } = await approvedAction(click, ASKING);
       await page.evaluate(() => Object.assign(globalThis, { question: 'A late fee applies. Go on?' }));
@@ -1711,7 +1785,7 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
     it('asks only about a control it can name, also in another site’s frame', async () => {
       await page.route('**/widget', (route) => route.fulfill({ contentType: 'text/html', body: BOOKING }));
       const state = await asking(
-        `<iframe id="widget" style="margin:40px;border:7px solid;padding:9px" width="600" height="300"
+        `<iframe id="widget" style="margin:40px;border:7px solid;padding:9px;transform:scale(.5)" width="600" height="300"
           src="${baseUrl.replace('tix', 'widget')}/widget"></iframe><canvas id="map" width="200" height="100"></canvas>`,
       );
       const button = page.frameLocator('#widget').locator('#confirm');
@@ -1723,7 +1797,7 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
         });
       const inFrame = await corner(button);
       const frame = (await page.locator('#widget').boundingBox())!;
-      const onButton = { x: inFrame.x + frame.x + 16, y: inFrame.y + frame.y + 16 };
+      const onButton = { x: frame.x + (inFrame.x + 16) / 2, y: frame.y + (inFrame.y + 16) / 2 };
       expect(await state.act({ kind: 'click', effect: 'book', ...(await corner(page.locator('#map'))) })).toMatchObject(
         {
           reason: 'not_actionable',

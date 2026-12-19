@@ -29,8 +29,8 @@ export interface PaymentBaseline {
   readonly complete: boolean;
   readonly coveredFrameDocuments: ReadonlyMap<Frame, string>;
   readonly mainFrameUrl?: string;
-  /** The page already said an order was placed before this one was submitted, so the same line proves nothing later. */
-  readonly notice?: PlacedNotice;
+  /** Lines that already said an order was placed before this one was submitted, so they prove nothing later. */
+  readonly notices: ReadonlySet<string>;
 }
 
 const ORDER_HISTORY_TERMINAL_PATH_RE =
@@ -54,23 +54,23 @@ const IMMEDIATE_CONFIRMATION_SIGNAL_PATTERN =
 /** A short line that says this order went through, rather than one explaining what happens once it does. */
 const PLACED_LINE_PATTERNS: readonly RegExp[] = [
   /^(?:thank\s+you|thanks)\b.*\b(?:order|purchase|booking|reservation)\b/iu,
-  /\byou(?:['’]re|\s+are)\s+(?:all\s+set|booked|confirmed)\b/iu,
+  /\byou(?:['’]re|\s+are)\s+(?:all\s+set|booked|confirmed)\b(?!\s+to\b)/iu,
   /(?:^|\byour\s+)(?:order|purchase|booking|reservation|appointment|tickets?|seats?|table|task|visit)\b(?:\s+\S+){0,8}\s+(?:is|are|was|has\s+been|have\s+been)\s+(?:now\s+)?(?:confirmed|placed|booked|complete|completed|received)\b/iu,
   /^(?:your\s+)?(?:order|booking|reservation|appointment)\s+(?:confirmed|placed|received|complete)[.!]?$/iu,
 ];
 const CONDITIONAL_LINE_PATTERN =
-  /\b(?:sorry|unfortunately|already|by\s+(?:another|someone|others)|once|when|after|until|unless|if|before|while|not|never|unable|cannot|could|pending|will|must|to\s+be)\b|n['’]t\b/iu;
+  /\b(?:sorry|unfortunately|already|by\s+(?:another|someone|others)|once|when|after|until|unless|if|before|while|not|never|unable|cannot|could|pending|will|must|to\s+be|next|continue|proceed|ready)\b|n['’]t\b/iu;
 
 export interface PlacedNotice {
   readonly source: string;
   readonly line: string;
 }
 
-function placedNoticeLine(text: string): string | undefined {
+function placedNoticeLines(text: string): string[] {
   return text
     .split('\n')
     .map((line) => line.trim())
-    .find(
+    .filter(
       (line) =>
         line.length <= 120 &&
         !CONDITIONAL_LINE_PATTERN.test(line) &&
@@ -165,7 +165,7 @@ interface FrameObservation {
   readonly confirmationReadable: boolean;
   readonly coveredFrameDocument?: readonly [Frame, string];
   readonly mainFrameUrl?: string;
-  readonly notice?: PlacedNotice;
+  readonly notices?: readonly PlacedNotice[];
 }
 
 const DECLINE_PATTERNS: readonly RegExp[] = [
@@ -738,13 +738,13 @@ async function observeFrame(
     };
   }
   const isMainFrame = typeof frame.parentFrame === 'function' ? frame.parentFrame() === null : false;
-  const placedLine =
+  const placedLines =
     scope.confirmationAllowed && (isMainFrame || !scope.merchant) && !isOrderHistoryUrl(url)
-      ? placedNoticeLine(doc.text)
-      : undefined;
+      ? placedNoticeLines(doc.text)
+      : [];
   return {
     progress,
-    ...(placedLine ? { notice: { source: url, line: placedLine } } : {}),
+    notices: placedLines.map((line) => ({ source: url, line })),
     confirmations: scope.confirmationAllowed ? extractConfirmations(url, doc, frame) : [],
     confirmationReadable: true,
     ...(scope.confirmationAllowed && doc.documentToken
@@ -786,7 +786,7 @@ async function observePayment(
     confirmations: observations.flatMap((observation) => observation.confirmations),
     complete: observations.every((observation) => observation.confirmationReadable),
     coveredFrameDocuments,
-    notice: observations.find((observation) => observation.notice)?.notice,
+    notices: observations.flatMap((observation) => observation.notices ?? []),
     ...(mainFrameUrl ? { mainFrameUrl } : {}),
   };
 }
@@ -794,12 +794,14 @@ async function observePayment(
 export async function readPaymentBaseline(page: Page, checkout: CheckoutScope): Promise<PaymentBaseline> {
   const first = await observePayment(page, checkout, { stampDocumentTokens: true });
   const confirmations = new Set(first.confirmations.map((entry) => entry.reference));
+  const notices = new Set(first.notices.map(({ line }) => line));
   let latest = first;
   if (!first.complete && !page.isClosed()) {
     await delay(50);
     if (!page.isClosed()) {
       latest = await observePayment(page, checkout, { stampDocumentTokens: true });
       for (const entry of latest.confirmations) confirmations.add(entry.reference);
+      for (const { line } of latest.notices) notices.add(line);
     }
   }
   return {
@@ -807,7 +809,7 @@ export async function readPaymentBaseline(page: Page, checkout: CheckoutScope): 
     progress: latest.progress,
     complete: latest.complete,
     coveredFrameDocuments: latest.coveredFrameDocuments,
-    notice: latest.notice ?? first.notice,
+    notices,
     ...(latest.mainFrameUrl ? { mainFrameUrl: latest.mainFrameUrl } : {}),
   };
 }
@@ -835,7 +837,7 @@ export async function waitForPaymentResult<T>(
   before: PaymentProgress,
   receipt: (
     confirmations: readonly PaymentConfirmationEvidence[],
-    notice: PlacedNotice | undefined,
+    notices: readonly PlacedNotice[],
   ) => Promise<T | undefined>,
 ): Promise<PaymentWaitResult<T>> {
   const start = Date.now();
@@ -843,11 +845,11 @@ export async function waitForPaymentResult<T>(
   let seen: 'unsettled' | 'reported' | 'uncertain' = 'unsettled';
   while (!page.isClosed() && !context.signal.aborted && context.remaining() > 0) {
     await context.assertActive();
-    const { progress, confirmations, notice } = await observePayment(page, checkout);
+    const { progress, confirmations, notices } = await observePayment(page, checkout);
     if (context.remaining() > 0 || (context.signal.aborted && context.signal.reason !== 'timeout')) {
       await context.assertActive();
     }
-    const placed = await receipt(confirmations, progress.kind === 'declined' ? undefined : notice);
+    const placed = await receipt(confirmations, progress.kind === 'declined' ? [] : notices);
     if (placed) {
       if (context.remaining() > 0 || (context.signal.aborted && context.signal.reason !== 'timeout')) {
         await context.assertActive();

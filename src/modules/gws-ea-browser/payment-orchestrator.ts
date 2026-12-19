@@ -1919,7 +1919,7 @@ export async function executeProviderPaymentCommit(
           asksOnlyForCharge(message, {
             totalMinor: approvedFacts.totalMinor,
             currency: approvedFacts.currency,
-            recurring: approvedFacts.paymentEntry?.recurring !== undefined,
+            recurring: approvedFacts.paymentEntry?.recurring,
           }));
       if (!accept) declinedQuestion ??= redactPageText(page, message).slice(0, 500);
       return accept;
@@ -1958,7 +1958,7 @@ export async function executeProviderPaymentCommit(
       page,
       approvedFacts,
       beforePayment,
-      async (confirmations, notice) => {
+      async (confirmations, notices) => {
         if (!baseline.complete) return undefined;
         const fresh = confirmations.find((entry) => {
           if (beforeConfirmations.has(entry.reference)) return false;
@@ -1976,6 +1976,7 @@ export async function executeProviderPaymentCommit(
             recordScope.includes(intent.idempotency_key)
           );
         });
+        const notice = notices.find(({ line }) => !baseline.notices.has(line));
         return fresh
           ? {
               reference: fresh.reference,
@@ -1987,7 +1988,7 @@ export async function executeProviderPaymentCommit(
                 repeat_safe: false,
               },
             }
-          : notice && notice.line !== baseline.notice?.line
+          : notice
             ? {
                 evidence: { source: notice.source, summary: notice.line },
                 outcome: { status: 'placed', evidence: notice, repeat_safe: false },
