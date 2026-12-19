@@ -220,7 +220,7 @@ it('allowlists closed-enum refusal causes, records not_actionable, populates pub
   currentUrl = 'http://192.168.1.50/admin';
   captureBrowserDiagnosticRefusal(page)('action', undefined, 'blocked_address', 'frames_unready');
   currentUrl = 'https://secret-shop.fixture.example/checkout';
-  captureBrowserDiagnosticRefusal(page)('action', undefined, 'speaks_as_principal', 'chat_frame');
+  captureBrowserDiagnosticRefusal(page)('action', undefined, 'speaks_as_principal', 'use_pay');
   registerPageSecret(page, 'fixture');
 
   const result = capture.finish();
@@ -254,7 +254,7 @@ it('allowlists closed-enum refusal causes, records not_actionable, populates pub
       source: 'host_refusal',
       category: 'action',
       rule: 'speaks_as_principal',
-      cause: 'chat_frame',
+      cause: 'use_pay',
     },
   ]);
   expect(result.events[1]).not.toHaveProperty('cause');

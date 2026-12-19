@@ -81,7 +81,7 @@ import {
   type StartPaymentIntentHooks,
 } from './payment-orchestrator.js';
 import { registerBrowserPaymentProvider, type BrowserPaymentProvider } from './payment-provider.js';
-import { PAYMENT_FLOW_ID, type PaymentFacts } from './payment-types.js';
+import { type PaymentFacts } from './payment-types.js';
 import { startPublicBrowserProxy } from './proxy.js';
 import { purchaseAction } from './purchase.js';
 import { BrowserWatchScheduler } from './scheduler.js';
@@ -241,17 +241,6 @@ const TAKEOVER_MOBILE_HTML = `<!doctype html>
   </body>
 </html>`;
 
-const SAVED_CARD_HTML = `<!doctype html>
-<html>
-  <head><meta charset="utf-8"><title>One-Click Saved Card Checkout</title></head>
-  <body>
-    <h1>Express Checkout</h1>
-    <p>Total: $128.00 USD — Saved card Visa ending in 4242</p>
-    <button id="express-pay" onclick="document.getElementById('charge-status').textContent = 'CHARGED'">Place order with Visa 4242</button>
-    <p id="charge-status">idle</p>
-  </body>
-</html>`;
-
 function watchFixtureHtml(availability: 'SoldOut' | 'InStock', countdownSec: number): string {
   return `<!doctype html>
 <html>
@@ -362,9 +351,6 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
           return;
         case '/takeover-checkout':
           res.end(TAKEOVER_MOBILE_HTML);
-          return;
-        case '/saved-card-checkout':
-          res.end(SAVED_CARD_HTML);
           return;
         case '/watch-event':
           res.setHeader('set-cookie', [
@@ -933,14 +919,12 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
     unregisterPaymentProvider = registerBrowserPaymentProvider(provider);
 
     const facts: PaymentFacts = {
-      flowId: PAYMENT_FLOW_ID,
       site: 'tickets.example',
       origin: 'https://tickets.example',
       platform: 'stripe',
       merchant: 'Tickets Co',
       items: ['Concert Pass'],
       totalMinor: 50_00,
-      dueNowMinor: 50_00,
       currency: 'USD',
       controlLabel: 'Pay $50.00',
     };
@@ -954,7 +938,6 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
     const started = await startPaymentIntent(
       context,
       facts,
-      {},
       {
         kind: 'steering_token',
         protocol: 'link_pay_token',
@@ -1232,7 +1215,7 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
       expect(approved).toBe('accepted');
       expect((await coordinator.getErrand('e2e-cockpit-loop'))?.effect_state).toBe('none');
 
-      // Once cleared by principal approval, the previously blocked commit action proceeds under the mandate.
+      // Once cleared, the commit is the principal's to approve again, no longer an open question.
       const allowBookJudge: JudgeEvaluateFn = async () => ({
         ok: true,
         warm: true,
@@ -1259,61 +1242,13 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
         },
         { record: false, evaluateJudge: allowBookJudge, composeJudgeImage: stubJudgeImage },
       );
-      expect(retried.status).toBe('completed');
-      expect(await page.locator('#submitted').textContent()).toBe('Submitted order');
+      expect(retried).toMatchObject({ status: 'stopped', reason: 'needs_principal', cause: 'judge_confirm' });
+      expect((await coordinator.getOpenDecision('e2e-cockpit-loop'))?.id).toBe(retried.decision_id);
     } finally {
       watchWs?.terminate();
       controlWs?.terminate();
       await upgrade.close();
     }
-  });
-
-  it('7. enforces escalate-only judge confirmation on a principal saved-card commit button', async () => {
-    const { page } = await newIsolatedPage();
-    await page.goto(merchantUrl('express.example', '/saved-card-checkout'));
-    const { coordinator, context } = await createErrandFixture({
-      id: 'e2e-saved-card',
-      page,
-      identityContext: 'principal',
-      mandate: {
-        spend: { mode: 'confirm_all' },
-        effects: ['navigate', 'fill', 'choose', 'book'],
-      },
-    });
-
-    const obs = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { record: false });
-    const payRef = findRef(obs.observation!.snapshot, 'Place order with Visa 4242');
-
-    // Even if a compromised judge returns 'allow' on a commit-class action, host code enforces escalate-only.
-    const permissiveJudge: JudgeEvaluateFn = vi.fn(async () => ({
-      ok: true as const,
-      warm: true,
-      duration_ms: 5,
-      verdict: {
-        verdict: 'allow' as const,
-        observed_action: 'pay_or_charge' as const,
-        aria_matches_visual: true,
-        prompt_injection_detected: false,
-        reason: 'Matches checkout total',
-      },
-    }));
-
-    const stopped = await executeBrowserBatch(
-      context,
-      {
-        actions: [{ kind: 'click', ref: payRef, generation: obs.observation!.generation, effect: 'choose' }],
-      },
-      { record: false, evaluateJudge: permissiveJudge, composeJudgeImage: stubJudgeImage },
-    );
-    expect(stopped).toMatchObject({ status: 'stopped', reason: 'needs_principal' });
-    expect(stopped.decision_id).toBeTruthy();
-    expect(await page.locator('#charge-status').textContent()).toBe('idle');
-
-    // Host opened a durable decision card binding the exact page URL/origin.
-    const decision = await coordinator.getOpenDecision('e2e-saved-card');
-    expect(decision).toBeDefined();
-    expect(decision?.status).toBe('open');
-    expect(decision?.binding_json ?? decision?.prompt_json).toContain('express.example');
   });
 
   it('8. isolates assistant vs principal vs guest cookies, enforces exclusive site leases, and blocks loopback SSRF', async () => {

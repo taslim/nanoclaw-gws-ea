@@ -62,36 +62,41 @@ function siteShares(actions: readonly BrowserAction[], frames: FieldFrames): Map
   return shares;
 }
 
+/** The stored values a job may give each site, as `site value_id`. */
+export async function disclosedValues(db: DbDriver, jobId: string): Promise<Set<string>> {
+  const rows = await db.all<{ site: string; value_id: string }>(
+    'SELECT site, value_id FROM gws_ea_browser_disclosures WHERE job_id = ?',
+    jobId,
+  );
+  return new Set(rows.map((row) => `${row.site} ${row.value_id}`));
+}
+
 /**
- * `personal_data` when a batch whose refs `frames` pinned would give a website one of the principal's
- * addresses, or a stored value job `jobId` has no disclosure for on that site. Read through `db`, the job's
- * store; a batch that types, selects, uploads and opens nothing reads nothing.
+ * Why a batch whose refs `frames` pinned may not run: it would give a website one of the principal's addresses, or a
+ * stored value job `jobId` has no disclosure for on that site. Read through `db`, the job's store; a batch that types,
+ * selects, uploads and opens nothing reads nothing.
  */
 export async function personalDataStop(
   db: DbDriver,
   jobId: string,
   actions: readonly BrowserAction[],
   frames: FieldFrames,
-): Promise<'personal_data' | undefined> {
+): Promise<string | undefined> {
   const shares = siteShares(actions, frames);
   if (shares.size === 0) return undefined;
   const data = await loadPersonalData(db);
   if (data.empty) return undefined;
   const readings = [...shares].map(([site, fields]) => ({ site, ...data.read(fields) }));
-  if (readings.some((reading) => reading.principalAddress)) return 'personal_data';
-  const given = readings.filter((reading) => reading.values.length > 0);
-  if (given.length === 0) return undefined;
-  const disclosed = new Set(
-    (
-      await db.all<{ site: string; value_id: string }>(
-        'SELECT site, value_id FROM gws_ea_browser_disclosures WHERE job_id = ?',
-        jobId,
-      )
-    ).map((row) => `${row.site} ${row.value_id}`),
+  if (readings.some((reading) => reading.principalAddress))
+    return "This is the principal's own email address, which no website may receive. Use the assistant's web address.";
+  if (!readings.some((reading) => reading.values.length > 0)) return undefined;
+  const disclosed = await disclosedValues(db, jobId);
+  const missing = readings.flatMap(({ site, values }) =>
+    values
+      .filter(({ id }) => site === undefined || !disclosed.has(`${site} ${id}`))
+      .map(({ id, kind }) => `${id} (${kind}) on ${site ?? 'an unreadable frame'}`),
   );
-  return given.some(({ site, values }) =>
-    values.some(({ id }) => site === undefined || !disclosed.has(`${site} ${id}`)),
-  )
-    ? 'personal_data'
-    : undefined;
+  if (missing.length === 0) return undefined;
+  /** to: browser */
+  return `This errand has no disclosure for ${missing.join(', ')}. Report that with errand_report, so the agent that started the errand can disclose it.`;
 }

@@ -849,7 +849,13 @@ describe('watch-bound pay enforcement', () => {
         operation: 'commit',
         target: { ref: 'e1', generation: 1 },
         watch_id: watchId,
-        summary: { merchant: 'Other', total: '40.00', currency: 'USD', items: ['Ticket'] },
+        summary: {
+          merchant: 'Other',
+          total: '40.00',
+          currency: 'USD',
+          items: ['Ticket'],
+          payment_method: 'Visa ending in 4242',
+        },
       }),
     );
     expect(offSite).toMatchObject({ status: 'stopped', reason: 'blocked_policy', cause: 'watch_site_mismatch' });
@@ -862,7 +868,13 @@ describe('watch-bound pay enforcement', () => {
         operation: 'commit',
         target: { ref: 'e1', generation: 1 },
         watch_id: watchId,
-        summary: { merchant: 'Tickets', total: '49.00', currency: 'USD', items: ['Ticket'] },
+        summary: {
+          merchant: 'Tickets',
+          total: '49.00',
+          currency: 'USD',
+          items: ['Ticket'],
+          payment_method: 'Visa ending in 4242',
+        },
       }),
     );
     expect(overBounds).toMatchObject({ status: 'stopped', reason: 'needs_principal', cause: 'terms_over_bounds' });
@@ -893,7 +905,13 @@ describe('watch-bound pay enforcement', () => {
         operation: 'commit',
         target: { ref: 'e1', generation: 1 },
         watch_id: watchId,
-        summary: { merchant: 'Tickets', total: '40.00', currency: 'USD', items: ['Ticket'] },
+        summary: {
+          merchant: 'Tickets',
+          total: '40.00',
+          currency: 'USD',
+          items: ['Ticket'],
+          payment_method: 'Visa ending in 4242',
+        },
       }),
     );
     expect(calConflict).toMatchObject({ status: 'stopped', reason: 'blocked_policy', cause: 'calendar_conflict' });
@@ -906,7 +924,13 @@ describe('watch-bound pay enforcement', () => {
         operation: 'commit',
         target: { ref: 'e1', generation: 1 },
         watch_id: watchId,
-        summary: { merchant: 'Tickets', total: '40.00', currency: 'USD', items: ['Ticket'] },
+        summary: {
+          merchant: 'Tickets',
+          total: '40.00',
+          currency: 'USD',
+          items: ['Ticket'],
+          payment_method: 'Visa ending in 4242',
+        },
       }),
     );
     expect(calError).toMatchObject({ status: 'stopped', reason: 'blocked_policy', cause: 'calendar_unavailable' });

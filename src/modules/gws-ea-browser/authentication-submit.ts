@@ -1,26 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { selectors, type BrowserContext, type CDPSession, type ElementHandle, type Frame } from 'playwright-core';
 
-import {
-  ARM_INPUT_SOURCE,
-  dispatchGuardedInput,
-  frameContentTransform,
-  inputFrameTransforms,
-  installRecipientProbe,
-  type ApprovedInput,
-  type InputOutcome,
-} from './approved-input.js';
-import { isRecord } from '../../gws-ea/validation.js';
-import { FIND_CLICK_POINT_SOURCE, type ClickPoint } from './click.js';
-import { attachFrameTarget, bounded, frameTreeFrames, type FrameTreeNode } from './page-targets.js';
-
-const exactNodeRootsSource = String.raw`
-  const exactNodeRoots = (doc = document) => {
-    const roots = [doc];
-    for (let index = 0; index < roots.length; index++)
-      for (const element of roots[index].querySelectorAll('*')) if (element.shadowRoot) roots.push(element.shadowRoot);
-    return roots;
-  };`;
+import { attachFrameTarget, frameTreeFrames } from './page-targets.js';
 
 /**
  * Shared isolated-world root-match + WeakSet event filter for exact-node handoffs (`arm()`).
@@ -29,7 +10,12 @@ const exactNodeRootsSource = String.raw`
  * instance eliminates slotted double-fire while still failing closed on forged second dispatches.
  */
 export const EXACT_NODE_HANDOFF_SOURCE = String.raw`
-  ${exactNodeRootsSource}
+  const exactNodeRoots = () => {
+    const roots = [document];
+    for (let index = 0; index < roots.length; index++)
+      for (const element of roots[index].querySelectorAll('*')) if (element.shadowRoot) roots.push(element.shadowRoot);
+    return roots;
+  };
   const exactNodeFilter = () => {
     const seen = new WeakSet();
     return (event) => {
@@ -41,7 +27,7 @@ export const EXACT_NODE_HANDOFF_SOURCE = String.raw`
   };
 `;
 
-export const nativeWorldName = 'gws-ea-native-authentication';
+const worldName = 'gws-ea-native-authentication';
 // Unlike ElementHandle.evaluate/dispatchEvent, a contentScript selector runs in
 // Playwright's isolated utility world. The selector receives the exact handle as
 // its root; its only input is an unpredictable host event name, never JavaScript.
@@ -74,7 +60,6 @@ export async function prepareAuthenticationIsolation(
       registered = selectors.register(name, selectorSource, { contentScript: true }).then(() => name);
       latestRegisteredSelector = registered;
     }
-    registered = Promise.all([registered, installRecipientProbe(context)]).then(([selector]) => selector);
     contextSelectors.set(context, registered);
   }
   await registered;
@@ -108,15 +93,14 @@ export interface NativeCredentialFacts {
   override: { action: string; method: string; target: string } | null;
   form: { action: string; method: string; target: string; fields: NativeFieldFacts[] } | null;
 }
-interface NativeBinding<T> {
+export interface NativeCredentialBinding {
   frameId: string;
   loaderId: string;
   controlBackendNodeId: number;
   /** Null for a field or control outside any form: a JS-controlled, no-form flow. */
   formBackendNodeId: number | null;
-  facts: T;
+  facts: NativeCredentialFacts;
 }
-export type NativeCredentialBinding = NativeBinding<NativeCredentialFacts>;
 interface NativeFrameTree {
   frame: { id: string; loaderId: string; url: string; urlFragment?: string };
   childFrames?: NativeFrameTree[];
@@ -170,7 +154,7 @@ async function withBoundNodes<T>(
   document: { readonly frameId: string; readonly loaderId: string },
   backendNodeIds: readonly number[],
   refused: T,
-  operation: (session: CDPSession, objectIds: readonly string[], frameTree: FrameTreeNode) => Promise<T>,
+  operation: (session: CDPSession, objectIds: readonly string[]) => Promise<T>,
 ): Promise<T> {
   let attached: Awaited<ReturnType<typeof attachFrameTarget>>;
   try {
@@ -184,14 +168,13 @@ async function withBoundNodes<T>(
   const objectGroup = `gws-ea-auth-${randomUUID()}`;
   try {
     const objectIds: string[] = [];
-    let tree: FrameTreeNode;
     try {
-      tree = (await session.send('Page.getFrameTree')).frameTree;
-      const selected = frameTreeFrames(tree).find((listed) => listed.id === document.frameId);
+      const { frameTree } = await session.send('Page.getFrameTree');
+      const selected = frameTreeFrames(frameTree).find((listed) => listed.id === document.frameId);
       if (!selected || selected.loaderId !== document.loaderId) return refused;
       const { executionContextId } = await session.send('Page.createIsolatedWorld', {
         frameId: document.frameId,
-        worldName: nativeWorldName,
+        worldName,
       });
       for (const backendNodeId of backendNodeIds) {
         const resolved = await session.send('DOM.resolveNode', { backendNodeId, executionContextId, objectGroup });
@@ -202,7 +185,7 @@ async function withBoundNodes<T>(
     } catch (_error) {
       return refused;
     }
-    return await operation(session, objectIds, tree);
+    return await operation(session, objectIds);
   } finally {
     await session.send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => undefined);
     await session.detach().catch(() => undefined);
@@ -453,14 +436,14 @@ function chosenFrame(tree: NativeFrameTree, frame: Frame, owner: Frame): NativeF
   return candidates.length === 1 ? candidates[0] : undefined;
 }
 
-type NativeFacts = { action: NativeActionFacts; credential: NativeCredentialFacts; review: true };
-
-/** Transfer exact DOM identity between public APIs without mutable DOM markers. */
-async function inspectNativeNode<K extends keyof NativeFacts>(
+/**
+ * Transfer exact DOM identity between public APIs without mutable DOM markers. A credential field or control may stand
+ * outside any form.
+ */
+export async function inspectNativeCredentialControl(
   element: ElementHandle,
   frame: Frame,
-  kind: K,
-): Promise<NativeBinding<NativeFacts[K]> | undefined> {
+): Promise<NativeCredentialBinding | undefined> {
   const registered = contextSelectors.get(frame.page().context());
   if (!registered) return undefined;
   const selectorName = await registered;
@@ -479,14 +462,7 @@ async function inspectNativeNode<K extends keyof NativeFacts>(
     const { frameTree } = await session.send('Page.getFrameTree');
     const selected = chosenFrame(frameTree, frame, owner);
     if (!selected?.frame.loaderId || (await element.ownerFrame()) !== frame) return undefined;
-    if (kind === 'action' && selected !== frameTree)
-      await bounded(inputFrameTransforms(session, frameTree, selected.frame.id));
-    const readNode =
-      kind === 'action' ? readActionNode : kind === 'review' ? 'node => node.isConnected' : 'readCredentialNode';
-    const isolated = await session.send('Page.createIsolatedWorld', {
-      frameId: selected.frame.id,
-      worldName: nativeWorldName,
-    });
+    const isolated = await session.send('Page.createIsolatedWorld', { frameId: selected.frame.id, worldName });
     contextId = isolated.executionContextId;
     await session.send('Runtime.evaluate', {
       contextId,
@@ -513,10 +489,10 @@ async function inspectNativeNode<K extends keyof NativeFacts>(
       expression: `(() => {
         ${readControlSource}
         const slot = globalThis[${JSON.stringify(eventName)}];
-        return slot.count === 1 && slot.control ? (${readNode})(slot.control) : null;
+        return slot.count === 1 && slot.control ? readCredentialNode(slot.control) : null;
       })()`,
     });
-    const facts = factsResult.result.value as NativeFacts[K] | null | undefined;
+    const facts = factsResult.result.value as NativeCredentialFacts | null | undefined;
     if (factsResult.exceptionDetails || !facts) return undefined;
     const ids: Array<number | null> = [];
     for (const name of ['control', 'form'] as const) {
@@ -561,16 +537,7 @@ async function inspectNativeNode<K extends keyof NativeFacts>(
   }
 }
 
-/** The same exact-node handoff for a credential field or control, which may stand outside any form. */
-export function inspectNativeCredentialControl(
-  element: ElementHandle,
-  frame: Frame,
-): Promise<NativeCredentialBinding | undefined> {
-  return inspectNativeNode(element, frame, 'credential');
-}
-
-// Both readers use the same precedence, but run independently in the page
-// and in the isolated world. Never trust a name supplied by page overrides.
+/** The name a person reads on a control. */
 export const ACTION_LABEL_SOURCE = String.raw`node => {
   const labelled = (node.getAttribute('aria-labelledby') || '').split(/\s+/u)
     .map(id => id && node.getRootNode().getElementById(id)?.textContent?.trim()).filter(Boolean).join(' ');
@@ -580,466 +547,3 @@ export const ACTION_LABEL_SOURCE = String.raw`node => {
   return [node.getAttribute('aria-label'), labelled, visible, node.getAttribute('title')]
     .map(value => (value || '').replace(/\s+/gu, ' ').trim()).find(Boolean) || '';
 }`;
-
-interface NativeActionFacts {
-  /** Rendered terms live only for this inspection. Only the digest is persisted. */
-  readonly document: string;
-  readonly origin: string;
-  readonly label: string;
-  readonly tag: string;
-  readonly id: string;
-  readonly name: string;
-  readonly type: string;
-  readonly href: string;
-  readonly action: string;
-  readonly method: string;
-  readonly target: string;
-  readonly payment: boolean;
-}
-
-const readActionNode = String.raw`(node, predictClick = false) => {
-  if (node.ownerDocument !== document || !globalThis.gwsEaInputGuard?.ready()) return null;
-  const facts = readCredentialNode(node);
-  if (!facts || facts.disabled || node.getAttribute('aria-disabled') === 'true' || !(node instanceof HTMLElement)) return null;
-  const label = (${ACTION_LABEL_SOURCE})(node);
-  ${exactNodeRootsSource}
-  // Bind what each choice submits, including inherited fieldset and optgroup
-  // disabling. Only read values on options, radios and checkboxes.
-  const owner = formFor(node);
-  const choice = field => {
-    const identity = [field.type, field.name, field.form === owner, field.matches(':disabled')];
-    if (field.tagName === 'SELECT')
-      return [...identity, Array.from(field.selectedOptions, item => [item.index, item.label, item.value, item.matches(':disabled')])];
-    let checked = field.checked;
-    if (predictClick) {
-      if (field === node) checked = node.type === 'radio' || !checked;
-      else if (node.type === 'radio' && field.type === 'radio' && node.name && field.name === node.name &&
-          field.getRootNode() === node.getRootNode() && field.form === owner) checked = false;
-    }
-    return [...identity, checked, field.value];
-  };
-  const hasPaymentField = root => {
-    if (root.querySelector('input[autocomplete*="cc-" i],select[autocomplete*="cc-" i],iframe[title*="payment" i],iframe[title*="card number" i]')) return true;
-    const cardField = /(?:card|cc)[_ -]?num|cvc|cvv/iu;
-    return Array.from(root.querySelectorAll('input')).some(input => cardField.test(input.name) || cardField.test(input.id));
-  };
-  // Totals and terms are often outside the form. Bind the rendered document
-  // and its enclosing same-origin documents, including history-only URL changes.
-  // Never read free-text or password input values. A cross-origin boundary fails closed.
-  // A ticking hold must not invalidate every review. Only elide a clock
-  // with a countdown label, never event times, amounts or unlabelled numbers.
-  const countdown = /\b(time (?:remaining|left)|(?:ends?|expires?) in)(\s*:?\s*)\d{1,3}:[0-5]\d(?::[0-5]\d)?(?=\s|$)/giu;
-  const instrument = /[•*·x]{3,}\s*\d{4}|\b(?:visa|mastercard|amex|card)\s+(?:ending(?: in)?\s+)?\d{4}\b/iu;
-  const paymentTerms = /\b(?:payment\s+(?:method|details)|pay\s+(?:now|with)|card\s+(?:ending|number|on file)|charge(?:d)?\s+(?:your|my|the)|credit card|debit card|auto[- ]?renew)\b/iu;
-  // innerText stops at shadow boundaries. A range also covers bare text
-  // directly under the root and display:contents wrappers without a box.
-  const renderedTerms = (view, root) => {
-    const walker = view.document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
-    const range = view.document.createRange();
-    const parts = [];
-    const fragments = [];
-    let lastBlock;
-    for (let text = walker.nextNode(); text; text = walker.nextNode()) {
-      if (text.nodeType !== Node.TEXT_NODE) {
-        if (text.tagName === 'BR') lastBlock = undefined;
-        continue;
-      }
-      const parent = text.parentElement || root.host;
-      if (parent.closest('script, style, textarea, input') || parent.isContentEditable) continue;
-      range.selectNodeContents(text);
-      if (!range.getClientRects().length || view.getComputedStyle(parent).visibility !== 'visible') continue;
-      // Concatenate inline runs (Pay<b>ment</b>), keeping the word boundary
-      // at a new paragraph or line break even when the HTML has no whitespace.
-      let block = parent;
-      while (block.parentElement && /^(?:inline.*|contents)$/.test(view.getComputedStyle(block).display))
-        block = block.parentElement;
-      fragments.push(text.data);
-      if (block !== lastBlock) parts.push(text.data);
-      else parts[parts.length - 1] += text.data;
-      lastBlock = block;
-    }
-    // CSS can separate adjacent inline labels without a text space.
-    // Check those boundaries for payment indicators too.
-    if (fragments.length !== parts.length)
-      paymentField ||= instrument.test(fragments.join(' ')) || paymentTerms.test(fragments.join(' '));
-    return parts;
-  };
-  const documents = [];
-  let paymentField = false;
-  for (let view = window; ; view = view.parent) {
-    const body = view.document.body;
-    if (!body) return null;
-    const choices = [];
-    const rendered = [];
-    for (const root of exactNodeRoots(view.document)) {
-      // Keep Chrome’s fast layout-aware innerText for ordinary pages. Rich
-      // text editors put the actual draft in text nodes, unlike input.value.
-      if (root === view.document && !body.isContentEditable &&
-          !body.querySelector('[contenteditable], textarea')) {
-        rendered.push(body.innerText);
-      } else {
-        const parts = renderedTerms(view, root === view.document ? body : root);
-        if (parts.length) rendered.push(parts.join(' '));
-      }
-      paymentField ||= hasPaymentField(root);
-      for (const field of root.querySelectorAll('select, input[type=radio], input[type=checkbox]')) choices.push(choice(field));
-    }
-    const terms = rendered.map(part => part.replace(countdown, '$1$2[countdown]')).join('\n');
-    documents.push([view.location.href, terms, choices]);
-    if (view === view.top) break;
-  }
-  const text = documents.map(([, rendered]) => rendered).join('\n');
-  // A brand name alone is common in presale or sponsorship copy. Look for
-  // an actual payment field, an instrument, a charge or a paying action.
-  const chargeAction = /\b(?:pay|paypal|purchase|subscribe|donate|buy now|place (?:your )?order|confirm (?:and )?payment)\b/iu;
-  const payment = paymentField ||
-    instrument.test(text) || paymentTerms.test(text) || chargeAction.test(label) || chargeAction.test(facts.label) ||
-    chargeAction.test(node.innerText || '');
-  return {document: JSON.stringify(documents), origin: globalThis.origin, label, tag: facts.tag.toLowerCase(), id: facts.id, name: facts.name,
-    type: facts.type, href: facts.href, action: facts.override?.action || facts.form?.action || '',
-    method: facts.override?.method || facts.form?.method || '', target: facts.override?.target || facts.form?.target || '', payment};
-}`;
-
-/** Inspect an approval target using the same exact node handoff as a credential action. */
-export async function inspectNativeActionControl(element: ElementHandle): Promise<NativeActionBinding | undefined> {
-  const frame = await element.ownerFrame().catch(() => null);
-  return frame ? inspectNativeNode(element, frame, 'action') : undefined;
-}
-
-export type NativeActionBinding = NativeBinding<NativeActionFacts>;
-
-interface ReviewTarget {
-  readonly binding?: NativeActionBinding;
-  readonly point?: ClickPoint;
-  readonly pointer: boolean;
-  readonly timeout: number;
-}
-
-// Check the exact control and its rendered terms on each frame. Both the
-// hit test and geometry must come from Chrome, even if a page patches them.
-// The observer also detects opaque overlays that pass pointer events through.
-const WATCH_REVIEW_SOURCE = `function(expected, point, pointer, timeout) {
-  const el = this;
-  const exposed = ${FIND_CLICK_POINT_SOURCE};
-  ${readControlSource}
-  ${exactNodeRootsSource}
-  const read = ${readActionNode};
-  const terms = JSON.stringify(expected);
-  const initial = el.getBoundingClientRect();
-  const aim = pointer && !point ? exposed(el) : null;
-  const width = innerWidth, height = innerHeight;
-  // An unobstructed hit alone does not prove that a transparent or
-  // filtered control (or its embedding frame) can be seen.
-  const painted = () => {
-    for (let node = aim?.label ?? el; node; node = node.assignedSlot || node.parentElement || node.getRootNode().host) {
-      const css = getComputedStyle(node);
-      if (css.opacity !== '1' || css.filter !== 'none' || css.maskImage !== 'none') return false;
-    }
-    return true;
-  };
-  const matches = () => {
-    if (!el.isConnected || !el.checkVisibility({opacityProperty:true, visibilityProperty:true})) return false;
-    if (innerWidth !== width || innerHeight !== height || !painted()) return false;
-    const now = el.getBoundingClientRect();
-    if (now.x !== initial.x || now.y !== initial.y || now.width !== initial.width || now.height !== initial.height)
-      return false;
-    if (expected && JSON.stringify(read(el)) !== terms) return false;
-    if (point) return el.ownerDocument.elementFromPoint(point.x, point.y) === el;
-    if (!pointer) return true;
-    const current = exposed(el);
-    return !!aim && !!current && current.label === aim.label && current.x === aim.x && current.y === aim.y &&
-      JSON.stringify(current.position) === JSON.stringify(aim.position);
-  };
-  if (!matches()) return null;
-  // Chrome reports even a tiny inset over the centre as occlusion of
-  // the whole button. Only allow an alternative that also passes Chrome's
-  // paint hit test with pointer-events:none layers included.
-  let state = 'pending';
-  const observe = entries => {
-    for (const entry of entries) {
-      const next = entry.isVisible ? 'visible' : 'obscured';
-      state = entry.isIntersecting && (state === 'pending' || state === next) ? next : 'changed';
-    }
-  };
-  const observer = new IntersectionObserver(observe, { trackVisibility: true, delay: 100 });
-  observer.observe(el);
-  const check = () => {
-    try {
-      if (state !== 'changed' && matches()) {
-        // Chrome coalesces visibility changes for at least 100 ms. A cover
-        // can be present only on the frame used for the JPEG. Drain each
-        // frame before requesting a fresh initial visibility sample.
-        observe(observer.takeRecords());
-        observer.unobserve(el);
-        observer.observe(el);
-        frame = requestAnimationFrame(check);
-        return;
-      }
-    } catch { /* A temporarily unreadable ancestor invalidates this capture. */ }
-    state = 'changed';
-  };
-  let frame = requestAnimationFrame(check);
-  const stop = () => {
-    observer.disconnect();
-    cancelAnimationFrame(frame);
-  };
-  // A lost protocol reply may leave the host without the cleanup handle.
-  const expiry = setTimeout(() => {
-    state = 'changed';
-    stop();
-  }, timeout);
-  return {
-    sample: aim && { width, height, inset: aim.position !== 'center', x: aim.x, y: aim.y },
-    label: aim?.label,
-    finish() {
-      clearTimeout(expiry);
-      observe(observer.takeRecords());
-      stop();
-      return matches() ? state : 'changed';
-    }
-  };
-}`;
-
-interface ReviewSample extends ClickPoint {
-  readonly width: number;
-  readonly height: number;
-  readonly inset: boolean;
-}
-
-interface ReviewLayer {
-  readonly session: CDPSession;
-  readonly watchId: string;
-  readonly backendNodeId: number;
-  readonly root: boolean;
-  readonly sample: ReviewSample;
-}
-
-function isReviewSample(value: unknown): value is ReviewSample {
-  return (
-    isRecord(value) &&
-    typeof value.inset === 'boolean' &&
-    typeof value.width === 'number' &&
-    value.width > 0 &&
-    typeof value.height === 'number' &&
-    value.height > 0 &&
-    typeof value.x === 'number' &&
-    Number.isFinite(value.x) &&
-    typeof value.y === 'number' &&
-    Number.isFinite(value.y)
-  );
-}
-
-/** The painted node may be the exact label hit by the pointer. Comparing
- * backend ids also rejects a click-through cover inside the same button. */
-async function paintedLabel({ session, watchId }: ReviewLayer, backendNodeId: number): Promise<boolean> {
-  const { result, exceptionDetails } = await session.send('Runtime.callFunctionOn', {
-    objectId: watchId,
-    functionDeclaration: 'function(){return this.label;}',
-  });
-  if (exceptionDetails || !result.objectId) return false;
-  const { node } = await session.send('DOM.describeNode', { objectId: result.objectId, depth: 0 });
-  return node.backendNodeId === backendNodeId;
-}
-
-/** Follow the button's one exposed point, never an arbitrary clear part of
- * its iframe. A local child shares the target's hit test and backend ids.
- * At a process boundary the host target can see only the embedding frame. */
-async function reviewPointVisible(layers: readonly ReviewLayer[]): Promise<boolean> {
-  if (!layers.at(-1)?.root) return false;
-  let { x, y } = layers[0].sample;
-  let expected = layers[0];
-  for (const [index, layer] of layers.entries()) {
-    const child = layers[index - 1];
-    // Content quads already include every ancestor in this CDP target.
-    // Project once from the leaf and once more per process boundary.
-    if (child && (index === 1 || child.root)) {
-      if (child.root) expected = layer;
-      const [a, b, c, d, left, top] = await frameContentTransform(layer.session, layer.backendNodeId);
-      const u = x / child.sample.width;
-      const v = y / child.sample.height;
-      x = left + a * u + c * v;
-      y = top + b * u + d * v;
-    }
-    if (!layer.root) continue;
-    const hit = await layer.session.send('DOM.getNodeForLocation', {
-      x: Math.floor(x),
-      y: Math.floor(y),
-      ignorePointerEventsNone: true,
-    });
-    if (
-      hit.backendNodeId !== expected.backendNodeId &&
-      (expected !== layers[0] || !(await paintedLabel(expected, hit.backendNodeId)))
-    )
-      return false;
-  }
-  return true;
-}
-
-/** Style rules can change and be restored without a single DOM mutation.
- * When a partial obstruction already masks visibility notifications, we
- * also require a stable layout and style pass in each renderer. */
-async function layoutRevision(layers: readonly ReviewLayer[], phase: 'before' | 'after'): Promise<string | undefined> {
-  const revisions = await Promise.all(
-    layers
-      .filter((layer) => layer.root)
-      .map(async ({ session }) => {
-        // withBoundNodes owns this short-lived CDP session and detaches it on every exit.
-        if (phase === 'before') await session.send('Performance.enable');
-        const { metrics } = await session.send('Performance.getMetrics');
-        const layout = metrics.find((metric) => metric.name === 'LayoutCount')?.value;
-        const styles = metrics.find((metric) => metric.name === 'RecalcStyleCount')?.value;
-        return Number.isSafeInteger(layout) && Number.isSafeInteger(styles) ? [layout, styles] : undefined;
-      }),
-  );
-  return revisions.every(Boolean) ? JSON.stringify(revisions) : undefined;
-}
-
-interface ReviewedImage<T> {
-  readonly visibility: 'observer' | 'verified_inset';
-  readonly value: T;
-}
-
-/** Reject a photograph when the pinned control, its terms or an embedding
- * frame moved or disappeared, including a change reversed before the reply. */
-export async function withNativeReviewTarget<T>(
-  handle: ElementHandle,
-  options: ReviewTarget,
-  capture: () => Promise<T>,
-): Promise<T | undefined> {
-  return (await watchReviewFrame(handle, options, capture, []))?.value;
-}
-
-async function watchReviewFrame<T>(
-  handle: ElementHandle,
-  options: ReviewTarget,
-  capture: () => Promise<T>,
-  layers: readonly ReviewLayer[],
-): Promise<ReviewedImage<T> | undefined> {
-  const frame = await handle.ownerFrame().catch(() => null);
-  if (!frame || (options.point && frame.parentFrame())) return undefined;
-  const bound = options.binding ?? (await inspectNativeNode(handle, frame, 'review'));
-  if (!bound) return undefined;
-  return withBoundNodes<ReviewedImage<T> | undefined>(
-    frame,
-    bound,
-    [bound.controlBackendNodeId],
-    undefined,
-    async (session, [objectId], tree) => {
-      const watch = await bounded(
-        session.send('Runtime.callFunctionOn', {
-          objectId,
-          functionDeclaration: WATCH_REVIEW_SOURCE,
-          arguments: [
-            { value: options.binding?.facts ?? null },
-            { value: options.point ?? null },
-            { value: options.pointer },
-            { value: options.timeout },
-          ],
-        }),
-      ).catch(() => undefined);
-      if (watch?.exceptionDetails || !watch?.result.objectId) return undefined;
-      let result: ReviewedImage<T> | undefined;
-      let stable: boolean;
-      try {
-        let path = layers;
-        if (options.pointer && !options.point) {
-          const proof = await bounded(
-            session.send('Runtime.callFunctionOn', {
-              objectId: watch.result.objectId,
-              functionDeclaration: 'function(){return this.sample;}',
-              returnByValue: true,
-            }),
-          ).catch(() => undefined);
-          const sample: unknown = proof?.result.value;
-          if (proof?.exceptionDetails || !isReviewSample(sample)) return undefined;
-          const root = tree.frame.id === bound.frameId;
-          path = [
-            ...layers,
-            { session, watchId: watch.result.objectId, backendNodeId: bound.controlBackendNodeId, root, sample },
-          ];
-        }
-        if (frame.parentFrame()) {
-          const owner = await frame.frameElement().catch(() => undefined);
-          if (!owner) return undefined;
-          try {
-            result = await watchReviewFrame(
-              owner,
-              { pointer: options.pointer, timeout: options.timeout },
-              capture,
-              path,
-            );
-          } finally {
-            await owner.dispose().catch(() => undefined);
-          }
-        } else if (path.some((layer) => layer.sample.inset)) {
-          const before = await bounded(layoutRevision(path, 'before')).catch(() => undefined);
-          if (!before || !(await bounded(reviewPointVisible(path)).catch(() => false))) return undefined;
-          const value = await capture();
-          if (!(await bounded(reviewPointVisible(path)).catch(() => false))) return undefined;
-          const after = await bounded(layoutRevision(path, 'after')).catch(() => undefined);
-          if (after !== before) return undefined;
-          result = { visibility: 'verified_inset', value };
-        } else result = { visibility: 'observer', value: await capture() };
-      } finally {
-        const checked = await bounded(
-          session.send('Runtime.callFunctionOn', {
-            objectId: watch.result.objectId,
-            functionDeclaration: 'function() {return this.finish();}',
-            returnByValue: true,
-          }),
-        ).catch(() => undefined);
-        const state: unknown = checked?.result.value;
-        stable =
-          !checked?.exceptionDetails &&
-          (state === 'visible' || (state === 'obscured' && result?.visibility === 'verified_inset'));
-      }
-      return stable ? result : undefined;
-    },
-  );
-}
-
-/** Arm the exact reviewed control before dispatching trusted input. */
-export async function activateNativeActionControl(
-  handle: ElementHandle,
-  binding: NativeActionBinding,
-  deadline: number,
-  stillAuthorized: () => Promise<boolean>,
-  input: ApprovedInput,
-): Promise<InputOutcome> {
-  const frame = await handle.ownerFrame().catch(() => null);
-  if (!frame || binding.facts.payment) return 'changed';
-  const nodes = [binding.controlBackendNodeId];
-  if (binding.formBackendNodeId !== null) nodes.push(binding.formBackendNodeId);
-  return withBoundNodes<InputOutcome>(frame, binding, nodes, 'changed', async (session, [control, form], tree) => {
-    if (!(await stillAuthorized().catch(() => false)) || !(Date.now() < deadline)) return 'changed';
-    const token = randomUUID();
-    const armed = await session
-      .send('Runtime.callFunctionOn', {
-        objectId: control,
-        arguments: [
-          { value: binding.facts },
-          form ? { objectId: form } : { value: null },
-          { value: deadline },
-          { value: input.kind === 'key' ? input.key : null },
-          { value: token },
-        ],
-        functionDeclaration: `function (expected, form, deadline, key, token) {
-        ${readControlSource}
-        const readAction = ${readActionNode};
-        ${ARM_INPUT_SOURCE}
-      }`,
-      })
-      .catch(() => undefined);
-    if (!armed?.result.objectId || armed.exceptionDetails) return 'changed';
-    return dispatchGuardedInput({
-      session,
-      guard: armed.result.objectId,
-      recipient: { page: frame.page(), worldName: nativeWorldName, token },
-      handle,
-      input,
-      deadline,
-      stillAuthorized,
-      frameTransforms: () => inputFrameTransforms(session, tree, binding.frameId),
-    });
-  });
-}

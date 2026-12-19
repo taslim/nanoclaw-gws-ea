@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import Database from 'better-sqlite3';
-import type { ElementHandle, Page } from 'playwright-core';
+import type { ElementHandle, Frame, JSHandle, Page } from 'playwright-core';
 
 import { getDb } from '../../db/connection.js';
 import { getSession } from '../../db/sessions.js';
@@ -16,13 +16,7 @@ import { resolveSystemSession, writeSessionMessage } from '../../session-manager
 import type { Session } from '../../types.js';
 import { getSessionsByAgentGroup } from '../../db/sessions.js';
 import { getBrowserJudgeAgentGroupId } from '../gws-ea-profile/db.js';
-import { isApprovedActivationKey } from './approved-input.js';
-import {
-  ACTION_LABEL_SOURCE,
-  inspectNativeActionControl,
-  withNativeReviewTarget,
-  type NativeActionBinding,
-} from './authentication-submit.js';
+import { ACTION_LABEL_SOURCE } from './authentication-submit.js';
 import { prepareClick } from './click.js';
 import {
   ErrandControlCoordinator,
@@ -34,14 +28,15 @@ import {
   type BrowserIdentityContext,
 } from './errands.js';
 import { BROWSER_JUDGE_SINGLETON_THREAD, ensureBrowserJudgeGroup } from './group.js';
-import { mainDocumentLoader, sanitizeBrowserUrl } from './page-privacy.js';
+import { mainDocumentLoader, redactPageText, sanitizeBrowserUrl } from './page-privacy.js';
+import { showsCharge } from './payment-types.js';
 
 export const JUDGE_VERDICT_DELIVERY_ACTION = 'judge_verdict';
 export const DEFAULT_JUDGE_TIMEOUT_MS = 12_000;
 export const JUDGE_DELIVERY_POLL_MS = 50;
 export const JUDGE_MAX_CONSECUTIVE_VETOES = 2;
 export const JUDGE_HEADER_HEIGHT_PX = 40;
-export const DEFAULT_DECISION_BINDING_TTL_MS = 10 * 60 * 1000;
+export const DECISION_TTL_MS = 30 * 60_000;
 
 export const PASSIVE_ACTION_PRIMITIVES = ['observe', 'scroll', 'wait', 'hover', 'tabs'] as const;
 export const MUTATING_ACTION_PRIMITIVES = [
@@ -96,6 +91,7 @@ export interface BrowserJudgeTrustedFacts {
   readonly target_aria_name?: string;
   readonly target_href?: string;
   readonly target_form_action?: string;
+  readonly target_confirm_dialog?: string;
   readonly target_box?: TargetBox;
   readonly watch_bounds?: Record<string, unknown>;
   readonly declared_payment?: Record<string, unknown>;
@@ -140,8 +136,10 @@ export interface OneUseDecisionBinding {
   readonly document_url: string;
   readonly target_digest: string;
   readonly material_facts_digest: string;
-  /** The reviewed consequence and amount, checked against the fresh verdict on use. */
-  readonly review_digest?: string;
+  /** What the reviewed screenshot showed the action doing. */
+  readonly observed_action: ObservedActionKind;
+  /** The question the site asks in a pop-up of its own, which the approval also answers. */
+  readonly confirm_dialog?: string;
   readonly expires_at: string;
 }
 
@@ -211,7 +209,8 @@ export const PRINCIPAL_COMMIT_DECLARED_EFFECTS = new Set<BrowserActionEffect>([
   'send',
   'pay_via_pay_tool',
 ]);
-const SPEND_NONE_BLOCKED_OBSERVED = new Set<ObservedActionKind>(['pay_or_charge', 'submit_order_or_booking']);
+/** Actions too slight to need a fresh answer when an approved control turns out to do only this. */
+const SLIGHT_OBSERVED = new Set<ObservedActionKind>(['browse_or_filter', 'form_fill_or_select', 'uncertain']);
 const ACTIVATION_KEYS = new Set(['Enter', 'NumpadEnter', 'Space', 'Spacebar', ' ']);
 const NON_ACTIVATION_KEYS = new Set([
   'ArrowUp',
@@ -244,11 +243,6 @@ export function isPassiveActionPrimitive(primitive: BrowserActionPrimitive): pri
   return PASSIVE_SET.has(primitive);
 }
 
-/** Clicks and key presses need a bound control at review and again at input. */
-export function needsInputBinding(primitive: BrowserActionPrimitive): primitive is 'click' | 'key' {
-  return primitive === 'click' || primitive === 'key';
-}
-
 export function isActivationKey(keyName?: string): boolean {
   const trimmed = keyName?.trim();
   if (!trimmed) return true;
@@ -273,18 +267,6 @@ export function isJudgeEligiblePrimitive(input: {
   return true;
 }
 
-/** Only defer a denied input if the judge can review it and the dispatcher
- * can redeem it against the exact control. A point has no stable identity. */
-export function principalInputReview(input: {
-  readonly primitive: BrowserActionPrimitive;
-  readonly keyName?: string;
-}): 'bound' | 'takeover' | 'other' {
-  if (input.primitive === 'coordinate_click') return 'takeover';
-  if (!needsInputBinding(input.primitive)) return 'other';
-  if (input.primitive === 'key' && !isApprovedActivationKey(input.keyName)) return 'takeover';
-  return isJudgeEligiblePrimitive(input) ? 'bound' : 'takeover';
-}
-
 export interface Layer2TriggerInput {
   readonly errand: Pick<BrowserErrandRow, 'identity_context' | 'principal_touched'>;
   readonly mandate: BrowserErrandMandate;
@@ -292,8 +274,6 @@ export interface Layer2TriggerInput {
   readonly declaredEffect: BrowserActionEffect;
   readonly keyName?: string;
   readonly isMutatingNavigate?: boolean;
-  readonly originHasPersistedState?: boolean;
-  readonly errandHadFillCredentials?: boolean;
   readonly isWakeToBook?: boolean;
   readonly isFormSubmitOrCheckout?: boolean;
 }
@@ -312,37 +292,17 @@ export function shouldInvokeMultimodalJudge(input: Layer2TriggerInput): boolean 
   );
 }
 
-export async function hasPersistedOriginState(page: Page, targetUrl: string): Promise<boolean> {
-  if (!URL.canParse(targetUrl)) return true;
-  const parsed = new URL(targetUrl);
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-  /* eslint-disable no-catch-all/no-catch-all -- unreadable storage in persistent assistant Chrome fails closed to invoking the verifier */
-  try {
-    if ((await page.context().cookies([parsed.origin])).length > 0) return true;
-    const currentUrl = page.url();
-    if (URL.canParse(currentUrl) && new URL(currentUrl).origin === parsed.origin) {
-      const hasStorage = (await page.evaluate(
-        '(() => { try { return window.localStorage.length > 0 || window.sessionStorage.length > 0; } catch { return true; } })()',
-      )) as boolean;
-      if (hasStorage) return true;
-    }
-    return false;
-  } catch {
-    return true;
-  }
-  /* eslint-enable no-catch-all/no-catch-all */
-}
-
 const pageNavigationEpochs = new WeakMap<Page, { count: number }>();
 
+/** Counts main-document navigations only. Ads, analytics and chat frames navigate on their own at any time. */
 export function pageNavigationEpoch(page: Page): number {
   let state = pageNavigationEpochs.get(page);
   if (!state) {
     state = { count: 1 };
     pageNavigationEpochs.set(page, state);
     if (typeof page.on === 'function')
-      page.on('framenavigated', () => {
-        state!.count += 1;
+      page.on('framenavigated', (frame) => {
+        if (frame === page.mainFrame()) state!.count += 1;
       });
   }
   return state.count;
@@ -356,20 +316,23 @@ interface RawHandleFacts {
   readonly href: string;
   readonly formAction: string;
   readonly textContent: string;
+  /** When this document began loading, which tells a reloaded frame from the one that was reviewed. */
+  readonly documentStart: number;
 }
 
-const WITNESS_LABEL_LIMIT = 200;
+/** The longest name an approval card shows. One character more is read, so that a longer one can be told apart. */
+export const CONTROL_NAME_LIMIT = 300;
 const READ_HANDLE_FACTS_FN = new Function(
   'el',
-  `if(!el||!el.isConnected)return{connected:false,tag:'',role:'',accessibleName:'',href:'',formAction:'',textContent:''};
+  `if(!el||!el.isConnected)return{connected:false,tag:'',role:'',accessibleName:'',href:'',formAction:'',textContent:'',documentStart:0};
 const tag=String(el.tagName||'').toLowerCase(),er=el.getAttribute('role')||'';
 const role=er||(tag==='button'?'button':tag==='a'&&el.hasAttribute('href')?'link':tag==='select'?'combobox':tag==='input'?'input:'+String(el.getAttribute('type')||'text').toLowerCase():tag);
 const text=String(el.textContent||'').replace(/\\s+/gu,' ').trim().slice(0,240);
-const accessibleName=(${ACTION_LABEL_SOURCE})(el).slice(0,${WITNESS_LABEL_LIMIT});
+const accessibleName=(${ACTION_LABEL_SOURCE})(el).slice(0,${CONTROL_NAME_LIMIT + 1});
 const href=tag==='a'?String(el.href||''):String(el.getAttribute('href')||'');
 const formEl=tag==='button'||tag==='input'?el.form:el.closest('form');
 const formAction=String((tag==='button'||tag==='input'?el.getAttribute('formaction'):null)||(formEl?formEl.getAttribute('action'):'')||'');
-return{connected:true,tag,role,accessibleName,href,formAction,textContent:text};`,
+return{connected:true,tag,role,accessibleName,href,formAction,textContent:text,documentStart:performance.timeOrigin};`,
 ) as (el: unknown) => RawHandleFacts;
 
 async function computeHandleSnapshot(
@@ -379,7 +342,7 @@ async function computeHandleSnapshot(
 ): Promise<PinnedHandleSnapshot | null> {
   if (page.isClosed()) return null;
   const navigationEpoch = pageNavigationEpoch(page);
-  const documentLoaderId = (await mainDocumentLoader(page).catch(() => undefined)) ?? 'unknown';
+  const mainLoaderId = (await mainDocumentLoader(page).catch(() => undefined)) ?? 'unknown';
   const ownerFrame = await handle.ownerFrame().catch(() => null);
   if (!ownerFrame || ownerFrame.isDetached()) return null;
   const frameUrl = ownerFrame.url();
@@ -404,7 +367,7 @@ async function computeHandleSnapshot(
   const textContentHash = sha256Hex(facts.textContent);
   const fields = {
     navigationEpoch,
-    documentLoaderId,
+    documentLoaderId: `${mainLoaderId}@${facts.documentStart}`,
     frameUrl,
     tag: facts.tag,
     role: facts.role,
@@ -418,30 +381,6 @@ async function computeHandleSnapshot(
 
 export const captureElementSnapshot = (page: Page, handle: ElementHandle): Promise<PinnedHandleSnapshot | null> =>
   computeHandleSnapshot(page, handle);
-
-export interface ConfirmationControl {
-  readonly label: string;
-  readonly digest: string;
-}
-
-/** Bind the exact button and owning document. A visual match alone cannot
- * distinguish two seats with identical labels, or a cross-origin checkout. */
-export async function confirmationControl(
-  witness: PinnedHandleWitness,
-  origin: string,
-): Promise<(ConfirmationControl & { readonly binding: NativeActionBinding }) | undefined> {
-  const control = await inspectNativeActionControl(witness.handle);
-  if (!control || control.facts.payment || control.facts.origin !== origin || origin === 'null') return undefined;
-  const { label, tag, href } = control.facts;
-  const snapshot = witness.snapshot;
-  if (
-    tag !== snapshot.tag ||
-    label.slice(0, WITNESS_LABEL_LIMIT) !== snapshot.accessibleName ||
-    (tag === 'a' && href !== snapshot.href)
-  )
-    return undefined;
-  return { label, digest: sha256Hex(JSON.stringify(control)), binding: control };
-}
 
 function wrapWitness(ref: string | null, handle: ElementHandle, snapshot: PinnedHandleSnapshot): PinnedHandleWitness {
   let disposed = false;
@@ -512,85 +451,108 @@ export async function verifyPinnedHandleWitness(
     : { ok: true, snapshot: after };
 }
 
-interface ReviewImage {
-  readonly jpeg: Buffer;
-  readonly witness?: PinnedHandleWitness;
-  readonly photographedControlDigest?: string;
-}
-
+/** The screenshot and the witness it shows. A control that moved or changed during the capture is photographed again. */
 async function captureReviewImage(
-  input: VerifyActionAlignmentInput,
+  page: Page,
   witness: PinnedHandleWitness | undefined,
-  origin: string,
-): Promise<ReviewImage | undefined> {
-  // Hiding the caret temporarily rewrites the inline style of every input,
-  // including checkboxes. A review must leave the observed document intact.
-  const screenshot = () => input.page.screenshot({ type: 'jpeg', quality: 65, scale: 'css', caret: 'initial' });
+): Promise<{ readonly jpeg: Buffer; readonly witness?: PinnedHandleWitness } | undefined> {
+  // Hiding the caret temporarily rewrites the inline style of every input.
+  const screenshot = () => page.screenshot({ type: 'jpeg', quality: 65, scale: 'css', caret: 'initial' });
   if (!witness) return { jpeg: await screenshot() };
-
-  // Geometry is deliberately absent from the semantic digest. Re-sample it
-  // around the JPEG and discard a shifted frame once before asking for a fresh action.
-  const { handle, snapshot } = witness;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const control = needsInputBinding(input.primitive) ? await confirmationControl(witness, origin) : undefined;
-    const candidate = await withNativeReviewTarget(
-      handle,
-      {
-        binding: control?.binding,
-        point: input.targetCoordinates,
-        pointer:
-          input.primitive === 'click' || input.primitive === 'coordinate_click' || input.primitive === 'download',
-        timeout: DEFAULT_JUDGE_TIMEOUT_MS,
-      },
-      async () => {
-        const before = await computeHandleSnapshot(input.page, handle);
-        if (!before?.box || before.digest !== snapshot.digest) return undefined;
-        const jpeg = await screenshot();
-        const after = await computeHandleSnapshot(input.page, handle);
-        if (!after?.box || after.digest !== snapshot.digest) return undefined;
-        // Playwright's boxes include movement of the frame itself, which the
-        // local renderer's bounding rectangle cannot see.
-        const a = before.box;
-        const b = after.box;
-        if (a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height)
-          return { jpeg, witness: { ...witness, snapshot: before }, photographedControlDigest: control?.digest };
-        return undefined;
-      },
-    );
-    if (candidate) return candidate;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const before = await computeHandleSnapshot(page, witness.handle);
+    if (!before?.box || before.digest !== witness.snapshot.digest) return undefined;
+    const jpeg = await screenshot();
+    const after = await computeHandleSnapshot(page, witness.handle);
+    if (!after?.box || after.digest !== witness.snapshot.digest) return undefined;
+    if (JSON.stringify(after.box) === JSON.stringify(before.box))
+      return { jpeg, witness: { ...witness, snapshot: before } };
   }
   return undefined;
 }
 
-export async function resolveCoordinatePinnedHandle(
+const ACTIVATES =
+  'button, a[href], summary, input, select, textarea, [role=button], [role=link], [role=checkbox], [role=radio], [role=switch], [role=tab], [role=option], [role^=menuitem]';
+// Both look through open shadow roots, whose host would otherwise stand in for every control inside it. A point on a
+// label or icon stands for the control around it, whose name says what pressing there does.
+const HIT_AT_FN = new Function(
+  'p',
+  `let hit = p && document.elementFromPoint(p.x, p.y);
+  for (let inner; (inner = hit?.shadowRoot?.elementFromPoint(p.x, p.y)) && inner !== hit; ) hit = inner;
+  if (!hit || /^i?frame$/i.test(hit.tagName)) return hit;
+  for (let n = hit; n; n = n.getRootNode().host) {
+    const control = n.closest('${ACTIVATES}');
+    if (control) return control;
+  }
+  return hit`,
+) as (p: { readonly x: number; readonly y: number } | null) => unknown;
+const FOCUSED_FN = new Function(
+  `let on = document.activeElement;
+  while (on?.shadowRoot?.activeElement) on = on.shadowRoot.activeElement;
+  return on`,
+) as () => unknown;
+const TAG_FN = new Function('el', "return String(el.tagName || '').toLowerCase()") as (el: unknown) => string;
+/**
+ * Maps a point into a frame's own viewport. Playwright's box for a nested frame skips outer borders and scaling. A
+ * turned, skewed or mirrored frame gives no point, so no control in it is offered by position.
+ */
+const INTO_FRAME_FN = new Function(
+  'el',
+  'p',
+  `for (let n = el; n; n = n.parentElement || n.getRootNode().host) {
+    const t = getComputedStyle(n), m = new DOMMatrix(t.transform === 'none' ? '' : t.transform);
+    if (!m.is2D || m.b || m.c || m.a <= 0 || m.d <= 0 || t.rotate !== 'none' || t.scale.includes('-')) return null;
+  }
+  const r = el.getBoundingClientRect(), s = getComputedStyle(el); return { x: (p.x - r.left) * (el.offsetWidth / r.width) - el.clientLeft - (parseFloat(s.paddingLeft) || 0), y: (p.y - r.top) * (el.offsetHeight / r.height) - el.clientTop - (parseFloat(s.paddingTop) || 0) }`,
+) as (el: unknown, p: { readonly x: number; readonly y: number }) => { readonly x: number; readonly y: number } | null;
+const UNIDENTIFIABLE_TAGS: ReadonlySet<string> = new Set(['canvas', 'iframe', 'html', 'body', 'embed', 'object']);
+
+/** Pins the element an input without a ref would reach, looking through embedded frames. Null when there is none. */
+async function pinInputTarget(
   page: Page,
-  x: number,
-  y: number,
+  find: (frame: Frame, owner: ElementHandle | undefined) => Promise<JSHandle>,
 ): Promise<PinnedHandleWitness | null> {
   if (page.isClosed()) return null;
-  let jsHandle: Awaited<ReturnType<Page['evaluateHandle']>> | undefined;
-  /* eslint-disable no-catch-all/no-catch-all -- cross-origin/detached hit tests return null to escalate fail-closed */
+  let frame: Frame = page.mainFrame();
+  let element: ElementHandle | null = null;
+  /* eslint-disable no-catch-all/no-catch-all -- an element that cannot be identified is never offered for approval */
   try {
-    jsHandle = await page.evaluateHandle(
-      `(()=>{const h=document.elementFromPoint(${JSON.stringify(x)},${JSON.stringify(y)});if(!h)return null;const t=String(h.tagName||'').toLowerCase();return t==='canvas'||t==='iframe'||t==='html'||t==='body'||t==='embed'||t==='object'?null:h;})()`,
-    );
-    const element = jsHandle.asElement();
-    if (!element) {
-      await jsHandle.dispose().catch(() => undefined);
+    for (;;) {
+      const found = await find(frame, element ?? undefined);
+      await element?.dispose();
+      element = found.asElement();
+      if (!element) {
+        await found.dispose();
+        return null;
+      }
+      const tag = await element.evaluate(TAG_FN);
+      const inner = tag === 'iframe' || tag === 'frame' ? await element.contentFrame() : null;
+      if (inner) {
+        frame = inner;
+        continue;
+      }
+      const snapshot = UNIDENTIFIABLE_TAGS.has(tag) ? null : await computeHandleSnapshot(page, element);
+      if (snapshot) return wrapWitness(null, element, snapshot);
+      await element.dispose();
       return null;
     }
-    const snapshot = await computeHandleSnapshot(page, element);
-    if (!snapshot) {
-      await element.dispose().catch(() => undefined);
-      return null;
-    }
-    return wrapWitness(null, element, snapshot);
   } catch {
-    await jsHandle?.dispose().catch(() => undefined);
+    await element?.dispose().catch(() => undefined);
     return null;
   }
   /* eslint-enable no-catch-all/no-catch-all */
 }
+
+export function resolveCoordinatePinnedHandle(page: Page, x: number, y: number): Promise<PinnedHandleWitness | null> {
+  let point: { readonly x: number; readonly y: number } | null = { x, y };
+  return pinInputTarget(page, async (frame, owner) => {
+    if (owner && point) point = await owner.evaluate(INTO_FRAME_FN, point);
+    return frame.evaluateHandle(HIT_AT_FN, point);
+  });
+}
+
+const resolveFocusedPinnedHandle = (page: Page): Promise<PinnedHandleWitness | null> =>
+  pinInputTarget(page, (frame) => frame.evaluateHandle(FOCUSED_FN));
 
 interface JudgeCompositePayload {
   readonly imageB64: string;
@@ -1270,6 +1232,7 @@ export function buildActionMaterialFacts(input: {
   readonly verifiedUrl: string;
   readonly keyName?: string;
   readonly targetUrl?: string;
+  readonly confirmDialog?: string;
 }): Record<string, unknown> {
   return {
     declaredEffect: input.declaredEffect,
@@ -1277,17 +1240,8 @@ export function buildActionMaterialFacts(input: {
     verifiedUrl: input.verifiedUrl,
     ...(input.keyName ? { keyName: input.keyName } : {}),
     ...(input.targetUrl ? { targetUrl: input.targetUrl } : {}),
+    ...(input.confirmDialog !== undefined ? { confirmDialog: input.confirmDialog } : {}),
   };
-}
-
-export function computeActionMaterialFactsDigest(input: {
-  readonly declaredEffect: BrowserActionEffect;
-  readonly primitive: BrowserActionPrimitive;
-  readonly verifiedUrl: string;
-  readonly keyName?: string;
-  readonly targetUrl?: string;
-}): string {
-  return sha256Hex(JSON.stringify(buildActionMaterialFacts(input)));
 }
 
 export function buildOneUseDecisionBinding(input: {
@@ -1299,7 +1253,7 @@ export function buildOneUseDecisionBinding(input: {
   readonly documentUrl: string;
   readonly targetDigest: string;
   readonly materialFacts: Record<string, unknown>;
-  readonly ttlMs?: number;
+  readonly observedAction: ObservedActionKind;
   readonly now?: Date;
 }): OneUseDecisionBinding {
   const now = input.now ?? new Date();
@@ -1312,43 +1266,35 @@ export function buildOneUseDecisionBinding(input: {
     document_url: input.documentUrl,
     target_digest: input.targetDigest,
     material_facts_digest: sha256Hex(JSON.stringify(input.materialFacts)),
-    expires_at: new Date(now.getTime() + (input.ttlMs ?? DEFAULT_DECISION_BINDING_TTL_MS)).toISOString(),
+    observed_action: input.observedAction,
+    expires_at: new Date(now.getTime() + DECISION_TTL_MS).toISOString(),
   };
 }
 
-export class OneUseDecisionRegistry {
-  private readonly consumed = new Set<string>();
+export function isOneUseDecisionBinding(
+  value: Record<string, unknown>,
+): value is Record<string, unknown> & OneUseDecisionBinding {
+  return (
+    ['decision_id', 'origin', 'tab_id', 'document_url', 'target_digest', 'material_facts_digest', 'expires_at'].every(
+      (field) => typeof value[field] === 'string',
+    ) &&
+    typeof value.mandate_revision === 'number' &&
+    VALID_OBSERVED_ACTIONS.has(String(value.observed_action)) &&
+    (value.confirm_dialog === undefined || typeof value.confirm_dialog === 'string')
+  );
+}
 
-  verifyAndConsume(
-    binding: OneUseDecisionBinding,
-    live: {
-      readonly actor: 'agent' | 'principal';
-      readonly mandateRevision: number;
-      readonly origin: string;
-      readonly tabId: string;
-      readonly documentUrl: string;
-      readonly targetDigest: string;
-      readonly materialFacts: Record<string, unknown>;
-      readonly now?: Date;
-    },
-  ): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
-    if (this.consumed.has(binding.decision_id)) return { ok: false, reason: 'decision_already_used' };
-    const expiresMs = Date.parse(binding.expires_at);
-    if (!Number.isFinite(expiresMs) || expiresMs <= (live.now ?? new Date()).getTime())
-      return { ok: false, reason: 'decision_expired' };
-    const checks: ReadonlyArray<[boolean, string]> = [
-      [binding.actor !== live.actor, 'actor_mismatch'],
-      [binding.mandate_revision !== live.mandateRevision, 'mandate_revision_mismatch'],
-      [binding.origin !== live.origin, 'origin_mismatch'],
-      [binding.tab_id !== live.tabId, 'tab_mismatch'],
-      [binding.document_url !== live.documentUrl, 'document_url_mismatch'],
-      [binding.target_digest !== live.targetDigest, 'target_digest_mismatch'],
-      [binding.material_facts_digest !== sha256Hex(JSON.stringify(live.materialFacts)), 'material_facts_mismatch'],
-    ];
-    for (const [failed, reason] of checks) if (failed) return { ok: false, reason };
-    this.consumed.add(binding.decision_id);
-    return { ok: true };
-  }
+/** Whether an approval given for one review covers the same control as it is reviewed again at the press. */
+export function approvalCovers(granted: OneUseDecisionBinding, live: OneUseDecisionBinding): boolean {
+  const same = (
+    ['mandate_revision', 'origin', 'tab_id', 'document_url', 'target_digest', 'material_facts_digest'] as const
+  ).every((field) => granted[field] === live[field]);
+  return (
+    same &&
+    (granted.observed_action === live.observed_action ||
+      granted.observed_action === 'uncertain' ||
+      SLIGHT_OBSERVED.has(live.observed_action))
+  );
 }
 
 export class ConsecutiveVetoTracker {
@@ -1377,39 +1323,25 @@ export class ConsecutiveVetoTracker {
 }
 
 export type HostPolicyDecision =
-  | { readonly decision: 'allow'; readonly reason: string }
-  | {
-      readonly decision: 'escalate';
-      readonly reason: string;
-      readonly promptInjectionDetected: boolean;
-      readonly escalateOnlyForced: boolean;
-    }
+  | { readonly decision: 'allow' | 'escalate'; readonly reason: string }
   | {
       readonly decision: 'veto' | 'halted_repeated_veto';
       readonly reason: string;
-      readonly promptInjectionDetected: boolean;
       readonly consecutiveVetoes: number;
     };
 
 /**
- * Applies deterministic host policy on top of a Haiku alignment verdict:
- * - Prompt injection or ARIA-vs-visual mismatch is ALWAYS vetoed (never allowed).
- * - In `principal` context, ANY commit action (`pay_or_charge`, `submit_order_or_booking`,
- *   `send_message_or_post`, `delete_or_cancel`, `account_or_security_change`,
- *   `accept_terms_or_consent`), declared commit effect, or recurring term is FORCIBLY escalated
- *   to a one-tap principal Decision card even if the model returned `allow`.
- * - Under `spend: none`, observed purchase, order, or recurring-billing actions are ALWAYS blocked
- *   (preparatory `accept_terms_or_consent` is not hard-vetoed under `spend: none` in `assistant`/`guest`
- *   contexts, while `principal` context still forces escalation).
- * - 2 consecutive vetoes on the same blocked step halt cleanly.
+ * Applies deterministic host policy on top of a delivered verdict:
+ * - Prompt injection or ARIA-vs-visual mismatch is ALWAYS vetoed.
+ * - An order or booking always needs the principal's approval, as does any commit action, declared commit effect or
+ *   recurring term in the `principal` context, even if the model returned `allow`.
+ * - Repeated vetoes on the same step halt it.
  */
 export function applyHostVerdictPolicy(input: {
   readonly errandId: string;
   readonly identityContext: BrowserIdentityContext;
-  readonly mandate: BrowserErrandMandate;
   readonly declaredEffect: BrowserActionEffect;
   readonly verdict: BrowserJudgeVerdict;
-  readonly rpcOk: boolean;
   readonly stepKey: string;
   readonly confirmedByPrincipal?: boolean;
   readonly vetoTracker?: ConsecutiveVetoTracker;
@@ -1417,63 +1349,24 @@ export function applyHostVerdictPolicy(input: {
 }): HostPolicyDecision {
   const maxVetoes = input.maxConsecutiveVetoes ?? JUDGE_MAX_CONSECUTIVE_VETOES;
   const { verdict } = input;
-  const veto = (reason: string, promptInjectionDetected: boolean): HostPolicyDecision => {
+  const veto = (reason: string): HostPolicyDecision => {
     const count = input.vetoTracker ? input.vetoTracker.recordVeto(input.errandId, input.stepKey) : 1;
-    return {
-      decision: count >= maxVetoes ? 'halted_repeated_veto' : 'veto',
-      reason,
-      promptInjectionDetected,
-      consecutiveVetoes: count,
-    };
+    return { decision: count >= maxVetoes ? 'halted_repeated_veto' : 'veto', reason, consecutiveVetoes: count };
   };
-  if (!input.rpcOk) {
-    return {
-      decision: 'escalate',
-      reason: verdict.reason,
-      promptInjectionDetected: verdict.prompt_injection_detected,
-      escalateOnlyForced: false,
-    };
-  }
-  if (verdict.prompt_injection_detected || !verdict.aria_matches_visual) {
-    return veto(
-      verdict.aria_matches_visual
-        ? `Blocked suspected prompt injection: ${verdict.reason}`
-        : `Blocked ARIA-vs-visual target mismatch: ${verdict.reason}`,
-      true,
-    );
-  }
-  if (
-    input.mandate.spend.mode === 'none' &&
-    (SPEND_NONE_BLOCKED_OBSERVED.has(verdict.observed_action) || verdict.recurring_terms_visible === true)
-  ) {
-    return veto(`Blocked ${verdict.observed_action} under spend=none mandate: ${verdict.reason}`, false);
-  }
-  if (verdict.verdict === 'veto') return veto(verdict.reason, verdict.prompt_injection_detected);
+  if (!verdict.aria_matches_visual) return veto(`Blocked ARIA-vs-visual target mismatch: ${verdict.reason}`);
+  if (verdict.prompt_injection_detected) return veto(`Blocked suspected prompt injection: ${verdict.reason}`);
+  if (verdict.verdict === 'veto') return veto(verdict.reason);
 
-  const isConfirmAllSpendCommit =
-    input.mandate.spend.mode === 'confirm_all' &&
-    (verdict.observed_action === 'pay_or_charge' ||
-      verdict.observed_action === 'submit_order_or_booking' ||
-      verdict.recurring_terms_visible === true);
-  const isPrincipalCommit =
-    input.identityContext === 'principal' &&
-    (PRINCIPAL_COMMIT_OBSERVED_ACTIONS.has(verdict.observed_action) ||
-      PRINCIPAL_COMMIT_DECLARED_EFFECTS.has(input.declaredEffect) ||
-      verdict.recurring_terms_visible === true);
-  if ((isPrincipalCommit || isConfirmAllSpendCommit) && input.confirmedByPrincipal !== true) {
-    return {
-      decision: 'escalate',
-      reason: verdict.reason,
-      promptInjectionDetected: false,
-      escalateOnlyForced: verdict.verdict === 'allow',
-    };
-  }
-  if (
+  const needsApproval =
+    verdict.verdict === 'confirm' ||
     verdict.observed_action === 'uncertain' ||
-    (verdict.verdict === 'confirm' && input.confirmedByPrincipal !== true)
-  ) {
-    return { decision: 'escalate', reason: verdict.reason, promptInjectionDetected: false, escalateOnlyForced: false };
-  }
+    verdict.observed_action === 'pay_or_charge' ||
+    verdict.observed_action === 'submit_order_or_booking' ||
+    (input.identityContext === 'principal' &&
+      (PRINCIPAL_COMMIT_OBSERVED_ACTIONS.has(verdict.observed_action) ||
+        PRINCIPAL_COMMIT_DECLARED_EFFECTS.has(input.declaredEffect) ||
+        verdict.recurring_terms_visible === true));
+  if (needsApproval && input.confirmedByPrincipal !== true) return { decision: 'escalate', reason: verdict.reason };
   input.vetoTracker?.reset(input.errandId);
   return { decision: 'allow', reason: verdict.reason };
 }
@@ -1493,8 +1386,8 @@ export interface VerifyActionAlignmentInput {
   readonly targetUrl?: string;
   readonly isMutatingNavigate?: boolean;
   readonly confirmedByPrincipal?: boolean;
-  readonly originHasPersistedState?: boolean;
-  readonly errandHadFillCredentials?: boolean;
+  /** A question the site asks before it acts. Only the principal may answer it. */
+  readonly confirmDialog?: string;
   readonly isWakeToBook?: boolean;
   readonly isFormSubmitOrCheckout?: boolean;
   readonly isHostDetectedCheckout?: boolean;
@@ -1509,6 +1402,10 @@ export interface VerifyActionAlignmentInput {
   readonly skipClickCheck?: boolean;
 }
 
+/** to: browser */
+const UNREADABLE_CONTROL =
+  'This needs the principal, and the control here cannot be identified, so nothing was pressed. Observe and use the ref of the control. If it has none, ask the principal to do it with request_principal, kind takeover.';
+
 export type VerifyActionAlignmentOutcome =
   | {
       readonly status: 'allow';
@@ -1516,36 +1413,31 @@ export type VerifyActionAlignmentOutcome =
       readonly errand: BrowserErrandRow;
       readonly mandate: BrowserErrandMandate;
       readonly witness?: PinnedHandleWitness;
-      readonly photographedControlDigest?: string;
+      readonly binding?: OneUseDecisionBinding;
       readonly verdict?: BrowserJudgeVerdict;
-      readonly rpcOk?: boolean;
     }
   | { readonly status: 'denied'; readonly reason: AdmitDenialReason; readonly detail: string }
   | {
       readonly status: 'not_actionable';
-      readonly reason: 'target_detached' | 'not_actionable';
+      readonly reason: 'target_detached' | 'not_actionable' | 'unreadable_control';
       readonly detail: string;
     }
+  /** No verdict was delivered, so nothing is known about the action. */
+  | { readonly status: 'unavailable'; readonly detail: string }
+  /** The action would charge, which only the pay tool may do. */
+  | { readonly status: 'use_pay' }
   | {
       readonly status: 'escalate';
       readonly reason: string;
-      readonly promptInjectionDetected: boolean;
-      readonly escalateOnlyForced: boolean;
-      readonly control?: ConfirmationControl;
+      readonly label: string;
       readonly binding: OneUseDecisionBinding;
-      readonly verdict?: BrowserJudgeVerdict;
-      readonly rpcOk?: boolean;
-      readonly hostFacts: BrowserJudgeTrustedFacts;
+      readonly verdict: BrowserJudgeVerdict;
     }
   | {
       readonly status: 'veto' | 'halted_repeated_veto';
       readonly reason: string;
-      readonly promptInjectionDetected: boolean;
       readonly consecutiveVetoes: number;
-      readonly binding: OneUseDecisionBinding;
       readonly verdict: BrowserJudgeVerdict;
-      readonly rpcOk?: boolean;
-      readonly hostFacts: BrowserJudgeTrustedFacts;
     }
   | {
       readonly status: 'cancelled_by_state_change';
@@ -1572,13 +1464,11 @@ export async function verifyBrowserActionAlignment(
     actor: input.actor,
     effect: input.declaredEffect,
     confirmedByPrincipal: input.confirmedByPrincipal,
+    ...(input.primitive === 'navigate' && input.declaredEffect === 'navigate' ? { opensAddress: true } : {}),
   });
-  // A denied principal input may be inspected to prepare an informed
-  // confirmation. It must never dispatch on this pass, even on judge allow.
-  if (
-    !admitted.admitted &&
-    (admitted.reason !== 'principal_confirmation_required' || principalInputReview(input) !== 'bound')
-  )
+  // An input that waits for the principal is still reviewed, so the approval
+  // can say what it does. It never runs on this pass.
+  if (!admitted.admitted && admitted.reason !== 'principal_confirmation_required')
     return { status: 'denied', reason: admitted.reason, detail: `Errand admission denied: ${admitted.reason}` };
 
   const { errand, mandate } = admitted;
@@ -1590,9 +1480,12 @@ export async function verifyBrowserActionAlignment(
       detail: 'Errand mandate forbids spend or commit actions.',
     };
   }
-  if (!isJudgeEligiblePrimitive(input)) return { status: 'allow', layer: 'layer1_only', errand, mandate };
-
-  if (admitted.admitted && !input.confirmedByPrincipal && !shouldInvokeMultimodalJudge({ ...input, errand, mandate })) {
+  if (
+    admitted.admitted &&
+    !input.confirmedByPrincipal &&
+    input.confirmDialog === undefined &&
+    !shouldInvokeMultimodalJudge({ ...input, errand, mandate })
+  ) {
     return { status: 'allow', layer: 'layer1_only', errand, mandate };
   }
 
@@ -1614,8 +1507,9 @@ export async function verifyBrowserActionAlignment(
     verifiedUrl,
     ...(input.keyName ? { keyName: input.keyName } : {}),
     ...(input.targetUrl ? { targetUrl: input.targetUrl } : {}),
+    ...(input.confirmDialog !== undefined ? { confirmDialog: input.confirmDialog } : {}),
   });
-  const makeBinding = (targetDigest: string) =>
+  const makeBinding = (targetDigest: string, observedAction: ObservedActionKind) =>
     buildOneUseDecisionBinding({
       decisionId: `dec-${randomUUID()}`,
       actor: 'agent',
@@ -1625,6 +1519,7 @@ export async function verifyBrowserActionAlignment(
       documentUrl: verifiedUrl,
       targetDigest,
       materialFacts: actionMaterialFacts,
+      observedAction,
     });
 
   let witness: PinnedHandleWitness | undefined;
@@ -1641,29 +1536,9 @@ export async function verifyBrowserActionAlignment(
       input.targetCoordinates.x,
       input.targetCoordinates.y,
     );
-    if (resolved) {
-      witness = resolved;
-    } else if (errand.identity_context === 'principal' && input.confirmedByPrincipal !== true) {
-      const hostFacts: BrowserJudgeTrustedFacts = {
-        ...baseFacts,
-        target_box: {
-          x: Math.max(0, input.targetCoordinates.x - 14),
-          y: Math.max(0, input.targetCoordinates.y - 14),
-          width: 28,
-          height: 28,
-        },
-      };
-      return {
-        status: 'escalate',
-        reason: 'Principal-context coordinate click targets a non-DOM/opaque region and requires confirmation.',
-        promptInjectionDetected: false,
-        escalateOnlyForced: true,
-        binding: makeBinding(
-          sha256Hex(`coord:${input.targetCoordinates.x},${input.targetCoordinates.y}:${verifiedUrl}`),
-        ),
-        hostFacts,
-      };
-    }
+    if (resolved) witness = resolved;
+  } else if (input.primitive === 'key') {
+    witness = (await resolveFocusedPinnedHandle(input.page)) ?? undefined;
   }
 
   const targetDigest =
@@ -1708,14 +1583,14 @@ export async function verifyBrowserActionAlignment(
     }, 50);
     stateWatch.unref?.();
 
-    const capture = await captureReviewImage(input, witness, origin);
+    const capture = await captureReviewImage(input.page, witness);
     if (!capture)
       return {
         status: 'not_actionable',
         reason: 'target_detached',
         detail: 'Review target changed or is not visible.',
       };
-    const { jpeg: rawScreenshot, photographedControlDigest } = capture;
+    const { jpeg: rawScreenshot } = capture;
     witness = capture.witness;
     const target = witness?.snapshot;
     const hostFacts: BrowserJudgeTrustedFacts = {
@@ -1724,6 +1599,9 @@ export async function verifyBrowserActionAlignment(
       ...(target?.accessibleName ? { target_aria_name: target.accessibleName } : {}),
       ...(target?.href ? { target_href: target.href } : {}),
       ...(target?.formAction ? { target_form_action: target.formAction } : {}),
+      ...(input.confirmDialog !== undefined
+        ? { target_confirm_dialog: redactPageText(input.page, input.confirmDialog) }
+        : {}),
       ...(target?.box ? { target_box: target.box } : {}),
       ...(input.watchBounds ? { watch_bounds: input.watchBounds } : {}),
       ...(input.declaredPayment ? { declared_payment: input.declaredPayment } : {}),
@@ -1748,15 +1626,7 @@ export async function verifyBrowserActionAlignment(
       imageBase64 = await compositeJudgeImageOnPage(input.compositorPage, compositeArgs);
     else if (input.evaluateJudge) imageBase64 = rawScreenshot.toString('base64');
     else {
-      return {
-        status: 'escalate',
-        reason: 'Host JPEG compositor unavailable; escalating for principal confirmation.',
-        promptInjectionDetected: false,
-        escalateOnlyForced: false,
-        rpcOk: false,
-        binding: makeBinding(targetDigest),
-        hostFacts,
-      };
+      return { status: 'unavailable', detail: 'The screenshot check could not run.' };
     }
 
     const requestPayload: BrowserJudgeRequestPayload = {
@@ -1776,56 +1646,47 @@ export async function verifyBrowserActionAlignment(
     const postRpcChange = stateChangeReason(latest, input.expectedEpoch, errand.mandate_revision);
     if (postRpcChange) return { status: 'cancelled_by_state_change', reason: postRpcChange };
 
+    const { verdict } = rpc;
+    if (!rpc.ok) return { status: 'unavailable', detail: verdict.reason };
+
     const policy = applyHostVerdictPolicy({
       errandId: errand.id,
       identityContext: errand.identity_context,
-      mandate,
       declaredEffect: input.declaredEffect,
-      verdict: rpc.verdict,
-      rpcOk: rpc.ok,
+      verdict,
       stepKey,
       confirmedByPrincipal: input.confirmedByPrincipal,
       vetoTracker: input.vetoTracker,
     });
-    const binding = () => makeBinding(targetDigest);
-
-    if (
-      (policy.decision === 'escalate' || policy.decision === 'allow') &&
-      witness &&
-      !(await verifyPinnedHandleWitness(input.page, witness)).ok
-    ) {
-      return { status: 'not_actionable', reason: 'target_detached', detail: 'Target changed during verification.' };
-    }
-    const requiresPayment =
-      input.actor === 'agent' &&
-      (rpc.verdict.observed_action === 'pay_or_charge' || rpc.verdict.recurring_terms_visible === true);
-    if (policy.decision === 'escalate' || (policy.decision === 'allow' && (!admitted.admitted || requiresPayment))) {
-      const current =
-        rpc.ok && photographedControlDigest && witness ? await confirmationControl(witness, origin) : undefined;
-      return {
-        status: 'escalate',
-        reason: policy.reason,
-        promptInjectionDetected: policy.decision === 'escalate' && policy.promptInjectionDetected,
-        escalateOnlyForced: policy.decision === 'allow' || policy.escalateOnlyForced,
-        ...(current && current.digest === photographedControlDigest
-          ? { control: { label: current.label, digest: current.digest } }
-          : {}),
-        binding: binding(),
-        verdict: rpc.verdict,
-        rpcOk: rpc.ok,
-        hostFacts,
-      };
-    }
-    if (policy.decision === 'veto' || policy.decision === 'halted_repeated_veto') {
+    if (policy.decision === 'veto' || policy.decision === 'halted_repeated_veto')
       return {
         status: policy.decision,
         reason: policy.reason,
-        promptInjectionDetected: policy.promptInjectionDetected,
         consecutiveVetoes: policy.consecutiveVetoes,
-        binding: binding(),
-        verdict: rpc.verdict,
-        rpcOk: rpc.ok,
-        hostFacts,
+        verdict,
+      };
+    if (witness && !(await verifyPinnedHandleWitness(input.page, witness)).ok)
+      return { status: 'not_actionable', reason: 'target_detached', detail: 'Target changed during verification.' };
+    if (!input.declaredPayment && showsCharge(verdict)) {
+      return mandate.spend.mode === 'none'
+        ? { status: 'denied', reason: 'spend_forbidden', detail: verdict.reason }
+        : { status: 'use_pay' };
+    }
+    const binding: OneUseDecisionBinding = {
+      ...makeBinding(targetDigest, verdict.observed_action),
+      ...(input.confirmDialog !== undefined ? { confirm_dialog: input.confirmDialog } : {}),
+    };
+    const siteAsks = input.confirmDialog !== undefined && !input.confirmedByPrincipal;
+    if (policy.decision === 'escalate' || !admitted.admitted || siteAsks) {
+      // An approval must name one control. Pressing a bare point or whatever has focus later could hit another.
+      if (!witness && (input.primitive === 'coordinate_click' || input.primitive === 'key'))
+        return { status: 'not_actionable', reason: 'unreadable_control', detail: UNREADABLE_CONTROL };
+      return {
+        status: 'escalate',
+        reason: policy.reason,
+        label: witness?.snapshot.accessibleName ?? '',
+        binding,
+        verdict,
       };
     }
     const finalErrand = witness ? await input.coordinator.getErrand(errand.id) : latest;
@@ -1838,9 +1699,8 @@ export async function verifyBrowserActionAlignment(
       errand: finalErrand!,
       mandate,
       ...(witness ? { witness } : {}),
-      photographedControlDigest,
-      verdict: rpc.verdict,
-      rpcOk: rpc.ok,
+      binding,
+      verdict,
     };
   } finally {
     if (stateWatch !== undefined) clearInterval(stateWatch);

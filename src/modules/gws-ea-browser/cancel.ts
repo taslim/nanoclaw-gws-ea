@@ -48,7 +48,6 @@ export interface BrowserJobPayment {
   readonly provider: string;
   readonly state: 'awaiting_approval' | 'requires_action';
   readonly total?: string;
-  readonly due_now?: string;
   readonly expires?: string;
 }
 
@@ -118,9 +117,6 @@ async function paymentStateForJob(
             provider: payment.provider_id,
             state: payment.state,
             ...(paymentFacts && hasMoney ? { total: formatMoney(paymentFacts.totalMinor, paymentFacts.currency) } : {}),
-            ...(paymentFacts && hasMoney
-              ? { due_now: formatMoney(paymentFacts.dueNowMinor, paymentFacts.currency) }
-              : {}),
             ...(payment.expires_at
               ? { expires: formatLocalTimeWithZone(payment.expires_at, clock(payment.expires_at)) }
               : {}),

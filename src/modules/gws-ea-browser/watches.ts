@@ -384,7 +384,7 @@ export async function createBrowserWatch(
   }
   const urlPrivacyStop = await personalDataStop(db, context.job.id, [{ kind: 'navigate', url: input.site }], new Map());
   if (urlPrivacyStop) {
-    return { status: 'refused', reason: urlPrivacyStop, message: watchMessage('sitePersonalData') };
+    return { status: 'refused', reason: 'personal_data', message: watchMessage('sitePersonalData') };
   }
 
   const site = registrableSite(input.site);

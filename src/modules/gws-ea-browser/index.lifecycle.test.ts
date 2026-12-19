@@ -605,9 +605,9 @@ describe('optional host browser lifecycle', () => {
     });
   });
   it('registers the exact native actions once and reads host-only health without initializing them again', async () => {
-    const names = ['browser', 'fill_credentials', 'pay', 'watch_page', 'browser_purchase_commit'];
+    const internal = new Set(['browser_confirmed_action', 'browser_purchase_commit']);
+    const names = ['browser', 'fill_credentials', 'pay', 'watch_page', ...internal];
     expect(Object.keys(browserActions).sort()).toEqual([...names].sort());
-    const internal = new Set(['browser_purchase_commit']);
     for (const name of names)
       if (internal.has(name)) expect(delivery.getDeliveryAction(name)).toBeUndefined();
       else expect(delivery.getDeliveryAction(name)).toBeTypeOf('function');

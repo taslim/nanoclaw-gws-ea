@@ -4,7 +4,6 @@ import type { DbDriver } from '../../db/driver.js';
 import { isUniqueViolation } from '../../db/errors.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import type { PendingApproval } from '../../types.js';
-import type { InputOutcome } from './approved-input.js';
 
 export type BrowserIdentityContext = 'guest' | 'assistant' | 'principal';
 export type PersistentIdentityContext = 'assistant' | 'principal';
@@ -249,6 +248,9 @@ export type AmendMandateResult =
 export type AdmitActor = 'agent' | 'watch' | 'principal' | 'payment_commit';
 export type AdmitEffect = BrowserActionEffect | 'observe' | 'wake';
 
+/** `changed` sent nothing. `uncertain` may have. */
+export type InputOutcome = 'activated' | 'changed' | 'uncertain';
+
 export interface ApprovedInputRequest {
   readonly errandId: string;
   readonly expectedEpoch: number;
@@ -267,6 +269,8 @@ export interface AdmitRequest {
   readonly actor: AdmitActor;
   readonly effect: AdmitEffect;
   readonly confirmedByPrincipal?: boolean;
+  /** Opening an address submits nothing, so it may look for an earlier submission's outcome. */
+  readonly opensAddress?: boolean;
 }
 
 export type AdmitDenialReason =
@@ -1261,7 +1265,13 @@ export class ErrandControlCoordinator {
         return { admitted: false, reason: 'effect_outcome_unknown' };
       }
       const unresolved = errand.effect_state === 'unknown' && input?.phase !== 'dispatching';
-      if (unresolved && request.actor === 'agent' && request.effect !== 'observe' && request.effect !== 'wake') {
+      if (
+        unresolved &&
+        request.actor === 'agent' &&
+        request.effect !== 'observe' &&
+        request.effect !== 'wake' &&
+        request.opensAddress !== true
+      ) {
         return { admitted: false, reason: 'effect_outcome_unknown' };
       }
       if (
@@ -1278,7 +1288,13 @@ export class ErrandControlCoordinator {
       ) {
         return { admitted: false, reason: 'spend_forbidden' };
       }
-      if (request.effect !== 'observe' && request.effect !== 'wake' && !mandate.effects.includes(request.effect)) {
+      // Spend mode alone decides whether an errand may pay, and the principal approves each payment.
+      if (
+        request.effect !== 'observe' &&
+        request.effect !== 'wake' &&
+        request.effect !== 'pay_via_pay_tool' &&
+        !mandate.effects.includes(request.effect)
+      ) {
         return { admitted: false, reason: 'effect_forbidden' };
       }
       if (
@@ -1961,7 +1977,7 @@ export class ErrandControlCoordinator {
       if (outcome.kind === 'confirmed') {
         await this.db.run(
           `UPDATE gws_ea_browser_errands
-           SET controller = 'completed',
+           SET controller = 'agent',
                principal_touched = 0,
                reconciliation_required = 0,
                waiting_for_profile = 0,
@@ -2232,7 +2248,6 @@ export class ErrandControlCoordinator {
       readonly expectedEffectAttemptId?: string;
       readonly expectedEffectAttemptIds?: readonly string[];
       readonly allowFromNone?: boolean;
-      readonly settleWatchClaimAttemptId?: string;
     },
   ): Promise<RecordIndependentEffectProofResult> {
     const at = now.toISOString();
@@ -2309,7 +2324,7 @@ export class ErrandControlCoordinator {
         typeof proof.attemptId === 'string' && proof.attemptId.trim() ? proof.attemptId.trim() : undefined;
       const proofWatchId = typeof proof.watchId === 'string' && proof.watchId.trim() ? proof.watchId.trim() : undefined;
       await settleUnknownWatchClaimInTx(this.db, errand, 'booked', at, {
-        attemptId: options?.settleWatchClaimAttemptId ?? proofIntentId ?? proofAttemptId ?? errand.effect_attempt_id,
+        attemptId: proofIntentId ?? proofAttemptId ?? errand.effect_attempt_id,
         watchId: proofWatchId,
       });
       const withdrawnSettleApprovals = await detachSettleHoldApprovalsInTx(this.db, errand.id);
@@ -2666,7 +2681,8 @@ export class ErrandControlCoordinator {
       if (!privilege.ok) return privilege;
 
       const spendTightened = isSpendTightened(previousMandate.spend, effectiveMandate.spend);
-      const payToolDisallowed = !effectiveMandate.effects.includes('pay_via_pay_tool');
+      const payToolDisallowed =
+        previousMandate.effects.includes('pay_via_pay_tool') && !effectiveMandate.effects.includes('pay_via_pay_tool');
       const effectsNarrowed = previousMandate.effects.some((effect) => !effectiveMandate.effects.includes(effect));
       const timeBoundsNarrowed = isTimeBoundsNarrowed(previousMandate.timeBounds, effectiveMandate.timeBounds);
       const tightened = spendTightened || effectsNarrowed || timeBoundsNarrowed;

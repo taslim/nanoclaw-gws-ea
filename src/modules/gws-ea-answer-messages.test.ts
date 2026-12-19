@@ -237,6 +237,22 @@ const REVIEWED: Readonly<Record<string, Review>> = {
     kind: 'host-only',
     reason: 'internal modal-state record where message is the browser dialog prompt text, not a tool answer',
   },
+  'gws-ea-browser/vendor/modal-state.ts accept: type': {
+    kind: 'host-only',
+    reason: 'the dialog’s type and text handed to the host’s own answerer, not a tool answer',
+  },
+  'gws-ea-browser/executor.ts attend: type': {
+    kind: 'host-only',
+    reason: 'the site question kept in host memory to ask the principal, not a tool answer',
+  },
+  'gws-ea-browser/executor.ts attend: answer, type': {
+    kind: 'read-whole',
+    reason: 'a pop-up the host answered, returned in the batch result’s dialogs as JSON the browser reads',
+  },
+  'gws-ea-browser/executor.ts deliverAnswer: ...outcome, effect_state, job, type': {
+    kind: 'read-whole',
+    reason: 'an approved action’s outcome: its JSON is the chat text the browser reads',
+  },
   'gws-ea-browser/payment-orchestrator.ts startPaymentIntent: repeat_safe, status': {
     kind: 'rendered',
     reason: 'the repeated checkout change is written into the message returned to the browser',

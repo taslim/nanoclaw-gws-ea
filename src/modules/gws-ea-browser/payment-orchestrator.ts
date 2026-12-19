@@ -25,18 +25,19 @@ import { isVerifiedPrincipalUser, principalApproverUserId } from '../gws-ea-prof
 import type { BrowserExecutionContext } from './actions.js';
 import { clickControl } from './click.js';
 import { BrowserStore } from './db.js';
-import { ErrandControlCoordinator, parseErrandMandate, type BrowserErrandRow } from './errands.js';
+import { ErrandControlCoordinator, type BrowserErrandRow } from './errands.js';
 import {
   captureElementSnapshot,
   verifyBrowserActionAlignment,
-  type BrowserJudgeVerdict,
   type JudgeEvaluateFn,
+  type ObservedActionKind,
   type PinnedHandleSnapshot,
 } from './judge.js';
 import { SiteLeaseStore } from './leases.js';
 import { ensureLeanNavigationGuard, registrableSite } from './navigation-guard.js';
 import { writeBrowserNotice } from './notices.js';
-import { pageMayShowSecret, registerPagePaymentSecrets } from './page-privacy.js';
+import { pageMayShowSecret, redactPageText, registerPagePaymentSecrets } from './page-privacy.js';
+import { bounded } from './page-targets.js';
 import {
   isInFlightPaymentIntentState,
   isJobLive,
@@ -47,11 +48,13 @@ import {
 import {
   getBrowserPaymentProvider,
   needsNewAuthorization,
+  onFilePaymentProvider,
   onPaymentProviderDisconnected,
   resolveActivePaymentProvider,
   validatePublicHttpsUrl,
   type BrowserPaymentProvider,
   type PaymentAuthorizationRequest,
+  type PaymentInstrumentKind,
   type PaymentNextAction,
   type PaymentOrphanLookupResult,
   type PaymentProviderCause,
@@ -63,7 +66,6 @@ import {
   isSameConfirmationFrame,
   readPaymentBaseline,
   waitForPaymentResult,
-  type PaymentConfirmationEvidence,
 } from './payment-result.js';
 import {
   assertPaymentDiagnosticsSafe,
@@ -78,24 +80,25 @@ import {
 import {
   BROWSER_HOLD_SETTLED_LINE,
   checkPaymentVerdictAlignment,
-  checkSpendMandateAllowance,
   ERRAND_PAYMENT_ORIGIN_LINE,
   formatMoney,
   parseStoredPaymentFacts,
-  PAYMENT_CARD_LIFE_MS,
+  PAY_MESSAGES,
+  PAYMENT_APPROVAL_TTL_MS,
+  asksOnlyForCharge,
+  type TotalReading,
   recurringCadence,
   resolvedPaymentTerms,
-  type PaymentBounds,
   type PaymentFacts,
   type ResolvedPaymentAuthorizationTerms,
 } from './payment-types.js';
 import type { BrowserQueue } from './queue.js';
 import { holdOnPaymentDestinations } from './submission-hold.js';
+import { attachModalController } from './vendor/modal-state.js';
 import { settleAfterAction } from './vendor/settling.js';
 import { loadPrincipalClock, type PrincipalClock } from './watch-policy.js';
 
 export const BROWSER_PAYMENT_STATUS_ACTION = 'browser_payment_status';
-export const PAYMENT_APPROVAL_TTL_MS = 30 * 60_000;
 export const MAX_PAYMENT_CHANGED_INTENTS = 3;
 
 const PAYMENT_POLL_INTERVAL_MS = 3_000;
@@ -154,6 +157,10 @@ export function synthesizePaymentContext(facts: PaymentFacts, terms: ResolvedPay
     : `${base} The assistant read this amount from the checkout; the payment credential is capped at it.`;
 }
 
+function instrumentFor(surface: BoundPaymentSurface): PaymentInstrumentKind {
+  return surface.kind === 'card_form' ? 'card' : surface.kind;
+}
+
 export function buildAuthorizationRequest(
   intentId: string,
   idempotencyKey: string,
@@ -168,7 +175,7 @@ export function buildAuthorizationRequest(
   return {
     intentId,
     idempotencyKey,
-    instrumentKind: surface.kind === 'steering_token' ? 'steering_token' : 'card',
+    instrumentKind: instrumentFor(surface),
     ...(surface.kind === 'steering_token'
       ? { steeringProtocol: surface.protocol, merchantAccountId: surface.merchantAccountId }
       : {}),
@@ -197,20 +204,49 @@ function paymentCard(
     : { title: `Payment · ${amount}`, question: body ? `${safeSite}\n${body}` : `Payment on ${safeSite}.` };
 }
 
-function paymentSummary(
-  facts: PaymentFacts,
-  terms: ResolvedPaymentAuthorizationTerms,
-  _clock: PrincipalClock,
-  changeText?: string,
-): string {
+function itemLines(facts: PaymentFacts): string[] {
   const shown = facts.items.slice(0, 5);
-  const via = facts.platform ? ` through ${facts.platform}` : '';
   return [
-    ...(changeText ? [changeText] : []),
     ...shown.map((item) => quoted(item, PAYMENT_CARD_TEXT_LIMIT)),
     ...(facts.items.length > shown.length
       ? [`Plus ${facts.items.length - shown.length} more (${facts.items.length} items in all).`]
       : []),
+  ];
+}
+
+/** The card for a checkout the site settles itself. It names the control, because approving it presses that control. */
+export function renderHostPaymentCard(
+  facts: PaymentFacts,
+  terms: ResolvedPaymentAuthorizationTerms,
+  notes: readonly string[],
+): { title: string; question: string } {
+  const total = `${formatMoney(terms.amountMinor, terms.currency)} ${terms.currency.toUpperCase()}`;
+  const method = facts.paymentEntry?.paymentMethod;
+  return {
+    title: terms.amountMinor === 0 ? 'Approve booking · nothing to pay' : `Approve payment · ${total}`,
+    question: [
+      ...notes,
+      `Merchant: ${quoted(facts.merchant, PAYMENT_CARD_TEXT_LIMIT)} on ${facts.site}${facts.platform ? ` through ${facts.platform}` : ''}`,
+      ...itemLines(facts),
+      `Total: ${total}${terms.recurring ? `, ${recurringCadence(terms.recurring)}` : ''}`,
+      ...(method ? [`Pays with: ${quoted(method, PAYMENT_CARD_TEXT_LIMIT)}`] : []),
+      ...(facts.cancellationTerms
+        ? [`Cancellation terms: ${quoted(facts.cancellationTerms, MAX_CARD_QUESTION_LENGTH)}`]
+        : []),
+      `If you approve, I’ll press ${quoted(facts.controlLabel, PAYMENT_CARD_TEXT_LIMIT)}.`,
+    ].join('\n'),
+  };
+}
+
+function paymentSummary(
+  facts: PaymentFacts,
+  terms: ResolvedPaymentAuthorizationTerms,
+  notes: readonly string[] = [],
+): string {
+  const via = facts.platform ? ` through ${facts.platform}` : '';
+  return [
+    ...notes,
+    ...itemLines(facts),
     terms.recurring
       ? `Repeats ${recurringCadence(terms.recurring)}${via}. Each payment is capped at the checkout total.`
       : `One-time payment${via}. The checkout total is the limit.`,
@@ -229,7 +265,7 @@ export function renderExternalStatusCard(input: {
   readonly approvalUrl?: string;
   readonly nextAction?: VerificationStep;
   readonly expiresAt?: string | null;
-  readonly changeText?: string;
+  readonly notes?: readonly string[];
   readonly clock?: PrincipalClock;
   readonly followUp?: boolean;
 }): string {
@@ -257,7 +293,7 @@ export function renderExternalStatusCard(input: {
       );
     }
   }
-  if (!nextAction || !input.followUp) lines.push(paymentSummary(facts, terms, clock, input.changeText));
+  if (!nextAction || !input.followUp) lines.push(paymentSummary(facts, terms, input.notes));
   if (link) lines.push(`${nextAction ? 'Open' : 'Approve in'} ${providerName} (${link.host})`, link.url);
   else if (!nextAction) lines.push(`Approve in ${providerName}.`);
   else if (action) lines.push(`Open ${providerName} to continue.`);
@@ -359,7 +395,7 @@ async function postExternalStatusCard(
   options: {
     readonly approvalUrl?: string;
     readonly nextAction?: VerificationStep;
-    readonly changeText?: string;
+    readonly notes?: readonly string[];
     readonly picture?: RequestPicture | null;
   },
   db: DbDriver = getDb(),
@@ -368,7 +404,7 @@ async function postExternalStatusCard(
   const approverUserId = await principalApproverUserId();
   if (!session || !approverUserId) return undefined;
   const clock = await loadPrincipalClock();
-  const changeText = options.changeText ?? intent.change_text ?? undefined;
+  const notes = options.notes ?? (intent.change_text ? [intent.change_text] : []);
   const instructions = {
     providerName: provider.displayName,
     facts,
@@ -377,7 +413,7 @@ async function postExternalStatusCard(
     nextAction: options.nextAction,
     followUp: Boolean(intent.status_card_approval_id),
     expiresAt: intent.expires_at,
-    changeText,
+    notes,
     clock,
   };
   let card = paymentCard(facts.site, terms, renderExternalStatusCard(instructions));
@@ -403,11 +439,8 @@ async function postExternalStatusCard(
     payload: {
       intentId: intent.id,
       jobId: intent.job_id,
-      summary: paymentCard(
-        facts.site,
-        terms,
-        intent.status_card_approval_id ? '' : paymentSummary(facts, terms, clock, changeText),
-      ).question,
+      summary: paymentCard(facts.site, terms, intent.status_card_approval_id ? '' : paymentSummary(facts, terms, notes))
+        .question,
     },
     ...card,
     approverUserId,
@@ -767,20 +800,28 @@ export async function cleanErrandPaymentDom(
 
 export interface StartPaymentIntentOptions {
   readonly changeText?: string;
+  /** What the card must say besides the terms, such as a total that could not be read back. */
+  readonly notes?: readonly string[];
   readonly picture?: RequestPicture | null;
+  /** The principal approved this booking with its watch, so no second card is asked for. */
+  readonly approvedByWatch?: true;
+}
+
+export function cardNotes(options: StartPaymentIntentOptions): readonly string[] {
+  return [...(options.changeText ? [options.changeText] : []), ...(options.notes ?? [])];
 }
 
 export interface StartPaymentIntentHooks {
   readonly requestHostCardApproval: (
     context: BrowserExecutionContext,
     facts: PaymentFacts,
-    bounds: PaymentBounds,
-    paymentIntentId: string,
+    intent: PaymentIntentRow,
     options: StartPaymentIntentOptions,
   ) => Promise<Record<string, unknown>>;
   readonly executeAuthorizedPurchase: (
     context: BrowserExecutionContext,
     intentId: string,
+    options?: { readonly alreadyReviewed?: boolean },
   ) => Promise<Record<string, unknown>>;
   readonly enqueueCommit: (queue: BrowserQueue, intentId: string) => Promise<void>;
 }
@@ -788,7 +829,6 @@ export interface StartPaymentIntentHooks {
 export async function startPaymentIntent(
   context: BrowserExecutionContext,
   facts: PaymentFacts,
-  bounds: PaymentBounds,
   surface: BoundPaymentSurface,
   hooks: StartPaymentIntentHooks,
   options: StartPaymentIntentOptions = {},
@@ -797,24 +837,26 @@ export async function startPaymentIntent(
   const intentStore = new PaymentIntentStore(db);
   if (await intentStore.hasUnconfirmedOnSite(facts.site))
     return { status: 'waiting_on_earlier', site: facts.site, repeat_safe: true };
-  const resolved = await resolveActivePaymentProvider();
-  const terms = resolved.status === 'available' ? resolvedPaymentTerms(facts) : undefined;
-  if (resolved.status !== 'available' || !terms) return { status: 'card_needed', site: facts.site, repeat_safe: true };
+  const resolved =
+    surface.kind === 'on_file'
+      ? { status: 'available' as const, provider: onFilePaymentProvider }
+      : await resolveActivePaymentProvider();
+  const terms = resolvedPaymentTerms(facts);
+  if (resolved.status !== 'available' || !terms)
+    return { status: 'card_needed', site: facts.site, detail: PAY_MESSAGES.noCardProvider, repeat_safe: true };
   const provider = resolved.provider;
 
-  if (provider.approvalMode === 'external') {
-    const preview = paymentCard(
-      facts.site,
-      terms,
-      paymentSummary(facts, terms, await loadPrincipalClock(), options.changeText),
-    );
-    if (cardQuestionTooLong(preview.title, preview.question, PAYMENT_CARD_LIMIT - PROVIDER_STEP_RESERVE)) {
-      return {
-        status: 'facts_incomplete',
-        missing: ['Checkout terms are too long to show in full.'],
-        repeat_safe: false,
-      };
-    }
+  const external = provider.approvalMode === 'external';
+  const preview = external
+    ? paymentCard(facts.site, terms, paymentSummary(facts, terms, cardNotes(options)))
+    : renderHostPaymentCard(facts, terms, cardNotes(options));
+  const cardLimit = external ? PAYMENT_CARD_LIMIT - PROVIDER_STEP_RESERVE : PAYMENT_CARD_LIMIT;
+  if (cardQuestionTooLong(preview.title, preview.question, cardLimit)) {
+    return {
+      status: 'facts_incomplete',
+      missing: ['Checkout terms are too long to show in full.'],
+      repeat_safe: false,
+    };
   }
 
   const identityContext = (await db.hasTable('gws_ea_browser_errands'))
@@ -828,14 +870,12 @@ export async function startPaymentIntent(
     requestId: context.request.id,
     site: facts.site,
     providerId: provider.id,
-    instrumentKind: surface.kind === 'steering_token' ? ('steering_token' as const) : ('card' as const),
+    instrumentKind: instrumentFor(surface),
     factsJson: JSON.stringify(facts),
-    boundsJson: JSON.stringify(bounds),
+    boundsJson: '{}',
     surfaceJson: JSON.stringify(surface),
     changeText: options.changeText,
-    expiresAt: new Date(
-      Date.now() + (provider.approvalMode === 'host_card' ? PAYMENT_CARD_LIFE_MS : PAYMENT_APPROVAL_TTL_MS),
-    ).toISOString(),
+    expiresAt: new Date(Date.now() + PAYMENT_APPROVAL_TTL_MS).toISOString(),
   };
   const claimed =
     provider.approvalMode === 'host_card'
@@ -852,8 +892,12 @@ export async function startPaymentIntent(
         }
       : { status: 'withdrawn', reason: claimed.reason, repeat_safe: false };
   }
+  if (options.approvedByWatch) {
+    await intentStore.promoteApproved(claimed.intent.id, { authorityId: claimed.intent.id });
+    return hooks.executeAuthorizedPurchase(context, claimed.intent.id, { alreadyReviewed: true });
+  }
   if (provider.approvalMode === 'host_card')
-    return hooks.requestHostCardApproval(context, facts, bounds, claimed.intent.id, options);
+    return hooks.requestHostCardApproval(context, facts, claimed.intent, options);
 
   let finishedIntentId = claimed.intent.id;
   try {
@@ -877,7 +921,13 @@ export async function startPaymentIntent(
       }
       await releaseUnheldAndWake(db, context.job.id, `payment-create-failed-${claimed.intent.id}`, context);
       return created.cause === 'unavailable' || created.cause === 'auth_refused'
-        ? { status: 'card_needed', site: facts.site, reason: created.cause, repeat_safe: true }
+        ? {
+            status: 'card_needed',
+            site: facts.site,
+            reason: created.cause,
+            detail: PAY_MESSAGES.noCardProvider,
+            repeat_safe: true,
+          }
         : { status: 'payment_declined', provider: provider.displayName, reason: created.cause, repeat_safe: false };
     }
 
@@ -933,7 +983,7 @@ export async function startPaymentIntent(
         approvalUrl: created.approvalUrl,
         nextAction:
           created.status === 'requires_action' ? (created.nextAction ?? 'verification_pending') : created.nextAction,
-        changeText: options.changeText,
+        notes: cardNotes(options),
         picture: options.picture,
       },
       db,
@@ -1043,6 +1093,7 @@ export async function locatePaymentSubmitControl(
     const frameOrigin = URL.canParse(frameUrl) ? new URL(frameUrl).origin : undefined;
     if (
       registrableSite(frameUrl) !== facts.site.toLowerCase() &&
+      registrableSite(frameUrl) !== facts.platform &&
       (expectedOrigin === undefined || frameOrigin !== expectedOrigin)
     )
       continue;
@@ -1060,13 +1111,24 @@ export async function locatePaymentSubmitControl(
 }
 
 export type PaymentAlignmentCheckResult =
-  | { readonly ok: true; readonly verdict: BrowserJudgeVerdict | undefined }
+  | ({ readonly ok: true } & TotalReading)
   | {
       readonly ok: false;
-      readonly kind: 'denied' | 'state_changed' | 'not_actionable' | 'veto' | 'escalate' | 'drift';
+      readonly kind:
+        'denied' | 'state_changed' | 'not_actionable' | 'veto' | 'unavailable' | 'not_a_checkout' | 'drift';
       readonly reason: string;
       readonly detail: string;
     };
+
+/** Controls no purchase approval should press: they lead elsewhere, or change the account instead of buying. */
+const NOT_A_CHECKOUT: ReadonlySet<ObservedActionKind> = new Set<ObservedActionKind>([
+  'browse_or_filter',
+  'form_fill_or_select',
+  'login_or_auth',
+  'delete_or_cancel',
+  'account_or_security_change',
+  'download_or_upload',
+]);
 
 export async function verifyPaymentCheckoutAlignment(input: {
   readonly context: BrowserExecutionContext;
@@ -1089,25 +1151,28 @@ export async function verifyPaymentCheckoutAlignment(input: {
   const compositorPage = await input.context.runtime
     .compositorPage?.(input.errand.identity_context === 'assistant' ? 'assistant' : 'principal')
     .catch(() => undefined);
-  const judged = await verifyBrowserActionAlignment({
-    coordinator: input.coordinator,
-    errandId: input.errand.id,
-    expectedEpoch: input.expectedEpoch,
-    actor: input.actor,
-    primitive: 'click',
-    declaredEffect: 'pay_via_pay_tool',
-    page: input.page,
-    tabId: 'primary',
-    ...(input.targetRef ? { targetRef: input.targetRef } : {}),
-    ...(input.confirmedByPrincipal ? { confirmedByPrincipal: true } : {}),
-    ...(input.watchBounds ? { isWakeToBook: true, watchBounds: input.watchBounds } : {}),
-    isFormSubmitOrCheckout: true,
-    declaredPayment: input.declaredPayment,
-    skipClickCheck: true,
-    ...(compositorPage ? { compositorPage } : {}),
-    ...(input.judgeModel ? { evaluateJudge: input.judgeModel } : {}),
-    signal: input.context.signal,
-  });
+  const review = () =>
+    verifyBrowserActionAlignment({
+      coordinator: input.coordinator,
+      errandId: input.errand.id,
+      expectedEpoch: input.expectedEpoch,
+      actor: input.actor,
+      primitive: 'click',
+      declaredEffect: 'pay_via_pay_tool',
+      page: input.page,
+      tabId: 'primary',
+      ...(input.targetRef ? { targetRef: input.targetRef } : {}),
+      ...(input.confirmedByPrincipal ? { confirmedByPrincipal: true } : {}),
+      ...(input.watchBounds ? { isWakeToBook: true, watchBounds: input.watchBounds } : {}),
+      isFormSubmitOrCheckout: true,
+      declaredPayment: input.declaredPayment,
+      skipClickCheck: true,
+      ...(compositorPage ? { compositorPage } : {}),
+      ...(input.judgeModel ? { evaluateJudge: input.judgeModel } : {}),
+      signal: input.context.signal,
+    });
+  let judged = await review();
+  if (judged.status === 'unavailable') judged = await review();
   if (judged.status === 'allow' && judged.witness) await judged.witness.dispose().catch(() => undefined);
   if (judged.status === 'denied') return { ok: false, kind: 'denied', reason: judged.reason, detail: judged.detail };
   if (judged.status === 'cancelled_by_state_change') {
@@ -1125,31 +1190,57 @@ export async function verifyPaymentCheckoutAlignment(input: {
       ok: false,
       kind: 'veto',
       reason: judged.reason || 'judge_veto',
-      detail: judged.reason || 'Checkout screenshot did not match the declared payment summary.',
+      detail: PAY_MESSAGES.judgeVetoDetail(judged.reason || PAY_MESSAGES.judgeVetoFallback),
     };
   }
-  if (judged.status === 'escalate') {
-    const v = judged.verdict;
-    const clean =
-      judged.rpcOk === true &&
-      v !== undefined &&
-      v.aria_matches_visual &&
-      !v.prompt_injection_detected &&
-      (v.observed_action === 'pay_or_charge' || v.observed_action === 'submit_order_or_booking') &&
-      (v.verdict === 'allow' || v.verdict === 'confirm');
-    if (!clean) {
-      return {
-        ok: false,
-        kind: 'escalate',
-        reason: judged.reason || 'judge_escalate',
-        detail: judged.reason || 'Live checkout requires fresh principal confirmation before charging.',
-      };
-    }
+  const verdict = 'verdict' in judged ? judged.verdict : undefined;
+  if (!verdict) {
+    return { ok: false, kind: 'unavailable', reason: 'judge_unavailable', detail: PAY_MESSAGES.judgeUnavailable };
   }
-  const drift = checkPaymentVerdictAlignment(judged.verdict, input.expectedTerms);
-  return drift.ok
-    ? { ok: true, verdict: judged.verdict }
-    : { ok: false, kind: 'drift', reason: drift.reason, detail: drift.detail };
+  if (NOT_A_CHECKOUT.has(verdict.observed_action)) {
+    return {
+      ok: false,
+      kind: 'not_a_checkout',
+      reason: 'not_a_checkout',
+      detail: PAY_MESSAGES.notACheckoutAction(verdict.observed_action.replaceAll('_', ' ')),
+    };
+  }
+  const terms = checkPaymentVerdictAlignment(verdict, input.expectedTerms, await readCheckoutText(input.page));
+  return terms.ok ? terms : { ok: false, kind: 'drift', reason: terms.reason, detail: terms.detail };
+}
+
+async function readCheckoutText(page: Page): Promise<string> {
+  const site = registrableSite(page.url());
+  const texts = await Promise.all(
+    page
+      .frames()
+      .filter((frame) => registrableSite(frame.url()) === site)
+      .map((frame) =>
+        bounded(frame.evaluate('document.body ? document.body.innerText.slice(0, 50000) : ""')).catch(() => ''),
+      ),
+  );
+  return texts.filter((text): text is string => typeof text === 'string').join('\n');
+}
+
+/** The charge as the judge compares it with the page. */
+export function declaredPaymentFacts(
+  facts: Pick<
+    PaymentFacts,
+    'merchant' | 'site' | 'currency' | 'totalMinor' | 'items' | 'cancellationTerms' | 'paymentEntry'
+  >,
+): Record<string, unknown> {
+  const { paymentMethod, recurring } = facts.paymentEntry ?? {};
+  return {
+    merchant: facts.merchant,
+    site: facts.site,
+    total: `${formatMoney(facts.totalMinor, facts.currency)} ${facts.currency}`,
+    total_minor: facts.totalMinor,
+    currency: facts.currency,
+    items: facts.items,
+    ...(paymentMethod ? { payment_method: paymentMethod } : {}),
+    ...(recurring ? { recurring: recurringCadence(recurring) } : {}),
+    ...(facts.cancellationTerms ? { cancellation_terms: facts.cancellationTerms } : {}),
+  };
 }
 
 export async function verifyCheckoutBeforePaymentCommit(
@@ -1157,7 +1248,7 @@ export async function verifyCheckoutBeforePaymentCommit(
   page: Page,
   intent: PaymentIntentRow,
   approvedFacts: PaymentFacts,
-  options: { readonly allowSteeringToken: boolean; readonly judgeModel?: JudgeEvaluateFn },
+  options: { readonly alreadyReviewed?: boolean; readonly judgeModel?: JudgeEvaluateFn },
 ): Promise<PostApprovalVerifyResult | PostApprovalVerifyFailure> {
   const db = context.store.db;
   const coordinator = (await db.hasTable('gws_ea_browser_errands')) ? new ErrandControlCoordinator(db) : undefined;
@@ -1181,11 +1272,6 @@ export async function verifyCheckoutBeforePaymentCommit(
         detail: `Errand admission refused pre-commit (${admitted.reason}).`,
       };
     }
-    const spendCheck = checkSpendMandateAllowance(parseErrandMandate(errand.mandate_json), {
-      currency: approvedFacts.currency,
-      totalMinor: approvedFacts.totalMinor,
-    });
-    if (!spendCheck.ok) return { ok: false, status: 'stopped', reason: spendCheck.reason, detail: spendCheck.detail };
   }
 
   const liveUrl = page.url();
@@ -1225,10 +1311,13 @@ export async function verifyCheckoutBeforePaymentCommit(
         detail: 'Submit control changed or navigated during approval wait.',
       };
     }
-    const surface = await inspectPaymentSurface(page, located.element, {
-      checkoutSite: approvedFacts.site,
-      allowSteeringToken: options.allowSteeringToken,
-    });
+    const surface: BoundPaymentSurface | undefined =
+      intent.instrument_kind === 'on_file'
+        ? { kind: 'on_file' }
+        : await inspectPaymentSurface(page, located.element, {
+            checkoutSite: approvedFacts.site,
+            allowSteeringToken: intent.instrument_kind === 'steering_token',
+          });
     if (!surface)
       return {
         ok: false,
@@ -1246,7 +1335,7 @@ export async function verifyCheckoutBeforePaymentCommit(
     }
 
     const terms = resolvedPaymentTerms(approvedFacts);
-    if (coordinator && errand) {
+    if (coordinator && errand && !options.alreadyReviewed) {
       const aligned = await verifyPaymentCheckoutAlignment({
         context,
         coordinator,
@@ -1259,16 +1348,7 @@ export async function verifyCheckoutBeforePaymentCommit(
         declaredPayment: {
           phase: 'post_approval_verify',
           intent_id: intent.id,
-          merchant: approvedFacts.merchant,
-          site: approvedFacts.site,
-          total: terms
-            ? `${formatMoney(terms.amountMinor, terms.currency)} ${terms.currency}`
-            : String(approvedFacts.totalMinor),
-          total_minor: approvedFacts.totalMinor,
-          currency: approvedFacts.currency,
-          items: approvedFacts.items,
-          ...(terms?.recurring ? { recurring: recurringCadence(terms.recurring) } : {}),
-          ...(approvedFacts.cancellationTerms ? { cancellation_terms: approvedFacts.cancellationTerms } : {}),
+          ...declaredPaymentFacts(approvedFacts),
         },
         expectedTerms: {
           currency: approvedFacts.currency,
@@ -1285,10 +1365,29 @@ export async function verifyCheckoutBeforePaymentCommit(
               : 'withdrawn'
             : aligned.kind === 'state_changed'
               ? 'withdrawn'
-              : aligned.kind === 'not_actionable'
+              : aligned.kind === 'not_actionable' || aligned.kind === 'unavailable'
                 ? 'checkout_lapsed'
                 : 'checkout_changed';
         return { ok: false, status, reason: aligned.reason, detail: aligned.detail };
+      }
+      if (
+        aligned.higherTotalMinor !== undefined &&
+        aligned.higherTotalMinor > Math.max(approvedFacts.totalMinor, approvedFacts.higherTotalMinor ?? 0)
+      ) {
+        return {
+          ok: false,
+          status: 'checkout_changed',
+          reason: 'total_increased',
+          detail: `The page now shows a higher total, ${formatMoney(aligned.higherTotalMinor, approvedFacts.currency)} ${approvedFacts.currency}.`,
+        };
+      }
+      if (!aligned.totalVerified && !approvedFacts.totalUnverified) {
+        return {
+          ok: false,
+          status: 'checkout_changed',
+          reason: 'total_unreadable',
+          detail: 'The approved total no longer shows on the page.',
+        };
       }
     }
     returnedHandle = true;
@@ -1305,28 +1404,15 @@ export interface ExecuteProviderCommitHelpers {
     intent: PaymentIntentRow,
     approvedFacts: PaymentFacts,
   ) => Promise<PostApprovalVerifyResult | PostApprovalVerifyFailure>;
-  readonly verifyPlaced?: (
-    page: Page,
-    intent: PaymentIntentRow,
-    facts: PaymentFacts,
-    beforeConfirmations: ReadonlySet<string>,
-    confirmations: readonly PaymentConfirmationEvidence[],
-  ) => Promise<
-    | {
-        readonly reference: string;
-        readonly evidence: Record<string, unknown>;
-        readonly outcome: Record<string, unknown>;
-      }
-    | undefined
-  >;
   readonly startReplacement?: (
     context: BrowserExecutionContext,
     facts: PaymentFacts,
-    bounds: PaymentBounds,
     surface: BoundPaymentSurface,
     options: StartPaymentIntentOptions,
   ) => Promise<Record<string, unknown>>;
   readonly judgeModel?: JudgeEvaluateFn;
+  /** This same request just reviewed the page, so it is not reviewed twice before the press. */
+  readonly alreadyReviewed?: boolean;
 }
 
 class PaymentCommitAbortError extends Error {
@@ -1434,7 +1520,6 @@ export async function executeProviderPaymentCommit(
   const intentStore = new PaymentIntentStore(db);
   const provider = getBrowserPaymentProvider(intent.provider_id);
   const approvedFacts = parseStoredPaymentFacts(intent.facts_json);
-  const bounds = (JSON.parse(intent.bounds_json) as PaymentBounds) ?? {};
   const lapsed = (): Record<string, unknown> => ({ status: 'checkout_lapsed', repeat_safe: true });
 
   const abortPreCommit = async (
@@ -1468,6 +1553,8 @@ export async function executeProviderPaymentCommit(
   let preExistingCvcNodes: PreExistingCvcNode[] = [];
   let checkoutFrameLoaders = new Map<string, string>();
   let releaseHold: (() => void) | undefined;
+  let releaseDialogs: (() => void) | undefined;
+  let declinedQuestion: string | undefined;
   let beginCommitted = false;
   let pressAttempted = false;
   let settled = false;
@@ -1558,7 +1645,15 @@ export async function executeProviderPaymentCommit(
     } catch (cleanupError) {
       log.warn('Post-unconfirm payment cleanup failed', { intentId: intent.id, error: errMsg(cleanupError) });
     }
-    return { status: status ?? 'unconfirmed', attempt_id: intent.id, site: approvedFacts.site, repeat_safe: false };
+    return {
+      status: status ?? 'unconfirmed',
+      attempt_id: intent.id,
+      site: approvedFacts.site,
+      detail: PAY_MESSAGES.unconfirmedDetail,
+      // The site wanted more than the approved charge, so the host answered no.
+      ...(declinedQuestion ? { declined_question: declinedQuestion } : {}),
+      repeat_safe: false,
+    };
   };
 
   try {
@@ -1568,7 +1663,7 @@ export async function executeProviderPaymentCommit(
     const verified = helpers.verifyCheckout
       ? await helpers.verifyCheckout(context, page, intent, approvedFacts)
       : await verifyCheckoutBeforePaymentCommit(context, page, intent, approvedFacts, {
-          allowSteeringToken: intent.instrument_kind === 'steering_token',
+          ...(helpers.alreadyReviewed ? { alreadyReviewed: true } : {}),
           ...(helpers.judgeModel ? { judgeModel: helpers.judgeModel } : {}),
         });
     if (!verified.ok) {
@@ -1711,9 +1806,8 @@ export async function executeProviderPaymentCommit(
               context,
               {
                 ...approvedFacts,
-                paymentEntry: { kind: 'card_form', providerId: provider.id, ...(recurring ? { recurring } : {}) },
+                paymentEntry: { kind: 'card_form', ...(recurring ? { recurring } : {}) },
               },
-              bounds,
               fallbackSurface,
               {
                 changeText: `Instant checkout didn’t work. I cancelled the first request. This one uses a card from ${provider.displayName}.`,
@@ -1782,7 +1876,7 @@ export async function executeProviderPaymentCommit(
         if (fillResult === 'focus_hijacked') await context.runtime.closeJob(context.job.id);
         return await notPlaced(fillResult === 'focus_hijacked' ? 'focus_hijacked' : 'fill_failed');
       }
-    } else {
+    } else if (credential.kind === 'steering_token') {
       for (const site of STRIPE_LPT_SITES) allowedPressSites.add(site);
     }
 
@@ -1823,11 +1917,29 @@ export async function executeProviderPaymentCommit(
     }
 
     const approvedControl = press;
+    // The approval covers one charge, so it also answers a site that asks, once, whether to go ahead with it.
+    let answeredOk = false;
+    releaseDialogs = await attachModalController(page).answerDialogs(({ type, message }) => {
+      const goesAhead =
+        !answeredOk &&
+        pressAttempted &&
+        type === 'confirm' &&
+        asksOnlyForCharge(message, {
+          totalMinor: approvedFacts.totalMinor,
+          currency: approvedFacts.currency,
+          recurring: approvedFacts.paymentEntry?.recurring,
+        });
+      if (goesAhead) answeredOk = true;
+      const accept = goesAhead || type === 'alert' || type === 'beforeunload';
+      if (!accept) declinedQuestion ??= redactPageText(page, message).slice(0, 500);
+      return accept;
+    });
     await guard.runWithPolicy(
       {
         async beforeNavigate(url) {
           const site = url.href.startsWith('https://') ? registrableSite(url.href) : undefined;
-          return site && allowedPressSites.has(site) ? 'allow' : 'deny';
+          // With nothing filled there is no secret to keep from a site, and the bank's own check may be anywhere.
+          return site && (credential.kind === 'on_file' || allowedPressSites.has(site)) ? 'allow' : 'deny';
         },
       },
       async () => {
@@ -1851,39 +1963,49 @@ export async function executeProviderPaymentCommit(
     await clearActiveSecrets();
 
     const currentExternalRequestId = externalRequestId;
-    const result = await waitForPaymentResult(context, page, approvedFacts, beforePayment, async (confirmations) => {
-      if (!baseline.complete) return undefined;
-      if (helpers.verifyPlaced)
-        return helpers.verifyPlaced(page, intent, approvedFacts, beforeConfirmations, confirmations);
-      const fresh = confirmations.find((entry) => {
-        if (beforeConfirmations.has(entry.reference)) return false;
-        if (isBaselineCoveredConfirmation(baseline, entry, confirmations)) return true;
-        const sameFrameCount = confirmations.filter((candidate) => isSameConfirmationFrame(candidate, entry)).length;
-        const sameSourceCount = confirmations.filter((candidate) => candidate.source === entry.source).length;
-        const snippet = entry.recordText ?? (confirmations.length === 1 ? entry.summary : '');
-        const recordScope =
-          sameFrameCount === 1 && sameSourceCount === 1
-            ? `${entry.reference} ${entry.source} ${snippet}`
-            : `${entry.reference} ${entry.recordText ?? ''}`;
-        return (
-          recordScope.includes(intent.id) ||
-          (Boolean(currentExternalRequestId) && recordScope.includes(currentExternalRequestId)) ||
-          recordScope.includes(intent.idempotency_key)
-        );
-      });
-      return fresh
-        ? {
-            reference: fresh.reference,
-            evidence: { source: fresh.source, reference: fresh.reference, summary: fresh.summary },
-            outcome: {
-              status: 'placed',
-              order_number: fresh.reference,
-              evidence: { source: fresh.source, reference: fresh.reference },
-              repeat_safe: false,
-            },
-          }
-        : undefined;
-    });
+    const result = await waitForPaymentResult(
+      context,
+      page,
+      approvedFacts,
+      beforePayment,
+      async (confirmations, notices) => {
+        if (!baseline.complete) return undefined;
+        const fresh = confirmations.find((entry) => {
+          if (beforeConfirmations.has(entry.reference)) return false;
+          if (isBaselineCoveredConfirmation(baseline, entry, confirmations)) return true;
+          const sameFrameCount = confirmations.filter((candidate) => isSameConfirmationFrame(candidate, entry)).length;
+          const sameSourceCount = confirmations.filter((candidate) => candidate.source === entry.source).length;
+          const snippet = entry.recordText ?? (confirmations.length === 1 ? entry.summary : '');
+          const recordScope =
+            sameFrameCount === 1 && sameSourceCount === 1
+              ? `${entry.reference} ${entry.source} ${snippet}`
+              : `${entry.reference} ${entry.recordText ?? ''}`;
+          return (
+            recordScope.includes(intent.id) ||
+            (Boolean(currentExternalRequestId) && recordScope.includes(currentExternalRequestId)) ||
+            recordScope.includes(intent.idempotency_key)
+          );
+        });
+        const notice = notices.find(({ line }) => !baseline.notices.has(line));
+        return fresh
+          ? {
+              reference: fresh.reference,
+              evidence: { source: fresh.source, reference: fresh.reference, summary: fresh.summary },
+              outcome: {
+                status: 'placed',
+                order_number: fresh.reference,
+                evidence: { source: fresh.source, reference: fresh.reference },
+                repeat_safe: false,
+              },
+            }
+          : notice
+            ? {
+                evidence: { source: notice.source, summary: notice.line },
+                outcome: { status: 'placed', evidence: notice, repeat_safe: false },
+              }
+            : undefined;
+      },
+    );
 
     if (result.kind === 'placed') {
       const { placed } = result;
@@ -1896,9 +2018,7 @@ export async function executeProviderPaymentCommit(
             .recordIndependentEffectProof(
               context.job.id,
               {
-                source: 'page',
                 intentId: intent.id,
-                reference: placed.reference,
                 ...placed.evidence,
               },
               new Date(),
@@ -1989,6 +2109,7 @@ export async function executeProviderPaymentCommit(
     }
     throw error;
   } finally {
+    releaseDialogs?.();
     if (registeredSecrets.length === 0) {
       releaseHold?.();
       releaseHold = undefined;

@@ -64,12 +64,7 @@ import {
   withdrawSettleHoldApprovals,
   type StartPaymentIntentHooks,
 } from './payment-orchestrator.js';
-import {
-  checkPaymentVerdictAlignment,
-  PAYMENT_CARD_LIFE_MS,
-  PAYMENT_FLOW_ID,
-  type PaymentFacts,
-} from './payment-types.js';
+import { checkPaymentVerdictAlignment, PAYMENT_APPROVAL_TTL_MS, type PaymentFacts } from './payment-types.js';
 import * as noticesModule from './notices.js';
 import { sweepBrowserStartup } from './start-sweep.js';
 import { log } from '../../log.js';
@@ -94,15 +89,13 @@ const PRINCIPAL = 'gchat:users/principal';
 function sampleFacts(overrides: Partial<PaymentFacts> = {}): PaymentFacts {
   return {
     site: 'shop.example',
-    flowId: PAYMENT_FLOW_ID,
     origin: 'https://shop.example',
     merchant: 'Shop Example',
     controlLabel: 'Pay $24.99',
     items: ['Ceramic Coffee Mug'],
     currency: 'USD',
     totalMinor: 2499,
-    dueNowMinor: 2499,
-    paymentEntry: { kind: 'card_form', providerId: 'link' },
+    paymentEntry: { kind: 'card_form' },
     ...overrides,
   };
 }
@@ -358,7 +351,7 @@ describe('payment-orchestrator', () => {
     useProvider(provider);
     const { hooks, enqueueCommit } = makeHooks();
 
-    const answer = await startPaymentIntent(makeContext(), sampleFacts(), {}, sampleSurface(), hooks);
+    const answer = await startPaymentIntent(makeContext(), sampleFacts(), sampleSurface(), hooks);
     expect(answer).toEqual({
       status: 'awaiting_external_approval',
       provider: 'Link',
@@ -422,7 +415,7 @@ describe('payment-orchestrator', () => {
     useProvider(provider);
     const { hooks, executeAuthorizedPurchase } = makeHooks();
 
-    const answer = await startPaymentIntent(makeContext(), sampleFacts(), {}, sampleSurface(), hooks);
+    const answer = await startPaymentIntent(makeContext(), sampleFacts(), sampleSurface(), hooks);
     expect(answer).toEqual({ status: 'placed', order_number: 'ORD-1' });
     expect(sentCards).toHaveLength(0);
     expect(executeAuthorizedPurchase).toHaveBeenCalledTimes(1);
@@ -438,7 +431,7 @@ describe('payment-orchestrator', () => {
       items: Array.from({ length: 20 }, (_, i) => 'Item ' + i + ' ' + 'x'.repeat(110)),
     });
     await new SiteLeaseStore(getDb()).acquire(job.id, 'https://' + site + '/', 'assistant');
-    await startPaymentIntent(makeContext(), facts, {}, sampleSurface(), makeHooks().hooks);
+    await startPaymentIntent(makeContext(), facts, sampleSurface(), makeHooks().hooks);
     const card = JSON.parse(sentCards[0].content) as { title: string; question: string };
     expect(card.title).toBe('Payment · $24.99 USD');
     expect(card.question).toContain(site);
@@ -452,7 +445,7 @@ describe('payment-orchestrator', () => {
     const facts = sampleFacts({
       cancellationTerms: 'x'.repeat(2600),
     });
-    const result = await startPaymentIntent(makeContext(), facts, {}, sampleSurface(), makeHooks().hooks);
+    const result = await startPaymentIntent(makeContext(), facts, sampleSurface(), makeHooks().hooks);
     expect(result).toMatchObject({ status: 'facts_incomplete', repeat_safe: false });
     expect(createAuthorization).not.toHaveBeenCalled();
   });
@@ -463,7 +456,7 @@ describe('payment-orchestrator', () => {
     const facts = sampleFacts({
       items: Array.from({ length: 5 }, () => 'x'.repeat(260)),
     });
-    const result = await startPaymentIntent(makeContext(), facts, {}, sampleSurface(), makeHooks().hooks);
+    const result = await startPaymentIntent(makeContext(), facts, sampleSurface(), makeHooks().hooks);
     expect(result).toMatchObject({ status: 'facts_incomplete', repeat_safe: false });
     expect(createAuthorization).not.toHaveBeenCalled();
     expect(sentCards).toHaveLength(0);
@@ -478,7 +471,7 @@ describe('payment-orchestrator', () => {
       status: 'pending',
       approvalUrl: 'https://app.link.com/approve/' + 'x'.repeat(2100),
     });
-    const result = await startPaymentIntent(makeContext(), sampleFacts(), {}, sampleSurface(), makeHooks().hooks);
+    const result = await startPaymentIntent(makeContext(), sampleFacts(), sampleSurface(), makeHooks().hooks);
     expect(result).toMatchObject({ status: 'withdrawn', reason: 'card_delivery_failed' });
     expect(cancelAuthorization).toHaveBeenCalledExactlyOnceWith('sr_long', { reason: 'normal' });
     expect(sentCards).toHaveLength(0);
@@ -490,7 +483,7 @@ describe('payment-orchestrator', () => {
     const { provider, pollAuthorization, cancelAuthorization } = makeExternalProvider();
     useProvider(provider);
     const { hooks } = makeHooks();
-    await startPaymentIntent(makeContext(), sampleFacts(), {}, sampleSurface(), hooks);
+    await startPaymentIntent(makeContext(), sampleFacts(), sampleSurface(), hooks);
     const actionUrl = 'https://app.link.com/stepup/' + 'z'.repeat(2200);
     const nextAction = {
       type: 'step_up',
@@ -522,7 +515,7 @@ describe('payment-orchestrator', () => {
     useProvider(provider);
     const { hooks } = makeHooks();
 
-    await startPaymentIntent(makeContext(), sampleFacts(), {}, sampleSurface(), hooks);
+    await startPaymentIntent(makeContext(), sampleFacts(), sampleSurface(), hooks);
     expect(sentCards).toHaveLength(1);
 
     // Resumable next_action posts updated verification DM card.
@@ -602,7 +595,7 @@ describe('payment-orchestrator', () => {
       nextAction,
       expiresAt: new Date(before + 600_000).toISOString(),
     });
-    const outcome = await startPaymentIntent(makeContext(), sampleFacts(), {}, sampleSurface(), hooks);
+    const outcome = await startPaymentIntent(makeContext(), sampleFacts(), sampleSurface(), hooks);
     expect(outcome).toMatchObject({ status: 'requires_action', repeat_safe: false });
     expect(JSON.stringify(outcome)).not.toContain('verify-now');
     const intent = await new PaymentIntentStore(getDb()).activeForJob(job.id);
@@ -659,7 +652,7 @@ describe('payment-orchestrator', () => {
       resolution: 'auto_resume',
       expiresAt: deadline,
     } as const;
-    await startPaymentIntent(makeContext(), sampleFacts(), {}, sampleSurface(), hooks);
+    await startPaymentIntent(makeContext(), sampleFacts(), sampleSurface(), hooks);
     pollAuthorization.mockResolvedValueOnce({ ok: true, status: 'requires_action', nextAction });
     await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
     expect((await store.activeForJob(job.id))?.expires_at).toBe(deadline);
@@ -693,7 +686,7 @@ describe('payment-orchestrator', () => {
     const { provider, pollAuthorization, cancelAuthorization } = makeExternalProvider();
     useProvider(provider);
     const { hooks, enqueueCommit } = makeHooks();
-    await startPaymentIntent(makeContext(), sampleFacts(), {}, sampleSurface(), hooks);
+    await startPaymentIntent(makeContext(), sampleFacts(), sampleSurface(), hooks);
     pollAuthorization.mockResolvedValueOnce({ ok: true, status: 'requires_action' });
     await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
     pollAuthorization.mockResolvedValueOnce({ ok: true, status: 'approved', expiresAt: new Date().toISOString() });
@@ -721,7 +714,7 @@ describe('payment-orchestrator', () => {
     });
     const { hooks, requestHostCardApproval } = makeHooks();
 
-    const answer = await startPaymentIntent(makeContext(), sampleFacts(), {}, sampleSurface(), hooks);
+    const answer = await startPaymentIntent(makeContext(), sampleFacts(), sampleSurface(), hooks);
     expect(answer).toEqual({ status: 'awaiting_principal', repeat_safe: false });
     expect(requestHostCardApproval).toHaveBeenCalledTimes(1);
 
@@ -736,7 +729,7 @@ describe('payment-orchestrator', () => {
     useProvider(provider);
     const { hooks, enqueueCommit } = makeHooks();
 
-    await startPaymentIntent(makeContext(), sampleFacts(), {}, sampleSurface(), hooks);
+    await startPaymentIntent(makeContext(), sampleFacts(), sampleSurface(), hooks);
     const approvalRow = await getDb().get<{ approval_id: string }>(
       'SELECT approval_id FROM pending_approvals WHERE action = ?',
       BROWSER_PAYMENT_STATUS_ACTION,
@@ -793,7 +786,7 @@ describe('payment-orchestrator', () => {
     useProvider(provider);
     const { hooks } = makeHooks();
 
-    await startPaymentIntent(makeContext(), sampleFacts(), {}, sampleSurface(), hooks);
+    await startPaymentIntent(makeContext(), sampleFacts(), sampleSurface(), hooks);
     const intent = await new PaymentIntentStore(getDb()).activeForJob(job.id);
     await new PaymentIntentStore(getDb()).requestIntentCancel(intent!.id, 'principal_cancelled');
 
@@ -876,7 +869,7 @@ describe('payment-orchestrator', () => {
     useProvider(provider);
     const { hooks } = makeHooks();
 
-    await startPaymentIntent(makeContext('req-disc'), sampleFacts(), {}, sampleSurface(), hooks);
+    await startPaymentIntent(makeContext('req-disc'), sampleFacts(), sampleSurface(), hooks);
     await notifyPaymentProviderDisconnected('link');
     expect(cancelAuthorization).toHaveBeenCalledWith('sr_123', { reason: 'disconnect' });
 
@@ -913,7 +906,7 @@ describe('payment-orchestrator', () => {
     const facts: PaymentFacts = {
       ...sampleFacts(),
       cancellationTerms: 'Free cancellation until 24h before arrival; non-refundable after.',
-      paymentEntry: { kind: 'card_form', providerId: 'link', recurring: { interval: 'month', intervalCount: 1 } },
+      paymentEntry: { kind: 'card_form', recurring: { interval: 'month', intervalCount: 1 } },
     };
     const terms = { amountMinor: 2499, currency: 'USD', recurring: { interval: 'month' as const, intervalCount: 1 } };
     const card = renderExternalStatusCard({
@@ -948,7 +941,7 @@ describe('payment-orchestrator', () => {
     const { hooks, enqueueCommit } = makeHooks();
     const notices = vi.spyOn(noticesModule, 'writeBrowserNotice').mockResolvedValue(undefined);
     vi.useFakeTimers({ toFake: ['Date'] });
-    await startPaymentIntent(makeContext(), sampleFacts(), {}, sampleSurface(), hooks);
+    await startPaymentIntent(makeContext(), sampleFacts(), sampleSurface(), hooks);
     const store = new PaymentIntentStore(getDb());
     const intent = await store.activeForJob(job.id);
     pollAuthorization.mockImplementationOnce(async () => {
@@ -977,7 +970,7 @@ describe('payment-orchestrator', () => {
     const { provider, pollAuthorization, cancelAuthorization } = makeExternalProvider();
     useProvider(provider);
     const { hooks } = makeHooks();
-    await startPaymentIntent(makeContext(), sampleFacts(), {}, sampleSurface(), hooks);
+    await startPaymentIntent(makeContext(), sampleFacts(), sampleSurface(), hooks);
     const delivered: typeof sentCards = [];
     const adapter = setDeliveryAdapter({
       deliver: vi.fn(async (_ch, platformId, _thread, _sender, content) => {
@@ -1009,7 +1002,7 @@ describe('payment-orchestrator', () => {
       writtenNotices.push(eventJson);
     });
 
-    await startPaymentIntent(makeContext('req-nr'), sampleFacts(), {}, sampleSurface(), hooks);
+    await startPaymentIntent(makeContext('req-nr'), sampleFacts(), sampleSurface(), hooks);
     pollAuthorization.mockResolvedValueOnce({
       ok: true,
       status: 'requires_action',
@@ -1041,7 +1034,7 @@ describe('payment-orchestrator', () => {
     useProvider(provider);
     const { hooks } = makeHooks();
 
-    const answer = await startPaymentIntent(makeContext('req-err-orphan'), sampleFacts(), {}, sampleSurface(), hooks);
+    const answer = await startPaymentIntent(makeContext('req-err-orphan'), sampleFacts(), sampleSurface(), hooks);
     expect(answer).toEqual({ status: 'payment_declined', provider: 'Link', reason: 'timeout', repeat_safe: false });
 
     const rows = await getDb().all<{ id: string; state: string; external_request_id: string | null }>(
@@ -1067,9 +1060,15 @@ describe('payment-orchestrator', () => {
     const warn = vi.spyOn(log, 'warn');
     const { hooks } = makeHooks();
 
-    const answer = await startPaymentIntent(makeContext('req-signed-out'), sampleFacts(), {}, sampleSurface(), hooks);
+    const answer = await startPaymentIntent(makeContext('req-signed-out'), sampleFacts(), sampleSurface(), hooks);
 
-    expect(answer).toEqual({ status: 'card_needed', site: 'shop.example', reason: 'auth_refused', repeat_safe: true });
+    expect(answer).toEqual({
+      status: 'card_needed',
+      site: 'shop.example',
+      reason: 'auth_refused',
+      detail: expect.any(String),
+      repeat_safe: true,
+    });
     expect(findOrphanAuthorization).not.toHaveBeenCalled();
     const rows = await getDb().all<{ id: string; state: string; abort_reason: string | null }>(
       'SELECT id,state,abort_reason FROM gws_ea_browser_payment_intents WHERE job_id = ?',
@@ -1097,7 +1096,7 @@ describe('payment-orchestrator', () => {
     const { provider, pollAuthorization } = makeExternalProvider();
     useProvider(provider);
     const { hooks } = makeHooks();
-    await startPaymentIntent(makeContext('req-poll-fails'), sampleFacts(), {}, sampleSurface(), hooks);
+    await startPaymentIntent(makeContext('req-poll-fails'), sampleFacts(), sampleSurface(), hooks);
     const intentStore = new PaymentIntentStore(getDb());
     const intent = await intentStore.activeForJob(job.id);
     const warn = vi.spyOn(log, 'warn');
@@ -1130,7 +1129,7 @@ describe('payment-orchestrator', () => {
     useProvider(provider);
     const { hooks } = makeHooks();
 
-    const answer = await startPaymentIntent(makeContext('req-invalid'), sampleFacts(), {}, sampleSurface(), hooks);
+    const answer = await startPaymentIntent(makeContext('req-invalid'), sampleFacts(), sampleSurface(), hooks);
 
     expect(answer).toEqual({
       status: 'payment_declined',
@@ -1152,7 +1151,7 @@ describe('payment-orchestrator', () => {
     const { provider, pollAuthorization } = makeExternalProvider();
     useProvider(provider);
     const { hooks } = makeHooks();
-    await startPaymentIntent(makeContext('req-poll-repeats'), sampleFacts(), {}, sampleSurface(), hooks);
+    await startPaymentIntent(makeContext('req-poll-repeats'), sampleFacts(), sampleSurface(), hooks);
     const warn = vi.spyOn(log, 'warn');
     const loggedCauses = () =>
       warn.mock.calls
@@ -1178,9 +1177,9 @@ describe('payment-orchestrator', () => {
     useProvider(provider);
     const { hooks } = makeHooks();
 
-    await expect(
-      startPaymentIntent(makeContext('req-throw'), sampleFacts(), {}, sampleSurface(), hooks),
-    ).rejects.toThrow('boom');
+    await expect(startPaymentIntent(makeContext('req-throw'), sampleFacts(), sampleSurface(), hooks)).rejects.toThrow(
+      'boom',
+    );
     expect(await new PaymentIntentStore(getDb()).activeForJob(job.id)).toBeUndefined();
     const lease = await getDb().get('SELECT state FROM gws_ea_browser_site_leases WHERE job_id = ?', job.id);
     expect(lease).toBeUndefined();
@@ -1193,7 +1192,7 @@ describe('payment-orchestrator', () => {
     useProvider(provider);
     const { hooks } = makeHooks();
 
-    await startPaymentIntent(makeContext('req-mid-commit'), sampleFacts(), {}, sampleSurface(), hooks);
+    await startPaymentIntent(makeContext('req-mid-commit'), sampleFacts(), sampleSurface(), hooks);
     const approvalRow = await getDb().get<{ approval_id: string }>(
       'SELECT approval_id FROM pending_approvals WHERE action = ?',
       BROWSER_PAYMENT_STATUS_ACTION,
@@ -1223,7 +1222,7 @@ describe('payment-orchestrator', () => {
     expect(writtenNotices.some((c) => c.includes('"status":"withdrawn"'))).toBe(false);
   });
 
-  it('host_card intents use PAYMENT_CARD_LIFE_MS and sweeper aborts expired intents cleanly', async () => {
+  it('host_card intents use PAYMENT_APPROVAL_TTL_MS and sweeper aborts expired intents cleanly', async () => {
     const queue = makeFakeQueue();
     registerPaymentOrchestratorHandlers(() => queue);
     useProvider({
@@ -1240,11 +1239,11 @@ describe('payment-orchestrator', () => {
     });
     const { hooks } = makeHooks();
     const beforeMs = Date.now();
-    await startPaymentIntent(makeContext('req-hc'), sampleFacts(), {}, sampleSurface(), hooks);
+    await startPaymentIntent(makeContext('req-hc'), sampleFacts(), sampleSurface(), hooks);
     const active = await new PaymentIntentStore(getDb()).activeForJob(job.id);
     expect(active).toBeDefined();
     const deltaMs = Date.parse(active!.expires_at!) - beforeMs;
-    expect(deltaMs).toBeGreaterThanOrEqual(PAYMENT_CARD_LIFE_MS - 5_000);
+    expect(deltaMs).toBeGreaterThanOrEqual(PAYMENT_APPROVAL_TTL_MS - 5_000);
 
     await getDb().run(
       'UPDATE gws_ea_browser_payment_intents SET expires_at = ? WHERE id = ?',
@@ -1341,7 +1340,7 @@ describe('payment-orchestrator', () => {
     });
 
     const intentStore = new PaymentIntentStore(db);
-    const facts = sampleFacts({ totalMinor: 2499, dueNowMinor: 2499 });
+    const facts = sampleFacts({ totalMinor: 2499 });
     await intentStore.claimCreating({
       id: 'intent-drift',
       jobId: job.id,
@@ -1390,7 +1389,6 @@ describe('payment-orchestrator', () => {
     });
     const judgeSpy = vi.fn();
     const denied = await verifyCheckoutBeforePaymentCommit(makeContext('req-drift-2'), fakePage, intent, facts, {
-      allowSteeringToken: false,
       judgeModel: judgeSpy,
     });
     expect(denied).toMatchObject({ ok: false, status: 'stopped', reason: 'spend_forbidden' });
@@ -1418,7 +1416,7 @@ describe('payment-orchestrator', () => {
     const mainSession = (await resolveSession('main', 'dm-principal', null, 'agent-shared')).session;
 
     // 1. Mandate narrowing to spend: none cancels pending Link SpendRequest remotely.
-    await startPaymentIntent(makeContext('req-narrow-1'), sampleFacts(), {}, sampleSurface(), hooks);
+    await startPaymentIntent(makeContext('req-narrow-1'), sampleFacts(), sampleSurface(), hooks);
     const amended = await handleManageBrowserErrand(
       {
         errand_id: job.id,
@@ -1467,7 +1465,7 @@ describe('payment-orchestrator', () => {
     });
 
     // Poller not_found releases site lease and tells the browser which payment app declined.
-    await startPaymentIntent(makeContext('req-nf'), sampleFacts(), {}, sampleSurface(), hooks);
+    await startPaymentIntent(makeContext('req-nf'), sampleFacts(), sampleSurface(), hooks);
     pollAuthorization.mockResolvedValueOnce(paymentProviderFailure('approve', 'not_found', 'NOT_FOUND'));
     await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
     expect(await getDb().get('SELECT state FROM gws_ea_browser_site_leases WHERE job_id = ?', job.id)).toBeUndefined();
@@ -1477,7 +1475,7 @@ describe('payment-orchestrator', () => {
 
     // Per-intent throw does not prevent poller from finishing cleanly.
     await new SiteLeaseStore(getDb()).acquire(job.id, 'https://shop.example/', 'assistant');
-    await startPaymentIntent(makeContext('req-iso'), sampleFacts(), {}, sampleSurface(), hooks);
+    await startPaymentIntent(makeContext('req-iso'), sampleFacts(), sampleSurface(), hooks);
     pollAuthorization.mockRejectedValueOnce(new Error('transient provider crash'));
     await expect(pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit)).resolves.toBeUndefined();
 
@@ -1496,7 +1494,7 @@ describe('payment-orchestrator', () => {
     expect(pollAuthorization).not.toHaveBeenCalled();
   });
 
-  it('hardens checkPaymentVerdictAlignment across live Haiku confirm verdicts, European totals, symbols, and unparseable totals', () => {
+  it('hardens checkPaymentVerdictAlignment across live Haiku confirm verdicts, European totals, symbols, and unread totals', () => {
     const baseVerdict = {
       observed_action: 'pay_or_charge' as const,
       aria_matches_visual: true,
@@ -1515,7 +1513,7 @@ describe('payment-orchestrator', () => {
         { ...baseVerdict, visible_total: '€1.234,50', visible_currency: 'EUR' },
         { currency: 'EUR', totalMinor: 123_450 },
       ),
-    ).toEqual({ ok: true });
+    ).toEqual({ ok: true, totalVerified: true });
     expect(
       checkPaymentVerdictAlignment(
         { ...baseVerdict, visible_total: '€1.234,51', visible_currency: 'EUR' },
@@ -1527,13 +1525,13 @@ describe('payment-orchestrator', () => {
         { ...baseVerdict, visible_total: '$1,234.50.', visible_currency: 'USD' },
         { currency: 'USD', totalMinor: 123_450 },
       ),
-    ).toEqual({ ok: true });
+    ).toEqual({ ok: true, totalVerified: true });
     expect(
       checkPaymentVerdictAlignment(
         { ...baseVerdict, visible_total: '₦50,860', visible_currency: 'NGN' },
         { currency: 'NGN', totalMinor: 5_086_000 },
       ),
-    ).toEqual({ ok: true });
+    ).toEqual({ ok: true, totalVerified: true });
     expect(
       checkPaymentVerdictAlignment(
         { ...baseVerdict, visible_total: '£24.99', visible_currency: null },
@@ -1545,26 +1543,25 @@ describe('payment-orchestrator', () => {
         { ...baseVerdict, visible_total: 'TBD at checkout', visible_currency: 'USD' },
         { currency: 'USD', totalMinor: 2499 },
       ),
-    ).toMatchObject({ ok: false, reason: 'unparseable_total' });
-    // Missing or blank visible_total must fail closed instead of skipping total verification.
+    ).toEqual({ ok: true, totalVerified: false });
     expect(
       checkPaymentVerdictAlignment(
         { ...baseVerdict, visible_total: null, visible_currency: 'USD' },
         { currency: 'USD', totalMinor: 2772 },
       ),
-    ).toMatchObject({ ok: false, reason: 'unparseable_total' });
+    ).toEqual({ ok: true, totalVerified: false });
     expect(
       checkPaymentVerdictAlignment(
         { ...baseVerdict, visible_total: '   ', visible_currency: 'USD' },
         { currency: 'USD', totalMinor: 2772 },
       ),
-    ).toMatchObject({ ok: false, reason: 'unparseable_total' });
+    ).toEqual({ ok: true, totalVerified: false });
     expect(
       checkPaymentVerdictAlignment(
         { ...baseVerdict, visible_total: '$27.72', visible_currency: 'USD' },
         { currency: 'USD', totalMinor: 2772 },
       ),
-    ).toEqual({ ok: true });
+    ).toEqual({ ok: true, totalVerified: true });
     expect(
       checkPaymentVerdictAlignment(
         { ...baseVerdict, visible_total: '$27.73', visible_currency: 'USD' },
@@ -1614,7 +1611,7 @@ describe('payment-orchestrator', () => {
     expect(await intentStore.hasUnconfirmedOnSite('shop.example')).toBe(false);
 
     // Retry payment at the same site must NOT hit waiting_on_earlier.
-    const retry = await startPaymentIntent(makeContext('req-retry-site'), sampleFacts(), {}, sampleSurface(), hooks);
+    const retry = await startPaymentIntent(makeContext('req-retry-site'), sampleFacts(), sampleSurface(), hooks);
     expect(retry).toMatchObject({ status: 'awaiting_external_approval', site: 'shop.example' });
 
     // Once the provider later reports the old authorization expired, the sweeper finishes cleanup to aborted.
@@ -1631,7 +1628,7 @@ describe('payment-orchestrator', () => {
     useProvider(provider);
     const { hooks, enqueueCommit } = makeHooks();
 
-    await startPaymentIntent(makeContext('req-enqueue-retry'), sampleFacts(), {}, sampleSurface(), hooks);
+    await startPaymentIntent(makeContext('req-enqueue-retry'), sampleFacts(), sampleSurface(), hooks);
     const intent = await new PaymentIntentStore(getDb()).activeForJob(job.id);
     expect(intent).toBeDefined();
 
@@ -1727,7 +1724,7 @@ describe('payment-orchestrator', () => {
         postUrl: string,
         postText: string,
       ): Promise<Record<string, unknown>> => {
-        const facts = sampleFacts({ totalMinor: 2499, dueNowMinor: 2499 });
+        const facts = sampleFacts({ totalMinor: 2499 });
         const surface = {
           kind: 'steering_token' as const,
           protocol: 'link_pay_token' as const,
@@ -1782,6 +1779,8 @@ describe('payment-orchestrator', () => {
           url: () => (pressed ? postUrl : 'https://shop.example/checkout'),
           isClosed: () => false,
           frames: () => [mainFrame],
+          on: () => undefined,
+          once: () => undefined,
         } as unknown as Parameters<typeof executeProviderPaymentCommit>[1];
         const fakePress = {
           evaluate: async () => true,

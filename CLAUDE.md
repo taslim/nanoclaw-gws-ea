@@ -82,7 +82,7 @@ For ad-hoc central queries from skills or scripts, use the in-tree wrapper rathe
 | `src/modules/gws-ea-meetings/week/` | Calendar-copy model, day findings, write journal, pending change notes and independent coming-days refresher |
 | `src/modules/gws-ea-matters/{sync,morning,loop,ledger}.ts` | Principal-local evening close, captured day-ledger coverage, durable completion/reporting, held morning gate and timed looks |
 | `container/agent-runner/src/planning-agents.ts` + `week-view/` | Native planning-worker attribution and permissions; main-only week/Manual context hooks and moment-local clock reads |
-| `src/modules/gws-ea-browser/` | Built-in host Playwright runtime, owned loopback Chrome CDP connection, public-only proxy, job queue, sign-in, the open-rule classifier, consent engine, reviewed and generic purchase readers, purchase authority, recipes and wake-on-change watches |
+| `src/modules/gws-ea-browser/` | Built-in host Playwright runtime, owned loopback Chrome CDP connection, public-only proxy, job queue, sign-in, delegated errands and their mandates, the visual action check, one-press approvals, payments, live takeover and wake-on-change watches |
 | `src/modules/gws-ea-browser/{login-key,login-store,credential-*}.ts` + `web/` | Built-in encrypted saved logins and per-assistant macOS Keychain keys; durable signup and password-change attempts; the principal-only saved-logins page in `web/` |
 | `src/modules/gws-ea-web/{home,mounts,page-link,kit/}` | Principal home at `/`, the principal-page mount registry, the `principal_page` link tool and the shared page kit. Each module that serves pages keeps them in its own `web/` (`mount.ts`, `page.ts` for requests, `view.ts` for HTML, `client.ts` for the browser script) |
 | `src/modules/gws-ea-connections/` | The principal's custom remote MCP apps for main: host-held encrypted app store and OAuth/token credentials (none in gateway), host MCP relay and container stdio relay, isolated tool sorter with deterministic floors, held 👍/👎 call approval cards, Connections page with tool-approval review and held-call details, and main's approval-gated add/delete/label-change actions. Curated catalog (`catalog.ts`) listed under Available: remote apps, plus host-run CLI apps like Link spawned only from receipt-verified installs behind a public-only proxy; tools the app confirms itself skip the held card |
@@ -330,49 +330,38 @@ and active debugger, without claiming pipe exclusivity.
 
 ### Host browser errands
 
-The browser runs errands on any public site; the host refuses only
-commit-class actions. Every control and navigation is classified fresh, in one
-order (`commit-classifier.ts`): blocked address, account security, speaking as
-the principal, consent-class controls, purchase vocabulary, a commit on a
-transaction page (a total or charge with a payment method in one form or
-dialog), else ordinary. Control facts are read in isolated worlds. Ordinary
-actions run as native Playwright actions with the hit-target check. The browser
-gate checks non-GET requests by route during each action and security-check
-handoff. It refuses payment and card-saving requests while letting telemetry,
-bot checks and bank verification through. A free press admits its checkout’s
-own submission through the one-second settle, including after the caller
-returns. Generic forms must match the method, destination and encoded fields.
-For up to 15 minutes, a code submitted in the original verification dialog
-can finish the booking.
-While consent is pending, changing a field blocks form submissions and allows
-only recognized third-party telemetry and verification POSTs. Account-security
-and speaking restrictions stay in force. Outside the action window, documents
-between operations must be ordinary GETs on the job’s leased site.
+An errand runs on any public site, with no handling for particular sites. It
+carries a host-enforced mandate (`errands.ts`): an identity context (`guest`,
+`assistant` or `principal`), a spend rule and the effects it may have. Every
+mutating action declares its effect, passes `admit()` in one transaction, and is
+then checked by an isolated visual judge (`judge.ts`) that sees the control in a
+screenshot. A judge that cannot answer is a retry, never a verdict.
 
-A commit-class click on a free checkout is pressed by the host after its consent
-pass and records no attempt: the agent confirms it from the page or mail, and a
-repeat with the same facts answers `already_pressed`. Any other commit-class
-click answers `purchase_control`, and the agent calls `purchase`. A card form the
-one connected payment connector can fill (`connector-checkout.ts`) is paid with
-the charge the agent declares (total, currency, items, cadence): the connector
-caps its single credential at that total and takes the principal's approval;
-the host takes the merchant from the page, binds the press and its frame's
-origin, fills the card sealed and presses only on that checkout. Any other paid
-checkout goes to the principal as a card with the host-read facts and a clipped
-picture of the checkout, and one with no saved payment method or connector
-answers `card_needed`. Reviewed Amazon US and Resy readers keep exact facts; any
-other site uses `generic-signature.ts`. One resolve function settles every
-paid attempt: without page proof it is `unconfirmed`, only the next purchase on that
-merchant waits, and main records the outcome from the order email or the
-principal with `record_purchase_outcome`. A paid confirmation after an
-ordinary click is an `unapproved_commit` incident.
+The host finishes what the principal approves; a refusal is never the last step:
 
-The host makes every consent choice before a submission (`consent.ts`): site
-terms ticked, marketing and sharing opted out, and an agreement stops with
-`consent_required` until the principal grants that wording on that site. It
-rejects cookie banners before observations where a reject option shows. The
-principal's stored private values reach a site only through a per-errand
-`record_disclosure` by the group that delegated the errand. Each browsing
+- **It costs money.** A click that would charge stops with `use_pay`, and the agent
+  calls `pay` on that control. The principal always gets an approval card with the
+  charge and a picture of the checkout. After the 👍 the host checks the total again
+  and presses once. A saved card, balance or pay-at-venue checkout uses the built-in
+  `on_file` provider; a new card comes from the connected payment provider, which
+  takes its own approval. Without proof on the page the attempt is `unconfirmed`,
+  and the agent looks for the order before anything else may commit.
+- **It commits without money.** The principal approves the one reviewed action in
+  chat or on the errand page, and the host performs that stored action itself
+  (`executeConfirmedAction`). The agent never repeats it. The approval is bound to
+  the control, document, mandate and any question the site asks in a native pop-up,
+  not to the rest of the page, which may keep changing. `runApprovedInput` spends it
+  and records the possible effect before the press, so a crash leaves the outcome
+  `unknown` and never a second press.
+- **Only a person can do it**, such as a CAPTCHA or a security key. The principal
+  takes over the live tab from the errand page.
+
+The host answers native pop-ups while it works on a page: it closes notices and
+declines questions, asking the principal when an action needs a yes.
+
+The principal's stored private values reach a site only when the group that
+delegated the errand discloses them for that site, in the brief or later. The
+browser agent then receives the value itself. Each browsing
 assistant's web alias (its name reversed, added and confirmed by the operator)
 is its email on every site and one of its addresses for mail routing. Alias
 setup is optional during create/resume (`--skip-alias`) and available later with
@@ -385,16 +374,16 @@ do, and other groups, including active job agents, require an explicit stored
 available and retires earlier access lists; their records remain for rollback.
 `gws-ea status --details` observes the managed browser network's proxy and
 debugger isolation.
-Watches on a site without a reader record the page address, a marked region and
-its baseline read signed out, and wake the agent only when the region changes; a
-free press in the watch's job spends its one booking and ends it. Release checks
-follow the venue's stated schedule.
+Watches record the page address, a marked region and its baseline read signed
+out, and wake the agent only when the region changes. The watch's own approval
+covers its one booking, which ends it. Release checks follow the venue's stated
+schedule.
 
 The host has one concrete runtime (`runtime.ts`), composed by `index.ts` with the
 closed action handlers and lifecycle work. `operation.ts` owns deadline, abort
 and page mechanics; `executor.ts` binds targets once and runs ordinary native
-Playwright actions under fresh policy. Shared locators and page privacy sit
-below recipes, checkout readers and credentials. Native host callers explicitly
+Playwright actions under fresh policy. Page privacy sits below payments and
+credentials. Native host callers explicitly
 validate sealed-group access through `access.ts`, without import-time callbacks.
 Chrome quits through native `Browser.close` and waits for its owned child to exit
 before forced fallback, preserving freshly written profile cookies. Chrome's
@@ -402,10 +391,7 @@ root version sentinel is retained without traversal; staging and arbitrary
 profile symlinks remain refused. Observation owns model ref
 generations: a non-mutating checkout read preserves refs, while a watch region
 snapshot invalidates them and a successful mark returns a fresh observation.
-The recorder consumes safe immutable facts after required execution; unavailable
-recording refuses an incomplete recipe save without changing the action result.
-Optional recipe/vault metadata receives safe origin facts and a bounded allowance,
-never page ownership. Navigation completion and the resulting page condition are
+Navigation completion and the resulting page condition are
 separate: a denial returns `challenge` even when navigation completed. Request
 evidence records observed responses, transport failures and host refusals with
 correlation and runtime versions, without raw URLs or secret-bearing payloads.

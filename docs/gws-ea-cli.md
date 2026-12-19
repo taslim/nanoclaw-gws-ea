@@ -595,13 +595,18 @@ Completing a challenge in another browser does not sign this browser in.
 
 ### Watching and taking control
 
-For an eligible action such as reserving tickets, you can answer the approval
-card in chat. The card and browser page share one decision. Answering either
-closes both, even if the chat card takes time to update. The assistant shares
-the browser link when you ask for access or need to act on the page.
+The assistant asks before every purchase and before a booking or other
+commitment on your own account. The card in chat shows a picture of the page,
+and a purchase card also shows the charge. The card and browser page share one
+decision. Answering either closes both, even if the chat card takes time to
+update. The assistant shares the browser link when you ask for access or need to
+act on the page.
 
-An approval covers one attempt. If the page changes, check the new details
-before approving again. After an upgrade, the assistant asks again if it
+Once you approve, the host presses the button itself and tells the assistant what
+happened. An approval covers one press of that button. A running clock or a
+changing advert doesn’t affect it. If the button, the page or the total changes,
+nothing is pressed and the assistant asks again. If the site asks its own “are you
+sure” question, the card quotes it. After an upgrade, the assistant asks again if it
 cannot tell which earlier approval is current. If an interrupted click or
 keypress might have submitted a booking, the assistant pauses retries until
 the outcome is verified. Check the receipt or account history before asking
@@ -641,34 +646,9 @@ that request with `manage_browser_errand` and `operation: message`. Check the
 receipt or account history before attempting the action again. Updating the
 host preserves uncertain results and does not resend old requests.
 
-During ordinary agent actions, the browser gate recognizes
-payment and card-saving requests by route. Fraud telemetry, bot checks and
-3-D Secure verification can run on the same processor. A blocked payment,
-order or booking submission (`pay_request`) or card save (`card_save_request`)
-stops the agent’s action. The refusal alone says nothing about whether a
-merchant charged the principal.
-
-A free checkout can submit during the press and for up to one second afterward.
-On sites without a reviewed integration, the host matches the request method,
-destination and encoded form fields, including hidden cart IDs. A native form
-can submit to its own page by default. Without a declared destination, only a
-reviewed merchant integration can authorize a script to place an order.
-Another action, a main-frame navigation or a handoff ends the permission.
-
-If the host cannot verify a form or order submission, it stops before clicking
-and leaves any matching watch’s booking available. A booking without a form
-can still open a verification dialog and make ordinary requests when no active
-region watch matches. That step cannot submit an order or spend a watch’s booking.
-
-If a free press opens a dialog with a one-time code field within that second,
-the assistant has up to 15 minutes to submit the code in that same dialog.
-A receipt, a different button or a replacement dialog cannot use that permission.
-
-Changing a field while consent is pending also blocks submissions to outside
-services, except recognized telemetry and verification requests. Account
-changes and posting as the principal remain restricted. A blocked request
-does not grant the agent permission to retry. A challenge token on a payment
-route grants no permission to pay.
+A purchase uses what the site already holds, such as a saved card, or a card from
+the connected payment app. The host reads the total again just before it presses.
+If it has gone up, nothing is charged and the assistant asks at the new price.
 
 ### Browser diagnosis and release acceptance
 
@@ -689,11 +669,7 @@ port; debugger endpoint URLs and browser IDs stay private. Browser request
 evidence distinguishes an observed website response,
 a local rule refusal, a transport failure and a runtime failure; a completed
 navigation onto an Access Denied page is still a challenge. Ordinary booking and
-venue entry pages load without commitment stops; `purchase_control` in request
-evidence records a held commitment control or refused submission request, and
-`not_a_purchase` records whether a `purchase` call targeted preparation
-(`preparing`) or a changed checkout (`changed`), without exporting page text or
-element refs. A website denial is
+venue entry pages load without commitment stops. A website denial is
 not proof of its cause or a completed booking. Main reports the practical
 limitation; operator evidence stays bounded and redacted.
 
@@ -733,16 +709,15 @@ assistant's private profile, refusing processes owned by another live host. Fail
 cleanup reports an incomplete shutdown so a managed update still refuses an
 unsafe cutover.
 
-Recipe recording and site metadata are optional;
-an unavailable recording cannot block ordinary actions or a later permitted
-navigation. A successful watch region mark includes a fresh observation: use its
+A successful watch region mark includes a fresh observation: use its
 refs for the next action. After an error, observe again before acting.
 
 Use the exact-commit managed update after deployment is authorized. Never
 start a second NanoClaw install in this checkout. Before upgrading, finish or
 pause browser work and record outstanding approvals and unresolved attempts.
-Check the staged preview for the central migration
-`module:gws-ea-browser:current-confirmation` and unchanged session schemas.
+Check the staged preview for the central migrations
+`module:gws-ea-browser:current-confirmation` and
+`module:gws-ea-browser:on-file-payment`, and unchanged session schemas.
 The updater takes a snapshot after it stops the old release. At startup the
 host keeps the open confirmation or the sole confirmation for the current
 mandate and control epoch. Ambiguous histories require fresh approval.
@@ -755,9 +730,7 @@ health checks pass. Prefer a forward fix if any inputs may have gone through.
 After a restore, preserve the displaced state under `quarantine/<operation>/`
 before another restore can replace it. Compare attempts since the snapshot
 against site receipts and invalidate stale approvals before resuming. Never
-retry a reservation on the strength of the restored ledger alone. An older
-release also cannot safely save a recording when trace storage failed.
-Fix that storage failure forward.
+retry a reservation on the strength of the restored ledger alone.
 
 Real OpenTable, Resy and Tock results, sign-in and confirmed-result checks, active
 operator focus/Spaces, cross-install isolation and the elapsed watch soak remain

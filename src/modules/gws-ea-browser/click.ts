@@ -9,7 +9,7 @@ type ScrollTo = 'nearest' | 'center' | 'end' | 'start';
 const SCROLLS: readonly ScrollTo[] = ['nearest', 'center', 'end', 'start'];
 const COVER_POLL_MS = 100;
 
-export interface ClickPoint {
+interface ClickPoint {
   readonly x: number;
   readonly y: number;
 }
@@ -18,10 +18,9 @@ export interface ClickPoint {
  * Where the browser would land a click on the control itself: its centre, else a sampled point of it. The centre may
  * land on anything inside the control, or inside the button or link it is part of, as Playwright allows; another point
  * must not land on a control nested in it.
- * Keep the viewport hit for Chrome's paint check and the same point relative to
- * the padding edge with whole-pixel borders, which is how Playwright reads `position`.
+ * Points are from the padding edge with whole-pixel borders, which is how Playwright reads `position`.
  */
-export const FIND_CLICK_POINT_SOURCE = `(el, scrollTo) => {
+const FIND_CLICK_POINT_SOURCE = `(el, scrollTo) => {
   if (!el.isConnected) return null;
   if (scrollTo === 'nearest') el.scrollIntoViewIfNeeded();
   else if (scrollTo) el.scrollIntoView({ block: scrollTo, inline: scrollTo, behavior: 'instant' });
@@ -34,25 +33,16 @@ export const FIND_CLICK_POINT_SOURCE = `(el, scrollTo) => {
       if (!inner || inner === hit) break;
       hit = inner;
     }
-    // A styled label can be the painted node. Keep its exact identity
-    // for review, but never count another interactive control as a label.
-    let label = hit === el ? null : hit;
     for (let node = hit; node; node = node.assignedSlot || node.parentNode || node.host) {
-      if (node === el) return { label };
-      if (centre && node === owner) return { label: null };
-      if (node.matches && node.matches(nested)) {
-        if (!centre) return null;
-        label = null;
-      }
+      if (node === el || (centre && node === owner)) return true;
+      if (!centre && node.matches && node.matches(nested)) return false;
     }
-    return null;
+    return false;
   };
   const rects = [...el.getClientRects()].filter((rect) => rect.width > 0 && rect.height > 0).slice(0, 4);
   if (!rects.length) return null;
   const middle = rects[0];
-  const centerX = middle.x + middle.width / 2, centerY = middle.y + middle.height / 2;
-  const center = lands(centerX, centerY, true);
-  if (center) return { ...center, x: centerX, y: centerY, position: 'center' };
+  if (lands(middle.x + middle.width / 2, middle.y + middle.height / 2, true)) return 'center';
   const box = el.getBoundingClientRect();
   const style = getComputedStyle(el);
   const left = box.x + (parseInt(style.borderLeftWidth, 10) || 0);
@@ -63,17 +53,14 @@ export const FIND_CLICK_POINT_SOURCE = `(el, scrollTo) => {
       for (const across of steps) {
         const x = rect.x + rect.width * across;
         const y = rect.y + rect.height * down;
-        if (x <= left || y <= top) continue;
-        const point = lands(x, y, false);
-        if (point) return { ...point, x, y, position: { x: x - left, y: y - top } };
+        if (x > left && y > top && lands(x, y, false)) return { x: x - left, y: y - top };
       }
   return null;
 }`;
-const FIND_CLICK_POINT = new Function(
-  'el',
-  'scrollTo',
-  `return (${FIND_CLICK_POINT_SOURCE})(el, scrollTo)?.position ?? null`,
-) as (el: unknown, scrollTo: ScrollTo) => 'center' | ClickPoint | null;
+const FIND_CLICK_POINT = new Function('el', 'scrollTo', `return (${FIND_CLICK_POINT_SOURCE})(el, scrollTo)`) as (
+  el: unknown,
+  scrollTo: ScrollTo,
+) => 'center' | ClickPoint | null;
 
 async function exposedPoint(control: ElementHandle, searchUntil: number): Promise<ClickPoint | 'center' | null> {
   for (let attempt = 0; Date.now() < searchUntil; attempt++) {
@@ -90,15 +77,14 @@ async function exposedPoint(control: ElementHandle, searchUntil: number): Promis
 
 /** No trial clicks. Site capture listeners can see trusted pointer events
  * before Playwright suppresses a trial, even without the user's approval. */
-export async function prepareClick(control: ElementHandle, timeout: number): Promise<ClickPoint | undefined> {
+export async function prepareClick(control: ElementHandle, timeout: number): Promise<void> {
   const deadline = Date.now() + timeout;
   const left = () => Math.max(1, deadline - Date.now());
   await control.waitForElementState('visible', { timeout: left() });
   await control.waitForElementState('enabled', { timeout: left() });
-  const point = await exposedPoint(control, deadline);
-  if (!point) throw new errors.TimeoutError('Another element intercepts pointer events.');
+  if (!(await exposedPoint(control, deadline)))
+    throw new errors.TimeoutError('Another element intercepts pointer events.');
   await control.waitForElementState('stable', { timeout: left() });
-  return point === 'center' ? undefined : point;
 }
 
 /** Aim away from a covered centre, leaving at least half of the wait for

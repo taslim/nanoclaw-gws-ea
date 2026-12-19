@@ -52,6 +52,7 @@ export const BROWSER_ACTION_NAMES = [
   'pay',
   'watch_page',
   'browser_purchase_commit',
+  'browser_confirmed_action',
 ] as const;
 
 /** The 8 lean stop outcomes emitted by the site-agnostic errand browser executor. */
@@ -138,6 +139,8 @@ export interface BrowserBatch {
 export interface BrowserBatchOptions {
   page?: Page;
   record?: boolean;
+  /** The principal's approval of the batch's only action. */
+  approval?: import('./judge.js').OneUseDecisionBinding;
   /** Optional isolated `about:blank` page for host-side judge / SoM compositing. */
   compositorPage?: Page;
   /** Optional alignment judge override for deterministic testing. */
@@ -202,8 +205,10 @@ export type BrowserBatchResult = (
   observation?: import('./observe.js').BrowserObservation | import('./observe.js').ErrandPageObservation;
   /** Newly opened tabs reported without silently changing the agent's active tab. */
   opened_by_last_action?: readonly { readonly tab_id: string; readonly url: string }[];
-  /** Blocking JS dialog or filechooser modal reported via ModalState. */
+  /** A native file chooser the page opened. */
   modal?: Record<string, unknown>;
+  /** Native pop-ups the page opened and how the host answered each. */
+  dialogs?: readonly { readonly type: string; readonly message: string; readonly answer: 'ok' | 'cancel' }[];
   /** Synchronized principal Decision card id when alignment verifier or policy escalated. */
   decision_id?: string;
   chat_approval?: BrowserChatApproval;

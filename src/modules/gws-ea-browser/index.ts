@@ -24,6 +24,7 @@ import {
   browserGenericCheckoutMigration,
   browserIncidentsMigration,
   browserConfirmationMigration,
+  browserOnFilePaymentMigration,
   browserHandbackMigration,
   browserLegacyCleanupMigration,
   browserPaymentIntentsMigration,
@@ -54,7 +55,7 @@ import {
 } from './judge.js';
 import { SiteLeaseStore } from './leases.js';
 import { BrowserQueue, registerBrowserActionDelivery } from './queue.js';
-import { browserAction } from './executor.js';
+import { browserAction, confirmedAction } from './executor.js';
 import {
   configureBrowserDelegateHooks,
   registerBrowserDelegateDelivery,
@@ -140,6 +141,7 @@ registerMigration(browserWatchOverhaulMigration);
 registerMigration(browserLegacyCleanupMigration);
 registerMigration(browserHandbackMigration);
 registerMigration(browserConfirmationMigration);
+registerMigration(browserOnFilePaymentMigration);
 
 const runtime = new BrowserRuntime(undefined, browserAdmissionReady, undefined, async (jobId) => {
   const store = new BrowserStore();
@@ -255,12 +257,18 @@ configureErrandControlHooks({
   onCleanPaymentDom: async (errandId) => {
     await cleanErrandPaymentDom(errandId, runtime);
   },
-  onWakeErrandAgent: (errand, reason, payload, messageId, supersededMessageId) =>
+  onWakeErrandAgent: (errand, reason, payload, messageId) =>
     wakeErrandAgentSession(errand, reason, payload, {
       messageId,
-      supersededMessageId,
       retryWake: messageId !== undefined,
     }),
+  onApprovedAction: (decision) =>
+    getBrowserQueue().enqueueInternal(
+      decision.errand_id,
+      'browser_confirmed_action',
+      { decision_id: decision.id },
+      `confirmed-${decision.id}`,
+    ),
   onWakeWaitingErrands: async (errandIds) => {
     await getBrowserQueue().wakeWaiters(errandIds, 'profile-lease-released');
   },
@@ -377,6 +385,7 @@ export const browserActions: BrowserActions = {
   pay: purchaseAction,
   watch_page: watchPageAction,
   browser_purchase_commit: purchaseCommitAction,
+  browser_confirmed_action: confirmedAction,
 };
 
 export const browserQueueFollowUps = {

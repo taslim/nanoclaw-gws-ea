@@ -854,7 +854,7 @@ async function watchAddressPolicyStop(
   }
   const urlPrivacyStop = await personalDataStop(db, jobId, [{ kind: 'navigate', url: address }], new Map());
   if (urlPrivacyStop) {
-    return { status: 'refused', reason: urlPrivacyStop, message: watchMessage('sitePersonalData') };
+    return { status: 'refused', reason: 'personal_data', message: watchMessage('sitePersonalData') };
   }
   return undefined;
 }

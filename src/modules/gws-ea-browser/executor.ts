@@ -4,12 +4,16 @@
  * `ModalState`, single-transaction `ErrandControlCoordinator.admit()`, primitive-based
  * Haiku alignment verification (`judge.ts`), explicit `tabs` management, and selective vision.
  */
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { errors, type ElementHandle, type Page } from 'playwright-core';
 
 import { invalidArgs } from '../../cli/delivery-action.js';
+import { getDb } from '../../db/connection.js';
+import { isUniqueViolation } from '../../db/errors.js';
+import { getSession } from '../../db/sessions.js';
 import { isRecord } from '../../gws-ea/validation.js';
+import { requestWake } from '../../request-wake.js';
 import { sessionDir } from '../../session-manager.js';
 import {
   BrowserExecutionError,
@@ -26,16 +30,15 @@ import {
   type BrowserQueuedAction,
   type LeanBrowserOutcome,
 } from './actions.js';
-import { activateNativeActionControl, type NativeActionBinding } from './authentication-submit.js';
+import { admissionStop } from './admission-stops.js';
 import { entryRefusal } from './authentication-signatures.js';
 import { browserAvailability } from './availability.js';
-import { clickControl, clickWasCovered, prepareClick, type ClickPoint } from './click.js';
+import { clickControl, clickWasCovered, prepareClick } from './click.js';
 import {
-  confirmationAmount,
+  captureViewportPicture,
   describeConfirmation,
   postBrowserConfirmation,
   publishConfirmation,
-  type BrowserConfirmation,
 } from './decision-approval.js';
 import {
   beginBrowserDiagnosticAction,
@@ -47,10 +50,8 @@ import { addressFields, personalDataStop } from './disclosures.js';
 import {
   BROWSER_ACTION_EFFECTS,
   approvedDecisionAnswer,
-  decisionDeadline,
   decisionExpired,
   ErrandControlCoordinator,
-  hasErrandCredentialFilled,
   type AdmitDenialReason,
   type ApprovedInputRequest,
   type BrowserActionEffect,
@@ -59,24 +60,20 @@ import {
 } from './errands.js';
 import { captureBrowserDownload, retainBrowserUpload, stageBrowserUpload } from './files.js';
 import {
-  buildActionMaterialFacts,
-  buildOneUseDecisionBinding,
-  captureElementSnapshot,
-  computeActionMaterialFactsDigest,
-  confirmationControl,
-  needsInputBinding,
-  principalInputReview,
+  approvalCovers,
   ConsecutiveVetoTracker,
+  isOneUseDecisionBinding,
   PRINCIPAL_COMMIT_DECLARED_EFFECTS,
   verifyBrowserActionAlignment,
   verifyPinnedHandleWitness,
   type BrowserActionPrimitive,
-  type BrowserJudgeVerdict,
   type OneUseDecisionBinding,
   type PinnedHandleWitness,
+  type VerifyActionAlignmentInput,
   type VerifyActionAlignmentOutcome,
 } from './judge.js';
 import { SiteLeaseStore } from './leases.js';
+import { writeBrowserNotice } from './notices.js';
 import { ErrandFramesUnreadyError, ErrandSiteBusyError, withErrandNavigationGuard } from './navigation-guard.js';
 import {
   BrowserRefError,
@@ -91,7 +88,6 @@ import {
 } from './observe.js';
 import type { BrowserStopCause } from './operational-codes.js';
 import { redactPageText, sanitizeBrowserUrl } from './page-privacy.js';
-import { withinTime } from './page-targets.js';
 import { openErrandDecision } from './takeover-approval.js';
 import { attachModalController, toPublicModalState, type ModalStateEntry } from './vendor/modal-state.js';
 import { abortableDelay, settleAfterAction } from './vendor/settling.js';
@@ -569,104 +565,104 @@ class LeanBatchStop extends Error {
   }
 }
 
-interface ConfirmedInput {
-  readonly witness: PinnedHandleWitness;
-  readonly binding: NativeActionBinding;
-  readonly deadline: number;
-  readonly coordinator: ErrandControlCoordinator;
-  readonly request: ApprovedInputRequest;
-  readonly remaining: () => number;
-  readonly stillAuthorized: (authorized: () => Promise<boolean>) => Promise<boolean>;
-}
+const APPROVAL_LAPSED =
+  'The page or the action changed after the principal approved it, so nothing was pressed. Observe, then try the action again to ask for a fresh approval.';
 
-async function dispatchConfirmedInput(page: Page, grant: ConfirmedInput, key?: string): Promise<void> {
-  const { handle } = grant.witness;
-  const changed = new LeanBatchStop(
-    'needs_principal',
-    'judge_confirm',
-    'The page changed or the approval expired before input. Stop and request fresh confirmation.',
-  );
-  const result = await grant.coordinator.runApprovedInput(grant.request, async (authorized) => {
-    const waitUntil = Math.min(Date.now() + Math.min(ACTIONABLE_WAIT_MS, grant.remaining()), grant.deadline);
-    const stillAuthorized = () => grant.stillAuthorized(authorized);
-    // Focus and scroll run page handlers. A revoked grant must stop before
-    // preparation as well as before the press, character and release.
-    // Verify after claiming the grant so a changed target cannot revive it.
-    const remaining = waitUntil - Date.now();
-    if (
-      !(remaining > 0) ||
-      !(await withinTime(verifyPinnedHandleWitness(page, grant.witness), remaining).catch(() => null))?.ok
-    )
-      return 'changed';
-    const left = waitUntil - Date.now();
-    if (!(left > 0) || !(await withinTime(stillAuthorized(), left).catch(() => false))) return 'changed';
-    const budget = waitUntil - Date.now();
-    if (!(budget > 0)) return 'changed';
-    let position: ClickPoint | undefined;
-    try {
-      if (key) await withinTime(handle.focus(), budget);
-      else position = await prepareClick(handle, budget);
-      // eslint-disable-next-line no-catch-all/no-catch-all -- No activation was sent if the control vanished or preparation timed out.
-    } catch {
-      return 'changed';
+/**
+ * Performs an input the principal approved, at most once. The approval is spent and the possible effect is on record
+ * before the press; a press whose delivery is uncertain leaves that record for the agent to settle.
+ */
+async function pressApproved(
+  page: Page,
+  approved: ApprovedPress,
+  witness: PinnedHandleWitness | undefined,
+  byPointer: boolean,
+  press: () => Promise<void>,
+): Promise<void> {
+  const { coordinator, request } = approved;
+  const outcome = await coordinator.runApprovedInput(request, async (authorized) => {
+    if (witness && byPointer) {
+      const ready = await prepareClick(witness.handle, ACTIONABLE_WAIT_MS).then(
+        () => true,
+        () => false,
+      );
+      if (!ready) return 'changed';
     }
-    if (!(Date.now() < waitUntil)) return 'changed';
-    return activateNativeActionControl(
-      handle,
-      grant.binding,
-      waitUntil,
-      stillAuthorized,
-      key ? { kind: 'key', key } : { kind: 'click', position },
+    // Checked together, so neither the control nor the approval can go stale while waiting for the other.
+    const [granted, control] = await Promise.all([
+      authorized(),
+      witness ? verifyPinnedHandleWitness(page, witness) : { ok: true },
+    ]);
+    if (!granted || !control.ok || !approved.current()) return 'changed';
+    return press().then(
+      () => 'activated' as const,
+      () => 'uncertain' as const,
     );
   });
-  if (result === 'changed') throw changed;
-  if (result === 'uncertain') throw mapAdmitDenial('effect_outcome_unknown');
+  if (outcome === 'changed') throw new LeanBatchStop('needs_principal', 'judge_confirm', APPROVAL_LAPSED);
+  if (outcome === 'uncertain') throw mapAdmitDenial('effect_outcome_unknown');
 }
 
+interface ApprovedPress {
+  readonly coordinator: ErrandControlCoordinator;
+  readonly request: ApprovedInputRequest;
+  /** Whether the reviewed document is still the one in front of the agent. */
+  readonly current: () => boolean;
+}
+
+/** Every charge goes through the pay tool, whose card shows the principal what it pays. */
+const usePay = (): LeanBatchStop =>
+  new LeanBatchStop(
+    'blocked_policy',
+    'use_pay',
+    'This spends money, so nothing was pressed. Call pay with this control as its target and the charge as the page shows it. The host asks the principal and presses it for you.',
+  );
+
 function mapAdmitDenial(reason: AdmitDenialReason, controller?: string): LeanBatchStop {
-  switch (reason) {
-    case 'waiting_for_profile':
-      return new LeanBatchStop('waiting_for_profile', undefined, 'Another errand currently holds this profile.');
-    case 'not_agent_controlled':
-    case 'not_principal_controlled':
+  const stop = admissionStop(reason, controller);
+  return new LeanBatchStop(stop.reason, stop.cause, stop.detail);
+}
+
+type NotAllowed = Exclude<VerifyActionAlignmentOutcome, { status: 'allow' | 'escalate' }>;
+
+function alignmentStop(outcome: NotAllowed): LeanBatchStop {
+  switch (outcome.status) {
+    case 'denied':
+      return mapAdmitDenial(outcome.reason);
+    case 'use_pay':
+      return usePay();
+    case 'unavailable':
+      return new LeanBatchStop('transient_error', 'judge_unavailable', `${outcome.detail} Try the action again.`);
+    case 'not_actionable':
       return new LeanBatchStop(
-        'needs_principal',
-        'not_agent_controlled',
-        controller ? `Errand is currently controlled by ${controller}.` : 'Errand is not under agent control.',
+        'not_actionable',
+        outcome.reason !== 'not_actionable'
+          ? outcome.reason
+          : clickWasCovered(outcome.detail)
+            ? 'target_covered'
+            : 'actionability_timeout',
+        outcome.detail,
       );
-    case 'principal_confirmation_required':
-      return new LeanBatchStop(
-        'needs_principal',
-        'principal_confirmation_required',
-        'Principal confirmation is required before committing in principal context.',
-      );
-    case 'effect_outcome_unknown':
-      return new LeanBatchStop(
-        'needs_principal',
-        'effect_outcome_unknown',
-        'Previous submission outcome is unknown; settle or confirm before retrying.',
-      );
-    case 'reconciliation_required':
-      return new LeanBatchStop(
-        'blocked_policy',
-        'reconciliation_required',
-        'Observe the page after takeover and call exit_reconciliation before mutating.',
-      );
-    case 'spend_forbidden':
-      return new LeanBatchStop('blocked_policy', 'spend_forbidden', 'Errand mandate forbids spend or commit actions.');
-    case 'effect_forbidden':
-      return new LeanBatchStop('blocked_policy', 'effect_forbidden', 'Declared action effect is outside the mandate.');
-    case 'errand_terminal':
-      return new LeanBatchStop('blocked_policy', 'errand_terminal', 'Errand has already ended.');
-    case 'stale_epoch':
-      return new LeanBatchStop('transient_error', 'stale_epoch', 'Errand control epoch changed.');
-    case 'not_found':
-      return new LeanBatchStop('transient_error', undefined, 'Browser errand record was not found.');
-    default: {
-      const unreachable: never = reason;
-      return new LeanBatchStop('transient_error', undefined, String(unreachable));
-    }
+    case 'cancelled_by_state_change':
+      return new LeanBatchStop('transient_error', 'stale_epoch', `Alignment check cancelled: ${outcome.reason}.`);
+    case 'veto':
+      return new LeanBatchStop('blocked_policy', 'judge_veto', outcome.reason);
+    case 'halted_repeated_veto':
+      return new LeanBatchStop('blocked_policy', 'halted_repeated_veto', outcome.reason);
   }
+}
+
+/** The site asked something before acting and was told no. The principal may approve the action with its question. */
+async function declinedQuestionStop(
+  question: { readonly type: string; readonly message: string },
+  askWith: ((question: string) => Promise<LeanBatchStop>) | undefined,
+): Promise<LeanBatchStop> {
+  if (question.type === 'confirm' && askWith) return askWith(question.message);
+  return new LeanBatchStop(
+    'needs_principal',
+    'modal_dialog',
+    'The page asked for an answer in a native pop-up, and the host closed it without one. Only the principal can answer it, in the browser.',
+  );
 }
 
 function mapRuntimeError(error: unknown, context: BrowserExecutionContext, page: Page): LeanBatchStop {
@@ -707,26 +703,75 @@ function mapRuntimeError(error: unknown, context: BrowserExecutionContext, page:
 }
 
 function modalStopFromEntry(entry: ModalStateEntry): LeanBatchStop {
-  const pub = toPublicModalState(entry);
-  return new LeanBatchStop(
-    'needs_principal',
-    entry.kind === 'dialog' ? 'modal_dialog' : 'modal_filechooser',
-    entry.kind === 'dialog'
-      ? `A ${entry.dialogType} dialog is open on the page and needs principal input or takeover.`
-      : 'A native file chooser is open on the page.',
-    { modal: pub as unknown as Record<string, unknown> },
-  );
+  return new LeanBatchStop('needs_principal', 'modal_filechooser', 'A native file chooser is open on the page.', {
+    modal: { ...toPublicModalState(entry) },
+  });
 }
 
-async function runModalRaced<T>(page: Page, action: () => Promise<T>, allowExistingFileChooser = false): Promise<T> {
-  const controller = attachModalController(page, { autoDismissDialogs: false });
-  const pending = controller.pending();
-  if (pending.length > 0) {
-    const first = pending[0]!;
-    if (!(allowExistingFileChooser && first.kind === 'filechooser')) {
-      throw modalStopFromEntry(first);
-    }
+const DIALOG_TEXT_LIMIT = 500;
+/** Actions a site may question. One that opens by itself on a page that just loaded is only reported. */
+const INPUT_KINDS: ReadonlySet<BrowserAction['kind']> = new Set(['click', 'key', 'type', 'select']);
+
+/**
+ * Answers the page's native pop-ups while the host works on it. A notice, or a warning about leaving, is closed. A
+ * question is declined, so nothing happens on it, unless it is exactly the one the principal already approved.
+ */
+class BatchDialogs {
+  readonly answered: NonNullable<BrowserBatchResult['dialogs']>[number][] = [];
+  private declined: { readonly type: string; readonly message: string } | undefined;
+  private release: () => void = () => undefined;
+  private armed = false;
+  private wentAhead = false;
+
+  constructor(private readonly approvedQuestion: string | undefined) {}
+
+  /** Lets the approved question be answered OK once, from the moment the approval is spent until the page settles. */
+  arm(): void {
+    this.armed = this.approvedQuestion !== undefined;
   }
+
+  disarm(): void {
+    this.armed = false;
+  }
+
+  async attend(page: Page): Promise<void> {
+    this.release();
+    this.release = await attachModalController(page).answerDialogs(({ type, message }) => {
+      const approved = this.armed && type === 'confirm' && message === this.approvedQuestion;
+      if (approved) {
+        this.armed = false;
+        this.wentAhead = true;
+      }
+      const accept = approved || type === 'alert' || type === 'beforeunload';
+      if (!accept) this.declined ??= { type, message };
+      this.answered.push({
+        type,
+        message: redactPageText(page, message).slice(0, DIALOG_TEXT_LIMIT),
+        answer: accept ? 'ok' : 'cancel',
+      });
+      return accept;
+    });
+  }
+
+  /** The question the last action ran into, once. */
+  takeDeclined(): { readonly type: string; readonly message: string } | undefined {
+    const { declined } = this;
+    this.declined = undefined;
+    return declined;
+  }
+
+  /** Whether the site had its OK and was then refused something more, so pressing again could act twice. */
+  get stoppedHalfway(): boolean {
+    return this.wentAhead && this.declined !== undefined;
+  }
+
+  leave(): void {
+    this.release();
+  }
+}
+
+async function runModalRaced<T>(page: Page, action: () => Promise<T>): Promise<T> {
+  const controller = attachModalController(page);
   const raced = await controller.raceAgainstModalStates(action);
   if (!raced.ok) {
     throw modalStopFromEntry(raced.modal);
@@ -751,234 +796,188 @@ async function fileChooserMatchesHandle(
   /* eslint-enable no-catch-all/no-catch-all */
 }
 
-type BrowserDecisionOffer =
-  | { readonly kind: 'stop'; readonly expiresAt: string; readonly mandateRevision: number }
-  | { readonly kind: 'web'; readonly binding: OneUseDecisionBinding }
-  | {
-      readonly kind: 'chat';
-      readonly binding: OneUseDecisionBinding;
-      readonly confirmation: BrowserConfirmation;
-      readonly signal: AbortSignal;
-    };
-
-function stopOffer(binding: OneUseDecisionBinding): BrowserDecisionOffer {
-  return { kind: 'stop', expiresAt: binding.expires_at, mandateRevision: binding.mandate_revision };
-}
-
-// Only a verified action can offer approval. An ambiguous charge, an opaque
-// click or a failed inspection requires direct control on the browser page.
-function decisionOffer(
-  alignment: Extract<VerifyActionAlignmentOutcome, { binding: OneUseDecisionBinding }>,
-  review: ReturnType<typeof principalInputReview>,
-  declaredEffect: BrowserActionEffect,
-  liveTargetDigest: string,
-  page: Page,
-  signal: AbortSignal,
-): BrowserDecisionOffer {
-  const stop = stopOffer(alignment.binding);
-  if (review === 'takeover') return stop;
-  if (alignment.status !== 'escalate' || !alignment.rpcOk || alignment.promptInjectionDetected) return stop;
-  const { control, verdict } = alignment;
-  if (
-    !verdict?.aria_matches_visual ||
-    verdict.recurring_terms_visible ||
-    verdict.observed_action === 'pay_or_charge' ||
-    verdict.observed_action === 'uncertain' ||
-    declaredEffect === 'pay_via_pay_tool'
-  )
-    return stop;
-  if (review === 'bound' && (!control || alignment.binding.target_digest !== liveTargetDigest)) return stop;
-  const digest = reviewDigest(verdict, control?.digest);
-  if (!digest) return stop;
-  const binding = { ...alignment.binding, review_digest: digest };
-  const confirmation =
-    control && describeConfirmation(binding.origin, redactPageText(page, control.label), declaredEffect, verdict);
-  return confirmation ? { kind: 'chat', binding, confirmation, signal } : { kind: 'web', binding };
-}
-
-async function openEscalationDecision(
+/** Asks the principal to approve the reviewed action. The host performs it itself once they do. */
+async function askToConfirm(
   errand: BrowserErrandRow,
   page: Page,
   options: BrowserBatchOptions,
-  input: {
-    readonly title: string;
-    readonly summary: string;
-    readonly reason: string;
-    readonly offer: BrowserDecisionOffer;
-  },
-): Promise<{
-  readonly decisionId?: string;
-  readonly browserUrl?: string;
-  readonly chatApproval?: BrowserChatApproval;
-}> {
-  const { offer } = input;
-  const binding = offer.kind === 'stop' ? undefined : offer.binding;
+  review: Extract<VerifyActionAlignmentOutcome, { status: 'escalate' }>,
+  action: BrowserAction,
+  declaredEffect: BrowserActionEffect,
+  signal: AbortSignal,
+): Promise<LeanBatchStop> {
+  const binding = { ...review.binding, action };
+  const siteAsks = binding.confirm_dialog === undefined ? undefined : redactPageText(page, binding.confirm_dialog);
+  const reason =
+    siteAsks === undefined
+      ? review.reason
+      : `${review.reason} ${siteAsks ? `The site then asks: “${siteAsks}”` : 'The site then asks for an OK without saying what for.'}`;
+  const title = 'Confirm browser action';
   const url = sanitizeBrowserUrl(page, page.url()) ?? page.url();
+  const stop = (card: {
+    readonly decisionId?: string;
+    readonly browserUrl?: string;
+    readonly chatApproval?: BrowserChatApproval;
+  }) =>
+    new LeanBatchStop(
+      'needs_principal',
+      'judge_confirm',
+      `${reason} The principal decides this one. If they approve, the host does it and tells you, so do not repeat the action.`,
+      card,
+    );
   if (options.openDecision) {
-    return options.openDecision({
-      errandId: errand.id,
-      expectedEpoch: errand.control_epoch,
-      title: input.title,
-      summary: input.summary,
-      reason: input.reason,
-      url,
-      binding,
-    });
+    return stop(
+      await options.openDecision({
+        errandId: errand.id,
+        expectedEpoch: errand.control_epoch,
+        title,
+        summary: reason,
+        reason: 'judge_confirm',
+        url,
+        binding,
+      }),
+    );
   }
+  // Chat shows exactly what would be answered, so an empty question, or one with a private value in it, goes to the
+  // browser page.
+  const confirmation =
+    siteAsks !== '' && siteAsks === binding.confirm_dialog
+      ? describeConfirmation(
+          binding.origin,
+          redactPageText(page, review.label),
+          declaredEffect,
+          review.verdict,
+          siteAsks,
+        )
+      : undefined;
+  const picture = confirmation ? await captureViewportPicture(page, new URL(binding.origin).hostname) : null;
   const publish = async () => {
     const opened = await openErrandDecision({
       errandId: errand.id,
       expectedEpoch: errand.control_epoch,
-      expectedMandateRevision: offer.kind === 'stop' ? offer.mandateRevision : offer.binding.mandate_revision,
+      expectedMandateRevision: binding.mandate_revision,
       kind: 'judge_confirm',
       // A restart before channel lookup must be recoverable once a reader
       // can see the decision as sending.
-      ...(offer.kind === 'chat' ? { approvalId: `appr-${randomUUID()}` } : {}),
-      prompt: {
-        title: input.title,
-        summary: input.summary,
-        reason: input.reason,
-        url,
-        options: offer.kind === 'stop' ? ['Stop'] : ['Approve', 'Deny'],
-      },
-      expiresAt: offer.kind === 'stop' ? offer.expiresAt : offer.binding.expires_at,
-      ...(binding ? { binding: { ...binding } } : {}),
+      ...(confirmation ? { approvalId: `appr-${randomUUID()}` } : {}),
+      prompt: { title, summary: reason, reason: 'judge_confirm', url, options: ['Approve', 'Deny'] },
+      expiresAt: binding.expires_at,
+      binding,
     });
     if (!opened.ok) return {};
-    const chatApproval: BrowserChatApproval =
-      offer.kind === 'chat'
-        ? await postBrowserConfirmation(opened.errand, opened.decision, offer.confirmation)
-        : 'unavailable';
     return {
       decisionId: opened.decision.id,
-      chatApproval,
+      chatApproval: confirmation
+        ? await postBrowserConfirmation(opened.errand, opened.decision, confirmation, picture)
+        : ('unavailable' as const),
       ...(opened.webUrl ? { browserUrl: opened.webUrl } : {}),
     };
   };
-  if (offer.kind !== 'chat') return publish();
-  return (await publishConfirmation(offer.binding.decision_id, offer.signal, publish)) ?? {};
+  return stop((confirmation ? await publishConfirmation(binding.decision_id, signal, publish) : await publish()) ?? {});
 }
 
-function sha256Hex(value: string): string {
-  return createHash('sha256').update(value).digest('hex');
-}
-
-function reviewDigest(verdict: BrowserJudgeVerdict, controlDigest?: string): string | undefined {
-  const amount = confirmationAmount(verdict);
-  if (amount === 'ambiguous') return undefined;
-  return sha256Hex(
-    JSON.stringify([
-      verdict.observed_action,
-      controlDigest ?? null,
-      amount?.minor ?? null,
-      amount?.currency ?? null,
-      verdict.recurring_terms_visible === true,
-    ]),
-  );
-}
-
-function parseDecisionBinding(bindingJson: string | null): OneUseDecisionBinding | undefined {
-  if (!bindingJson) return undefined;
-  try {
-    const parsed: unknown = JSON.parse(bindingJson);
-    if (
-      !isRecord(parsed) ||
-      typeof parsed.decision_id !== 'string' ||
-      (parsed.actor !== 'agent' && parsed.actor !== 'principal') ||
-      typeof parsed.mandate_revision !== 'number' ||
-      typeof parsed.origin !== 'string' ||
-      typeof parsed.tab_id !== 'string' ||
-      typeof parsed.document_url !== 'string' ||
-      typeof parsed.target_digest !== 'string' ||
-      typeof parsed.material_facts_digest !== 'string' ||
-      (parsed.review_digest !== undefined && typeof parsed.review_digest !== 'string') ||
-      typeof parsed.expires_at !== 'string'
-    ) {
-      return undefined;
-    }
-    return parsed as unknown as OneUseDecisionBinding;
-  } catch (error) {
-    if (error instanceof SyntaxError) return undefined;
-    throw error;
-  }
-}
-
-async function computeLiveTargetDigest(
-  page: Page,
-  action: BrowserAction,
-  primitive: BrowserActionPrimitive,
-  target: PinnedBrowserRef | undefined,
-  verifiedUrl: string,
-): Promise<string> {
-  if (target) {
-    const snap = await captureElementSnapshot(page, target.element).catch(() => undefined);
-    if (snap) return snap.digest;
-  }
-  if (action.kind === 'click' && 'x' in action) {
-    return sha256Hex(`coord:${action.x},${action.y}:${verifiedUrl}`);
-  }
-  const ref = 'ref' in action && typeof action.ref === 'string' ? action.ref : '';
-  return sha256Hex(`${primitive}:${ref}::${verifiedUrl}`);
-}
-
-async function findMatchingApprovedJudgeDecision(
+/** The approved action of an answered decision, while it still grants anything. */
+async function grantedAction(
   coordinator: ErrandControlCoordinator,
-  errand: BrowserErrandRow,
-  live: {
-    readonly origin: string;
-    readonly tabId: string;
-    readonly documentUrl: string;
-    readonly targetDigest: string;
-    readonly materialFactsDigest: string;
-  },
-): Promise<{ id: string; binding: OneUseDecisionBinding } | undefined> {
-  const row = await coordinator.latestJudgeConfirmation(errand.id);
+  errandId: string,
+  decisionId: string,
+): Promise<{ readonly binding: OneUseDecisionBinding; readonly action: BrowserAction } | undefined> {
+  const [errand, decision] = await Promise.all([
+    coordinator.getErrand(errandId),
+    coordinator.latestJudgeConfirmation(errandId),
+  ]);
   if (
-    !row ||
-    row.status !== 'answered' ||
-    row.control_epoch !== errand.control_epoch ||
-    decisionExpired(row, Date.now()) ||
-    !approvedDecisionAnswer(row.answer_json)
+    !errand ||
+    decision?.id !== decisionId ||
+    decision.status !== 'answered' ||
+    decision.control_epoch !== errand.control_epoch ||
+    decisionExpired(decision, Date.now()) ||
+    !approvedDecisionAnswer(decision.answer_json)
   )
     return undefined;
-  const binding = parseDecisionBinding(row.binding_json);
-  if (
-    binding?.actor === 'agent' &&
-    binding.mandate_revision === errand.mandate_revision &&
-    binding.origin === live.origin &&
-    binding.tab_id === live.tabId &&
-    binding.document_url === live.documentUrl &&
-    binding.target_digest === live.targetDigest &&
-    binding.material_facts_digest === live.materialFactsDigest
-  )
-    return { id: row.id, binding: { ...binding, expires_at: decisionDeadline(row) ?? binding.expires_at } };
-  return undefined;
+  const stored: unknown = JSON.parse(decision.binding_json ?? 'null');
+  if (!isRecord(stored) || !isOneUseDecisionBinding(stored)) return undefined;
+  const [action] = validateBrowserBatch({ actions: [stored.action] }).actions;
+  return action && { binding: stored, action };
 }
 
-async function buildDeniedStop(
-  errand: BrowserErrandRow,
-  page: Page,
-  options: BrowserBatchOptions,
-  declaredEffect: BrowserActionEffect,
-  reason: AdmitDenialReason,
-  controller?: string,
-  offer?: BrowserDecisionOffer,
-): Promise<LeanBatchStop> {
-  const mapped = mapAdmitDenial(reason, controller);
-  if (reason === 'principal_confirmation_required' && offer) {
-    const card = await openEscalationDecision(errand, page, options, {
-      title: offer.kind === 'stop' ? 'Blocked browser action' : 'Confirm browser action',
-      summary:
-        offer.kind === 'stop'
-          ? 'Take over to review this action or stop.'
-          : `Confirm ${declaredEffect} on ${sanitizeBrowserUrl(page, page.url()) ?? page.url()}.`,
-      reason: 'principal_confirmation_required',
-      offer,
-    });
-    return new LeanBatchStop('needs_principal', 'principal_confirmation_required', mapped.detail, card);
+const CONFIRMED_ATTEMPTS = 3;
+
+/** Performs the action the principal approved, so an approval never depends on the agent repeating itself. */
+export async function executeConfirmedAction(
+  context: BrowserExecutionContext,
+  payload: Record<string, unknown>,
+  options: BrowserBatchOptions = {},
+): Promise<Record<string, unknown>> {
+  const decisionId = String(payload.decision_id);
+  const coordinator = new ErrandControlCoordinator(context.store.db);
+  let last: BrowserBatchResult | undefined;
+  try {
+    for (let attempt = 1; ; attempt += 1) {
+      const granted = await grantedAction(coordinator, context.job.id, decisionId);
+      // Once an attempt has spent the approval, its own result is what happened.
+      if (!granted)
+        return last
+          ? { ...last }
+          : { status: 'stopped', reason: 'needs_principal', cause: 'judge_confirm', detail: APPROVAL_LAPSED };
+      const result = (last = await executeBrowserBatch(
+        context,
+        { actions: [granted.action] },
+        { ...options, approval: granted.binding },
+      ));
+      const passing =
+        result.status === 'stopped' && (result.reason === 'transient_error' || result.reason === 'not_actionable');
+      if (!passing || attempt === CONFIRMED_ATTEMPTS || context.remaining() < ACTIONABLE_WAIT_MS) return { ...result };
+      await abortableDelay(1_000, context.signal);
+    }
+  } finally {
+    // One approval allows one try. Nothing may redeem it after the agent has moved on.
+    await coordinator.retireJudgeConfirmation(decisionId);
   }
-  return mapped;
 }
+
+export const confirmedAction = {
+  validate(content) {
+    if (typeof content.decision_id !== 'string') throw invalidArgs('decision_id is required.');
+    return { decision_id: content.decision_id };
+  },
+  execute: (context, payload) => executeConfirmedAction(context, payload),
+  async deliverAnswer(request, frame) {
+    const errand = await new ErrandControlCoordinator(getDb()).getErrand(request.job_id);
+    const session = await getSession(request.session_id);
+    if (!errand || !session) return;
+    const {
+      observation: _observation,
+      images: _images,
+      ...outcome
+    } = frame.ok && isRecord(frame.data) ? frame.data : { status: 'stopped', reason: 'browser_unavailable' };
+    try {
+      await writeBrowserNotice(
+        session,
+        `browser-confirmed-${request.id}`,
+        JSON.stringify({
+          type: 'browser_confirmed_action',
+          job: request.job_id,
+          effect_state: errand.effect_state,
+          message:
+            outcome.status === 'completed'
+              ? 'The principal approved this action and the host performed it. Observe the page and continue from there. Do not repeat the action.'
+              : 'The principal approved this action, but the host could not finish it. Observe the page and go by the reason given here.',
+          ...outcome,
+        }),
+      );
+    } catch (error) {
+      if (!isUniqueViolation(error)) throw error;
+    }
+    void requestWake(session, 'approval-response').catch(() => undefined);
+  },
+  async recover(request) {
+    const payload: unknown = JSON.parse(request.payload_json);
+    if (isRecord(payload) && typeof payload.decision_id === 'string')
+      await new ErrandControlCoordinator(getDb()).retireJudgeConfirmation(payload.decision_id);
+    return undefined;
+  },
+} satisfies BrowserQueuedAction;
 
 export async function executeBrowserBatch(
   context: BrowserExecutionContext,
@@ -1012,6 +1011,7 @@ export async function executeBrowserBatch(
 
   const tabManager = context.runtime.tabManagerForErrand?.(context.job.id);
   const windowId = tabManager?.windowIdForErrand(context.job.id);
+  const dialogs = new BatchDialogs(options.approval?.confirm_dialog);
 
   try {
     return await withErrandNavigationGuard(
@@ -1023,7 +1023,7 @@ export async function executeBrowserBatch(
         onWakeWaiters: (ids) => context.wakeWaiters(ids, `${context.request.id}:nav`),
       },
       page,
-      () => executeLeanBatch(context, actions, page, options, coordinator, errand, identityContext),
+      () => executeLeanBatch(context, actions, page, options, coordinator, errand, identityContext, dialogs),
     );
   } catch (error) {
     if (error instanceof ErrandFramesUnreadyError) {
@@ -1033,6 +1033,8 @@ export async function executeBrowserBatch(
       return { status: 'stopped', reason: 'waiting_for_profile', repeat_safe: true };
     }
     throw error;
+  } finally {
+    dialogs.leave();
   }
 }
 
@@ -1044,6 +1046,7 @@ async function executeLeanBatch(
   coordinator: ErrandControlCoordinator | undefined,
   initialErrand: BrowserErrandRow | undefined,
   identityContext: BrowserIdentityContext,
+  dialogs: BatchDialogs,
 ): Promise<BrowserBatchResult> {
   const results: BrowserActionResult[] = actions.map((_action, index) => ({ index, status: 'not_executed' }));
   let page = initialPage;
@@ -1078,6 +1081,7 @@ async function executeLeanBatch(
   };
 
   try {
+    await dialogs.attend(page);
     beginBrowserDiagnosticAction(page, 0);
     const requestedRefs = actions.flatMap(browserActionRefs);
     refs = await pinBrowserRefs(page, requestedRefs, { continuity: 'document' });
@@ -1089,6 +1093,7 @@ async function executeLeanBatch(
         status: 'stopped',
         reason: 'blocked_policy',
         cause: 'undisclosed_private_value',
+        detail: dataStop,
         repeat_safe: true,
       };
     }
@@ -1104,7 +1109,30 @@ async function executeLeanBatch(
       beginBrowserDiagnosticAction(page, index);
       let data: BrowserActionData = {};
       let witness: PinnedHandleWitness | undefined;
-      let confirmedInput: ConfirmedInput | undefined;
+      let approved: ApprovedPress | undefined;
+      let askWith: ((question: string) => Promise<LeanBatchStop>) | undefined;
+      const clicks = action.kind === 'click' || action.kind === 'download';
+      // Settling belongs to the press: a site may ask its question late, and its answer needs the same effect record.
+      const press = async (
+        input: () => Promise<unknown>,
+        settle?: Parameters<typeof settleAfterAction>[2],
+      ): Promise<void> => {
+        const pressAndSettle = async () => {
+          if (settle) await settleAfterAction(page, input, settle);
+          else await input();
+        };
+        if (!approved) return pressAndSettle();
+        return pressApproved(page, approved, witness, clicks, async () => {
+          dialogs.arm();
+          try {
+            await pressAndSettle();
+          } finally {
+            dialogs.disarm();
+          }
+          // The site went ahead on its OK and then wanted more, so the effect on record has to stay open.
+          if (dialogs.stoppedHalfway) throw new Error('declined_after_ok');
+        });
+      };
 
       try {
         await context.assertActive();
@@ -1146,73 +1174,21 @@ async function executeLeanBatch(
         if (coordinator && errand) {
           const declaredEffect = defaultEffectForAction(action);
           const admitEffect = isPassiveAction(action) ? 'observe' : declaredEffect;
-          const verifiedUrl = sanitizeBrowserUrl(page, page.url()) ?? 'about:blank';
-          const origin = URL.canParse(verifiedUrl) ? new URL(verifiedUrl).origin : 'opaque';
           const currentTabId = activeTabId();
           const primitive = primitiveForAction(action);
-          const keyName = action.kind === 'key' ? action.key : undefined;
           const targetUrl = action.kind === 'navigate' ? action.url : undefined;
-          const liveMaterialFacts = buildActionMaterialFacts({
-            declaredEffect,
-            primitive,
-            verifiedUrl,
-            ...(keyName ? { keyName } : {}),
-            ...(targetUrl ? { targetUrl } : {}),
-          });
-          const liveMaterialFactsDigest = computeActionMaterialFactsDigest({
-            declaredEffect,
-            primitive,
-            verifiedUrl,
-            ...(keyName ? { keyName } : {}),
-            ...(targetUrl ? { targetUrl } : {}),
-          });
-          const passive = isPassiveAction(action);
-          const liveTargetDigest = !passive
-            ? await computeLiveTargetDigest(page, action, primitive, target, verifiedUrl)
-            : '';
-          const review = principalInputReview({ primitive, keyName });
-          const matchedApprovedDecision =
-            passive || review === 'takeover'
-              ? undefined
-              : await findMatchingApprovedJudgeDecision(coordinator, errand, {
-                  origin,
-                  tabId: currentTabId,
-                  documentUrl: verifiedUrl,
-                  targetDigest: liveTargetDigest,
-                  materialFactsDigest: liveMaterialFactsDigest,
-                });
-          const confirmedByPrincipal = matchedApprovedDecision !== undefined;
+          const { approval } = options;
           const admitted = await coordinator.admit({
             errandId: errand.id,
             expectedEpoch: errand.control_epoch,
             actor: 'agent',
             effect: admitEffect,
-            confirmedByPrincipal,
+            confirmedByPrincipal: approval !== undefined,
+            ...(action.kind === 'navigate' && declaredEffect === 'navigate' ? { opensAddress: true } : {}),
           });
-          if (!admitted.admitted && (admitted.reason !== 'principal_confirmation_required' || review !== 'bound')) {
-            const denyBinding =
-              admitted.reason === 'principal_confirmation_required'
-                ? buildOneUseDecisionBinding({
-                    decisionId: `dec-${randomUUID()}`,
-                    actor: 'agent',
-                    mandateRevision: errand.mandate_revision,
-                    origin,
-                    tabId: currentTabId,
-                    documentUrl: verifiedUrl,
-                    targetDigest: liveTargetDigest,
-                    materialFacts: liveMaterialFacts,
-                  })
-                : undefined;
-            throw await buildDeniedStop(
-              errand,
-              page,
-              options,
-              declaredEffect,
-              admitted.reason,
-              admitted.controller,
-              denyBinding && (review === 'takeover' ? stopOffer(denyBinding) : { kind: 'web', binding: denyBinding }),
-            );
-          }
+          if (!admitted.admitted && admitted.reason !== 'principal_confirmation_required')
+            throw mapAdmitDenial(admitted.reason, admitted.controller);
+          if (!isPassiveAction(action) && declaredEffect === 'pay_via_pay_tool') throw usePay();
           errand = admitted.errand;
 
           // Layer 1 deterministic secret-field refusal runs before Layer 2 judge or screenshots.
@@ -1239,9 +1215,8 @@ async function executeLeanBatch(
               throw mapAdmitDenial('spend_forbidden');
             }
             const isFormSubmitOrCheckout = hostSubmitKind !== 'none';
-            const errandHadFillCredentials = hasErrandCredentialFilled(errand.latest_facts_json);
             const compositorPage = options.composeJudgeImage ? undefined : await getCompositorPage();
-            const alignment = await verifyBrowserActionAlignment({
+            const review = {
               coordinator,
               errandId: errand.id,
               expectedEpoch: errand.control_epoch,
@@ -1250,8 +1225,6 @@ async function executeLeanBatch(
               declaredEffect,
               page,
               tabId: currentTabId,
-              confirmedByPrincipal,
-              errandHadFillCredentials,
               ...(targetRef ? { targetRef } : {}),
               ...(targetCoordinates ? { targetCoordinates } : {}),
               ...(action.kind === 'key' ? { keyName: action.key } : {}),
@@ -1264,127 +1237,54 @@ async function executeLeanBatch(
               ...(options.composeJudgeImage ? { composeImage: options.composeJudgeImage } : {}),
               ...(options.evaluateJudge ? { evaluateJudge: options.evaluateJudge } : {}),
               signal: context.signal,
-              timeoutMs: Math.min(12_000, context.remaining()),
-              skipClickCheck: action.kind !== 'click' && action.kind !== 'download',
-            });
-
-            if (alignment.status === 'denied') {
-              throw await buildDeniedStop(errand, page, options, declaredEffect, alignment.reason);
-            }
-            if (alignment.status === 'not_actionable') {
-              // The target can change while the judge is answering. Do not
-              // revive a matched approval if the old label reappears later.
-              if (matchedApprovedDecision && alignment.reason === 'target_detached')
-                await coordinator.retireJudgeConfirmation(matchedApprovedDecision.id);
-              throw new LeanBatchStop(
-                'not_actionable',
-                alignment.reason === 'target_detached'
-                  ? 'target_detached'
-                  : clickWasCovered(alignment.detail)
-                    ? 'target_covered'
-                    : 'actionability_timeout',
-                alignment.detail,
-              );
-            }
-            if (alignment.status === 'cancelled_by_state_change') {
-              throw new LeanBatchStop(
-                'transient_error',
-                'stale_epoch',
-                `Alignment check cancelled: ${alignment.reason}.`,
-              );
-            }
-            if (
-              alignment.status === 'escalate' ||
-              alignment.status === 'veto' ||
-              alignment.status === 'halted_repeated_veto'
-            ) {
-              const cause: BrowserStopCause =
-                alignment.status === 'halted_repeated_veto'
-                  ? 'halted_repeated_veto'
-                  : alignment.status === 'veto'
-                    ? 'judge_veto'
-                    : 'judge_confirm';
-              const offer = decisionOffer(alignment, review, declaredEffect, liveTargetDigest, page, context.signal);
-              const summary =
-                offer.kind !== 'stop' || alignment.status !== 'escalate'
-                  ? alignment.reason
-                  : 'This action could not be verified for one-time approval. Take over to review it or stop. Payments require separate authorization.';
-              const card = await openEscalationDecision(errand, page, options, {
-                title: offer.kind === 'stop' ? 'Blocked browser action' : 'Confirm browser action',
-                summary,
-                reason: cause,
-                offer,
+              skipClickCheck: !clicks,
+            } satisfies Omit<VerifyActionAlignmentInput, 'timeoutMs'>;
+            const stopFor = async (
+              outcome: Exclude<VerifyActionAlignmentOutcome, { status: 'allow' }>,
+            ): Promise<LeanBatchStop> =>
+              outcome.status === 'escalate'
+                ? askToConfirm(admitted.errand, page, options, outcome, action, declaredEffect, context.signal)
+                : alignmentStop(outcome);
+            const reviewTimeout = () => Math.min(12_000, context.remaining());
+            askWith = async (question) => {
+              const asked = await verifyBrowserActionAlignment({
+                ...review,
+                confirmDialog: question,
+                timeoutMs: reviewTimeout(),
               });
-              throw new LeanBatchStop('needs_principal', cause, summary, card);
-            }
-            if (alignment.status === 'allow') {
-              witness = alignment.witness;
-              if (!admitted.admitted) {
-                throw mapAdmitDenial(admitted.reason);
+              // A site's question always goes to the principal, so a pass here means the review itself broke.
+              if (asked.status === 'allow') throw new BrowserExecutionError();
+              return stopFor(asked);
+            };
+            const alignment = await verifyBrowserActionAlignment({
+              ...review,
+              confirmedByPrincipal: approval !== undefined,
+              ...(approval?.confirm_dialog !== undefined ? { confirmDialog: approval.confirm_dialog } : {}),
+              timeoutMs: reviewTimeout(),
+            });
+            if (alignment.status !== 'allow') throw await stopFor(alignment);
+            witness = alignment.witness;
+            if (!admitted.admitted) throw mapAdmitDenial(admitted.reason);
+            if (navigatedCount !== verifiedNavCount) throw new LeanBatchStop('navigated');
+            if (approval) {
+              if (!alignment.binding || !approvalCovers(approval, alignment.binding)) {
+                throw new LeanBatchStop('needs_principal', 'judge_confirm', APPROVAL_LAPSED);
               }
-              if (navigatedCount !== verifiedNavCount) {
-                throw new LeanBatchStop('navigated');
-              }
-              if (matchedApprovedDecision) {
-                const grant = matchedApprovedDecision.binding;
-                const control =
-                  needsInputBinding(primitive) && witness ? await confirmationControl(witness, origin) : undefined;
-                const changed =
-                  (needsInputBinding(primitive) &&
-                    (!control || !grant.review_digest || control.digest !== alignment.photographedControlDigest)) ||
-                  (grant.review_digest !== undefined &&
-                    (!alignment.verdict ||
-                      !alignment.rpcOk ||
-                      reviewDigest(alignment.verdict, control?.digest) !== grant.review_digest ||
-                      (witness && witness.snapshot.digest !== grant.target_digest)));
-                // Retire an obsolete approval even if the site later returns to its old total.
-                if (changed) {
-                  await coordinator.retireJudgeConfirmation(matchedApprovedDecision.id);
-                  throw new LeanBatchStop(
-                    'needs_principal',
-                    'judge_confirm',
-                    'The action or amount changed. Stop and report the change. The previous approval no longer applies.',
-                  );
-                }
-                if (control && witness) {
-                  confirmedInput = {
-                    witness,
-                    binding: control.binding,
-                    deadline: Date.parse(grant.expires_at),
-                    coordinator,
-                    request: {
-                      errandId: admitted.errand.id,
-                      expectedEpoch: admitted.errand.control_epoch,
-                      mandateRevision: grant.mandate_revision,
-                      decisionId: matchedApprovedDecision.id,
-                      effect: declaredEffect,
-                    },
-                    remaining: () => context.remaining(),
-                    stillAuthorized: async (authorized) => {
-                      await context.assertActive();
-                      return (
-                        (await authorized()) &&
-                        !context.signal.aborted &&
-                        context.remaining() > 0 &&
-                        activeTabId() === grant.tab_id &&
-                        navigatedCount === verifiedNavCount &&
-                        computeActionMaterialFactsDigest({
-                          primitive,
-                          declaredEffect,
-                          ...(keyName ? { keyName } : {}),
-                          verifiedUrl: sanitizeBrowserUrl(page, page.url()) ?? 'about:blank',
-                        }) === grant.material_facts_digest
-                      );
-                    },
-                  };
-                } else if (!(await coordinator.consumeAnsweredJudgeConfirmDecision(matchedApprovedDecision.id))) {
-                  throw new LeanBatchStop(
-                    'needs_principal',
-                    'judge_confirm',
-                    'Previously approved confirmation was already used or superseded; request fresh confirmation.',
-                  );
-                }
-              }
+              approved = {
+                coordinator,
+                request: {
+                  errandId: errand.id,
+                  expectedEpoch: errand.control_epoch,
+                  mandateRevision: approval.mandate_revision,
+                  decisionId: approval.decision_id,
+                  effect: declaredEffect,
+                },
+                current: () =>
+                  !context.signal.aborted &&
+                  context.remaining() > 0 &&
+                  activeTabId() === currentTabId &&
+                  navigatedCount === verifiedNavCount,
+              };
             }
           }
         }
@@ -1405,6 +1305,7 @@ async function executeLeanBatch(
           signal: context.signal,
         };
 
+        dialogs.takeDeclined();
         switch (action.kind) {
           case 'observe':
             break;
@@ -1438,6 +1339,7 @@ async function executeLeanBatch(
               page.off('framenavigated', onNavigated);
               page = nextPage;
               page.on('framenavigated', onNavigated);
+              await dialogs.attend(page);
               tabChanged = true;
               data = { selected_tab_id: action.tab_id };
             } else if (action.operation === 'close') {
@@ -1461,6 +1363,7 @@ async function executeLeanBatch(
                 page.off('framenavigated', onNavigated);
                 page = nextActive;
                 page.on('framenavigated', onNavigated);
+                await dialogs.attend(page);
               }
               tabChanged = true;
               data = { closed_tab_id: action.tab_id };
@@ -1480,8 +1383,7 @@ async function executeLeanBatch(
             }
             await runModalRaced(page, async () => {
               try {
-                await settleAfterAction(
-                  page,
+                await press(
                   () => page.goto(action.url, { waitUntil: 'domcontentloaded', timeout: context.remaining() }),
                   settleBudget,
                 );
@@ -1498,27 +1400,21 @@ async function executeLeanBatch(
           case 'click': {
             if ('x' in action) {
               await runModalRaced(page, async () => {
-                if (witness) {
-                  await assertWitnessFresh(page, witness, 'Target changed before coordinate click.');
-                  await settleAfterAction(
-                    page,
-                    () => clickControl(witness!.handle, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) }),
-                    settleBudget,
-                  );
-                } else {
-                  await settleAfterAction(page, () => page.mouse.click(action.x, action.y), settleBudget);
-                }
+                await assertWitnessFresh(page, witness, 'Target changed before coordinate click.');
+                await press(
+                  () =>
+                    witness
+                      ? clickControl(witness.handle, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) })
+                      : page.mouse.click(action.x, action.y),
+                  settleBudget,
+                );
               });
             } else if (target) {
               await runModalRaced(page, async () => {
                 const clickHandle: ElementHandle = witness ? witness.handle : target.element;
-                if (!confirmedInput) await assertWitnessFresh(page, witness, 'Target changed before click.');
-                await settleAfterAction(
-                  page,
-                  () =>
-                    confirmedInput
-                      ? dispatchConfirmedInput(page, confirmedInput)
-                      : clickControl(clickHandle, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) }),
+                await assertWitnessFresh(page, witness, 'Target changed before click.');
+                await press(
+                  () => clickControl(clickHandle, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) }),
                   settleBudget,
                 );
               });
@@ -1539,8 +1435,7 @@ async function executeLeanBatch(
               await runModalRaced(page, async () => {
                 await assertWitnessFresh(page, witness, 'Target changed before typing.');
                 const typeHandle: ElementHandle = witness ? witness.handle : target.element;
-                await settleAfterAction(
-                  page,
+                await press(
                   () => typeHandle.fill(action.text, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) }),
                   { ...settleBudget, settleMs: 150 },
                 );
@@ -1555,8 +1450,7 @@ async function executeLeanBatch(
               await runModalRaced(page, async () => {
                 await assertWitnessFresh(page, witness, 'Target changed before select.');
                 const selectHandle: ElementHandle = witness ? witness.handle : target.element;
-                await settleAfterAction(
-                  page,
+                await press(
                   () =>
                     selectHandle.selectOption(action.value, {
                       timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()),
@@ -1574,19 +1468,15 @@ async function executeLeanBatch(
             }
             const isActivating = ENTER_KEY.test(action.key) || SPACE_KEY.test(action.key);
             await runModalRaced(page, async () => {
-              if (!confirmedInput) await assertWitnessFresh(page, witness, 'Target changed before key activation.');
+              await assertWitnessFresh(page, witness, 'Target changed before key activation.');
               const keyHandle: ElementHandle | undefined = witness ? witness.handle : target?.element;
-              const press = (): Promise<void> => {
-                if (confirmedInput) return dispatchConfirmedInput(page, confirmedInput, action.key);
-                return keyHandle
-                  ? keyHandle.press(action.key, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) })
-                  : page.keyboard.press(action.key);
-              };
-              if (isActivating) {
-                await settleAfterAction(page, press, settleBudget);
-              } else {
-                await press();
-              }
+              await press(
+                () =>
+                  keyHandle
+                    ? keyHandle.press(action.key, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) })
+                    : page.keyboard.press(action.key),
+                isActivating ? settleBudget : undefined,
+              );
             });
             break;
           }
@@ -1627,16 +1517,13 @@ async function executeLeanBatch(
                 await context.assertActive();
                 await assertWitnessFresh(page, witness, 'Target changed before file upload.');
                 const uploadHandle: ElementHandle = witness ? witness.handle : target.element;
-                const modalCtrl = attachModalController(page, { autoDismissDialogs: false });
-                const pendingModals = modalCtrl.pending();
-                const openDialog = pendingModals.find((entry) => entry.kind === 'dialog');
-                if (openDialog) {
-                  throw modalStopFromEntry(openDialog);
-                }
-                const openChoosers = pendingModals.filter(
-                  (entry): entry is Extract<ModalStateEntry, { readonly kind: 'filechooser' }> =>
-                    entry.kind === 'filechooser',
-                );
+                const modalCtrl = attachModalController(page);
+                const openChoosers = modalCtrl
+                  .pending()
+                  .filter(
+                    (entry): entry is Extract<ModalStateEntry, { readonly kind: 'filechooser' }> =>
+                      entry.kind === 'filechooser',
+                  );
                 if (openChoosers.length > 0) {
                   let matchingChooser: Extract<ModalStateEntry, { readonly kind: 'filechooser' }> | undefined;
                   for (const entry of openChoosers) {
@@ -1648,7 +1535,11 @@ async function executeLeanBatch(
                   if (!matchingChooser) {
                     throw modalStopFromEntry(openChoosers[0]!);
                   }
-                  const resolved = await modalCtrl.resolveFileChooser(matchingChooser.id, [staged.path]);
+                  const chooserId = matchingChooser.id;
+                  let resolved = false;
+                  await press(async () => {
+                    resolved = await modalCtrl.resolveFileChooser(chooserId, [staged.path]);
+                  });
                   if (!resolved) {
                     throw new LeanBatchStop(
                       'not_actionable',
@@ -1658,11 +1549,10 @@ async function executeLeanBatch(
                   }
                 } else {
                   await runModalRaced(page, () =>
-                    settleAfterAction(
-                      page,
-                      () => uploadHandle.setInputFiles(staged.path, { timeout: context.remaining() }),
-                      { ...settleBudget, settleMs: 150 },
-                    ),
+                    press(() => uploadHandle.setInputFiles(staged.path, { timeout: context.remaining() }), {
+                      ...settleBudget,
+                      settleMs: 150,
+                    }),
                   );
                 }
                 retainBrowserUpload(page, staged);
@@ -1686,13 +1576,19 @@ async function executeLeanBatch(
                 async () => {
                   const clickHandle = witness ? witness.handle : target.element;
                   await assertWitnessFresh(page, witness, 'Target changed before download click.');
-                  await clickControl(clickHandle, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) });
+                  await press(() =>
+                    clickControl(clickHandle, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) }),
+                  );
                 },
               );
             }
             break;
           }
         }
+
+        if (dialogs.stoppedHalfway) throw mapAdmitDenial('effect_outcome_unknown');
+        const question = dialogs.takeDeclined();
+        if (question && INPUT_KINDS.has(action.kind)) throw await declinedQuestionStop(question, askWith);
 
         results[index] = { index, status: 'completed', ...data };
 
@@ -1775,15 +1671,9 @@ async function executeLeanBatch(
   else if (stop?.reason === 'not_actionable') screenshotReason = 'not_actionable';
   else if (navigatedCount > 0 || actions.some((a) => a.kind === 'navigate')) screenshotReason = 'navigation';
 
-  // Skip post-action observation if a blocking JS dialog pauses Chrome's renderer thread.
-  const hasBlockingDialog =
-    !page.isClosed() &&
-    attachModalController(page, { autoDismissDialogs: false })
-      .pending()
-      .some((entry) => entry.kind === 'dialog');
-
   let observation: ErrandPageObservation | undefined;
-  if (!page.isClosed() && !hasBlockingDialog) {
+  let unread = false;
+  if (!page.isClosed()) {
     /* eslint-disable no-catch-all/no-catch-all -- observation failure after action degrades cleanly without masking primary stop */
     try {
       const obsCompositorPage = explicitAnnotate && !options.composeAnnotated ? await getCompositorPage() : undefined;
@@ -1798,16 +1688,17 @@ async function executeLeanBatch(
         ...(options.composeAnnotated ? { composeAnnotated: options.composeAnnotated } : {}),
       });
     } catch (obsError) {
-      if (!stop) {
-        stop = mapRuntimeError(obsError, context, page);
-      }
+      // What the batch did already happened, so a page that cannot be read afterwards must not look like a failed action.
+      if (!stop && repeatSafe) stop = mapRuntimeError(obsError, context, page);
+      else unread = true;
     }
     /* eslint-enable no-catch-all/no-catch-all */
   }
 
-  const images: Array<{ mime_type: 'image/jpeg'; data: string }> = observation?.screenshot_jpeg_base64
-    ? [{ mime_type: 'image/jpeg', data: observation.screenshot_jpeg_base64 }]
-    : [];
+  const screenshot = observation?.screenshot_jpeg_base64;
+  const images = screenshot ? [{ mime_type: 'image/jpeg' as const, data: screenshot }] : [];
+  // The picture travels once, as an image the agent can see rather than text it cannot read.
+  if (observation) observation = { ...observation, screenshot_jpeg_base64: undefined };
 
   return {
     ...(stop
@@ -1821,9 +1712,13 @@ async function executeLeanBatch(
           ...(stop.extra?.chatApproval ? { chat_approval: stop.extra.chatApproval } : {}),
           ...(stop.extra?.browserUrl ? { browser_url: stop.extra.browserUrl } : {}),
         }
-      : { status: 'completed' as const }),
+      : {
+          status: 'completed' as const,
+          ...(unread ? { detail: 'The page could not be read afterwards. Observe before going on.' } : {}),
+        }),
     actions: results,
     ...(openedByLastAction.length > 0 ? { opened_by_last_action: openedByLastAction } : {}),
+    ...(dialogs.answered.length > 0 ? { dialogs: dialogs.answered } : {}),
     ...(images.length > 0 ? { images } : {}),
     ...(observation ? { observation } : {}),
     repeat_safe: repeatSafe,
