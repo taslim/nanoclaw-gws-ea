@@ -460,7 +460,7 @@ async function linkState(link: MatterLink, sources: LiveSources, lens: Lens): Pr
         if (!view) return { line: 'no such browser job' };
         const held = view.held_sites.length === 0 ? '' : `; sites: ${view.held_sites.join(', ')}`;
         const payment = view.open_payment
-          ? `; ${view.open_payment.state === 'requires_action' ? 'payment step-up' : 'payment'} awaiting the principal via ${view.open_payment.provider}: ${view.open_payment.site}${view.open_payment.total ? `, ${view.open_payment.total}` : ''}${view.open_payment.due_now ? `, ${view.open_payment.due_now} due now` : ''}${view.open_payment.expires ? `, until ${view.open_payment.expires}` : ''}`
+          ? `; ${view.open_payment.state === 'requires_action' ? 'payment step-up' : 'payment'} awaiting the principal via ${view.open_payment.provider}: ${view.open_payment.site}${view.open_payment.total ? `, ${view.open_payment.total}` : ''}${view.open_payment.expires ? `, until ${view.open_payment.expires}` : ''}`
           : '';
         const takeover = view.open_takeover
           ? `; security check awaiting the principal: ${view.open_takeover.site}, until ${view.open_takeover.expires}`

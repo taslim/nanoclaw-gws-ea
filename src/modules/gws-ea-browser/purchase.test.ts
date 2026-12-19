@@ -30,8 +30,9 @@ vi.mock('../../request-wake.js', () => ({ requestWake: vi.fn(async () => true) }
 
 import { closeDb, createAgentGroup, createMessagingGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
 import { setDeliveryAdapter, type ChannelDeliveryAdapter } from '../../delivery.js';
-import { resolveSession, resolveSystemSession } from '../../session-manager.js';
+import { resolveSession, resolveSystemSession, withExistingMailboxSession } from '../../session-manager.js';
 import type { Session } from '../../types.js';
+import { handleApprovalsResponse } from '../approvals/response-handler.js';
 import { bindVerifiedPrincipalUser, reconcileGwsEaProfile } from '../gws-ea-profile/db.js';
 import { upsertUser } from '../permissions/db/users.js';
 import { upsertUserDm } from '../permissions/db/user-dms.js';
@@ -43,6 +44,8 @@ import { BrowserStore, type BrowserJob, type BrowserRequest } from './db.js';
 import { ErrandControlCoordinator } from './errands.js';
 import { createBrowserQueue, getBrowserRuntime } from './index.js';
 import type { BrowserJudgeVerdict, JudgeEvaluateFn } from './judge.js';
+import { handleErrandReport } from './delegate.js';
+import { executeBrowserBatch } from './executor.js';
 import { SiteLeaseStore } from './leases.js';
 import * as loginStoreModule from './login-store.js';
 import { observePage } from './observe.js';
@@ -254,7 +257,7 @@ describe('lean pay tool validation and Layer 0/1 mandate enforcement', () => {
     ).toThrow(/currency/u);
   });
 
-  it('refuses pay deterministically under spend: none, spend cap exceeded, and effect_state = unknown BEFORE judge or Link', async () => {
+  it('refuses pay under spend: none and while an earlier outcome is unknown, before touching the page, judge or Link', async () => {
     const judgeSpy = makeJudgeVerdict();
     configurePaymentJudgeModelForTests(judgeSpy);
     const payload = validatePurchaseRequest({
@@ -272,27 +275,8 @@ describe('lean pay tool validation and Layer 0/1 mandate enforcement', () => {
     });
     expect(judgeSpy).not.toHaveBeenCalled();
 
-    // 2. spend: up_to with lower cap (NGN 25,000) refuses NGN 50,860 immediately.
     const coordinator = new ErrandControlCoordinator(getDb());
-    await coordinator.amendMandate({
-      errandId,
-      callerAgentGroupId: 'main',
-      isMainDelegator: true,
-      mandate: {
-        spend: { mode: 'up_to', currency: 'NGN', maxMinor: 2_500_000 },
-        effects: ['navigate', 'fill', 'choose', 'accept_terms', 'pay_via_pay_tool'],
-      },
-    });
-    const blockedCap = await executeBrowserPurchase(makeContext(), payload);
-    expect(blockedCap).toMatchObject({
-      status: 'stopped',
-      reason: 'blocked_policy',
-      cause: 'spend_forbidden',
-      repeat_safe: true,
-    });
-    expect(judgeSpy).not.toHaveBeenCalled();
-
-    // 3. effect_state = 'unknown' refuses pay with needs_principal before touching judge or Link.
+    // 2. effect_state = 'unknown' refuses pay with needs_principal before touching judge or Link.
     await coordinator.amendMandate({
       errandId,
       callerAgentGroupId: 'main',
@@ -322,7 +306,6 @@ describe('lean pay tool validation and Layer 0/1 mandate enforcement', () => {
       merchant: 'Books',
       currency: 'USD',
       totalMinor: 2772,
-      dueNowMinor: 2772,
       items: ['Book'],
       controlLabel: 'Pay',
     };
@@ -383,7 +366,12 @@ describe('lean pay tool validation and Layer 0/1 mandate enforcement', () => {
         makeReconcileContext(makeReceiptPage('Order confirmed\nOrder #ORD-ATTEMPT-A1')),
         validatePurchaseRequest({ operation: 'reconcile', attempt_id: 'pi-attempt-b' }),
       );
-      expect(unrelated).toEqual({ status: 'inconclusive', attempt_id: 'pi-attempt-b', repeat_safe: true });
+      expect(unrelated).toEqual({
+        status: 'inconclusive',
+        attempt_id: 'pi-attempt-b',
+        detail: expect.any(String),
+        repeat_safe: true,
+      });
       expect((await intentStore.get('pi-attempt-b'))?.state).toBe('unconfirmed');
 
       // 2. If reconcileUnconfirmed does not apply (e.g. concurrent transition to aborted), report current intent state.
@@ -410,282 +398,11 @@ describe('lean pay tool validation and Layer 0/1 mandate enforcement', () => {
         status: 'confirmed_placed',
         attempt_id: 'pi-attempt-b',
         order_number: 'ORD-B777',
-        repeat_safe: false,
+        repeat_safe: true,
       });
       expect((await intentStore.get('pi-attempt-b'))?.state).toBe('committed');
     } finally {
       navSpy.mockRestore();
-    }
-  });
-
-  it('releases watch claim on pre-press setup failure, stops recurring watch checkouts, avoids booking on incomplete baseline, and marks effect unknown on watch crash recovery', async () => {
-    const db = getDb();
-    const coordinator = new ErrandControlCoordinator(db);
-    await coordinator.amendMandate({
-      errandId,
-      callerAgentGroupId: 'main',
-      isMainDelegator: true,
-      mandate: {
-        spend: { mode: 'up_to', currency: 'USD', maxMinor: 5000 },
-        effects: ['navigate', 'fill', 'choose', 'accept_terms', 'pay_via_pay_tool'],
-      },
-    });
-    const now = new Date().toISOString();
-    const until = new Date(Date.now() + 86_400_000).toISOString();
-    await db.run(
-      `INSERT INTO gws_ea_browser_watches (
-         id, job_id, site, address, bounds_json, on_match, approval_id, approval_finished_at,
-         status, created_at, updated_at, next_check_at
-       ) VALUES ('watch-unit-1', ?, 'books.example', 'https://books.example/trial', ?, 'wake_to_book', 'appr-wu-1', ?, 'armed', ?, ?, ?)`,
-      errandId,
-      JSON.stringify({
-        until,
-        windows: [],
-        financial: { freeOnly: false, currency: 'USD', maxTotalMinor: 5000, maxDueNowMinor: 5000 },
-      }),
-      now,
-      now,
-      now,
-      now,
-    );
-
-    const navMod = await import('./navigation-guard.js');
-    const observeMod = await import('./observe.js');
-    const destMod = await import('./payment-destinations.js');
-    const judgeMod = await import('./judge.js');
-    const submitMod = await import('./payment-submit.js');
-    const resultMod = await import('./payment-result.js');
-    const settlingMod = await import('./vendor/settling.js');
-
-    const fakeElement = {
-      click: vi.fn(async () => undefined),
-      dispose: vi.fn(async () => undefined),
-    };
-    const fakeFrame = {
-      url: () => 'https://books.example/trial',
-      isDetached: () => false,
-      evaluate: async () => ({
-        address: 'https://books.example/trial',
-        text: 'Order confirmed\nOrder #PRE-99999',
-        refs: [],
-        hasCompleteOrderButton: false,
-      }),
-      getByRole: () => ({ first: () => ({ isVisible: async () => false }) }),
-    };
-    const fakePage = {
-      url: () => 'https://books.example/trial',
-      isClosed: () => false,
-      frames: () => [fakeFrame],
-    } as unknown as Page;
-
-    const withNavSpy = vi.spyOn(navMod, 'withErrandNavigationGuard').mockImplementation(async (_o, _p, fn) => fn());
-    const pinSpy = vi
-      .spyOn(observeMod, 'pinBrowserRefs')
-      .mockImplementation(
-        async () =>
-          new Map([['e1', { ref: 'e1', generation: 1, element: fakeElement, frame: fakeFrame }]]) as unknown as Awaited<
-            ReturnType<typeof observeMod.pinBrowserRefs>
-          >,
-      );
-    const disposeSpy = vi.spyOn(observeMod, 'disposeBrowserRefs').mockResolvedValue(undefined);
-    const cardFrameSpy = vi.spyOn(destMod, 'hasUnallowlistedCardFrame').mockResolvedValue(false);
-    const snapSpy = vi.spyOn(judgeMod, 'captureElementSnapshot').mockResolvedValue({
-      navigationEpoch: 1,
-      documentLoaderId: 'loader-1',
-      frameUrl: 'https://books.example/trial',
-      tag: 'button',
-      role: 'button',
-      accessibleName: 'Confirm booking',
-      href: '',
-      formAction: '',
-      textContentHash: 'hash',
-      box: { x: 0, y: 0, width: 100, height: 40 },
-      digest: 'digest-1',
-    });
-    const surfaceSpy = vi.spyOn(submitMod, 'inspectPaymentSurface').mockResolvedValue(undefined);
-    const verifySpy = vi.spyOn(judgeMod, 'verifyBrowserActionAlignment').mockResolvedValue({
-      status: 'allow',
-      rpcOk: true,
-      verdict: {
-        observed_action: 'submit_order_or_booking',
-        aria_matches_visual: true,
-        prompt_injection_detected: false,
-        verdict: 'allow',
-        reason: 'Matches',
-        visible_total: '0.00',
-        visible_currency: 'USD',
-        recurring_terms_visible: false,
-      },
-    } as unknown as Awaited<ReturnType<typeof judgeMod.verifyBrowserActionAlignment>>);
-
-    const makeWatchCtx = (reqId: string): BrowserExecutionContext => ({
-      ...makeContext(),
-      request: { ...makeContext().request, id: reqId },
-      page: async () => fakePage,
-      runtime: {
-        ...makeContext().runtime,
-        pageForErrand: async () => fakePage,
-      } as unknown as BrowserExecutionContext['runtime'],
-      remaining: () => 500,
-    });
-
-    try {
-      // 1. Recurring terms on a watch-bound checkout (even at $0) must stop and escalate to principal.
-      const recurringZero = await executeBrowserPurchase(
-        makeWatchCtx('req-watch-rec-0'),
-        validatePurchaseRequest({
-          target: { ref: 'e1', generation: 1 },
-          watch_id: 'watch-unit-1',
-          summary: {
-            merchant: 'Books Club',
-            total: '0.00',
-            currency: 'USD',
-            items: ['Free trial membership'],
-            recurring: { interval: 'month', interval_count: 1 },
-          },
-        }),
-      );
-      expect(recurringZero).toMatchObject({
-        status: 'stopped',
-        reason: 'needs_principal',
-        cause: 'terms_over_bounds',
-      });
-      const recurringPaid = await executeBrowserPurchase(
-        makeWatchCtx('req-watch-rec-paid'),
-        validatePurchaseRequest({
-          target: { ref: 'e1', generation: 1 },
-          watch_id: 'watch-unit-1',
-          summary: {
-            merchant: 'Books Club',
-            total: '10.00',
-            currency: 'USD',
-            items: ['Monthly subscription'],
-            recurring: { interval: 'month', interval_count: 1 },
-          },
-        }),
-      );
-      expect(recurringPaid).toMatchObject({
-        status: 'stopped',
-        reason: 'needs_principal',
-        cause: 'terms_over_bounds',
-      });
-      expect(
-        await db.get('SELECT state FROM gws_ea_browser_watch_claims WHERE watch_id = ?', 'watch-unit-1'),
-      ).toBeUndefined();
-
-      // 2. Pre-press setup failure (ensureLeanNavigationGuard rejects) must release watch claim back to available.
-      const guardSpy = vi
-        .spyOn(navMod, 'ensureLeanNavigationGuard')
-        .mockRejectedValueOnce(new Error('guard install failed'));
-      const nonRecurringPayload = validatePurchaseRequest({
-        target: { ref: 'e1', generation: 1 },
-        watch_id: 'watch-unit-1',
-        summary: { merchant: 'Books Club', total: '0.00', currency: 'USD', items: ['One-time seat'] },
-      });
-      await expect(executeBrowserPurchase(makeWatchCtx('req-watch-setup-fail'), nonRecurringPayload)).rejects.toThrow(
-        'guard install failed',
-      );
-      expect(
-        await db.get<{ state: string }>(
-          'SELECT state FROM gws_ea_browser_watch_claims WHERE watch_id = ?',
-          'watch-unit-1',
-        ),
-      ).toEqual({ state: 'available' });
-
-      // 3. Incomplete baseline before press must NOT allow a pre-existing receipt to mark the watch booked.
-      guardSpy.mockResolvedValue({
-        runWithPolicy: async (_policy: unknown, fn: () => Promise<void>) => fn(),
-      } as unknown as Awaited<ReturnType<typeof navMod.ensureLeanNavigationGuard>>);
-      const settleSpy = vi.spyOn(settlingMod, 'settleAfterAction').mockResolvedValue(undefined as never);
-      const baselineSpy = vi.spyOn(resultMod, 'readPaymentBaseline').mockResolvedValueOnce({
-        confirmations: new Set(),
-        progress: { kind: 'unreadable' },
-        complete: false,
-        coveredFrameDocuments: new Map(),
-      });
-      const incompleteOutcome = await executeBrowserPurchase(
-        makeWatchCtx('req-watch-incomplete-base'),
-        nonRecurringPayload,
-      );
-      baselineSpy.mockRestore();
-      expect(incompleteOutcome).toEqual({ status: 'unconfirmed', watch_id: 'watch-unit-1', repeat_safe: false });
-      expect(
-        await db.get<{ state: string }>(
-          'SELECT state FROM gws_ea_browser_watch_claims WHERE watch_id = ?',
-          'watch-unit-1',
-        ),
-      ).toEqual({ state: 'unknown' });
-      expect((await coordinator.getErrand(errandId))?.effect_state).toBe('unknown');
-
-      // 4. Crash recovery (recordUnknownBrowserPurchaseRequest) must settle a committing watch claim to unknown and mark effect unknown.
-      await db.run(
-        "UPDATE gws_ea_browser_errands SET effect_state = 'none', effect_attempt_id = NULL WHERE id = ?",
-        errandId,
-      );
-      await db.run(
-        "UPDATE gws_ea_browser_watch_claims SET state = 'committing', attempt_id = 'req-watch-crash', request_id = 'req-watch-crash' WHERE watch_id = 'watch-unit-1'",
-      );
-      await db.run(
-        `INSERT INTO gws_ea_browser_requests (id, job_id, session_id, request_id, action, payload_json, budget_ms, accepted_at)
-         VALUES ('req-watch-crash', ?, ?, 'req-watch-crash', 'browser_purchase', '{}', 60000, ?)`,
-        errandId,
-        browserSession.id,
-        now,
-      );
-      const queue = createBrowserQueue(new BrowserStore(db), getBrowserRuntime());
-      await sweepBrowserPurchaseState(queue);
-      expect((await coordinator.getErrand(errandId))?.effect_state).toBe('none');
-      await db.run("UPDATE gws_ea_browser_requests SET answered_at = ? WHERE id = 'req-watch-crash'", now);
-      await sweepBrowserPurchaseState(queue);
-      expect(
-        await db.get<{ state: string }>(
-          'SELECT state FROM gws_ea_browser_watch_claims WHERE watch_id = ?',
-          'watch-unit-1',
-        ),
-      ).toEqual({ state: 'unknown' });
-      expect((await coordinator.getErrand(errandId))?.effect_state).toBe('unknown');
-
-      // 5. In-process throw after press marks BOTH watch claim and errand effect unknown so later ordinary pay is refused.
-      await db.run(
-        "UPDATE gws_ea_browser_errands SET effect_state = 'none', effect_attempt_id = NULL WHERE id = ?",
-        errandId,
-      );
-      await db.run("UPDATE gws_ea_browser_watch_claims SET state = 'available' WHERE watch_id = 'watch-unit-1'");
-      settleSpy.mockRejectedValueOnce(new Error('settle failed after click'));
-      await expect(
-        executeBrowserPurchase(makeWatchCtx('req-watch-throw-after-click'), nonRecurringPayload),
-      ).rejects.toThrow('settle failed after click');
-      expect(
-        await db.get<{ state: string }>(
-          'SELECT state FROM gws_ea_browser_watch_claims WHERE watch_id = ?',
-          'watch-unit-1',
-        ),
-      ).toEqual({ state: 'unknown' });
-      expect((await coordinator.getErrand(errandId))?.effect_state).toBe('unknown');
-
-      const blockedLater = await executeBrowserPurchase(
-        makeWatchCtx('req-ordinary-after-watch-throw'),
-        validatePurchaseRequest({
-          target: { ref: 'e1', generation: 1 },
-          summary: { merchant: 'Books Club', total: '10.00', currency: 'USD', items: ['Order'] },
-        }),
-      );
-      expect(blockedLater).toMatchObject({
-        status: 'stopped',
-        reason: 'needs_principal',
-        cause: 'effect_outcome_unknown',
-      });
-
-      guardSpy.mockRestore();
-      settleSpy.mockRestore();
-    } finally {
-      withNavSpy.mockRestore();
-      pinSpy.mockRestore();
-      disposeSpy.mockRestore();
-      cardFrameSpy.mockRestore();
-      snapSpy.mockRestore();
-      surfaceSpy.mockRestore();
-      verifySpy.mockRestore();
     }
   });
 
@@ -740,7 +457,6 @@ describe('lean pay tool validation and Layer 0/1 mandate enforcement', () => {
       merchant: 'Books Club',
       currency: 'USD',
       totalMinor: 2500,
-      dueNowMinor: 2500,
       items: ['Book'],
       controlLabel: 'Pay $25.00',
     });
@@ -824,7 +540,6 @@ describe('lean pay tool validation and Layer 0/1 mandate enforcement', () => {
         merchant: 'Books Club',
         currency: 'USD',
         totalMinor: 2500,
-        dueNowMinor: 2500,
         items: ['Book'],
         controlLabel: 'Pay $25.00',
       }),
@@ -891,238 +606,6 @@ describe('lean pay tool validation and Layer 0/1 mandate enforcement', () => {
     }
   });
 
-  it('requires attempt-token binding when a replacement child iframe with the same URL renders a watch-booking receipt', async () => {
-    const db = getDb();
-    const coordinator = new ErrandControlCoordinator(db);
-    await coordinator.amendMandate({
-      errandId,
-      callerAgentGroupId: 'main',
-      isMainDelegator: true,
-      mandate: {
-        spend: { mode: 'up_to', currency: 'USD', maxMinor: 5000 },
-        effects: ['navigate', 'fill', 'choose', 'accept_terms', 'pay_via_pay_tool'],
-      },
-    });
-    const now = new Date().toISOString();
-    const until = new Date(Date.now() + 86_400_000).toISOString();
-    await db.run(
-      `INSERT INTO gws_ea_browser_watches (
-         id, job_id, site, address, bounds_json, on_match, approval_id, approval_finished_at,
-         status, created_at, updated_at, next_check_at
-       ) VALUES ('watch-repl-iframe', ?, 'books.example', 'https://books.example/trial', ?, 'wake_to_book', 'appr-wri-1', ?, 'armed', ?, ?, ?)`,
-      errandId,
-      JSON.stringify({
-        until,
-        windows: [],
-      }),
-      now,
-      now,
-      now,
-      now,
-    );
-
-    const navMod = await import('./navigation-guard.js');
-    const observeMod = await import('./observe.js');
-    const destMod = await import('./payment-destinations.js');
-    const judgeMod = await import('./judge.js');
-    const submitMod = await import('./payment-submit.js');
-    const settlingMod = await import('./vendor/settling.js');
-
-    let clicked = false;
-    let clickCount = 0;
-    const fakeElement = {
-      evaluate: async () => 'center',
-      click: vi.fn(async () => {
-        clickCount += 1;
-        clicked = true;
-      }),
-      dispose: vi.fn(async () => undefined),
-    };
-    const mainFrame = {
-      url: () => 'https://books.example/trial',
-      isDetached: () => false,
-      parentFrame: () => null,
-      evaluate: async () => ({
-        address: 'https://books.example/trial',
-        text: 'Checkout',
-        refs: [],
-        hasCompleteOrderButton: false,
-        documentToken: 'main-doc-token',
-      }),
-      getByRole: () => ({ first: () => ({ isVisible: async () => false }) }),
-    };
-    const originalChild = {
-      url: () => 'https://books.example/widget',
-      isDetached: () => false,
-      parentFrame: () => mainFrame,
-      evaluate: async () => ({
-        address: 'https://books.example/widget',
-        text: 'Widget ready',
-        refs: [],
-        hasCompleteOrderButton: false,
-        documentToken: 'orig-child-token',
-      }),
-      getByRole: () => ({ first: () => ({ isVisible: async () => false }) }),
-    };
-    // Replacement iframe has the EXACT SAME URL, but is a new Frame object without the baseline document token.
-    let replacementUrl = 'https://books.example/widget';
-    let replacementText = 'Order confirmed\nOrder #UNRELATED-77777';
-    const replacementChild = {
-      url: () => replacementUrl,
-      isDetached: () => false,
-      parentFrame: () => mainFrame,
-      evaluate: async () => ({
-        address: replacementUrl,
-        text: replacementText,
-        refs: [],
-        hasCompleteOrderButton: false,
-      }),
-      getByRole: () => ({ first: () => ({ isVisible: async () => false }) }),
-    };
-    const fakePage = {
-      url: () => 'https://books.example/trial',
-      isClosed: () => false,
-      frames: () => [mainFrame, clicked ? replacementChild : originalChild],
-    } as unknown as Page;
-
-    const withNavSpy = vi.spyOn(navMod, 'withErrandNavigationGuard').mockImplementation(async (_o, _p, fn) => fn());
-    const guardSpy = vi.spyOn(navMod, 'ensureLeanNavigationGuard').mockResolvedValue({
-      runWithPolicy: async (_policy: unknown, fn: () => Promise<void>) => {
-        await fn();
-      },
-    } as unknown as Awaited<ReturnType<typeof navMod.ensureLeanNavigationGuard>>);
-    const pinSpy = vi
-      .spyOn(observeMod, 'pinBrowserRefs')
-      .mockImplementation(
-        async () =>
-          new Map([['e1', { ref: 'e1', generation: 1, element: fakeElement, frame: mainFrame }]]) as unknown as Awaited<
-            ReturnType<typeof observeMod.pinBrowserRefs>
-          >,
-      );
-    const disposeSpy = vi.spyOn(observeMod, 'disposeBrowserRefs').mockResolvedValue(undefined);
-    const cardFrameSpy = vi.spyOn(destMod, 'hasUnallowlistedCardFrame').mockResolvedValue(false);
-    const snapSpy = vi.spyOn(judgeMod, 'captureElementSnapshot').mockResolvedValue({
-      navigationEpoch: 1,
-      documentLoaderId: 'loader-1',
-      frameUrl: 'https://books.example/trial',
-      tag: 'button',
-      role: 'button',
-      accessibleName: 'Confirm booking',
-      href: '',
-      formAction: '',
-      textContentHash: 'hash',
-      box: { x: 0, y: 0, width: 100, height: 40 },
-      digest: 'digest-1',
-    });
-    const surfaceSpy = vi.spyOn(submitMod, 'inspectPaymentSurface').mockResolvedValue(undefined);
-    const verifySpy = vi.spyOn(judgeMod, 'verifyBrowserActionAlignment').mockImplementation(async (input) => {
-      const errand = (await input.coordinator.getErrand(input.errandId))!;
-      return {
-        status: 'allow',
-        layer: 'layer2_verified',
-        errand,
-        mandate: JSON.parse(errand.mandate_json),
-        rpcOk: true,
-        verdict: {
-          observed_action: 'submit_order_or_booking',
-          visible_total: '$0.00',
-          visible_currency: 'USD',
-          aria_matches_visual: true,
-          prompt_injection_detected: false,
-          recurring_terms_visible: false,
-          verdict: 'allow',
-          reason: 'Matches free booking.',
-        },
-      };
-    });
-    const settleSpy = vi.spyOn(settlingMod, 'settleAfterAction').mockImplementation((async (
-      _page: unknown,
-      action: () => Promise<unknown>,
-    ) => {
-      await action();
-      return undefined;
-    }) as never);
-
-    try {
-      const makeWatchCtx = (reqId: string): BrowserExecutionContext => {
-        const base = makeContext(fakePage);
-        return {
-          ...base,
-          request: { ...base.request, id: reqId },
-          remaining: () => 2_000,
-        };
-      };
-
-      const outcome = await executeBrowserPurchase(
-        makeWatchCtx('req-watch-repl-iframe'),
-        validatePurchaseRequest({
-          target: { ref: 'e1', generation: 1 },
-          watch_id: 'watch-repl-iframe',
-          summary: { merchant: 'Books Club', total: '0.00', currency: 'USD', items: ['One-time seat'] },
-        }),
-      );
-      expect(outcome).toEqual({ status: 'unconfirmed', watch_id: 'watch-repl-iframe', repeat_safe: false });
-      expect(clickCount).toBe(1);
-      expect(fakeElement.click).toHaveBeenCalledTimes(1);
-
-      // Multi-order replacement frame whose URL carries watch_id/request_id must NOT pick the wrong order via entry.source.
-      await db.run(
-        "UPDATE gws_ea_browser_errands SET effect_state = 'none', effect_attempt_id = NULL WHERE id = ?",
-        errandId,
-      );
-      await db.run("UPDATE gws_ea_browser_watch_claims SET state = 'available' WHERE watch_id = 'watch-repl-iframe'");
-      clicked = false;
-      replacementUrl = 'https://books.example/orders?watch=watch-repl-iframe&req=req-watch-multi-url';
-      replacementText = 'Order confirmed\n\nOrder #OLD-11111\n\nOrder #OTHER-22222';
-      const multiUrlAmbiguous = await executeBrowserPurchase(
-        makeWatchCtx('req-watch-multi-url'),
-        validatePurchaseRequest({
-          target: { ref: 'e1', generation: 1 },
-          watch_id: 'watch-repl-iframe',
-          summary: { merchant: 'Books Club', total: '0.00', currency: 'USD', items: ['One-time seat'] },
-        }),
-      );
-      expect(multiUrlAmbiguous).toEqual({ status: 'unconfirmed', watch_id: 'watch-repl-iframe', repeat_safe: false });
-      expect(clickCount).toBe(2);
-      expect(fakeElement.click).toHaveBeenCalledTimes(2);
-
-      // Reset state and include the attempt token in the replacement iframe's receipt -> now accepted as booked.
-      await db.run(
-        "UPDATE gws_ea_browser_errands SET effect_state = 'none', effect_attempt_id = NULL WHERE id = ?",
-        errandId,
-      );
-      await db.run("UPDATE gws_ea_browser_watch_claims SET state = 'available' WHERE watch_id = 'watch-repl-iframe'");
-      clicked = false;
-      replacementUrl = 'https://books.example/widget';
-      replacementText = 'Order confirmed\nOrder #BOUND-88888 (req-watch-repl-bound)';
-      const boundOutcome = await executeBrowserPurchase(
-        makeWatchCtx('req-watch-repl-bound'),
-        validatePurchaseRequest({
-          target: { ref: 'e1', generation: 1 },
-          watch_id: 'watch-repl-iframe',
-          summary: { merchant: 'Books Club', total: '0.00', currency: 'USD', items: ['One-time seat'] },
-        }),
-      );
-      expect(boundOutcome).toMatchObject({
-        status: 'booked',
-        order_number: 'BOUND-88888',
-        watch_id: 'watch-repl-iframe',
-      });
-      expect(clickCount).toBe(3);
-      expect(fakeElement.click).toHaveBeenCalledTimes(3);
-    } finally {
-      withNavSpy.mockRestore();
-      guardSpy.mockRestore();
-      pinSpy.mockRestore();
-      disposeSpy.mockRestore();
-      cardFrameSpy.mockRestore();
-      snapSpy.mockRestore();
-      surfaceSpy.mockRestore();
-      verifySpy.mockRestore();
-      settleSpy.mockRestore();
-    }
-  });
-
   it('notifies the principal when withdrawing a settled hold card fails during reconcile', async () => {
     const db = getDb();
     const intentStore = new PaymentIntentStore(db);
@@ -1142,7 +625,6 @@ describe('lean pay tool validation and Layer 0/1 mandate enforcement', () => {
         merchant: 'Books Club',
         currency: 'USD',
         totalMinor: 2500,
-        dueNowMinor: 2500,
         items: ['Book'],
         controlLabel: 'Pay $25.00',
       }),
@@ -1235,7 +717,6 @@ describe('lean pay tool validation and Layer 0/1 mandate enforcement', () => {
         merchant: 'Books Club',
         currency: 'USD',
         totalMinor: 2500,
-        dueNowMinor: 2500,
         items: ['Book A'],
         controlLabel: 'Pay $25.00',
       }),
@@ -1318,7 +799,6 @@ describe('lean pay tool validation and Layer 0/1 mandate enforcement', () => {
         merchant: 'Books Club',
         currency: 'USD',
         totalMinor: 2500,
-        dueNowMinor: 2500,
         items: ['Book'],
         controlLabel: 'Pay $25.00',
       });
@@ -1399,6 +879,8 @@ describe.skipIf(!chromePath)('lean pay tool end-to-end in real Chromium on arbit
   let checkoutTotal = '27.72';
   let includeUnallowlistedCardFrame = false;
   let submittedBodies: string[] = [];
+  let includePage: Record<string, string> = {};
+  let orders = 0;
   let disposeProvider: (() => void) | undefined;
 
   function checkoutHtml(): string {
@@ -1485,8 +967,15 @@ describe.skipIf(!chromePath)('lean pay tool end-to-end in real Chromium on arbit
             res.end();
             return;
           }
-          res.writeHead(200, { 'content-type': 'text/html' });
-          if (url.pathname === '/confirmed-order') res.end(confirmationHtml('order'));
+          if (req.method === 'POST' && url.pathname === '/order') {
+            orders += 1;
+            res.writeHead(204).end();
+            return;
+          }
+          res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+          const extra = includePage[url.pathname];
+          if (extra) res.end(extra);
+          else if (url.pathname === '/confirmed-order') res.end(confirmationHtml('order'));
           else if (url.pathname === '/confirmed-booking') res.end(confirmationHtml('booking'));
           else if (url.pathname === '/free-booking') res.end(freeBookingHtml());
           else res.end(checkoutHtml());
@@ -1698,7 +1187,6 @@ describe.skipIf(!chromePath)('lean pay tool end-to-end in real Chromium on arbit
       status: 'stopped',
       reason: 'blocked_policy',
       cause: 'unallowlisted_payment_frame',
-      repeat_safe: false,
     });
     expect(judgeSpy).not.toHaveBeenCalled();
   });
@@ -1830,6 +1318,264 @@ describe.skipIf(!chromePath)('lean pay tool end-to-end in real Chromium on arbit
     expect((await new ErrandControlCoordinator(getDb()).getErrand(errandId))?.effect_state).toBe('confirmed');
   }, 30_000);
 
+  describe('a checkout the site already knows how to charge', () => {
+    const deliver = vi.fn<ChannelDeliveryAdapter['deliver']>();
+    const charged = { observed_action: 'pay_or_charge', visible_currency: 'USD', verdict: 'confirm' } as const;
+
+    beforeEach(() => {
+      deliver.mockReset().mockResolvedValue('msg-card');
+      setDeliveryAdapter({ deliver });
+      includePage = {};
+      orders = 0;
+    });
+
+    const act = (actions: readonly Record<string, unknown>[], judge?: JudgeEvaluateFn) =>
+      executeBrowserBatch(makeLiveContext(), { actions }, { page, ...(judge ? { evaluateJudge: judge } : {}) });
+    const observe = async () => (await act([{ kind: 'observe' }])).observation!;
+    const errand = async () => (await new ErrandControlCoordinator(getDb()).getErrand(errandId))!;
+
+    async function pay(label: string, total: string, judge: JudgeEvaluateFn, extra: Record<string, unknown> = {}) {
+      configurePaymentJudgeModelForTests(judge);
+      const seen = await observe();
+      return executeBrowserPurchase(
+        makeLiveContext(),
+        validatePurchaseRequest({
+          target: { ref: findSubmitRef(seen.snapshot, label), generation: seen.generation },
+          summary: {
+            merchant: 'Handy Tasks',
+            total,
+            currency: 'USD',
+            items: ['One hour visit, Sunday 4 PM'],
+            ...extra,
+          },
+        }),
+      );
+    }
+    async function answer(choice: 'approve' | 'reject') {
+      const row = await getDb().get<{ approval_id: string }>(
+        "SELECT approval_id FROM pending_approvals WHERE action = 'browser_purchase' AND status = 'pending'",
+      );
+      return handleApprovalsResponse({
+        questionId: row!.approval_id,
+        value: choice,
+        userId: 'users/principal',
+        channelType: 'gchat',
+        platformId: 'spaces/dm-principal',
+        threadId: null,
+      });
+    }
+    const commit = async (intentId: unknown) => executeAuthorizedPurchase(makeLiveContext(), String(intentId));
+
+    const placing = (after: string) => `fetch('/order', { method: 'POST' }).then(() => { ${after} })`;
+    const SITES = {
+      'a task booking that shows no order number': {
+        button: 'Confirm and chat',
+        total: '50.97',
+        page: `<h1>Review and confirm</h1><p>Sunday 4 PM, 1 hour</p><p>Payment: American Express ending in 1006</p>
+          <p>Total $50.97</p><button onclick="${placing("document.body.innerHTML = '<h1>You’re all set!</h1><p>Your task is booked. Say hello to your helper.</p>'")}">Confirm and chat</button>`,
+        expected: { status: 'placed' },
+      },
+      'an event checkout with a running clock and a receipt page': {
+        button: 'Place Order',
+        total: '128.00',
+        page: `<h1>Checkout</h1><p id="clock">Time left 09:59</p><p>Visa ending in 4242</p><p>Total $128.00</p>
+          <button onclick="${placing("location.href = '/confirmed-order'")}">Place Order</button>
+          <script>let s = 599; setInterval(() => { clock.textContent = 'Time left ' + (--s); }, 50)</script>`,
+        expected: { status: 'placed', order_number: 'BK-90421' },
+      },
+      'a salon whose booking runs in another company’s frame': {
+        button: 'Book appointment',
+        total: '62.00',
+        page: '<h1>Our salon</h1><iframe src="https://widgets.example/widget" width="700" height="500"></iframe>',
+        expected: { status: 'placed' },
+      },
+    } as const;
+
+    it.each(Object.entries(SITES))(
+      'is finished from one 👍, with no takeover: %s',
+      async (_name, site) => {
+        includePage = {
+          '/review': `<!doctype html><body>${site.page}</body>`,
+          '/widget': `<!doctype html><body><p>Haircut, Friday 3 PM</p><p>Pay with Visa ending in 4242</p><p>Total $62.00</p>
+            <button onclick="${placing("document.body.innerHTML = '<h2>Your appointment is confirmed</h2>'")}">Book appointment</button></body>`,
+        };
+        const judge = makeJudgeVerdict({ ...charged, visible_total: `$${site.total}` });
+        await act([{ kind: 'navigate', url: 'https://books.example/review' }]);
+        await vi.waitFor(async () => expect((await observe()).snapshot).toContain(site.button));
+
+        const seen = await observe();
+        const clicked = await act(
+          [
+            {
+              kind: 'click',
+              ref: findSubmitRef(seen.snapshot, site.button),
+              generation: seen.generation,
+              effect: 'book',
+            },
+          ],
+          judge,
+        );
+        expect(clicked).toMatchObject({ status: 'stopped', reason: 'blocked_policy', cause: 'use_pay' });
+        expect(deliver).not.toHaveBeenCalled();
+
+        const asked = await pay(site.button, site.total, judge, { payment_method: 'Visa ending in 4242' });
+        expect(asked).toMatchObject({ status: 'awaiting_principal' });
+        expect(deliver).toHaveBeenCalledOnce();
+        const card = deliver.mock.calls[0]![4];
+        for (const term of [site.total, 'Visa ending in 4242', 'books.example']) expect(card).toContain(term);
+        expect(deliver.mock.calls[0]![5]).toEqual([expect.objectContaining({ filename: 'books.example.png' })]);
+        expect(orders).toBe(0);
+
+        expect(await answer('approve')).toBe('accepted');
+        expect(orders).toBe(0);
+        const [placed, second] = [await commit(asked.intent_id), await commit(asked.intent_id)];
+        expect(placed).toMatchObject(site.expected);
+        expect(second).toMatchObject({ status: 'already_submitted' });
+        expect(orders).toBe(1);
+        expect((await errand()).effect_state).toBe('confirmed');
+
+        await handleErrandReport({ status: 'completed', summary: 'Booked.' }, browserSession);
+        expect(await errand()).toMatchObject({ controller: 'completed', principal_touched: 0 });
+      },
+      30_000,
+    );
+
+    it('settles a booking whose page says nothing from what the agent finds next', async () => {
+      includePage = {
+        '/review': `<!doctype html><body><p>Total $50.97</p><button onclick="${placing("document.body.innerHTML = '<p>One moment</p>'")}">Confirm and chat</button></body>`,
+      };
+      await act([{ kind: 'navigate', url: 'https://books.example/review' }]);
+      const judge = makeJudgeVerdict({ ...charged, visible_total: '$50.97' });
+      const asked = await pay('Confirm and chat', '50.97', judge, { payment_method: 'Visa ending in 4242' });
+      await answer('approve');
+      const pressed = await commit(asked.intent_id);
+      expect(pressed).toMatchObject({ status: 'unconfirmed', attempt_id: asked.intent_id });
+      expect(orders).toBe(1);
+
+      // Looking for the order is allowed while its outcome is open. Ordering again is not.
+      expect(await act([{ kind: 'navigate', url: 'https://books.example/confirmed-booking' }])).toMatchObject({
+        status: 'completed',
+      });
+      expect(
+        await executeBrowserPurchase(
+          makeLiveContext(),
+          validatePurchaseRequest({
+            target: { ref: 'e1', generation: 1 },
+            summary: { merchant: 'Handy Tasks', total: '50.97', currency: 'USD', items: ['Again'] },
+          }),
+        ),
+      ).toMatchObject({ status: 'stopped', cause: 'effect_outcome_unknown' });
+
+      const settled = await executeBrowserPurchase(
+        makeLiveContext(),
+        validatePurchaseRequest({
+          operation: 'reconcile',
+          attempt_id: asked.intent_id,
+          confirmation_found: true,
+          proof: { reference: 'RES-7721' },
+        }),
+      );
+      expect(settled).toMatchObject({ status: 'confirmed_placed' });
+      await handleErrandReport({ status: 'completed', summary: 'Booked.' }, browserSession);
+      expect(await errand()).toMatchObject({
+        controller: 'completed',
+        effect_state: 'confirmed',
+        principal_touched: 0,
+      });
+    }, 30_000);
+
+    it.each([
+      ['asks only whether to go ahead with it', 'Charge $50.97 to your Visa?', { status: 'placed' }, 1],
+      [
+        'asks for more than the approved charge',
+        'Add a $9.99 membership to your order?',
+        { status: 'unconfirmed', declined_question: 'Add a $9.99 membership to your order?' },
+        0,
+      ],
+    ] as const)(
+      'handles a site whose own pop-up %s',
+      async (_name, question, expected, placed) => {
+        includePage = {
+          '/review': `<!doctype html><body><p>Total $50.97</p><button onclick="if (confirm('${question}')) ${placing("document.body.innerHTML = '<h1>You’re all set!</h1><p>Your task is booked.</p>'")}">Confirm and chat</button></body>`,
+        };
+        await act([{ kind: 'navigate', url: 'https://books.example/review' }]);
+        const judge = makeJudgeVerdict({ ...charged, visible_total: '$50.97' });
+        const asked = await pay('Confirm and chat', '50.97', judge, { payment_method: 'Visa ending in 4242' });
+        await answer('approve');
+        expect(await commit(asked.intent_id)).toMatchObject(expected);
+        expect(orders).toBe(placed);
+      },
+      30_000,
+    );
+
+    it('does not take a slot lost to someone else, or a countdown, for an order', async () => {
+      includePage = {
+        '/review': `<!doctype html><body><p>Your tickets are reserved for 07:59</p><p>Total $50.97</p><button onclick="${placing("document.body.innerHTML = '<p>Sorry, this table has been booked by another guest.</p>'")}">Confirm and chat</button></body>`,
+      };
+      await act([{ kind: 'navigate', url: 'https://books.example/review' }]);
+      const judge = makeJudgeVerdict({ ...charged, visible_total: '$50.97' });
+      const asked = await pay('Confirm and chat', '50.97', judge, { payment_method: 'Visa ending in 4242' });
+      await answer('approve');
+      expect(await commit(asked.intent_id)).toMatchObject({ status: 'unconfirmed' });
+    }, 30_000);
+
+    it('keeps one open request, and tells the agent when the principal says no', async () => {
+      includePage = {
+        '/review': `<!doctype html><body><p>Total $50.97</p><button onclick="${placing('')}">Confirm and chat</button></body>`,
+      };
+      await act([{ kind: 'navigate', url: 'https://books.example/review' }]);
+      const judge = makeJudgeVerdict({ ...charged, visible_total: '$50.97' });
+      const asked = await pay('Confirm and chat', '50.97', judge, { payment_method: 'Visa ending in 4242' });
+      const again = await pay('Confirm and chat', '50.97', judge, { payment_method: 'Visa ending in 4242' });
+      expect(again).toMatchObject({ status: 'awaiting_principal', intent_id: asked.intent_id });
+      expect(deliver).toHaveBeenCalledOnce();
+
+      await answer('reject');
+      const inbox = JSON.stringify(
+        await withExistingMailboxSession(browserSession.agent_group_id, browserSession.id, (box) =>
+          box.getInboundRecords({ status: 'pending' }),
+        ),
+      );
+      expect(inbox).toContain(String(asked.intent_id));
+      expect(inbox).toContain('rejected');
+      expect(orders).toBe(0);
+    }, 30_000);
+
+    it('asks again at the new price instead of pressing when the total rises after the 👍, and stops on a 👎', async () => {
+      includePage = {
+        '/review': `<!doctype html><body><p>Total $50.97</p><button onclick="${placing('')}">Confirm and chat</button></body>`,
+      };
+      await act([{ kind: 'navigate', url: 'https://books.example/review' }]);
+      const first = await pay('Confirm and chat', '50.97', makeJudgeVerdict({ ...charged, visible_total: '$50.97' }), {
+        payment_method: 'Visa ending in 4242',
+      });
+      await answer('approve');
+      const dearer = makeJudgeVerdict({ ...charged, visible_total: '$61.00' });
+      configurePaymentJudgeModelForTests(dearer);
+      expect(await commit(first.intent_id)).toMatchObject({ status: 'checkout_changed', reason: 'total_increased' });
+
+      const second = await pay('Confirm and chat', '61.00', dearer, { payment_method: 'Visa ending in 4242' });
+      expect(second).toMatchObject({ status: 'awaiting_principal' });
+      expect(await answer('reject')).toBe('accepted');
+      expect(await commit(second.intent_id)).toMatchObject({ status: 'withdrawn' });
+      expect(orders).toBe(0);
+    }, 30_000);
+
+    it('still asks, and says so on the card, when the limit is passed or the total cannot be read', async () => {
+      includePage = {
+        '/review': '<!doctype html><body><p>Deposit due today</p><button>Confirm and chat</button></body>',
+      };
+      await act([{ kind: 'navigate', url: 'https://books.example/review' }]);
+      const asked = await pay('Confirm and chat', '99.00', makeJudgeVerdict({ ...charged, visible_total: null }), {
+        payment_method: 'Visa ending in 4242',
+      });
+      expect(asked).toMatchObject({ status: 'awaiting_principal' });
+      const card = JSON.stringify(deliver.mock.calls[0]);
+      expect(card).toContain('50.00');
+      expect(card).toContain('Check it in the picture');
+    });
+  });
+
   it('commits a $0 watch-bound booking once and refuses duplicate, bogus, or unapproved watch_id', async () => {
     const now = new Date().toISOString();
     const until = new Date(Date.now() + 86_400_000).toISOString();
@@ -1916,7 +1662,7 @@ describe.skipIf(!chromePath)('lean pay tool end-to-end in real Chromium on arbit
     });
 
     const first = await executeBrowserPurchase(makeLiveContext('req-watch-1'), payload);
-    expect(first).toMatchObject({ status: 'booked', site: 'books.example', watch_id: 'watch-bistro-1' });
+    expect(first).toMatchObject({ status: 'placed', order_number: 'RES-7721' });
     expect(submittedBodies).toHaveLength(1);
     const claim = await getDb().get<{ state: string }>(
       'SELECT state FROM gws_ea_browser_watch_claims WHERE watch_id = ?',
@@ -1925,7 +1671,11 @@ describe.skipIf(!chromePath)('lean pay tool end-to-end in real Chromium on arbit
     expect(claim?.state).toBe('booked');
 
     // Second attempt for the same watch_id is refused deterministically.
-    await page.goto('https://books.example/free-booking');
+    await executeBrowserBatch(
+      makeLiveContext(),
+      { actions: [{ kind: 'navigate', url: 'https://books.example/free-booking' }] },
+      { page },
+    );
     const seen2 = await observePage(page);
     const submitRef2 = findSubmitRef(seen2.snapshot, 'Complete reservation');
     const second = await executeBrowserPurchase(
@@ -1941,7 +1691,62 @@ describe.skipIf(!chromePath)('lean pay tool end-to-end in real Chromium on arbit
         watch_id: 'watch-bistro-1',
       }),
     );
-    expect(second).toMatchObject({ status: 'stopped', reason: 'blocked_policy', cause: 'watch_already_claimed' });
+    expect(second).toMatchObject({ status: 'withdrawn', reason: 'watch_spent' });
     expect(submittedBodies).toHaveLength(1);
   }, 30_000);
+
+  it.each([
+    ['says nothing after the press', "document.body.innerHTML = '<p>One moment</p>'", false, 'unconfirmed', 'unknown'],
+    ['never enables its button', '', true, 'not_placed', 'available'],
+  ])(
+    'keeps a watch booking honest when the page %s',
+    async (_name, onclick, disabled, status, claimState) => {
+      includePage = {
+        '/seat': `<!doctype html><body><p>Table for 2</p><button ${disabled ? 'disabled' : ''} onclick="${onclick}">Reserve</button></body>`,
+      };
+      await page.goto('https://books.example/seat');
+      const now = new Date().toISOString();
+      await getDb().run(
+        `INSERT INTO gws_ea_browser_watches (
+         id, job_id, site, address, bounds_json, on_match, approval_id, approval_finished_at,
+         status, created_at, updated_at, next_check_at
+       ) VALUES ('watch-seat', ?, 'books.example', 'https://books.example/seat', ?, 'wake_to_book', 'appr-seat', ?, 'armed', ?, ?, ?)`,
+        errandId,
+        JSON.stringify({ until: new Date(Date.now() + 86_400_000).toISOString(), windows: [] }),
+        now,
+        now,
+        now,
+        now,
+      );
+      configurePaymentJudgeModelForTests(
+        makeJudgeVerdict({ observed_action: 'submit_order_or_booking', visible_total: null, visible_currency: null }),
+      );
+      const seen = await observePage(page);
+      const book = (extra: Record<string, unknown> = {}) =>
+        executeBrowserPurchase(
+          makeLiveContext(),
+          validatePurchaseRequest({
+            target: { ref: findSubmitRef(seen.snapshot, 'Reserve'), generation: seen.generation },
+            summary: { merchant: 'Bistro', total: '0.00', currency: 'USD', items: ['Table for 2'], ...extra },
+            watch_id: 'watch-seat',
+          }),
+        );
+      const claim = () =>
+        getDb().get<{ state: string }>("SELECT state FROM gws_ea_browser_watch_claims WHERE watch_id = 'watch-seat'");
+
+      // A booking that renews was never part of what the watch approved.
+      expect(await book({ recurring: { interval: 'month', interval_count: 1 } })).toMatchObject({
+        reason: 'needs_principal',
+        cause: 'terms_over_bounds',
+      });
+      expect(await claim()).toBeUndefined();
+
+      expect(await book()).toMatchObject({ status });
+      expect(await claim()).toEqual({ state: claimState });
+      expect((await new ErrandControlCoordinator(getDb()).getErrand(errandId))?.effect_state).toBe(
+        status === 'unconfirmed' ? 'unknown' : 'none',
+      );
+    },
+    30_000,
+  );
 });

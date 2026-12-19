@@ -40,8 +40,6 @@ const DATE_TIME = {
   description: 'An ISO date and time with a UTC offset.',
 } as const;
 
-const DATE_OR_DATE_TIME = '^\\d{4}-\\d{2}-\\d{2}(?:T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2}))?$';
-
 const WINDOW = {
   type: 'object',
   properties: { start: DATE_TIME, end: DATE_TIME },
@@ -67,14 +65,15 @@ export const browser = requestTool({
     'Run ordered actions in this errand’s host browser on any public site. Stops on first failure or main-frame navigation with a generation-stamped ARIA observation wrapped in per-response untrusted delimiters. ' +
     'Active modals are scoped under [MODAL ACTIVE], newly appeared interactive elements carry *, and unnamed icon controls carry hint annotations. ' +
     'Viewport JPEG screenshots attach automatically on navigation, tab changes, not_actionable stops, and post-takeover reconciliation (suppressed while secret fields taint the document); pass annotate=true on observe for host-composited [eN] Set-of-Marks labels. ' +
+    'The host answers native pop-ups and lists them in dialogs: it closes notices and declines a question, asking the principal first when an action needs a yes. ' +
     'Popup tabs never steal your active tab: inspect opened_by_last_action and switch explicitly with tabs. ' +
     'Mutating actions require a declared effect from the closed enum. ' +
     'Outcomes (8): completed; navigated (inspect observation); stale_ref (generation_mismatch, document_changed, frame_changed, ref_not_found, observation_raced, toctou_target_drifted — observe fresh); ' +
     'not_actionable (target_covered, target_hidden, target_disabled, target_detached, actionability_timeout — inspect screenshot/observation and resolve prerequisite); ' +
-    'needs_principal (not_agent_controlled, principal_confirmation_required, effect_outcome_unknown, modal_dialog, modal_filechooser, judge_confirm, judge_veto, halted_repeated_veto — wait for principal or report); ' +
-    'With decision_id, never open another request. While chat_approval is sending or sent, wait for the host to return the card answer. Otherwise report the block once. Stop on decline or expiry. ' +
-    'blocked_policy (undisclosed_private_value, spend_forbidden, effect_forbidden, reconciliation_required, errand_terminal — respect mandate/reconciliation boundary); ' +
-    'waiting_for_profile (another errand holds the shared profile — wait for wake); transient_error (stale_epoch or transport error — observe before retrying). ' +
+    'needs_principal (judge_confirm — the host has asked the principal and performs the action itself once they approve; not_agent_controlled, effect_outcome_unknown, modal_dialog, modal_filechooser); ' +
+    'With decision_id, the request is already open. While chat_approval is sending or sent, wait for the host to tell you the result. Otherwise report the block once. Stop on decline or expiry. ' +
+    'blocked_policy (use_pay — nothing was pressed, call pay with the same control as target; judge_veto, halted_repeated_veto — read the detail and take another way or report; undisclosed_private_value — the detail names the value and site to report; spend_forbidden, effect_forbidden, reconciliation_required, errand_terminal); ' +
+    'waiting_for_profile (another errand holds the shared profile — wait for wake); transient_error (judge_unavailable, stale_epoch or transport error — observe before retrying). ' +
     'After principal takeover handback, only observe is allowed until you call exit_reconciliation with what you found. ' +
     NO_REPEAT,
   properties: {
@@ -245,14 +244,23 @@ export const fillCredentials = requestTool({
 export const pay = requestTool({
   name: 'pay',
   description:
-    'Ask the host to commit a paid checkout or reconcile an unresolved paid attempt. ' +
-    'Enforces the errand’s spend mandate deterministically (spend mode none stops immediately without calling the payment provider), verifies declared summary against the live checkout screenshot before approval and again immediately before issuing a credential or clicking submit, fills virtual card or Link tokens in an isolated world on allowlisted processor frames only, and clears DOM secrets. ' +
-    'Outcomes: placed, booked, not_placed, awaiting_principal, awaiting_external_approval, requires_action, requires_action_restart, payment_declined, lpt_exchange_failed, card_needed, unconfirmed, merchant_reported_paid, facts_incomplete, stopped (blocked_policy, needs_principal, not_actionable), confirmed_placed, confirmed_not_placed, inconclusive, checkout_changed, checkout_lapsed, checkout_changing, expired, withdrawn, waiting_on_earlier, site_purchase_blocked. ' +
+    'Complete any checkout or booking that costs money, or reconcile an attempt whose outcome is unknown. Point target at the button that places the order and give the charge as the page shows it. ' +
+    'The host checks that against the page, shows the principal an approval card, then presses the button itself and tells you the result. ' +
+    'Set summary.payment_method when the site already holds how it will be paid: a saved card, a balance, or paying at the venue. Leave it out when the page has an empty card form, which the host fills with a one-time card. ' +
+    'Outcomes: placed, not_placed, awaiting_principal, awaiting_external_approval, requires_action, requires_action_restart, payment_declined, lpt_exchange_failed, card_needed, unconfirmed, merchant_reported_paid, facts_incomplete, stopped (not_a_checkout — the control only leads to the next step, so click it with browser; total_unreadable, judge_unavailable, or another detail to act on), confirmed_placed, confirmed_not_placed, inconclusive, checkout_changed, checkout_lapsed, checkout_changing, expired, withdrawn, waiting_on_earlier, site_purchase_blocked. ' +
     NO_REPEAT,
   properties: {
     operation: { type: 'string', enum: ['commit', 'reconcile'], default: 'commit' },
     target: REF,
     attempt_id: { type: 'string', description: 'Unresolved attempt id; required only for reconcile.' },
+    confirmation_found: {
+      type: 'boolean',
+      description: 'For reconcile: true only when the live page or the site’s order history shows this order.',
+    },
+    proof: {
+      type: 'object',
+      description: 'For reconcile with confirmation_found: what shows it, such as the reference, date and total.',
+    },
     watch_id: { type: 'string', description: 'Optional armed watch id when committing a watch-triggered booking.' },
     summary: {
       type: 'object',
@@ -277,12 +285,17 @@ export const pay = requestTool({
           additionalProperties: false,
         },
         cancellation_terms: { type: 'string', maxLength: 500 },
+        payment_method: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 160,
+          description:
+            'How the site will take payment without a card entry, as it shows it, such as “Visa ending 4242”.',
+        },
       },
       required: ['merchant', 'total', 'currency', 'items'],
       additionalProperties: false,
     },
-    delivery_window: WINDOW,
-    needed_by: { type: 'string', pattern: DATE_OR_DATE_TIME },
   },
   required: [],
   additionalProperties: false,

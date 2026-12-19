@@ -1,6 +1,7 @@
 import { httpsOrigin } from './authentication-signatures.js';
 
-export type PaymentInstrumentKind = 'card' | 'steering_token';
+/** `on_file`: the site charges what it already holds, such as a saved card, an invoice, or nothing at all. */
+export type PaymentInstrumentKind = 'card' | 'steering_token' | 'on_file';
 export type PaymentSteeringProtocol = 'link_pay_token';
 export type PaymentApprovalMode = 'external' | 'host_card';
 export const PAYMENT_RECURRING_INTERVALS = ['day', 'week', 'month', 'year'] as const;
@@ -174,7 +175,11 @@ export interface IssuedSteeringToken {
   readonly token: string;
 }
 
-export type IssuedPaymentCredential = IssuedCardCredential | IssuedSteeringToken;
+export interface OnFileCredential {
+  readonly kind: 'on_file';
+}
+
+export type IssuedPaymentCredential = IssuedCardCredential | IssuedSteeringToken | OnFileCredential;
 
 export type PaymentCredentialIssueResult =
   | { readonly ok: true; readonly credential: IssuedPaymentCredential }
@@ -225,7 +230,31 @@ export type ActivePaymentProviderResolution =
 
 export type PaymentProviderDisconnectListener = (providerId: string) => Promise<void> | void;
 
-/** The host registers one payment provider. */
+/**
+ * Pays with what the site already holds, so there is no credential to issue or revoke: the principal's approval
+ * card is the whole authorization, and it lives and ends with the payment intent.
+ */
+export const onFilePaymentProvider: BrowserPaymentProvider = {
+  id: 'on_file',
+  displayName: 'Payment method on file',
+  approvalMode: 'host_card',
+  supportedInstruments: ['on_file'],
+  steeringProtocols: [],
+  isAvailable: async () => ({ available: true }),
+  createAuthorization: async (request) => ({
+    ok: true,
+    externalRequestId: request.intentId,
+    status: 'approved',
+  }),
+  pollAuthorization: async () => ({ ok: true, status: 'cancelled' }),
+  issueCredential: async (_externalRequestId, kind) =>
+    kind === 'on_file'
+      ? { ok: true, credential: { kind: 'on_file' } }
+      : paymentProviderFailure('issue', 'invalid_request'),
+  cancelAuthorization: async () => ({ ok: true, status: 'cancelled' }),
+};
+
+/** The host registers one payment provider that issues credentials. */
 let registered: BrowserPaymentProvider | undefined;
 const disconnectListeners = new Set<PaymentProviderDisconnectListener>();
 
@@ -237,6 +266,7 @@ export function registerBrowserPaymentProvider(provider: BrowserPaymentProvider)
 }
 
 export function getBrowserPaymentProvider(providerId: string): BrowserPaymentProvider | undefined {
+  if (providerId === onFilePaymentProvider.id) return onFilePaymentProvider;
   return registered?.id === providerId ? registered : undefined;
 }
 

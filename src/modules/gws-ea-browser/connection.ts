@@ -6,8 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from 'playwright-core';
 
 import { prepareChromeRetirement, stopChrome, type OwnedChrome } from './chrome.js';
-import { installApprovedInput } from './approved-input.js';
-import { nativeWorldName, prepareAuthenticationIsolation } from './authentication-submit.js';
+import { prepareAuthenticationIsolation } from './authentication-submit.js';
 import { documentGate } from './document-gate.js';
 import { coverPageTargets } from './page-targets.js';
 import { ensurePrivateDirectory, type BrowserPaths } from './paths.js';
@@ -414,10 +413,10 @@ export async function verifyChromePolicy(page: Page): Promise<void> {
 }
 
 /** Install before exposing a job page. Native dialogs/choosers are captured by ModalState and never reach the operator. */
-export async function secureJobPage(page: Page, options: { readonly captureModals?: boolean } = {}): Promise<void> {
+export async function secureJobPage(page: Page): Promise<void> {
   page.setDefaultTimeout(10_000);
   page.setDefaultNavigationTimeout(30_000);
-  attachModalController(page, { autoDismissDialogs: options.captureModals !== true });
+  attachModalController(page, { autoDismissDialogs: true });
   page.on('download', (download) => {
     if (!allowedDownloads.has(page)) void download.cancel().catch(() => undefined);
   });
@@ -425,7 +424,6 @@ export async function secureJobPage(page: Page, options: { readonly captureModal
   await coverPageTargets(page, async (session) => {
     // Chrome intercepts a chooser only for a session whose Page domain is enabled.
     await session.send('Page.enable');
-    await installApprovedInput(session, nativeWorldName);
     await session.send('Page.setInterceptFileChooserDialog', { enabled: true });
   });
 }

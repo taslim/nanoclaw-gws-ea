@@ -204,17 +204,7 @@ export const BROWSER_STOP_CAUSES = [
   'ref_not_found',
   'observation_raced',
   // blocked_address
-  'control_address_blocked',
-  'navigation_blocked',
   'frames_unready',
-  // speaks_as_principal
-  'chat_frame',
-  'free_text_region',
-  'speaking_control',
-  // script-request guard refusals during an ordinary action
-  'pay_request',
-  'card_save_request',
-  'script_request_blocked',
   // lean blocked_policy / needs_principal / transient_error causes
   'undisclosed_private_value',
   'spend_forbidden',
@@ -224,6 +214,7 @@ export const BROWSER_STOP_CAUSES = [
   'toctou_target_drifted',
   'modal_dialog',
   'modal_filechooser',
+  'use_pay',
   'halted_repeated_veto',
   'judge_confirm',
   'judge_veto',
@@ -231,20 +222,15 @@ export const BROWSER_STOP_CAUSES = [
   'stale_epoch',
   'not_agent_controlled',
   'errand_terminal',
-  'principal_took_control',
-  'watch_already_claimed',
   'watch_site_mismatch',
   'calendar_conflict',
   'calendar_unavailable',
   'terms_over_bounds',
   'insecure_checkout',
   'unallowlisted_payment_frame',
-  'screenshot_unavailable',
   'recurring_terms_drift',
   'currency_drift',
   'total_increased',
-  'unparseable_total',
-  'judge_escalate',
   'judge_unavailable',
 ] as const;
 

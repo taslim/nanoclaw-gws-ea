@@ -58,7 +58,7 @@ import {
   checkOutbound,
   listPrivateValues,
   loadPersonalData,
-  privateValueReference,
+  disclosedPrivateValue,
   registerRecipientResolver,
 } from './index.js';
 
@@ -677,18 +677,19 @@ describe("the host browser's reading of what a website receives", () => {
     }
   });
 
-  it("names a stored value for a disclosure by its id, kind and label, and says when it reaches the principal's mailbox", async () => {
+  it("gives a disclosed value with its id, kind and label, and says when it reaches the principal's mailbox", async () => {
     const home = await addHome();
     const personal = (await addPrivateValue({ label: 'Personal', kind: 'email', value: 'Pat+home@example.com' })).id;
     const partner = (await addPrivateValue({ label: 'Partner', kind: 'email', value: 'remy@example.net' })).id;
-    expect(await privateValueReference(home)).toEqual({
+    expect(await disclosedPrivateValue(home)).toEqual({
       id: home,
       kind: 'address',
       label: HOME_LABEL,
+      value: HOME,
       principalAddress: false,
     });
-    expect(await privateValueReference(personal)).toMatchObject({ kind: 'email', principalAddress: true });
-    expect(await privateValueReference(partner)).toMatchObject({ kind: 'email', principalAddress: false });
-    expect(await privateValueReference('pv-000000000000')).toBeUndefined();
+    expect(await disclosedPrivateValue(personal)).toMatchObject({ kind: 'email', principalAddress: true });
+    expect(await disclosedPrivateValue(partner)).toMatchObject({ kind: 'email', principalAddress: false });
+    expect(await disclosedPrivateValue('pv-000000000000')).toBeUndefined();
   });
 });

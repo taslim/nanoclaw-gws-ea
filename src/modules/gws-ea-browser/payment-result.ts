@@ -29,6 +29,8 @@ export interface PaymentBaseline {
   readonly complete: boolean;
   readonly coveredFrameDocuments: ReadonlyMap<Frame, string>;
   readonly mainFrameUrl?: string;
+  /** The page already said an order was placed before this one was submitted, so the same line proves nothing later. */
+  readonly notice?: PlacedNotice;
 }
 
 const ORDER_HISTORY_TERMINAL_PATH_RE =
@@ -48,6 +50,33 @@ const ORDER_HISTORY_HEADING_RE =
 
 const IMMEDIATE_CONFIRMATION_SIGNAL_PATTERN =
   /\b(?:(?:thank\s+you|thanks)\s+for\s+(?:your\s+)?(?:order|purchase|booking|reservation|payment)|order\s+(?:confirmed|placed|complete|completed|received|confirmation)|booking\s+(?:confirmed|complete|completed|received|confirmation)|reservation\s+(?:confirmed|complete|completed|received|confirmation)|payment\s+(?:confirmed|succeeded|received|complete|completed|receipt)|(?:order|purchase|booking)\s+receipt)\b/iu;
+
+/** A short line that says this order went through, rather than one explaining what happens once it does. */
+const PLACED_LINE_PATTERNS: readonly RegExp[] = [
+  /^(?:thank\s+you|thanks)\b.*\b(?:order|purchase|booking|reservation)\b/iu,
+  /\byou(?:['’]re|\s+are)\s+(?:all\s+set|booked|confirmed)\b/iu,
+  /(?:^|\byour\s+)(?:order|purchase|booking|reservation|appointment|tickets?|seats?|table|task|visit)\b(?:\s+\S+){0,8}\s+(?:is|are|was|has\s+been|have\s+been)\s+(?:now\s+)?(?:confirmed|placed|booked|complete|completed|received)\b/iu,
+  /^(?:your\s+)?(?:order|booking|reservation|appointment)\s+(?:confirmed|placed|received|complete)[.!]?$/iu,
+];
+const CONDITIONAL_LINE_PATTERN =
+  /\b(?:sorry|unfortunately|already|by\s+(?:another|someone|others)|once|when|after|until|unless|if|before|while|not|never|unable|cannot|could|pending|will|must|to\s+be)\b|n['’]t\b/iu;
+
+export interface PlacedNotice {
+  readonly source: string;
+  readonly line: string;
+}
+
+function placedNoticeLine(text: string): string | undefined {
+  return text
+    .split('\n')
+    .map((line) => line.trim())
+    .find(
+      (line) =>
+        line.length <= 120 &&
+        !CONDITIONAL_LINE_PATTERN.test(line) &&
+        PLACED_LINE_PATTERNS.some((pattern) => pattern.test(line)),
+    );
+}
 
 export function isSameConfirmationFrame(
   a: Pick<PaymentConfirmationEvidence, 'frame' | 'source'>,
@@ -136,6 +165,7 @@ interface FrameObservation {
   readonly confirmationReadable: boolean;
   readonly coveredFrameDocument?: readonly [Frame, string];
   readonly mainFrameUrl?: string;
+  readonly notice?: PlacedNotice;
 }
 
 const DECLINE_PATTERNS: readonly RegExp[] = [
@@ -708,8 +738,13 @@ async function observeFrame(
     };
   }
   const isMainFrame = typeof frame.parentFrame === 'function' ? frame.parentFrame() === null : false;
+  const placedLine =
+    scope.confirmationAllowed && (isMainFrame || !scope.merchant) && !isOrderHistoryUrl(url)
+      ? placedNoticeLine(doc.text)
+      : undefined;
   return {
     progress,
+    ...(placedLine ? { notice: { source: url, line: placedLine } } : {}),
     confirmations: scope.confirmationAllowed ? extractConfirmations(url, doc, frame) : [],
     confirmationReadable: true,
     ...(scope.confirmationAllowed && doc.documentToken
@@ -751,6 +786,7 @@ async function observePayment(
     confirmations: observations.flatMap((observation) => observation.confirmations),
     complete: observations.every((observation) => observation.confirmationReadable),
     coveredFrameDocuments,
+    notice: observations.find((observation) => observation.notice)?.notice,
     ...(mainFrameUrl ? { mainFrameUrl } : {}),
   };
 }
@@ -771,6 +807,7 @@ export async function readPaymentBaseline(page: Page, checkout: CheckoutScope): 
     progress: latest.progress,
     complete: latest.complete,
     coveredFrameDocuments: latest.coveredFrameDocuments,
+    notice: latest.notice ?? first.notice,
     ...(latest.mainFrameUrl ? { mainFrameUrl: latest.mainFrameUrl } : {}),
   };
 }
@@ -796,18 +833,21 @@ export async function waitForPaymentResult<T>(
   page: Page,
   checkout: CheckoutScope,
   before: PaymentProgress,
-  receipt: (confirmations: readonly PaymentConfirmationEvidence[]) => Promise<T | undefined>,
+  receipt: (
+    confirmations: readonly PaymentConfirmationEvidence[],
+    notice: PlacedNotice | undefined,
+  ) => Promise<T | undefined>,
 ): Promise<PaymentWaitResult<T>> {
   const start = Date.now();
   let until = start + RECEIPT_WAIT_MS;
   let seen: 'unsettled' | 'reported' | 'uncertain' = 'unsettled';
   while (!page.isClosed() && !context.signal.aborted && context.remaining() > 0) {
     await context.assertActive();
-    const { progress, confirmations } = await observePayment(page, checkout);
+    const { progress, confirmations, notice } = await observePayment(page, checkout);
     if (context.remaining() > 0 || (context.signal.aborted && context.signal.reason !== 'timeout')) {
       await context.assertActive();
     }
-    const placed = await receipt(confirmations);
+    const placed = await receipt(confirmations, progress.kind === 'declined' ? undefined : notice);
     if (placed) {
       if (context.remaining() > 0 || (context.signal.aborted && context.signal.reason !== 'timeout')) {
         await context.assertActive();

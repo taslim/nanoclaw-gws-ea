@@ -4,9 +4,9 @@ import type { BrowserErrandMandate } from './errands.js';
 import type { BrowserJudgeVerdict, PinnedHandleSnapshot, TargetBox } from './judge.js';
 import type { BrowserRef } from './observe.js';
 import type { PaymentRecurringTerms } from './payment-provider.js';
+import type { BoundPaymentSurface } from './payment-submit.js';
 
-export const PAYMENT_FLOW_ID = 'errand-payment-v1';
-export const PAYMENT_CARD_LIFE_MS = 10 * 60_000;
+export const PAYMENT_APPROVAL_TTL_MS = 30 * 60_000;
 export const ERRAND_PAYMENT_ORIGIN_LINE = 'Opened from a browser errand you started.';
 /** to: principal */
 export const BROWSER_HOLD_SETTLED_LINE = 'This browser hold has already been settled.';
@@ -17,43 +17,36 @@ export interface DeclaredPaymentSummary {
   readonly totalMinor: number;
   readonly currency: string;
   readonly items: readonly string[];
+  /** The payment method the page already shows as selected, when the site is to charge that. */
+  readonly paymentMethod?: string;
   readonly recurring?: PaymentRecurringTerms;
   readonly cancellationTerms?: string;
 }
 
 export interface PaymentEntryFacts {
-  readonly kind: 'card_form' | 'steering_token' | 'saved_card' | 'free_booking';
-  readonly providerId?: string;
+  readonly kind: BoundPaymentSurface['kind'];
+  readonly paymentMethod?: string;
   readonly merchantAccountId?: string;
   readonly recurring?: PaymentRecurringTerms;
 }
 
 export interface PaymentFacts {
-  readonly flowId?: string;
   readonly site: string;
   readonly origin: string;
   readonly merchant: string;
   readonly currency: string;
   readonly totalMinor: number;
-  readonly dueNowMinor: number;
   readonly items: readonly string[];
   readonly cancellationTerms?: string;
   readonly controlLabel: string;
   readonly targetRef?: BrowserRef;
   readonly pinnedTargetDigest?: PinnedHandleSnapshot;
   readonly controlEpoch?: number;
-  readonly mandateRevision?: number;
   readonly platform?: string;
   readonly paymentEntry?: PaymentEntryFacts;
   readonly watchId?: string;
-}
-
-export interface PaymentBounds {
-  readonly deliveryWindow?: { readonly start: string; readonly end: string };
-  readonly neededBy?: string;
-  readonly principalTimeZone?: string;
-  readonly watchMaxTotalMinor?: number;
-  readonly watchCurrency?: string;
+  /** The total could not be read back from the page, and the card said so. */
+  readonly totalUnverified?: true;
 }
 
 export interface ResolvedPaymentAuthorizationTerms {
@@ -105,12 +98,13 @@ export function recurringCadence(recurring: PaymentRecurringTerms): string {
 
 /**
  * Extracts positive authorization terms from stored `PaymentFacts`.
- * Returns undefined for zero/negative amounts or unsupported currencies.
+ * Returns undefined for an unsupported currency, or for a credential that would be issued for nothing.
  */
 export function resolvedPaymentTerms(facts: PaymentFacts): ResolvedPaymentAuthorizationTerms | undefined {
   const code = facts.currency.toUpperCase();
   if (currencyExponent(code) === undefined) return undefined;
-  if (!Number.isSafeInteger(facts.totalMinor) || facts.totalMinor <= 0) return undefined;
+  if (!Number.isSafeInteger(facts.totalMinor) || facts.totalMinor < 0) return undefined;
+  if (facts.totalMinor === 0 && facts.paymentEntry?.kind !== 'on_file') return undefined;
   const recurring = facts.paymentEntry?.recurring;
   return {
     amountMinor: facts.totalMinor,
@@ -201,13 +195,10 @@ export function parseStoredPaymentFacts(raw: string): PaymentFacts | undefined {
       : undefined;
   const entryKind = rawEntry?.kind;
   const paymentEntry: PaymentEntryFacts | undefined =
-    entryKind === 'card_form' ||
-    entryKind === 'steering_token' ||
-    entryKind === 'saved_card' ||
-    entryKind === 'free_booking'
+    entryKind === 'card_form' || entryKind === 'steering_token' || entryKind === 'on_file'
       ? {
           kind: entryKind,
-          ...(typeof rawEntry?.providerId === 'string' ? { providerId: rawEntry.providerId } : {}),
+          ...(typeof rawEntry?.paymentMethod === 'string' ? { paymentMethod: rawEntry.paymentMethod } : {}),
           ...(typeof rawEntry?.merchantAccountId === 'string' ? { merchantAccountId: rawEntry.merchantAccountId } : {}),
           ...(isRecord(rawEntry?.recurring) &&
           (rawEntry.recurring.interval === 'day' ||
@@ -233,7 +224,6 @@ export function parseStoredPaymentFacts(raw: string): PaymentFacts | undefined {
         : 'Pay';
   const currency = typeof parsed.currency === 'string' ? parsed.currency.toUpperCase() : '';
   const totalMinor = typeof parsed.totalMinor === 'number' ? parsed.totalMinor : 0;
-  const dueNowMinor = typeof parsed.dueNowMinor === 'number' ? parsed.dueNowMinor : totalMinor;
   const platform =
     typeof parsed.platform === 'string'
       ? parsed.platform
@@ -243,13 +233,11 @@ export function parseStoredPaymentFacts(raw: string): PaymentFacts | undefined {
   const cancellationTerms = typeof parsed.cancellationTerms === 'string' ? parsed.cancellationTerms : undefined;
   const pinnedTargetDigest = parsePinnedHandleSnapshot(parsed.pinnedTargetDigest);
   return {
-    ...(typeof parsed.flowId === 'string' ? { flowId: parsed.flowId } : {}),
     site: parsed.site,
     origin: parsed.origin,
     merchant: typeof parsed.merchant === 'string' && parsed.merchant.trim() ? parsed.merchant.trim() : parsed.site,
     currency,
     totalMinor,
-    dueNowMinor,
     items,
     ...(cancellationTerms ? { cancellationTerms } : {}),
     controlLabel,
@@ -260,17 +248,25 @@ export function parseStoredPaymentFacts(raw: string): PaymentFacts | undefined {
       : {}),
     ...(pinnedTargetDigest ? { pinnedTargetDigest } : {}),
     ...(typeof parsed.controlEpoch === 'number' ? { controlEpoch: parsed.controlEpoch } : {}),
-    ...(typeof parsed.mandateRevision === 'number' ? { mandateRevision: parsed.mandateRevision } : {}),
     ...(platform ? { platform } : {}),
     ...(paymentEntry ? { paymentEntry } : {}),
     ...(typeof parsed.watchId === 'string' ? { watchId: parsed.watchId } : {}),
+    ...(parsed.totalUnverified === true ? { totalUnverified: true as const } : {}),
   };
 }
 
 /** Validates the browser agent's declared `pay.summary` object. */
 export function parseDeclaredPaymentSummary(raw: unknown): DeclaredPaymentSummary {
   if (!isRecord(raw)) throw invalidArgs('summary must be an object describing merchant, total, currency, and items.');
-  const allowed = new Set(['merchant', 'total', 'currency', 'items', 'recurring', 'cancellation_terms']);
+  const allowed = new Set([
+    'merchant',
+    'total',
+    'currency',
+    'items',
+    'payment_method',
+    'recurring',
+    'cancellation_terms',
+  ]);
   if (Object.keys(raw).some((key) => !allowed.has(key))) {
     throw invalidArgs('Unknown pay summary field.');
   }
@@ -296,6 +292,13 @@ export function parseDeclaredPaymentSummary(raw: unknown): DeclaredPaymentSummar
       throw invalidArgs('Each summary.items entry must be a non-empty string up to 120 characters.');
     }
     items.push(entry.trim());
+  }
+  let paymentMethod: string | undefined;
+  if (raw.payment_method !== undefined) {
+    paymentMethod = typeof raw.payment_method === 'string' ? raw.payment_method.trim() : '';
+    if (!paymentMethod || paymentMethod.length > 160) {
+      throw invalidArgs('summary.payment_method must be a non-empty string up to 160 characters.');
+    }
   }
   let recurring: PaymentRecurringTerms | undefined;
   if (raw.recurring !== undefined) {
@@ -332,38 +335,21 @@ export function parseDeclaredPaymentSummary(raw: unknown): DeclaredPaymentSummar
     totalMinor,
     currency,
     items,
+    ...(paymentMethod ? { paymentMethod } : {}),
     ...(recurring ? { recurring } : {}),
     ...(cancellationTerms ? { cancellationTerms } : {}),
   };
 }
 
-/**
- * Deterministic check verifying a payment amount against an errand's spend mandate (`none` or `up_to` cap).
- */
-export function checkSpendMandateAllowance(
+/** What the card tells the principal when a charge goes past the limit they set. Their approval still decides. */
+export function overSpendLimitNote(
   mandate: BrowserErrandMandate,
-  expected: { readonly currency: string; readonly totalMinor: number; readonly totalText?: string },
-): { readonly ok: true } | { readonly ok: false; readonly reason: 'spend_forbidden'; readonly detail: string } {
-  if (mandate.spend.mode === 'none') {
-    return { ok: false, reason: 'spend_forbidden', detail: PAY_MESSAGES.spendForbiddenShort };
-  }
-  if (mandate.spend.mode === 'up_to') {
-    const currency = expected.currency.toUpperCase();
-    const capCurrency = mandate.spend.currency.toUpperCase();
-    if (currency !== capCurrency || expected.totalMinor > mandate.spend.maxMinor) {
-      const display =
-        expected.totalText ??
-        (currencyExponent(currency) !== undefined
-          ? formatMoney(expected.totalMinor, currency)
-          : String(expected.totalMinor));
-      return {
-        ok: false,
-        reason: 'spend_forbidden',
-        detail: PAY_MESSAGES.spendCeilingExceeded(display, currency, mandate.spend.maxMinor, capCurrency),
-      };
-    }
-  }
-  return { ok: true };
+  charge: { readonly currency: string; readonly totalMinor: number },
+): string | undefined {
+  if (mandate.spend.mode !== 'up_to') return undefined;
+  const limitCurrency = mandate.spend.currency.toUpperCase();
+  if (charge.currency.toUpperCase() === limitCurrency && charge.totalMinor <= mandate.spend.maxMinor) return undefined;
+  return `This is over the ${formatMoney(mandate.spend.maxMinor, limitCurrency)} ${limitCurrency} limit you set.`;
 }
 
 const UNAMBIGUOUS_CURRENCY_SYMBOLS: ReadonlyArray<readonly [string, ReadonlySet<string>]> = [
@@ -450,10 +436,48 @@ function parseVisibleTotalMinor(visibleTotal: string, currency: string): number 
   return amountToMinor(normalized, currency);
 }
 
+const MONEY_PATTERN =
+  /(?:\p{Sc}|\b[A-Z]{3})\s?(\d(?:[\d.,'\u00A0]*\d)?)|(\d(?:[\d.,'\u00A0]*\d)?)\s?(?:\p{Sc}|[A-Z]{3}\b)/gu;
+
+/** Every sum of money in the text, in minor units of the given currency. One that cannot be read is undefined. */
+function sumsIn(text: string, currency: string): { readonly minor: number | undefined; readonly label: string }[] {
+  let end = 0;
+  return [...text.matchAll(MONEY_PATTERN)].map((match) => {
+    const label = text.slice(end, match.index);
+    end = match.index + match[0].length;
+    return { minor: parseVisibleTotalMinor(match[1] ?? match[2] ?? '', currency), label };
+  });
+}
+
+const TOTAL_LABEL =
+  /(?<!sub[\s-]?)\b(?:total|totale|totaal|gesamt\w*|summe|montant|importe|amount|due|to\s+pay|pay|charged?)\b(?:(?!\b(?:before|excluding|excl|savings|saved)\b)[^\d\n]){0,40}\n?[^\d\n]{0,10}$/iu;
+
+/** Whether the page's text labels this sum as what will be paid. An item price or subtotal is no such proof. */
+function textShowsTotal(text: string, expected: { readonly currency: string; readonly totalMinor: number }): boolean {
+  return (
+    expected.totalMinor !== 0 &&
+    sumsIn(text, expected.currency).some(({ minor, label }) => minor === expected.totalMinor && TOTAL_LABEL.test(label))
+  );
+}
+
+const RENEWS =
+  /\b(?:renew\w*|recurring|subscri\w+|monthly|yearly|annual\w*|(?:per|every|each|a) (?:day|week|month|year))\b|\/\s*(?:day|week|wk|month|mo|year|yr)\b/iu;
+const ADDS_TO_ORDER =
+  /\b(?:add|adding|include|upgrade|protect\w*|insur\w*|warranty|tip|donat\w*|join|member\w*|trial|another|again|already|duplicate|plus)\b|%/iu;
+
+/** Whether a site's own "are you sure" asks for nothing beyond the charge the principal approved. */
+export function asksOnlyForCharge(
+  question: string,
+  charge: { readonly totalMinor: number; readonly currency: string; readonly recurring: boolean },
+): boolean {
+  if ((!charge.recurring && RENEWS.test(question)) || ADDS_TO_ORDER.test(question)) return false;
+  return sumsIn(question, charge.currency).every(({ minor }) => minor === charge.totalMinor);
+}
+
 /**
- * Deterministic check verifying a judge verdict's structured payment fields against declared/approved terms.
- * Fails closed on missing verdicts, unparseable visible totals, currency mismatches, total increases,
- * and undisclosed recurring subscriptions.
+ * Checks a judge verdict's structured payment fields against declared or approved terms. A missing verdict, another
+ * currency, a higher total or undeclared recurring billing fails. A total the judge could not read is looked up in
+ * the page's own text, and failing that reported as unverified.
  */
 export function checkPaymentVerdictAlignment(
   verdict: BrowserJudgeVerdict | undefined,
@@ -462,7 +486,10 @@ export function checkPaymentVerdictAlignment(
     readonly totalMinor: number;
     readonly recurring?: PaymentRecurringTerms;
   },
-): { readonly ok: true } | { readonly ok: false; readonly reason: string; readonly detail: string } {
+  pageText = '',
+):
+  | { readonly ok: true; readonly totalVerified: boolean }
+  | { readonly ok: false; readonly reason: string; readonly detail: string } {
   if (!verdict) {
     return {
       ok: false,
@@ -488,13 +515,14 @@ export function checkPaymentVerdictAlignment(
     };
   }
   const visibleTotal = typeof verdict.visible_total === 'string' ? verdict.visible_total.trim() : '';
-  if (!visibleTotal) {
-    return {
-      ok: false,
-      reason: 'unparseable_total',
-      detail: `Checkout visual verification did not report a readable total for ${expectedCurrency}.`,
-    };
-  }
+  const unread = () => ({
+    ok: true as const,
+    totalVerified: textShowsTotal(pageText, expected),
+  });
+  // A free booking rarely prints a zero. No total and no charge in sight is what free looks like.
+  if (!visibleTotal && expected.totalMinor === 0)
+    return { ok: true, totalVerified: verdict.observed_action !== 'pay_or_charge' };
+  if (!visibleTotal) return unread();
   const conflicting = detectConflictingCurrencyHint(visibleTotal, expectedCurrency);
   if (conflicting) {
     return {
@@ -504,13 +532,7 @@ export function checkPaymentVerdictAlignment(
     };
   }
   const parsedMinor = parseVisibleTotalMinor(visibleTotal, expectedCurrency);
-  if (parsedMinor === undefined) {
-    return {
-      ok: false,
-      reason: 'unparseable_total',
-      detail: `Checkout total (${visibleTotal}) could not be parsed for ${expectedCurrency}.`,
-    };
-  }
+  if (parsedMinor === undefined) return unread();
   if (parsedMinor > expected.totalMinor) {
     return {
       ok: false,
@@ -518,7 +540,7 @@ export function checkPaymentVerdictAlignment(
       detail: `Checkout total (${visibleTotal}) exceeds declared/approved total (${formatMoney(expected.totalMinor, expectedCurrency)} ${expectedCurrency}).`,
     };
   }
-  return { ok: true };
+  return { ok: true, totalVerified: true };
 }
 
 /**
@@ -535,34 +557,41 @@ export const PAY_MESSAGES = {
   invalidOperation: 'pay operation must be commit or reconcile.',
   reconcileRequiresAttempt: 'pay reconcile requires attempt_id.',
   invalidTargetRef: 'target must be a current element ref from observe.',
-  attemptIdOnlyOnReconcile: 'attempt_id is only allowed when operation is reconcile.',
-  invalidDeliveryWindow: 'delivery_window must have start and end calendar dates.',
-  invertedDeliveryWindow: 'delivery_window.start must not be after delivery_window.end.',
+  attemptIdOnlyOnReconcile: 'attempt_id, confirmation_found and proof are only allowed when operation is reconcile.',
+  reconcileProof: 'confirmation_found true needs proof: what confirms the order, such as its number or exact wording.',
   approvalNotHeld: 'Payment approval could not be held.',
   paymentNoLongerActive: 'Payment request is no longer active.',
-  spendForbiddenDetail:
-    'This errand forbids spending (spend mode is none). Collect payment instructions or ask the principal via request_principal.',
-  spendForbiddenShort: 'This errand forbids spending.',
-  effectUnknownDetail:
-    'A previous action or manual takeover may already have submitted an order; confirm outcome before paying.',
-  reconciliationRequiredDetail: 'Observe the page and call exit_reconciliation before attempting payment.',
   insecureCheckoutDetail: 'Payments require a public HTTPS checkout page.',
-  unallowlistedTargetFrame: 'Target payment control sits on an unallowlisted frame origin.',
-  unallowlistedCardFrame: 'Card input fields were detected on an unallowlisted third-party frame.',
-  screenshotUnavailable: 'Could not safely capture the live checkout viewport for verification.',
+  unverifiedCardFrame:
+    'This checkout takes card details in a frame that cannot be verified, so no payment provider may fill it. If the page offers a saved card or paying later, select that and call pay again with summary.payment_method. Otherwise ask the principal to enter a card, with request_principal kind takeover.',
   judgeVetoFallback: 'Checkout screenshot did not match the declared payment summary.',
-  judgeEscalateFallback: 'Checkout requires principal confirmation.',
-  noPaymentSurface:
-    'No allowlisted card form or Link payment surface was found on this checkout. Ask the principal via request_principal (takeover or decide).',
+  judgeUnavailable: 'The checkout could not be checked just now. Nothing was submitted. Call pay again.',
+  notACheckoutAction(observed: string): string {
+    return `This control looks like ${observed}, not a purchase or booking. Nothing was submitted. Observe and pick the control that places the order.`;
+  },
+  judgeVetoDetail(reason: string): string {
+    return `${reason} Nothing was submitted. Observe, correct the summary to what the page shows, and call pay again.`;
+  },
+  paymentMethodNeeded:
+    'Set summary.payment_method to how the site will charge this, as the page shows it: the selected saved card ("Visa ending 4242"), "Pay at the venue" or "Invoice". If the page asks for new card details and offers no other way to pay, omit it while its card form is open and a payment provider will fill the card.',
+  noCardProvider:
+    'This checkout needs new card details and no payment provider can supply a card. If the page offers a saved card or paying later, select that and call pay again with summary.payment_method. Otherwise ask the principal to enter a card, with request_principal kind takeover.',
+  unconfirmedDetail:
+    'The control was pressed and the page has not confirmed the order. Do not press it again. Look for a confirmation on the page, in the order history or by email, then call pay with operation reconcile, this attempt_id, confirmation_found true and the proof.',
+  totalUnverifiedNote: 'I couldn’t read this total back from the page. Check it in the picture.',
+  pictureMissingNote: 'I couldn’t take a picture of this page.',
   commitIdRequired: 'A payment intent identifier is required.',
   watchSiteMismatch: 'Checkout page does not match the approved availability watch site or booking mode.',
   watchTermsOverBounds:
     'Discovered checkout terms exceed the approved availability watch bounds; ask the principal via request_principal.',
   watchCalendarBlocked: 'Principal calendar has a conflict or is unavailable for the watched window.',
-  spendCeilingExceeded(declaredTotal: string, declaredCurrency: string, capMinor: number, capCurrency: string): string {
-    return `Declared total ${declaredTotal} ${declaredCurrency} exceeds the errand spend ceiling (${formatMoney(capMinor, capCurrency)} ${capCurrency}). Ask the principal via request_principal.`;
-  },
-  errandStateChanged(reason: string): string {
-    return `Errand state changed while verifying checkout (${reason}).`;
-  },
 } as const;
+
+/** Whether the reviewed action would spend money: those go through the pay tool, whose card states the charge. */
+export function showsCharge(verdict: BrowserJudgeVerdict): boolean {
+  if (verdict.observed_action === 'pay_or_charge') return true;
+  return (
+    (verdict.observed_action === 'submit_order_or_booking' || verdict.observed_action === 'uncertain') &&
+    (verdict.recurring_terms_visible === true || /[1-9]/u.test(verdict.visible_total ?? ''))
+  );
+}

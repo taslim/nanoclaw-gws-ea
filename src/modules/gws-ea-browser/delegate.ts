@@ -15,7 +15,7 @@ import { finishApprovalWithdrawal, registerApprovalHandler, requestApproval } fr
 import { forwardAttachedFiles, type ForwardedAttachment } from '../agent-to-agent/agent-route.js';
 import { untrusted } from '../gws-ea-inbox/untrusted.js';
 import { getMatter, placeInMatter, updateMatter } from '../gws-ea-matters/db.js';
-import { privateValueReference } from '../gws-ea-privacy/index.js';
+import { disclosedPrivateValue, loadPersonalData } from '../gws-ea-privacy/index.js';
 import { noVerifiedPrincipalMessage } from '../gws-ea-profile/approval-wording.js';
 import { getBrowserAgentGroupId, isVerifiedPrincipalUser, principalApproverUserId } from '../gws-ea-profile/db.js';
 import { readWebPolicy } from '../gws-ea-web/policy.js';
@@ -43,6 +43,7 @@ import {
   type BrowserSpendMandate,
 } from './errands.js';
 import { decisionChatApproval, retireClosedDecisionCards } from './decision-approval.js';
+import { disclosedValues } from './disclosures.js';
 import { ensureBrowserGroup } from './group.js';
 import { prewarmBrowserJudge } from './judge.js';
 import { registrableSite } from './navigation-guard.js';
@@ -143,6 +144,58 @@ function parseDisclosures(raw: unknown): readonly { readonly site: string; reado
     }
     return { site, valueId: entry.value_id };
   });
+}
+
+interface Disclosures {
+  /** What the browser agent may type, and where. */
+  readonly brief: readonly string[];
+  save(jobId: string): Promise<void>;
+}
+
+/**
+ * Reads the stored values a delegator discloses. A value written into the instructions without a disclosure is refused
+ * here, where the delegator can still add one, rather than at the website's form.
+ */
+async function readDisclosures(
+  raw: unknown,
+  instructions: readonly string[],
+  earlier: ReadonlySet<string> = new Set(),
+): Promise<Disclosures> {
+  const db = getDb();
+  const disclosures = parseDisclosures(raw);
+  const brief: string[] = [];
+  for (const { site, valueId } of disclosures) {
+    const stored = await disclosedPrivateValue(valueId);
+    if (!stored) throw invalidArgs(`No stored private value exists for id ${valueId}.`);
+    if (stored.principalAddress)
+      throw forbidden('Principal email addresses cannot be disclosed to websites via browser errands.');
+    brief.push(`You may give ${site} this private ${stored.kind} (${stored.label}): ${stored.value}`);
+  }
+  const known = new Set([
+    ...disclosures.map(({ valueId }) => valueId),
+    ...[...earlier].map((entry) => entry.slice(entry.indexOf(' ') + 1)),
+  ]);
+  const undisclosed = (await loadPersonalData(db)).read(instructions).values.filter(({ id }) => !known.has(id));
+  if (undisclosed.length > 0) {
+    throw invalidArgs(
+      `These instructions contain ${undisclosed.map(({ id, kind }) => `${id} (${kind})`).join(', ')}, which no website may receive without a disclosure. Add it to disclosures with each site that needs it, or leave it out.`,
+    );
+  }
+  return {
+    brief,
+    async save(jobId) {
+      const at = new Date().toISOString();
+      for (const { site, valueId } of disclosures) {
+        await db.run(
+          'INSERT INTO gws_ea_browser_disclosures (job_id, site, value_id, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(job_id, site, value_id) DO NOTHING',
+          jobId,
+          site,
+          valueId,
+          at,
+        );
+      }
+    },
+  };
 }
 
 async function resolveTakeoverReadiness(
@@ -385,7 +438,7 @@ export async function wakeErrandAgentSession(
   errand: BrowserErrandRow,
   reason: string,
   payload: Record<string, unknown> = {},
-  options?: { readonly messageId?: string; readonly supersededMessageId?: string; readonly retryWake?: boolean },
+  options?: { readonly messageId?: string; readonly retryWake?: boolean },
 ): Promise<void> {
   const browserSession = errand.browser_session_id ? await getSession(errand.browser_session_id) : undefined;
   if (!browserSession || browserSession.status !== 'active') {
@@ -393,14 +446,6 @@ export async function wakeErrandAgentSession(
     return;
   }
   const at = new Date().toISOString();
-  const superseded = options?.supersededMessageId;
-  if (superseded) {
-    // Retire an unread grant before inserting its expiry. A crash here
-    // leaves the decision unacknowledged, so the sweep repeats both steps.
-    await withExistingMailboxSession(browserSession.agent_group_id, browserSession.id, (mailbox) =>
-      mailbox.settleUnreadMessages([superseded]),
-    );
-  }
   const detail = Object.keys(payload).length > 0 ? `\nDetails: ${JSON.stringify(payload)}` : '';
   await sendAndWake(browserSession, {
     id: options?.messageId ?? `errand-wake-${errand.id}-${randomUUID().slice(0, 8)}`,
@@ -540,13 +585,7 @@ export async function handleStartBrowserErrand(
   if (!privilege.ok) throw forbidden(privilege.message);
 
   const initialUrl = parseHttpUrl(content.url, 'url');
-  const disclosures = parseDisclosures(content.disclosures);
-  for (const item of disclosures) {
-    const ref = await privateValueReference(item.valueId);
-    if (!ref) throw invalidArgs(`No stored private value exists for id ${item.valueId}.`);
-    if (ref.principalAddress)
-      throw forbidden('Principal email addresses cannot be disclosed to websites via browser errands.');
-  }
+  const disclosures = await readDisclosures(content.disclosures, [title, goal]);
   const matterId = typeof content.matter_id === 'string' && content.matter_id.trim() ? content.matter_id.trim() : null;
   if (matterId !== null && !isMain) {
     throw forbidden('Only main may link browser errands to matters.');
@@ -598,17 +637,7 @@ export async function handleStartBrowserErrand(
         errandId,
       );
     }
-    if (disclosures.length > 0 && (await db.hasTable('gws_ea_browser_disclosures'))) {
-      for (const d of disclosures) {
-        await db.run(
-          'INSERT INTO gws_ea_browser_disclosures (job_id, site, value_id, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(job_id, site, value_id) DO NOTHING',
-          errandId,
-          d.site,
-          d.valueId,
-          at,
-        );
-      }
-    }
+    await disclosures.save(errandId);
   });
   if (canLinkMatter) {
     try {
@@ -659,9 +688,7 @@ export async function handleStartBrowserErrand(
     `Identity context: ${identityContext}`,
     `Mandate: ${JSON.stringify(mandate)}`,
     ...(initialUrl ? [`Starting URL: ${initialUrl}`] : []),
-    ...(disclosures.length > 0
-      ? [`Disclosed private values: ${disclosures.map((d) => `${d.valueId} -> ${d.site}`).join(', ')}`]
-      : []),
+    ...disclosures.brief,
     ...(forwardedAttachments.length > 0
       ? [`Attached files: ${forwardedAttachments.map((a) => a.localPath).join(', ')}`]
       : files.length > 0
@@ -717,6 +744,7 @@ export async function handleManageBrowserErrand(
       'goal',
       'title',
       'identity_context',
+      'disclosures',
       'credential_operation',
       'site',
       'username',
@@ -793,6 +821,11 @@ export async function handleManageBrowserErrand(
   }
 
   if (operation === 'amend') {
+    const disclosures = await readDisclosures(
+      content.disclosures,
+      [content.goal, content.title].filter((text): text is string => typeof text === 'string'),
+      await disclosedValues(db, errand.id),
+    );
     const requestedCtx =
       content.identity_context !== undefined ? parseIdentityContext(content.identity_context) : undefined;
     if (requestedCtx !== undefined && requestedCtx !== errand.identity_context) {
@@ -819,6 +852,7 @@ export async function handleManageBrowserErrand(
     });
     if (!amended.ok)
       throw amended.code === 'invalid_mandate' ? invalidArgs(amended.message) : forbidden(amended.message);
+    await disclosures.save(errand.id);
     if (amended.supersededDecisionIds.length) {
       await refreshErrandDecision(errand.id).catch(() => {
         log.warn('Could not refresh the browser view after amendment', { errandId: errand.id });
@@ -844,7 +878,7 @@ export async function handleManageBrowserErrand(
           timestamp: new Date().toISOString(),
           platformId: session.agent_group_id,
           threadId: errand.thread_id,
-          text: `Errand mandate updated (revision ${amended.errand.mandate_revision}): ${JSON.stringify(effectiveMandate)}${typeof content.goal === 'string' ? `\nGoal: ${content.goal}` : ''}`,
+          text: `Errand mandate updated (revision ${amended.errand.mandate_revision}): ${[JSON.stringify(effectiveMandate), ...(typeof content.goal === 'string' ? [`Goal: ${content.goal}`] : []), ...disclosures.brief].join('\n')}`,
           sender: session.agent_group_id,
         });
       }
@@ -872,12 +906,14 @@ export async function handleManageBrowserErrand(
     if (!browserSession || browserSession.status !== 'active') {
       throw forbidden('Browser errand session is no longer active.');
     }
+    const disclosures = await readDisclosures(content.disclosures, [text], await disclosedValues(db, errand.id));
+    await disclosures.save(errand.id);
     await sendAndWake(browserSession, {
       id: `errand-msg-${randomUUID()}`,
       timestamp: new Date().toISOString(),
       platformId: session.agent_group_id,
       threadId: errand.thread_id,
-      text,
+      text: [text, ...disclosures.brief].join('\n'),
       sender: session.agent_group_id,
     });
     return { status: 'sent', errand_id: errand.id };

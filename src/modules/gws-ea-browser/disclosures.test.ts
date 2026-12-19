@@ -153,7 +153,12 @@ describe('what a batch gives each site', () => {
       [OSTERIA, [navigate('https://maps.example/directions/123-main-st/osteria')]],
     ];
     for (const [url, actions] of refusals)
-      expect(await stop(url, actions), `${url} ${JSON.stringify(actions)}`).toBe('personal_data');
+      expect(await stop(url, actions), `${url} ${JSON.stringify(actions)}`).toBeTypeOf('string');
+    // The refusal names what to disclose and where, so the delegating agent can put it right in one message.
+    const refused = await stop(WINNER, [type('415 555 0134')]);
+    expect(refused).toContain(mobile);
+    expect(refused).toContain('winner.example');
+    expect(refused).not.toMatch(/555/u);
     expect(await stop('https://book.osteria.example/', [type('415.555.0134')])).toBeUndefined();
   });
 
@@ -161,12 +166,12 @@ describe('what a batch gives each site', () => {
     const offers = 'https://offers.example/sms';
     const inFrame = (frame: string): FieldFrames => fieldsOn(OSTERIA, { e2: frame });
     const typed = (actions: BrowserAction[], frames: FieldFrames) => personalDataStop(getDb(), job.id, actions, frames);
-    expect(await typed([type('(415) 555-0134', 'e2')], inFrame(offers))).toBe('personal_data');
-    expect(await typed(fill('Morgan Ellery', '(415) 555-0134'), inFrame(offers))).toBe('personal_data');
+    expect(await typed([type('(415) 555-0134', 'e2')], inFrame(offers))).toBeTypeOf('string');
+    expect(await typed(fill('Morgan Ellery', '(415) 555-0134'), inFrame(offers))).toBeTypeOf('string');
     expect(await typed([type('(415) 555-0134', 'e1')], inFrame(offers))).toBeUndefined();
     expect(await typed([type('(415) 555-0134', 'e2')], inFrame('https://book.osteria.example/widget'))).toBeUndefined();
     for (const frame of ['about:blank', 'about:srcdoc', 'data:text/html,<input>'])
-      expect(await typed([type('(415) 555-0134', 'e2')], inFrame(frame)), frame).toBe('personal_data');
+      expect(await typed([type('(415) 555-0134', 'e2')], inFrame(frame)), frame).toBeTypeOf('string');
   });
 
   it("refuses the principal's address on every site, in any spelling that reaches their mailbox, split or encoded", async () => {
@@ -177,8 +182,8 @@ describe('what a batch gives each site', () => {
       [navigate('https://winner.example/newsletter?email=morgan%2Boffers%40example.test')],
     ];
     for (const actions of batches) {
-      expect(await stop(WINNER, actions), JSON.stringify(actions)).toBe('personal_data');
-      expect(await stop(OSTERIA, actions), JSON.stringify(actions)).toBe('personal_data');
+      expect(await stop(WINNER, actions), JSON.stringify(actions)).toBeTypeOf('string');
+      expect(await stop(OSTERIA, actions), JSON.stringify(actions)).toBeTypeOf('string');
     }
     expect(await stop(WINNER, [type('onuj@assistant.example')])).toBeUndefined();
   });
@@ -192,11 +197,11 @@ describe('a disclosure stays with the errand it was recorded for', () => {
     const theirs = (await new BrowserStore().jobForSession(errand))!;
     await recordErrandDisclosure(job.id, 'osteria.example', mobile);
     expect(await stop(OSTERIA, [type(MOBILE)], job)).toBeUndefined();
-    expect(await stop(OSTERIA, [type(MOBILE)], theirs)).toBe('personal_data');
+    expect(await stop(OSTERIA, [type(MOBILE)], theirs)).toBeTypeOf('string');
     const started = await startWithDisclosures(research, [{ site: OSTERIA, value_id: mobile }]);
     expect(started).toMatchObject({ ok: true, data: { status: 'started' } });
     const researchErrandId = (started as { ok: true; data: { errand_id: string } }).data.errand_id;
     expect(await personalDataStop(getDb(), researchErrandId, [type(MOBILE)], fieldsOn(OSTERIA))).toBeUndefined();
-    expect(await stop(OSTERIA, [type(HOME)], job)).toBe('personal_data');
+    expect(await stop(OSTERIA, [type(HOME)], job)).toBeTypeOf('string');
   });
 });

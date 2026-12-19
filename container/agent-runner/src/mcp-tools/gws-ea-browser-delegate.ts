@@ -67,6 +67,21 @@ const MANDATE = {
   additionalProperties: false,
 } as const;
 
+const DISCLOSURES = {
+  type: 'array',
+  description:
+    'Stored private values this errand may give to the named sites. The browser agent receives the value itself.',
+  items: {
+    type: 'object',
+    properties: {
+      site: { type: 'string', minLength: 1 },
+      value_id: { type: 'string', pattern: '^pv-' },
+    },
+    required: ['site', 'value_id'],
+    additionalProperties: false,
+  },
+} as const;
+
 export const startBrowserErrand = requestTool({
   name: 'start_browser_errand',
   description:
@@ -90,19 +105,7 @@ export const startBrowserErrand = requestTool({
     },
     mandate: MANDATE,
     url: { type: 'string', format: 'uri', description: 'Optional public HTTP or HTTPS starting URL.' },
-    disclosures: {
-      type: 'array',
-      description: 'Optional stored private values (site + value_id) disclosed strictly for this errand.',
-      items: {
-        type: 'object',
-        properties: {
-          site: { type: 'string', minLength: 1 },
-          value_id: { type: 'string', pattern: '^pv-' },
-        },
-        required: ['site', 'value_id'],
-        additionalProperties: false,
-      },
-    },
+    disclosures: DISCLOSURES,
     files: { type: 'array', items: { type: 'string', minLength: 1 }, maxItems: 20 },
     matter_id: { type: 'string', minLength: 1, description: 'Optional ncl matters id to auto-link.' },
   },
@@ -128,6 +131,10 @@ export const manageBrowserErrand = requestTool({
     mandate: MANDATE,
     goal: { type: 'string', minLength: 1, maxLength: 4000 },
     title: { type: 'string', minLength: 1, maxLength: 160 },
+    disclosures: {
+      ...DISCLOSURES,
+      description: 'With message or amend: more stored values this errand may give to the named sites.',
+    },
     credential_operation: {
       type: 'string',
       enum: ['signup', 'change_password'],

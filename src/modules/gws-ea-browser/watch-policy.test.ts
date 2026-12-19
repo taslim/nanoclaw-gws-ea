@@ -183,11 +183,6 @@ it('uses the covering stay for a watch moment while retaining the home zone afte
     expect(await principalClock(Date.parse('2026-11-16T20:00Z'))).toBe('America/Los_Angeles');
     const clock = await loadPrincipalClock();
     expect(clock('2026-11-12')).toBe('Europe/Brussels');
-    const { purchaseBounds } = await import('./purchase.js');
-    expect(purchaseBounds({ needed_by: '2026-11-12' }, clock)).toEqual({
-      neededBy: '2026-11-12T22:59:59.999Z',
-      principalTimeZone: 'Europe/Brussels',
-    });
     await dismissStay({ id: stay.id, reason: 'The trip was cancelled.' });
     expect(clock('2026-11-12T08:00:00Z')).toBe('Europe/Brussels');
     expect((await loadPrincipalClock())('2026-11-12T08:00:00Z')).toBe('America/Los_Angeles');

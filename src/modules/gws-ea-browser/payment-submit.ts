@@ -82,7 +82,12 @@ export interface BoundSteeringTokenSurface {
   readonly inputBackendNodeId: number;
 }
 
-export type BoundPaymentSurface = BoundCardFormSurface | BoundSteeringTokenSurface;
+/** Nothing to fill: the site charges the payment method it shows, or nothing. */
+export interface OnFileSurface {
+  readonly kind: 'on_file';
+}
+
+export type BoundPaymentSurface = BoundCardFormSurface | BoundSteeringTokenSurface | OnFileSurface;
 
 export type PaymentFillResult = 'filled' | 'not_inserted' | 'changed' | 'focus_hijacked';
 
@@ -329,7 +334,7 @@ export async function inspectPaymentSurface(
   page: Page,
   commitElement: ElementHandle | undefined,
   options: InspectPaymentSurfaceOptions,
-): Promise<BoundPaymentSurface | undefined> {
+): Promise<BoundCardFormSurface | BoundSteeringTokenSurface | undefined> {
   const topOrigin = httpsOrigin(page.url());
   if (!topOrigin) return undefined;
   let checkoutOrigin = topOrigin.origin;

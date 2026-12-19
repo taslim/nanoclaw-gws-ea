@@ -144,16 +144,19 @@ export async function loadPersonalData(db: DbDriver = getDb()): Promise<Personal
 }
 
 /**
- * A stored value as a disclosure names it, never the value itself. `principalAddress` marks one that reaches the
- * principal's mailbox, which no disclosure may open a site to.
+ * A stored value for the website a disclosure opens it to. `principalAddress` marks one that reaches the principal's
+ * mailbox, which no disclosure may open a site to.
  */
-export async function privateValueReference(
+export async function disclosedPrivateValue(
   id: string,
-): Promise<(PrivateValueReference & { readonly label: string; readonly principalAddress: boolean }) | undefined> {
-  const value = await getPrivateValue(id);
-  if (!value) return undefined;
-  const { principalAddress } = (await loadPersonalData()).read([value.value]);
-  return { id: value.id, kind: value.kind, label: value.label, principalAddress };
+): Promise<
+  | (PrivateValueReference & { readonly label: string; readonly value: string; readonly principalAddress: boolean })
+  | undefined
+> {
+  const stored = await getPrivateValue(id);
+  if (!stored) return undefined;
+  const { principalAddress } = (await loadPersonalData()).read([stored.value]);
+  return { id: stored.id, kind: stored.kind, label: stored.label, value: stored.value, principalAddress };
 }
 
 // ---------------------------------------------------------------------------

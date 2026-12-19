@@ -4,7 +4,7 @@
  *
  * Captures JavaScript dialogs (alert/confirm/prompt/beforeunload) and native filechoosers
  * deterministically so neither agent actions nor human takeover sessions hang waiting on
- * modal UI. Never auto-accepts confirm() dialogs.
+ * modal UI. Only an explicit answer accepts a confirm() dialog.
  */
 import { randomUUID } from 'node:crypto';
 import type { Dialog, FileChooser, Page } from 'playwright-core';
@@ -62,13 +62,15 @@ export function toPublicModalState(entry: ModalStateEntry): PublicModalState {
   };
 }
 
+/** Whether to accept a dialog the page just opened. */
+export type DialogAnswer = (dialog: { readonly type: string; readonly message: string }) => boolean;
+
 type ModalWaiter = (modal: ModalStateEntry) => void;
 type ModalChangeListener = (modals: readonly PublicModalState[]) => void;
 
 export interface ModalControllerOptions {
   /**
-   * When true, non-confirm dialogs are dismissed automatically if no human takeover is attached.
-   * confirm() dialogs are NEVER auto-accepted under any mode.
+   * When true, dialogs are dismissed automatically because no person is there to answer them.
    */
   readonly autoDismissDialogs?: boolean;
 }
@@ -86,6 +88,7 @@ export class PageModalController {
   private readonly waiters = new Set<ModalWaiter>();
   private readonly listeners = new Set<ModalChangeListener>();
   private autoDismissDialogs: boolean;
+  private answer: DialogAnswer | undefined;
   private disposed = false;
   private generation = 0;
 
@@ -101,6 +104,30 @@ export class PageModalController {
 
   setAutoDismissDialogs(enabled: boolean): void {
     this.autoDismissDialogs = enabled;
+    // A person has taken the page, so its questions are theirs.
+    if (!enabled) this.answer = undefined;
+  }
+
+  /**
+   * Lets the host answer every dialog, one already open included, until released. An unanswered
+   * dialog freezes the whole page, so nothing the host does there may leave one waiting.
+   */
+  async answerDialogs(answer: DialogAnswer): Promise<() => void> {
+    this.answer = answer;
+    this.autoDismissDialogs = true;
+    for (const entry of this.pending()) {
+      if (entry.kind !== 'dialog' || !this.removeModalById(entry.id)) continue;
+      this.notifyChange();
+      await this.reply(entry.dialog, answer);
+    }
+    return () => {
+      if (this.answer === answer) this.answer = undefined;
+    };
+  }
+
+  private async reply(dialog: Dialog, answer: DialogAnswer): Promise<void> {
+    const accept = answer({ type: dialog.type(), message: dialog.message() });
+    await (accept ? dialog.accept() : dialog.dismiss()).catch(() => undefined);
   }
 
   pending(): readonly ModalStateEntry[] {
@@ -133,6 +160,10 @@ export class PageModalController {
   private readonly onDialog = (dialog: Dialog): void => {
     if (this.disposed) {
       void dialog.dismiss().catch(() => undefined);
+      return;
+    }
+    if (this.answer) {
+      void this.reply(dialog, this.answer);
       return;
     }
     if (this.autoDismissDialogs) {

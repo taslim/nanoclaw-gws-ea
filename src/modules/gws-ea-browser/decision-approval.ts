@@ -1,3 +1,5 @@
+import type { Page } from 'playwright-core';
+
 import { getDb } from '../../db/connection.js';
 import { getPendingApproval, getSession } from '../../db/sessions.js';
 import { getMessagingGroup } from '../../db/messaging-groups.js';
@@ -9,6 +11,7 @@ import {
   finishApprovalWithdrawal,
   registerApprovalHandler,
   requestApproval,
+  type RequestPicture,
 } from '../approvals/index.js';
 import { queueApprovalCardRetirement } from '../approvals/lifecycle.js';
 import { quoted } from '../approvals/request-text.js';
@@ -22,16 +25,19 @@ import {
   type BrowserErrandRow,
 } from './errands.js';
 import type { BrowserJudgeVerdict, ObservedActionKind } from './judge.js';
-import { ERRAND_PAYMENT_ORIGIN_LINE, amountToMinor, formatMoney } from './payment-types.js';
+import { pageMayShowSecret } from './page-privacy.js';
+import { ERRAND_PAYMENT_ORIGIN_LINE } from './payment-types.js';
 import { formatPrincipalTime, safePrincipalClock } from './takeover-clock.js';
 
 export const BROWSER_CONFIRMATION = 'browser_confirm_action';
 
 export interface BrowserConfirmation {
   readonly site: string;
-  readonly control: string;
+  /** Absent when the control has no name that can be quoted in chat. */
+  readonly control?: string;
+  /** What the site asks in a pop-up of its own once the control is pressed. */
+  readonly siteAsks?: string;
   readonly consequence: string;
-  readonly total?: string;
 }
 
 const declaredConsequences: Partial<Record<BrowserActionEffect, string>> = {
@@ -48,41 +54,46 @@ const consequences: Partial<Record<ObservedActionKind, string>> = {
   delete_or_cancel: 'This may delete or cancel something.',
   form_fill_or_select: 'This may change the form.',
   browse_or_filter: 'This will change what the page shows.',
+  login_or_auth: 'This may sign in or connect an account.',
+  download_or_upload: 'This may upload or download a file.',
+  uncertain: 'I could not tell exactly what this does.',
 };
 
+const SITE_QUESTION_LIMIT = 300;
 const containsLink = /(?:https?:|www\.|[?#]\S+=|\S+\.\w+\/\S*)/iu;
-
-/** Unknown or rounded amounts cannot authorize a booking on either surface. */
-export function confirmationAmount(
-  verdict: BrowserJudgeVerdict,
-): { readonly currency: string; readonly minor: number } | 'ambiguous' | undefined {
-  const total = verdict.visible_total;
-  const currency = verdict.visible_currency?.toUpperCase();
-  if (total == null && !currency) return undefined;
-  if (total == null || !currency || !/^[A-Z]{3}$/u.test(currency)) return 'ambiguous';
-  const minor = amountToMinor(total, currency);
-  return minor === undefined ? 'ambiguous' : { currency, minor };
-}
 
 export function describeConfirmation(
   origin: string,
-  control: string,
+  label: string,
   effect: BrowserActionEffect,
   verdict: BrowserJudgeVerdict,
+  siteAsks?: string,
 ): BrowserConfirmation | undefined {
-  if (!control.trim() || control.length > 100 || containsLink.test(control)) return undefined;
   const url = URL.parse(origin);
-  if (!url || !/^https?:$/u.test(url.protocol)) return undefined;
-  if (effect === 'pay_via_pay_tool' || verdict.recurring_terms_visible) return undefined;
   const observed = consequences[verdict.observed_action];
-  if (!observed) return undefined;
-  const lowRisk = verdict.observed_action === 'browse_or_filter' || verdict.observed_action === 'form_fill_or_select';
-  const consequence = (lowRisk && declaredConsequences[effect]) || observed;
-  const site = url.hostname;
-  const amount = confirmationAmount(verdict);
-  if (amount === 'ambiguous') return undefined;
-  if (!amount) return { site, control, consequence };
-  return { site, control, consequence, total: `${formatMoney(amount.minor, amount.currency)} ${amount.currency}` };
+  if (!observed || !url || !/^https?:$/u.test(url.protocol)) return undefined;
+  // An answer given in chat must cover the whole question, so one that cannot be shown goes to the browser page.
+  if (siteAsks && (siteAsks.length > SITE_QUESTION_LIMIT || containsLink.test(siteAsks))) return undefined;
+  const slight = /^(?:browse_or_filter|form_fill_or_select|uncertain)$/u.test(verdict.observed_action);
+  const quotable = label.trim() && label.length <= 100 && !containsLink.test(label);
+  return {
+    site: url.hostname,
+    ...(quotable ? { control: label } : {}),
+    ...(siteAsks ? { siteAsks } : {}),
+    consequence: (slight && declaredConsequences[effect]) || observed,
+  };
+}
+
+/** The page as the principal would see it, for an approval card. */
+export async function captureViewportPicture(page: Page, site: string): Promise<RequestPicture | null> {
+  if (page.isClosed() || (await pageMayShowSecret(page))) return null;
+  try {
+    const data = await page.screenshot({ type: 'png' });
+    return { filename: `${site}.png`, mimeType: 'image/png', data };
+    // eslint-disable-next-line no-catch-all/no-catch-all -- The card says when its picture is missing.
+  } catch {
+    return null;
+  }
 }
 
 async function currentRecipient(approval: PendingApproval): Promise<boolean> {
@@ -269,8 +280,9 @@ export async function postBrowserConfirmation(
   errand: BrowserErrandRow,
   decision: BrowserDecisionRow,
   confirmation: BrowserConfirmation,
+  picture: RequestPicture | null,
 ): Promise<BrowserChatApproval> {
-  const id = await sendConfirmation(errand, decision, confirmation).catch((error: unknown) => {
+  const id = await sendConfirmation(errand, decision, confirmation, picture).catch((error: unknown) => {
     log.warn('Unable to post browser confirmation', { decisionId: decision.id, error });
     return null;
   });
@@ -288,19 +300,20 @@ async function sendConfirmation(
   errand: BrowserErrandRow,
   decision: BrowserDecisionRow,
   confirmation: BrowserConfirmation,
+  picture: RequestPicture | null,
 ): Promise<string | null> {
   if (!errand.browser_session_id || !decision.expires_at) return null;
   const session = await getSession(errand.browser_session_id);
   const approverUserId = await principalApproverUserId();
   if (!approverUserId || session?.status !== 'active') return null;
   const deadline = formatPrincipalTime(await safePrincipalClock(), decision.expires_at);
-  const { site, control, consequence, total } = confirmation;
+  const { site, control, siteAsks, consequence } = confirmation;
   const lead = containsLink.test(errand.title) ? 'May' : `For ${quoted(errand.title, 120)}, may`;
   const question = [
-    `${lead} I select ${quoted(control, 100)} on ${site}?`,
+    `${lead} I press ${control ? quoted(control, 100) : 'the button shown'} on ${site}?`,
+    ...(siteAsks ? [`The site then asks ${quoted(siteAsks, SITE_QUESTION_LIMIT)} and I'd answer OK.`] : []),
     consequence,
-    ...(total ? [`The page shows ${total}.`] : []),
-    `This allows one action until ${deadline}. Any payment needs separate authorization.`,
+    `If you approve by ${deadline}, I'll do it once. I'll ask separately before paying for anything.`,
   ].join('\n');
   return requestApproval({
     session,
@@ -313,5 +326,6 @@ async function sendConfirmation(
     question,
     expiresAt: decision.expires_at,
     originLine: ERRAND_PAYMENT_ORIGIN_LINE,
+    pictures: [picture],
   });
 }

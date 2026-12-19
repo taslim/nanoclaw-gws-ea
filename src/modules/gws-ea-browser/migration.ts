@@ -323,11 +323,15 @@ export const browserTakeoverStopKindMigration = sqlMigration(
   "ALTER TABLE gws_ea_browser_challenge_stops ADD COLUMN stop_kind TEXT NOT NULL DEFAULT 'challenge' CHECK(stop_kind IN ('challenge','blocked_action'));",
 );
 
-const paymentIntentsTableSql = (table: string, ref: string): string => `CREATE TABLE ${table} (
+const paymentIntentsTableSql = (
+  table: string,
+  ref: string,
+  instruments = "'card','steering_token'",
+): string => `CREATE TABLE ${table} (
   id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES ${ref}, request_id TEXT NOT NULL,
   attempt_seq INTEGER NOT NULL DEFAULT 1, site TEXT NOT NULL, provider_id TEXT NOT NULL,
   approval_mode TEXT NOT NULL CHECK(approval_mode IN ('external','host_card')),
-  instrument_kind TEXT NOT NULL CHECK(instrument_kind IN ('card','steering_token')),
+  instrument_kind TEXT NOT NULL CHECK(instrument_kind IN (${instruments})),
   state TEXT NOT NULL CHECK(state IN ('creating','awaiting_approval','requires_action','approved_ready','issuing','committing','committed','unconfirmed','revoking','aborted')),
   cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK(cancel_requested IN (0,1)),
   idempotency_key TEXT NOT NULL UNIQUE, external_request_id TEXT, approval_url TEXT, next_action_json TEXT,
@@ -609,6 +613,22 @@ export const browserConfirmationMigration = sqlMigration(
         AND d.mandate_revision = gws_ea_browser_errands.mandate_revision
    );`,
 );
+
+/** Admits payments the site charges to what it already holds. SQLite cannot widen a CHECK in place. */
+export const browserOnFilePaymentMigration: BrowserMigration = {
+  version: 1,
+  name: 'module:gws-ea-browser:on-file-payment',
+  disableForeignKeys: true,
+  async up(db) {
+    await db.exec(`
+      ${paymentIntentsTableSql('gws_ea_browser_payment_intents_next', 'gws_ea_browser_errands(id)', "'card','steering_token','on_file'")}
+      INSERT INTO gws_ea_browser_payment_intents_next (${PI_COLS}) SELECT ${PI_COLS} FROM gws_ea_browser_payment_intents;
+      DROP TABLE gws_ea_browser_payment_intents;
+      ALTER TABLE gws_ea_browser_payment_intents_next RENAME TO gws_ea_browser_payment_intents;
+      ${PAYMENT_INTENTS_INDEXES}
+    `);
+  },
+};
 
 export const browserLegacyCleanupMigration: BrowserMigration = {
   version: 1,
