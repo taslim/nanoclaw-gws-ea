@@ -10,7 +10,7 @@
     "ncl": "bin/ncl"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && node --import tsx scripts/diagnostics-catalog.ts",
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts",
     "typecheck": "tsc --noEmit",

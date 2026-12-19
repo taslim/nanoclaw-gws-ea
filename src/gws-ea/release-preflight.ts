@@ -5,6 +5,7 @@ import { prepareReleaseCommandEnvironments, type ReleaseCommandEnvironments } fr
 import { runSanitizedCommand, type SanitizedCommandRunner } from './process.js';
 import { GwsEaError } from './types.js';
 import { isRecord, parseJson, requireRecord } from './validation.js';
+import { CATALOG_FILE } from '../diagnostics/catalog.js';
 import { sameCredentialMetadata, type ProviderCredentialMetadata } from '../provider-credential.js';
 import { exactVersion, parsePins, PIN_NAMES } from './pins.js';
 
@@ -99,7 +100,7 @@ async function assertDetachedCommit(
 }
 
 async function assertRuntimeArtifacts(checkoutRoot: string): Promise<void> {
-  for (const relativePath of ['dist/gws-ea/process.js', 'dist/index.js']) {
+  for (const relativePath of ['dist/gws-ea/process.js', 'dist/index.js', CATALOG_FILE]) {
     let info;
     try {
       info = await lstat(path.join(checkoutRoot, relativePath));

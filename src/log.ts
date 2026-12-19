@@ -63,6 +63,14 @@ function ts(): string {
   return `${hh}:${mm}:${ss}.${ms}`;
 }
 
+/** Receives every line written, after it is written. Must not throw. */
+export type LogSink = (level: Level, msg: string, data?: Record<string, unknown>) => void;
+let sink: LogSink | undefined;
+
+export function setLogSink(next: LogSink | undefined): void {
+  sink = next;
+}
+
 function emit(level: Level, msg: string, data?: Record<string, unknown>): void {
   if (LEVELS[level] < threshold) return;
   const tag = `${COLORS[level]}${level.toUpperCase()}${level === 'fatal' ? FULL_RESET : RESET}`;
@@ -79,6 +87,7 @@ function emit(level: Level, msg: string, data?: Record<string, unknown>): void {
     }
   }
   /* eslint-enable no-catch-all/no-catch-all */
+  sink?.(level, msg, data);
 }
 
 export const log = {
