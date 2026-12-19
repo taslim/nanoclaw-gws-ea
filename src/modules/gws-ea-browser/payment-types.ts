@@ -47,6 +47,8 @@ export interface PaymentFacts {
   readonly watchId?: string;
   /** The total could not be read back from the page, and the card said so. */
   readonly totalUnverified?: true;
+  /** A higher labelled total the page already showed when the principal approved. */
+  readonly higherTotalMinor?: number;
 }
 
 export interface ResolvedPaymentAuthorizationTerms {
@@ -252,6 +254,7 @@ export function parseStoredPaymentFacts(raw: string): PaymentFacts | undefined {
     ...(paymentEntry ? { paymentEntry } : {}),
     ...(typeof parsed.watchId === 'string' ? { watchId: parsed.watchId } : {}),
     ...(parsed.totalUnverified === true ? { totalUnverified: true as const } : {}),
+    ...(typeof parsed.higherTotalMinor === 'number' ? { higherTotalMinor: parsed.higherTotalMinor } : {}),
   };
 }
 
@@ -465,7 +468,7 @@ function parseVisibleTotalMinor(visibleTotal: string, currency: string): number 
 // A thousands group may be set off by a space, so "1 250,00" is one number and never 250,00.
 const NUMBER = String.raw`\d{1,3}(?:[ \u00A0\u202F]\d{3})+(?:[.,]\d+)?(?!\d)|\d(?:[\d.,'\u00A0\u202F]*\d)?`;
 const MONEY_PATTERN = new RegExp(
-  String.raw`(?:(?:\b[A-Z]{1,2})?\p{Sc}|\b[A-Z]{3})\s?(${NUMBER})|(${NUMBER})\s?(?:\p{Sc}|[A-Z]{3}\b)`,
+  String.raw`(?:(?:\b[A-Z]{1,2})?\p{Sc}|\b[A-Z]{3})\s?(${NUMBER})(?:\s?[A-Z]{3}\b)?|(${NUMBER})\s?(?:\p{Sc}|[A-Z]{3}\b)`,
   'gu',
 );
 
@@ -485,14 +488,25 @@ function sumsIn(text: string, currency: string): { readonly minor: number | unde
 const TOTAL_LABEL =
   /(?<!sub[\s-]?)\b(?:total|totale|totaal|gesamt\w*|summe|montant|importe|amount|due|to\s+pay|pay|charged?)\b(?:(?!\b(?:before|excluding|excl|savings|saved)\b)[^\d\n]){0,40}\n?[^\d\n]{0,10}$/iu;
 
+export interface TotalReading {
+  readonly totalVerified: boolean;
+  readonly higherTotalMinor?: number;
+}
+
 /** Whether the page's text labels this sum, and nothing above it, as what will be paid. An item price is no such proof. */
-function textShowsTotal(text: string, expected: { readonly currency: string; readonly totalMinor: number }): boolean {
-  const totals = sumsIn(text, expected.currency).filter(({ label }) => TOTAL_LABEL.test(label));
-  return (
-    expected.totalMinor !== 0 &&
-    totals.some(({ minor }) => minor === expected.totalMinor) &&
-    totals.every(({ minor }) => minor !== undefined && minor <= expected.totalMinor)
-  );
+function readTotal(text: string, expected: { readonly currency: string; readonly totalMinor: number }): TotalReading {
+  const totals = sumsIn(text, expected.currency)
+    .filter(({ label }) => TOTAL_LABEL.test(label))
+    .map(({ minor }) => minor);
+  const highest = Math.max(...totals.map((minor) => minor ?? 0));
+  return {
+    totalVerified:
+      expected.totalMinor !== 0 &&
+      totals.includes(expected.totalMinor) &&
+      !totals.includes(undefined) &&
+      highest === expected.totalMinor,
+    ...(highest > expected.totalMinor ? { higherTotalMinor: highest } : {}),
+  };
 }
 
 const RENEWS =
@@ -511,10 +525,17 @@ const ADDS_TO_ORDER =
 const GOES_AHEAD =
   /\b(?:orders?|pay\w*|purchase|buy|book(?:ing)?|reserv\w+|check\s?out|charged?|confirm\w*|proceed|continue|submit|place|sure)\b/iu;
 const UNDOES =
-  /(?<!(?:not|n['’]t|never) )\b(?:cancel|delete|remove|replace|discard|leave|change|lose)\b(?!\s+(?:within|until|up\s+to|before|any\s?time|at\s+any|later|for\s+free|free)\b)/iu;
-const PRICE_WORD = /\b(?:pay\w*|charged?|total|amount|costs?|price|fees?)\b/iu;
-const PRICE_WORD_THEN_NUMBER = /\b(?:pay\w*|charged?|total|amount|costs?|price|fees?)\s*:?\s*(?:of\s+)?\d/iu;
-const UNREAD_DIGIT = /[^\P{Nd}0-9]/u;
+  /(?<!\b(?:can|may|could|cannot|not|n['’]t|never) )\b(?:cancel|delete|remove|replace|discard|leave|change|lose)\b/iu;
+/** Numbers that are plainly no price: a card's last digits, a date, a time, or a count of people or things. */
+const NOT_A_PRICE = new RegExp(
+  [
+    String.raw`(?:\bending(?:\s+in)?|[•*]{2,})\s*\d{4}\b`,
+    String.raw`\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+20\d{2})?\b`,
+    String.raw`\b\d{1,2}(?::\d{2}(?:\s?[ap]m)?|\s?[ap]m)\b`,
+    String.raw`\b\d{1,2}\s+(?:guests?|people|persons?|adults?|children|tickets?|seats?|items?|nights?|hours?)\b`,
+  ].join('|'),
+  'giu',
+);
 
 /** Whether the question bills no differently: once the approved rhythm is taken out, no other may remain. */
 function sameCadence(question: string, { interval, intervalCount }: PaymentRecurringTerms): boolean {
@@ -531,13 +552,10 @@ function namesOnlyTheCharge(
   question: string,
   charge: { readonly totalMinor: number; readonly currency: string },
 ): boolean {
-  if (UNREAD_DIGIT.test(question)) return false;
+  const rest = question.replace(MONEY_PATTERN, ' ').replace(NOT_A_PRICE, ' ');
   const sums = sumsIn(question, charge.currency);
-  const rest = question.replace(MONEY_PATTERN, ' ');
-  if (sums.length > 0) {
-    return !PRICE_WORD_THEN_NUMBER.test(rest) && sums.every(({ minor }) => minor === charge.totalMinor);
-  }
-  return !/\d/u.test(rest) || !(PRICE_WORD.test(rest) || /\d{3}|\d[.,]\d/u.test(rest));
+  // The same sum named twice may be two charges.
+  return !/\p{Nd}/u.test(rest) && sums.length <= 1 && sums.every(({ minor }) => minor === charge.totalMinor);
 }
 
 /** Whether a site's own "are you sure" asks for the charge the principal approved and nothing else. */
@@ -563,9 +581,7 @@ export function checkPaymentVerdictAlignment(
     readonly recurring?: PaymentRecurringTerms;
   },
   pageText = '',
-):
-  | { readonly ok: true; readonly totalVerified: boolean }
-  | { readonly ok: false; readonly reason: string; readonly detail: string } {
+): ({ readonly ok: true } & TotalReading) | { readonly ok: false; readonly reason: string; readonly detail: string } {
   if (!verdict) {
     return {
       ok: false,
@@ -591,13 +607,16 @@ export function checkPaymentVerdictAlignment(
     };
   }
   const visibleTotal = typeof verdict.visible_total === 'string' ? verdict.visible_total.trim() : '';
-  const unread = () => ({
-    ok: true as const,
-    totalVerified: textShowsTotal(pageText, expected),
-  });
+  const unread = () => ({ ok: true as const, ...readTotal(pageText, expected) });
   // A free booking rarely prints a zero. No total and no charge in sight is what free looks like.
-  if (!visibleTotal && expected.totalMinor === 0)
-    return { ok: true, totalVerified: verdict.observed_action !== 'pay_or_charge' };
+  if (!visibleTotal && expected.totalMinor === 0) {
+    const { higherTotalMinor } = readTotal(pageText, expected);
+    return {
+      ok: true,
+      totalVerified: verdict.observed_action !== 'pay_or_charge' && higherTotalMinor === undefined,
+      ...(higherTotalMinor === undefined ? {} : { higherTotalMinor }),
+    };
+  }
   if (!visibleTotal) return unread();
   const conflicting = detectConflictingCurrencyHint(visibleTotal, expectedCurrency);
   if (conflicting) {
@@ -655,6 +674,8 @@ export const PAY_MESSAGES = {
   unconfirmedDetail:
     'The control was pressed and the page has not confirmed the order. Do not press it again. Look for a confirmation on the page, in the order history or by email, then call pay with operation reconcile, this attempt_id, confirmation_found true and the proof.',
   totalUnverifiedNote: 'I couldn’t read this total back from the page. Check it in the picture.',
+  higherTotalNote: (total: string): string =>
+    `The page also shows a higher total, ${total}. Check which one applies in the picture.`,
   pictureMissingNote: 'I couldn’t take a picture of this page.',
   commitIdRequired: 'A payment intent identifier is required.',
   watchSiteMismatch: 'Checkout page does not match the approved availability watch site or booking mode.',

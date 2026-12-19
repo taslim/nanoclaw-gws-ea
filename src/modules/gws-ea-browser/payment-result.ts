@@ -53,13 +53,13 @@ const IMMEDIATE_CONFIRMATION_SIGNAL_PATTERN =
 
 /** A short line that says this order went through, rather than one explaining what happens once it does. */
 const PLACED_LINE_PATTERNS: readonly RegExp[] = [
-  /^(?:thank\s+you|thanks)\b.*\b(?:order|purchase|booking|reservation)\b/iu,
+  /^(?:thank\s+you|thanks)\b(?!.*\b(?:review|check|consider|start|view|wait)\w*).*\b(?:order|purchase|booking|reservation)\b/iu,
   /\byou(?:['’]re|\s+are)\s+(?:all\s+set|booked|confirmed)\b(?!\s+to\b)/iu,
   /(?:^|\byour\s+)(?:order|purchase|booking|reservation|appointment|tickets?|seats?|table|task|visit)\b(?:\s+\S+){0,8}\s+(?:is|are|was|has\s+been|have\s+been)\s+(?:now\s+)?(?:confirmed|placed|booked|complete|completed|received)\b/iu,
   /^(?:your\s+)?(?:order|booking|reservation|appointment)\s+(?:confirmed|placed|received|complete)[.!]?$/iu,
 ];
 const CONDITIONAL_LINE_PATTERN =
-  /\b(?:sorry|unfortunately|already|by\s+(?:another|someone|others)|once|when|after|until|unless|if|before|while|not|never|unable|cannot|could|pending|will|must|to\s+be|next|continue|proceed|ready|check\s?out|finish|finali[sz]e|complete\s+your|payment\s+(?:is\s+)?(?:due|required|needed)|pay(?!\s+(?:at|on|upon|in|when|later)\b))\b|n['’]t\b/iu;
+  /\b(?:sorry|unfortunately|already|by\s+(?:another|someone|others)|once|when|after|until|unless|if|before|while|not|never|unable|cannot|could|pending|will|must|to\s+be|next|continue|proceed|ready|check\s?out|finish|finali[sz]e|complete\s+your|payment\s+(?:is\s+)?(?:due|required|needed)|pay(?!\s+(?:at|on|upon|in\s+person|when|later)\b))\b|n['’]t\b/iu;
 
 export interface PlacedNotice {
   readonly source: string;
@@ -849,7 +849,9 @@ export async function waitForPaymentResult<T>(
     if (context.remaining() > 0 || (context.signal.aborted && context.signal.reason !== 'timeout')) {
       await context.assertActive();
     }
-    const placed = await receipt(confirmations, progress.kind === 'declined' ? [] : notices);
+    // A page that still has a step to finish has placed nothing yet, whatever else it says.
+    const unfinished = progress.kind === 'declined' || progress.kind === 'details';
+    const placed = await receipt(confirmations, unfinished ? [] : notices);
     if (placed) {
       if (context.remaining() > 0 || (context.signal.aborted && context.signal.reason !== 'timeout')) {
         await context.assertActive();

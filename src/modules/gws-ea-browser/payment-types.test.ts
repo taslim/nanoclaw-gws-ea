@@ -132,6 +132,7 @@ describe('payment-types checkPaymentVerdictAlignment total parsing', () => {
     ['Total €75.00', false],
     ['Total ₺75.00', false],
     ['Total A$75.00', false],
+    ['Total $75.00 CAD', false],
     ['Total US$75.00', true],
   ])('looks an unread total up in the page text (%s)', (text, totalVerified) => {
     expect(
@@ -140,7 +141,7 @@ describe('payment-types checkPaymentVerdictAlignment total parsing', () => {
         { currency: 'USD', totalMinor: 7_500 },
         text,
       ),
-    ).toEqual({ ok: true, totalVerified });
+    ).toMatchObject({ ok: true, totalVerified });
   });
 });
 
@@ -159,12 +160,16 @@ describe('a question the site asks while the host pays', () => {
     ['Are you sure? You cannot cancel this order.', true],
     ['Cancel your existing reservation?', false],
     ['Cancel reservation?', false],
+    ['Cancel before you place this order?', false],
     ['You can cancel within 24 hours. Continue?', true],
     ['Leave this page?', false],
     ['Share your location?', false],
     ['Charge €1,250.00?', false],
     ['Charge ₺1,250.00?', false],
     ['Charge CA$1,250.00?', false],
+    ['Charge $1,250.00 CAD?', false],
+    ['Charge $1,250.00 USD?', true],
+    ['Pay $1,250.00 now and $1,250.00 at pickup?', false],
     ['Charge US$1,250.00?', true],
     ['Pay 11 250,00 USD?', false],
     ['Pay 1300?', false],
@@ -172,6 +177,8 @@ describe('a question the site asks while the host pays', () => {
     ['Confirm payment of 13?', false],
     ['Place this order for 2 guests?', true],
     ['Book for 1300?', false],
+    ['Confirm $1,250.00 payment and a fee up to 1300?', false],
+    ['Pay $1,250.00 for 2 nights from Dec 20, 2026 at 4:00 PM?', true],
     ['Pay $1,250.00 with Visa ending 4242?', true],
     ['Pay ١٣٠٠ USD?', false],
     ['Pay $1,250.00 every 2 weeks?', false],
@@ -194,6 +201,21 @@ describe('a question the site asks while the host pays', () => {
   ])('for an approved monthly charge: %s', (question, covered) => {
     const recurring = { interval: 'month', intervalCount: 1 } as const;
     expect(asksOnlyForCharge(question, { totalMinor: 125_000, currency: 'USD', recurring })).toBe(covered);
+  });
+});
+
+describe('a booking declared free', () => {
+  it.each([
+    ['Table for 2, Friday 7 PM', true],
+    ['Amount due $25.00', false],
+  ])('is checked against the page (%s)', (text, totalVerified) => {
+    expect(
+      checkPaymentVerdictAlignment(
+        { ...BASE_VERDICT, observed_action: 'submit_order_or_booking', visible_total: null },
+        { currency: 'USD', totalMinor: 0 },
+        text,
+      ),
+    ).toMatchObject({ ok: true, totalVerified });
   });
 });
 

@@ -57,6 +57,7 @@ import { readPaymentConfirmations, type PaymentConfirmationEvidence } from './pa
 import { inspectPaymentSurface, type BoundPaymentSurface } from './payment-submit.js';
 import {
   ERRAND_PAYMENT_ORIGIN_LINE,
+  formatMoney,
   overSpendLimitNote,
   parseDeclaredPaymentSummary,
   parseStoredPaymentFacts,
@@ -65,6 +66,7 @@ import {
   resolvedPaymentTerms,
   type DeclaredPaymentSummary,
   type PaymentFacts,
+  type TotalReading,
 } from './payment-types.js';
 import type { BrowserQueue } from './queue.js';
 import { boundsOf, checkWatchWindowsCalendar, getBrowserWatch, type WatchBounds } from './watch-state.js';
@@ -142,7 +144,7 @@ export function validatePurchaseRequest(content: Record<string, unknown>): Recor
     if (content.confirmation_found !== undefined && typeof content.confirmation_found !== 'boolean') {
       throw invalidArgs(PAY_MESSAGES.reconcileProof);
     }
-    if (content.confirmation_found === true && (!isRecord(content.proof) || Object.keys(content.proof).length === 0)) {
+    if (content.confirmation_found === true && (!isRecord(content.proof) || !hasText(content.proof))) {
       throw invalidArgs(PAY_MESSAGES.reconcileProof);
     }
     return {
@@ -445,6 +447,10 @@ async function reconcilePaymentAttempt(
   return matched && reconciled ? { ...outcome, order_number: matched.reference } : outcome;
 }
 
+/** Whether the proof says anything at all, rather than naming fields and leaving them blank. */
+const hasText = (proof: Record<string, unknown>): boolean =>
+  Object.values(proof).some((value) => (typeof value === 'string' ? value.trim() !== '' : typeof value === 'number'));
+
 function waitingStatus(intent: PaymentIntentRow): 'awaiting_external_approval' | 'awaiting_principal' {
   return intent.approval_mode === 'external' ? 'awaiting_external_approval' : 'awaiting_principal';
 }
@@ -693,7 +699,7 @@ export async function executeBrowserPurchase(
             },
           };
 
-          let totalVerified = true;
+          let reading: TotalReading = { totalVerified: true };
           if (coordinator && errand) {
             const aligned = await verifyPaymentCheckoutAlignment({
               context,
@@ -713,9 +719,10 @@ export async function executeBrowserPurchase(
               ...(paymentJudgeModelOverride ? { judgeModel: paymentJudgeModelOverride } : {}),
             });
             if (!aligned.ok) return alignmentStop(aligned);
-            totalVerified = aligned.totalVerified;
+            reading = aligned;
           }
 
+          const { totalVerified, higherTotalMinor } = reading;
           const facts: PaymentFacts = {
             ...charge,
             origin: new URL(liveUrl).origin,
@@ -726,6 +733,7 @@ export async function executeBrowserPurchase(
             ...(errand ? { controlEpoch: errand.control_epoch } : {}),
             ...(watchId ? { watchId } : {}),
             ...(totalVerified ? {} : { totalUnverified: true as const }),
+            ...(higherTotalMinor === undefined ? {} : { higherTotalMinor }),
           };
 
           const mandate = errand ? parseErrandMandate(errand.mandate_json) : undefined;
@@ -735,7 +743,9 @@ export async function executeBrowserPurchase(
             matchedWatchBounds !== undefined &&
             errand?.identity_context !== 'principal' &&
             (declared.totalMinor === 0 ||
-              (mandate?.spend.mode === 'up_to' && matchedWatchBounds.financial !== undefined));
+              (mandate?.spend.mode === 'up_to' &&
+                matchedWatchBounds.financial !== undefined &&
+                overSpendLimitNote(mandate, declared) === undefined));
           if (approvedByWatch) {
             return await startPaymentIntent(context, facts, paymentSurface, paymentIntentHooks(), {
               approvedByWatch: true,
@@ -747,7 +757,15 @@ export async function executeBrowserPurchase(
             picture,
             notes: [
               ...(overLimit ? [overLimit] : []),
-              ...(totalVerified ? [] : [PAY_MESSAGES.totalUnverifiedNote]),
+              ...(higherTotalMinor === undefined
+                ? totalVerified
+                  ? []
+                  : [PAY_MESSAGES.totalUnverifiedNote]
+                : [
+                    PAY_MESSAGES.higherTotalNote(
+                      `${formatMoney(higherTotalMinor, declared.currency)} ${declared.currency}`,
+                    ),
+                  ]),
               ...(picture ? [] : [PAY_MESSAGES.pictureMissingNote]),
             ],
           });

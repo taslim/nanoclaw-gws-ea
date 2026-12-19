@@ -1701,10 +1701,10 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       // The site already went ahead once, so the second question must not lead to another press.
       expect(done).toMatchObject({
         status: 'stopped',
-        cause: 'modal_dialog',
-        detail: expect.stringContaining('do not repeat'),
+        cause: 'effect_outcome_unknown',
         dialogs: [{ answer: 'cancel' }, { answer: 'ok' }, { answer: 'cancel' }],
       });
+      expect((await state.coordinator.getErrand(state.errand.id))?.effect_state).toBe('unknown');
       expect(await page.locator('#confirm').getAttribute('data-early')).toBe('false');
       expect(await pressed()).toBe('1');
       expect(await page.locator('#confirm').getAttribute('data-second')).toBeNull();
@@ -1828,6 +1828,20 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
         },
       );
       expect(deliver).not.toHaveBeenCalled();
+
+      const mirror = (transform: string) =>
+        page
+          .locator('#widget')
+          .evaluate(
+            (node, value) => node.setAttribute('style', `${node.getAttribute('style')};transform:${value}`),
+            transform,
+          );
+      await mirror('scale(-.5,.5)');
+      expect(await state.act({ kind: 'click', effect: 'book', ...onButton })).toMatchObject({
+        cause: 'unreadable_control',
+      });
+      expect(deliver).not.toHaveBeenCalled();
+      await mirror('scale(.5)');
 
       const stopped = await state.act({ kind: 'click', effect: 'book', ...onButton });
       expect(deliver.mock.calls[0]![4]).toContain('Confirm booking');

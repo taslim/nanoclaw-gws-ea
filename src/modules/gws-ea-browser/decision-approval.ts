@@ -318,8 +318,8 @@ async function sendConfirmation(
     `${lead} I press ${control ? quoted(control, 100) : 'the button shown'} on ${site}?`,
     ...(siteAsks ? [`The site then asks ${quoted(siteAsks, SITE_QUESTION_LIMIT)} and I'd answer OK.`] : []),
     consequence,
-    ...(recurring ? ['The page mentions a charge that repeats.'] : []),
-    `If you approve by ${deadline}, I'll do it once. I'll ask separately before paying for anything.`,
+    ...(recurring ? ['The page mentions a charge that repeats, so this may agree to it.'] : []),
+    `If you approve by ${deadline}, I'll do it once.${recurring ? '' : " I'll ask separately before paying for anything."}`,
   ].join('\n');
   return requestApproval({
     session,

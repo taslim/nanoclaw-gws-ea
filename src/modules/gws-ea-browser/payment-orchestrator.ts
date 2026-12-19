@@ -86,6 +86,7 @@ import {
   PAY_MESSAGES,
   PAYMENT_APPROVAL_TTL_MS,
   asksOnlyForCharge,
+  type TotalReading,
   recurringCadence,
   resolvedPaymentTerms,
   type PaymentFacts,
@@ -1110,7 +1111,7 @@ export async function locatePaymentSubmitControl(
 }
 
 export type PaymentAlignmentCheckResult =
-  | { readonly ok: true; readonly totalVerified: boolean }
+  | ({ readonly ok: true } & TotalReading)
   | {
       readonly ok: false;
       readonly kind:
@@ -1205,12 +1206,10 @@ export async function verifyPaymentCheckoutAlignment(input: {
     };
   }
   let terms = checkPaymentVerdictAlignment(verdict, input.expectedTerms);
-  if (terms.ok && !terms.totalVerified) {
+  if (terms.ok && (!terms.totalVerified || input.expectedTerms.totalMinor === 0)) {
     terms = checkPaymentVerdictAlignment(verdict, input.expectedTerms, await readCheckoutText(input.page));
   }
-  return terms.ok
-    ? { ok: true, totalVerified: terms.totalVerified }
-    : { ok: false, kind: 'drift', reason: terms.reason, detail: terms.detail };
+  return terms.ok ? terms : { ok: false, kind: 'drift', reason: terms.reason, detail: terms.detail };
 }
 
 async function readCheckoutText(page: Page): Promise<string> {
@@ -1373,6 +1372,17 @@ export async function verifyCheckoutBeforePaymentCommit(
                 ? 'checkout_lapsed'
                 : 'checkout_changed';
         return { ok: false, status, reason: aligned.reason, detail: aligned.detail };
+      }
+      if (
+        aligned.higherTotalMinor !== undefined &&
+        aligned.higherTotalMinor > Math.max(approvedFacts.totalMinor, approvedFacts.higherTotalMinor ?? 0)
+      ) {
+        return {
+          ok: false,
+          status: 'checkout_changed',
+          reason: 'total_increased',
+          detail: `The page now shows a higher total, ${formatMoney(aligned.higherTotalMinor, approvedFacts.currency)} ${approvedFacts.currency}.`,
+        };
       }
       if (!aligned.totalVerified && !approvedFacts.totalUnverified) {
         return {

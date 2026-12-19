@@ -1466,6 +1466,14 @@ describe.skipIf(!chromePath)('lean pay tool end-to-end in real Chromium on arbit
         ),
       ).toMatchObject({ status: 'stopped', cause: 'effect_outcome_unknown' });
 
+      expect(() =>
+        validatePurchaseRequest({
+          operation: 'reconcile',
+          attempt_id: String(asked.intent_id),
+          confirmation_found: true,
+          proof: { reference: ' ' },
+        }),
+      ).toThrow(/needs proof/u);
       const settled = await executeBrowserPurchase(
         makeLiveContext(),
         validatePurchaseRequest({
@@ -1524,7 +1532,8 @@ describe.skipIf(!chromePath)('lean pay tool end-to-end in real Chromium on arbit
     it.each([
       ['a slot lost to someone else', '', '<p>Sorry, this table has been booked by another guest.</p>'],
       ['a step that is ready for payment', '', '<h1>You’re all set to pay</h1>'],
-      ['a step that still asks for payment', '', '<h1>You’re all set. Please pay now.</h1>'],
+      ['thanks for something other than the order', '', '<p>Thank you for reviewing your order</p>'],
+      ['a step that still asks for payment', '', '<h1>You’re all set. Please pay in full.</h1>'],
       [
         'an older notice that outlives another one',
         '<p>Your booking is confirmed</p><p>Your visit is booked</p>',
@@ -1584,6 +1593,23 @@ describe.skipIf(!chromePath)('lean pay tool end-to-end in real Chromium on arbit
       expect(second).toMatchObject({ status: 'awaiting_principal' });
       expect(await answer('reject')).toBe('accepted');
       expect(await commit(second.intent_id)).toMatchObject({ status: 'withdrawn' });
+      expect(orders).toBe(0);
+    }, 30_000);
+
+    it('does not press when a higher total appears after an approval that could not read it', async () => {
+      includePage = {
+        '/review': `<!doctype html><body><p id="due">Order total $95.00</p><button onclick="${placing('')}">Confirm and chat</button></body>`,
+      };
+      await act([{ kind: 'navigate', url: 'https://books.example/review' }]);
+      const unread = makeJudgeVerdict({ ...charged, visible_total: null, visible_currency: null });
+      configurePaymentJudgeModelForTests(unread);
+      const asked = await pay('Confirm and chat', '75.00', unread, { payment_method: 'Visa ending in 4242' });
+      expect(JSON.stringify(deliver.mock.calls[0])).toContain('higher total, $95.00 USD');
+      await answer('approve');
+      await page.locator('#due').evaluate((due) => {
+        due.textContent = 'Order total $99.00';
+      });
+      expect(await commit(asked.intent_id)).toMatchObject({ status: 'checkout_changed', reason: 'total_increased' });
       expect(orders).toBe(0);
     }, 30_000);
 

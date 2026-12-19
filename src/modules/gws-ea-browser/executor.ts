@@ -585,9 +585,12 @@ async function pressApproved(
         () => true,
         () => false,
       );
-      if (!ready || !(await verifyPinnedHandleWitness(page, witness)).ok) return 'changed';
+      if (!ready) return 'changed';
     }
-    if (!(await authorized()) || !approved.current()) return 'changed';
+    // The control is compared last, so nothing can swap it while the approval is being checked.
+    if (!(await authorized())) return 'changed';
+    if (witness && !(await verifyPinnedHandleWitness(page, witness)).ok) return 'changed';
+    if (!approved.current()) return 'changed';
     return press().then(
       () => 'activated' as const,
       () => 'uncertain' as const,
@@ -754,9 +757,9 @@ class BatchDialogs {
     return declined;
   }
 
-  /** Whether the site already had its OK, so pressing again could do the same thing twice. */
-  get answeredOk(): boolean {
-    return this.wentAhead;
+  /** Whether the site had its OK and was then refused something more, so pressing again could act twice. */
+  get stoppedHalfway(): boolean {
+    return this.wentAhead && this.declined !== undefined;
   }
 
   leave(): void {
@@ -1120,6 +1123,8 @@ async function executeLeanBatch(
           } finally {
             dialogs.disarm();
           }
+          // The site went ahead on its OK and then wanted more, so the effect on record has to stay open.
+          if (dialogs.stoppedHalfway) throw new Error('declined_after_ok');
         });
       };
 
@@ -1578,17 +1583,9 @@ async function executeLeanBatch(
         }
 
         dialogs.disarm();
+        if (dialogs.stoppedHalfway) throw mapAdmitDenial('effect_outcome_unknown');
         const question = dialogs.takeDeclined();
-        if (question && INPUT_KINDS.has(action.kind)) {
-          if (dialogs.answeredOk) {
-            throw new LeanBatchStop(
-              'needs_principal',
-              'modal_dialog',
-              'The host gave the approved answer, then the page asked something more and was told no. Part of this may have gone through, so do not repeat it. Observe what the page shows first.',
-            );
-          }
-          throw await declinedQuestionStop(question, askWith);
-        }
+        if (question && INPUT_KINDS.has(action.kind)) throw await declinedQuestionStop(question, askWith);
 
         results[index] = { index, status: 'completed', ...data };
 

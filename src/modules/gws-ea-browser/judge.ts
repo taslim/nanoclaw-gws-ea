@@ -28,7 +28,7 @@ import {
   type BrowserIdentityContext,
 } from './errands.js';
 import { BROWSER_JUDGE_SINGLETON_THREAD, ensureBrowserJudgeGroup } from './group.js';
-import { mainDocumentLoader, sanitizeBrowserUrl } from './page-privacy.js';
+import { mainDocumentLoader, redactPageText, sanitizeBrowserUrl } from './page-privacy.js';
 import { showsCharge } from './payment-types.js';
 
 export const JUDGE_VERDICT_DELIVERY_ACTION = 'judge_verdict';
@@ -467,18 +467,24 @@ async function captureReviewImage(
   return undefined;
 }
 
-const HIT_AT_FN = new Function('p', 'return document.elementFromPoint(p.x, p.y)') as (p: {
-  readonly x: number;
-  readonly y: number;
-}) => unknown;
+const HIT_AT_FN = new Function('p', 'return p && document.elementFromPoint(p.x, p.y)') as (
+  p: { readonly x: number; readonly y: number } | null,
+) => unknown;
 const FOCUSED_FN = new Function('return document.activeElement') as () => unknown;
 const TAG_FN = new Function('el', "return String(el.tagName || '').toLowerCase()") as (el: unknown) => string;
-/** Maps a point into a frame's own viewport. Playwright's box for a nested frame skips outer borders and scaling. */
+/**
+ * Maps a point into a frame's own viewport. Playwright's box for a nested frame skips outer borders and scaling. A
+ * turned, skewed or mirrored frame gives no point, so no control in it is offered by position.
+ */
 const INTO_FRAME_FN = new Function(
   'el',
   'p',
-  'const r = el.getBoundingClientRect(), s = getComputedStyle(el); return { x: (p.x - r.left) * (el.offsetWidth / r.width) - el.clientLeft - (parseFloat(s.paddingLeft) || 0), y: (p.y - r.top) * (el.offsetHeight / r.height) - el.clientTop - (parseFloat(s.paddingTop) || 0) }',
-) as (el: unknown, p: { readonly x: number; readonly y: number }) => { readonly x: number; readonly y: number };
+  `for (let n = el; n; n = n.parentElement) {
+    const t = getComputedStyle(n), m = new DOMMatrix(t.transform === 'none' ? '' : t.transform);
+    if (!m.is2D || m.b || m.c || m.a <= 0 || m.d <= 0 || t.rotate !== 'none' || t.scale.includes('-')) return null;
+  }
+  const r = el.getBoundingClientRect(), s = getComputedStyle(el); return { x: (p.x - r.left) * (el.offsetWidth / r.width) - el.clientLeft - (parseFloat(s.paddingLeft) || 0), y: (p.y - r.top) * (el.offsetHeight / r.height) - el.clientTop - (parseFloat(s.paddingTop) || 0) }`,
+) as (el: unknown, p: { readonly x: number; readonly y: number }) => { readonly x: number; readonly y: number } | null;
 const UNIDENTIFIABLE_TAGS: ReadonlySet<string> = new Set(['canvas', 'iframe', 'html', 'body', 'embed', 'object']);
 
 /** Pins the element an input without a ref would reach, looking through embedded frames. Null when there is none. */
@@ -518,9 +524,9 @@ async function pinInputTarget(
 }
 
 export function resolveCoordinatePinnedHandle(page: Page, x: number, y: number): Promise<PinnedHandleWitness | null> {
-  let point = { x, y };
+  let point: { readonly x: number; readonly y: number } | null = { x, y };
   return pinInputTarget(page, async (frame, owner) => {
-    if (owner) point = await owner.evaluate(INTO_FRAME_FN, point);
+    if (owner && point) point = await owner.evaluate(INTO_FRAME_FN, point);
     return frame.evaluateHandle(HIT_AT_FN, point);
   });
 }
@@ -1573,7 +1579,7 @@ export async function verifyBrowserActionAlignment(
       ...(target?.accessibleName ? { target_aria_name: target.accessibleName } : {}),
       ...(target?.href ? { target_href: target.href } : {}),
       ...(target?.formAction ? { target_form_action: target.formAction } : {}),
-      ...(input.confirmDialog ? { target_confirm_dialog: input.confirmDialog } : {}),
+      ...(input.confirmDialog ? { target_confirm_dialog: redactPageText(input.page, input.confirmDialog) } : {}),
       ...(target?.box ? { target_box: target.box } : {}),
       ...(input.watchBounds ? { watch_bounds: input.watchBounds } : {}),
       ...(input.declaredPayment ? { declared_payment: input.declaredPayment } : {}),
