@@ -1743,6 +1743,22 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       expect(await pressed()).toBe('1');
     });
 
+    it.each([
+      [250, 'sent'],
+      [320, undefined],
+    ])('names a control in full on the card or not at all (%i characters)', async (length, sent) => {
+      const name = `Confirm booking ${'x'.repeat(length - 16)}`;
+      const state = await asking();
+      await page.locator('#confirm').evaluate((button, text) => {
+        button.textContent = text;
+      }, name);
+      await page.locator('#confirm').focus();
+      const stopped = await state.act({ kind: 'key', key: 'Enter', effect: 'book' });
+      expect(stopped).toMatchObject({ cause: 'judge_confirm' });
+      if (sent) expect(deliver.mock.calls[0]![4]).toContain(name);
+      else expect(deliver).not.toHaveBeenCalled();
+    });
+
     it('keeps a control it cannot name out of chat, where nothing would say which one is meant', async () => {
       const unnamed = await asking(
         BOOKING.replace('Confirm booking', '<i></i>').replace(

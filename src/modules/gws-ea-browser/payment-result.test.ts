@@ -138,6 +138,19 @@ describe('payment-result checkout frame scoping', () => {
     expect(waited).toEqual(line ? { kind: 'placed', placed: line } : { kind: 'unconfirmed' });
   });
 
+  it('remembers a booking confirmed earlier beside a payment that was still processing', async () => {
+    const frame = fakeFrame(
+      'https://shop.atelier.example/checkout',
+      'Your booking is confirmed\nProcessing your payment',
+    );
+    Object.assign(frame, { parentFrame: () => null });
+    const baseline = await readPaymentBaseline(fakePage([frame]), {
+      site: 'atelier.example',
+      origin: 'https://shop.atelier.example',
+    });
+    expect([...baseline.notices]).toEqual(['Your booking is confirmed']);
+  });
+
   it.each([
     ['Payment successful', 'Your booking is confirmed'],
     ['Processing your payment', undefined],

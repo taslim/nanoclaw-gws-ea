@@ -24,7 +24,7 @@ import {
   type BrowserDecisionRow,
   type BrowserErrandRow,
 } from './errands.js';
-import type { BrowserJudgeVerdict, ObservedActionKind } from './judge.js';
+import { CONTROL_NAME_LIMIT, type BrowserJudgeVerdict, type ObservedActionKind } from './judge.js';
 import { browserDocumentIdentity, pageMayShowSecret } from './page-privacy.js';
 import { ERRAND_PAYMENT_ORIGIN_LINE } from './payment-types.js';
 import { formatPrincipalTime, safePrincipalClock } from './takeover-clock.js';
@@ -59,7 +59,7 @@ const consequences: Partial<Record<ObservedActionKind, string>> = {
   uncertain: 'I could not tell exactly what this does.',
 };
 
-const SITE_TEXT_LIMIT = 300;
+const SITE_QUESTION_LIMIT = 300;
 const containsLink = /(?:https?:|www\.|[?#]\S+=|\S+\.\w+\/\S*)/iu;
 
 export function describeConfirmation(
@@ -73,9 +73,9 @@ export function describeConfirmation(
   const observed = consequences[verdict.observed_action];
   if (!observed || !url || !/^https?:$/u.test(url.protocol)) return undefined;
   // An answer given in chat must cover the whole question, so one that cannot be shown goes to the browser page.
-  if (siteAsks && (siteAsks.length > SITE_TEXT_LIMIT || containsLink.test(siteAsks))) return undefined;
+  if (siteAsks && (siteAsks.length > SITE_QUESTION_LIMIT || containsLink.test(siteAsks))) return undefined;
   // The picture does not mark the control, so a card that cannot name it in full would not say what it approves.
-  if (!label.trim() || label.length > SITE_TEXT_LIMIT || containsLink.test(label)) return undefined;
+  if (!label.trim() || label.length > CONTROL_NAME_LIMIT || containsLink.test(label)) return undefined;
   const slight = /^(?:browse_or_filter|form_fill_or_select|uncertain)$/u.test(verdict.observed_action);
   return {
     site: url.hostname,
@@ -315,8 +315,8 @@ async function sendConfirmation(
   const { site, control, siteAsks, recurring, consequence } = confirmation;
   const lead = containsLink.test(errand.title) ? 'May' : `For ${quoted(errand.title, 120)}, may`;
   const question = [
-    `${lead} I press ${quoted(control, SITE_TEXT_LIMIT)} on ${site}?`,
-    ...(siteAsks ? [`The site then asks ${quoted(siteAsks, SITE_TEXT_LIMIT)} and I'd answer OK.`] : []),
+    `${lead} I press ${quoted(control, CONTROL_NAME_LIMIT)} on ${site}?`,
+    ...(siteAsks ? [`The site then asks ${quoted(siteAsks, SITE_QUESTION_LIMIT)} and I'd answer OK.`] : []),
     consequence,
     ...(recurring ? ['The page mentions a charge that repeats, so this may agree to it.'] : []),
     `If you approve by ${deadline}, I'll do it once.${recurring ? '' : " I'll ask separately before paying for anything."}`,

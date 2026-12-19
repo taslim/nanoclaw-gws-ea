@@ -320,13 +320,15 @@ interface RawHandleFacts {
   readonly documentStart: number;
 }
 
+/** The longest name an approval card shows. One character more is read, so that a longer one can be told apart. */
+export const CONTROL_NAME_LIMIT = 300;
 const READ_HANDLE_FACTS_FN = new Function(
   'el',
   `if(!el||!el.isConnected)return{connected:false,tag:'',role:'',accessibleName:'',href:'',formAction:'',textContent:'',documentStart:0};
 const tag=String(el.tagName||'').toLowerCase(),er=el.getAttribute('role')||'';
 const role=er||(tag==='button'?'button':tag==='a'&&el.hasAttribute('href')?'link':tag==='select'?'combobox':tag==='input'?'input:'+String(el.getAttribute('type')||'text').toLowerCase():tag);
 const text=String(el.textContent||'').replace(/\\s+/gu,' ').trim().slice(0,240);
-const accessibleName=(${ACTION_LABEL_SOURCE})(el).slice(0,200);
+const accessibleName=(${ACTION_LABEL_SOURCE})(el).slice(0,${CONTROL_NAME_LIMIT + 1});
 const href=tag==='a'?String(el.href||''):String(el.getAttribute('href')||'');
 const formEl=tag==='button'||tag==='input'?el.form:el.closest('form');
 const formAction=String((tag==='button'||tag==='input'?el.getAttribute('formaction'):null)||(formEl?formEl.getAttribute('action'):'')||'');

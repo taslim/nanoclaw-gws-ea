@@ -166,6 +166,9 @@ interface FrameObservation {
   readonly confirmationReadable: boolean;
   readonly coveredFrameDocument?: readonly [Frame, string];
   readonly mainFrameUrl?: string;
+  /** Every line that says an order was placed, so that one seen before the press is never taken for a new one. */
+  readonly placedLines?: readonly string[];
+  /** Those lines where the page they are on can vouch for this order. */
   readonly notices?: readonly PlacedNotice[];
 }
 
@@ -749,16 +752,14 @@ async function observeFrame(
   }
   const isMainFrame = typeof frame.parentFrame === 'function' ? frame.parentFrame() === null : false;
   const placedLines =
-    scope.confirmationAllowed &&
-    (isMainFrame || !scope.merchant) &&
-    !isOrderHistoryUrl(url) &&
-    !showsOrderHistory(doc.headings) &&
-    !showsProcessing(doc.text)
+    scope.confirmationAllowed && (isMainFrame || !scope.merchant) && !isOrderHistoryUrl(url)
       ? placedNoticeLines(doc.text)
       : [];
+  const vouches = !showsOrderHistory(doc.headings) && !showsProcessing(doc.text);
   return {
     progress,
-    notices: placedLines.map((line) => ({ source: url, line })),
+    placedLines,
+    notices: vouches ? placedLines.map((line) => ({ source: url, line })) : [],
     confirmations: scope.confirmationAllowed ? extractConfirmations(url, doc, frame) : [],
     confirmationReadable: true,
     ...(scope.confirmationAllowed && doc.documentToken
@@ -800,6 +801,7 @@ async function observePayment(
     confirmations: observations.flatMap((observation) => observation.confirmations),
     complete: observations.every((observation) => observation.confirmationReadable),
     coveredFrameDocuments,
+    placedLines: observations.flatMap((observation) => observation.placedLines ?? []),
     notices: observations.flatMap((observation) => observation.notices ?? []),
     ...(mainFrameUrl ? { mainFrameUrl } : {}),
   };
@@ -808,14 +810,14 @@ async function observePayment(
 export async function readPaymentBaseline(page: Page, checkout: CheckoutScope): Promise<PaymentBaseline> {
   const first = await observePayment(page, checkout, { stampDocumentTokens: true });
   const confirmations = new Set(first.confirmations.map((entry) => entry.reference));
-  const notices = new Set(first.notices.map(({ line }) => line));
+  const notices = new Set(first.placedLines);
   let latest = first;
   if (!first.complete && !page.isClosed()) {
     await delay(50);
     if (!page.isClosed()) {
       latest = await observePayment(page, checkout, { stampDocumentTokens: true });
       for (const entry of latest.confirmations) confirmations.add(entry.reference);
-      for (const { line } of latest.notices) notices.add(line);
+      for (const line of latest.placedLines) notices.add(line);
     }
   }
   return {
