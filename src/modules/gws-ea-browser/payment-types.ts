@@ -474,8 +474,8 @@ function sumsIn(
 const TOTAL_LABEL =
   /(?<!sub[\s-]?)\b(?:total|totale|totaal|gesamt\w*|summe|montant|importe|amount|due|to\s+pay|pay|charged?)\b(?:(?!\b(?:before|excluding|excl|savings|saved)\b)[^\d\n]){0,40}\n?[^\d\n]{0,10}$/iu;
 
-/** A sum with cents but no currency, as on a page that names its currency elsewhere. */
-const BARE_AMOUNT = /(?<![\d.,])\d[\d.,]*[.,]\d{2}(?![\d.,])/gu;
+/** A number with cents, or one that ends its line, as on a page that names its currency elsewhere. */
+const BARE_AMOUNT = /(?<![\d.,])\d[\d.,]*(?:(?<=[.,]\d{2})(?![\d.,])|(?=[ \t]*$))/gmu;
 
 export interface TotalReading {
   readonly totalVerified: boolean;
@@ -505,10 +505,12 @@ function readTotal(
   };
 }
 
-const labelsBareAmount = (text: string): boolean =>
-  [...text.matchAll(BARE_AMOUNT)].some(
-    ({ 0: amount, index }) => /[1-9]/u.test(amount) && TOTAL_LABEL.test(text.slice(Math.max(0, index - 80), index)),
+function labelsBareAmount(text: string): boolean {
+  const numbers = text.replace(NOT_A_PRICE, ' ');
+  return [...numbers.matchAll(BARE_AMOUNT)].some(
+    ({ 0: amount, index }) => /[1-9]/u.test(amount) && TOTAL_LABEL.test(numbers.slice(Math.max(0, index - 80), index)),
   );
+}
 
 const RENEWS =
   /\b(?:renew\w*|recurring|subscri\w+|daily|weekly|(?:bi-?|semi-?)?(?:monthly|weekly|annual\w*)|yearly|quarterly|fortnightly|(?:per|every|each) (?:\w+ )?(?:days?|weeks?|months?|quarters?|years?)|a (?:day|week|month|quarter|year))\b|\/\s*(?:day|week|wk|month|mo|year|yr)\b/iu;
@@ -526,9 +528,12 @@ const ADDS_TO_ORDER =
 const GOES_AHEAD =
   /\b(?:orders?|pay\w*|purchase|buy|book(?:ing)?|reserv\w+|check\s?out|charged?|confirm\w*|proceed|continue|submit|place|sure)\b/iu;
 const UNDOES = /(?<!\b(?:cannot|not|never) |n['’]t )\b(?:cancel|delete|remove|replace|discard|leave|change|lose)\b/iu;
-/** Terms, such as "you can cancel until Friday". Without the limit it could be the very thing being asked. */
+/**
+ * A sentence of terms, such as "You can cancel until Friday". Within another sentence, or without the limit, it could
+ * be the very thing being asked.
+ */
 const STATES_TERMS =
-  /\byou (?:can|may) (?:cancel|change)(?: (?:it|this|your \w+))? (?:within|until|up to|any ?time|at any time|later|for free)\b/giu;
+  /(?<=^|[.!?\n]\s*)you (?:can|may) (?:cancel|change)(?: (?:it|this|your \w+))? (?:within|until|up to|any ?time|at any time|later|for free)\b/giu;
 /** Numbers that are plainly no price: a card's last digits, a date, a time, or a count of people or things. */
 const NOT_A_PRICE = new RegExp(
   [
@@ -566,8 +571,8 @@ export function asksOnlyForCharge(
   question: string,
   charge: { readonly totalMinor: number; readonly currency: string; readonly recurring?: PaymentRecurringTerms },
 ): boolean {
-  if (!GOES_AHEAD.test(question) || UNDOES.test(question.replace(STATES_TERMS, ' ')) || ADDS_TO_ORDER.test(question))
-    return false;
+  const asked = question.replace(STATES_TERMS, ' ');
+  if (!GOES_AHEAD.test(asked) || UNDOES.test(asked) || ADDS_TO_ORDER.test(question)) return false;
   if (!charge.recurring) return !RENEWS.test(question) && namesOnlyTheCharge(question, charge);
   const rest = withoutCadence(question, charge.recurring);
   return !NAMES_A_RHYTHM.test(rest) && namesOnlyTheCharge(rest, charge);
