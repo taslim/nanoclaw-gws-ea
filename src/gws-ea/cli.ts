@@ -69,7 +69,7 @@ import {
   reserveInstance,
   type InstanceOperation,
 } from './journal.js';
-import { type OperationIntent, readOperationRecord } from './operation.js';
+import { type OperationIntent, OperationRecoveryError, readOperationRecord } from './operation.js';
 import { resolveControlPlanePaths, type ControlPlanePaths } from './paths.js';
 import { googleConnectionResources } from './google-connection.js';
 import {
@@ -109,6 +109,7 @@ import {
 } from './remove.js';
 import {
   localTimezone,
+  restoredOnecliDetails,
   rollBack,
   rollbackPreviewLines,
   type RollbackOutcome,
@@ -257,7 +258,7 @@ export interface CliRuntime {
   confirmUpdateAll?: (plan: UpdateAllPlan) => Promise<boolean>;
   /** The central migrations `update --all`'s plan names; absent, this tool's registered migrations. */
   releaseMigrations?: () => Promise<readonly string[]>;
-  /** Asks before a rollback restores the pre-update snapshot; absent means that restore requires `--yes`. */
+  /** Asks once before restoring assistant state or OneCLI. Unattended restores need `--yes`. */
   confirmRollback?: (preview: RollbackPreview) => Promise<boolean>;
   update?: UpdateSeams;
   /** The checkout this tool runs from, which only the launcher names: a stray NanoClaw install there is removed. */
@@ -696,6 +697,7 @@ class Cli {
           instruction: 'Inspect the failure and supplied creation inputs before starting a new creation.',
         },
       ];
+    if (error instanceof OperationRecoveryError) return [{ kind: 'command', argv: error.nextCommand }];
     if (isStateRefusal(error))
       return state.instanceId ? [{ kind: 'command', argv: ['gws-ea', 'status', '--id', state.instanceId] }] : [];
     const command = plan.command === 'create' ? 'resume' : plan.command;
@@ -1410,8 +1412,8 @@ class Cli {
   }
 
   /**
-   * Also settles what the record says is unfinished. A restore of the pre-update snapshot is shown first and needs
-   * `--yes` or a terminal's confirmation; a code-only rollback loses nothing and is not asked about.
+   * Also settles unfinished operations. Rollback previews any database restore and requires
+   * `--yes` or a terminal's confirmation. A release switch alone needs neither.
    */
   async #rollbackWork({ reporter, state }: Session, instanceId: string, options: CommandOptions): Promise<Outcome> {
     const { serviceHelpers, upsertEnvVars, hostStatus, confirmRollback } = this.#runtime;
@@ -1795,7 +1797,7 @@ class Cli {
         return { status: 'done', exitCode: EXIT_CODES.busy };
       }
       // Retrying cannot help, and this command's own rerun is not the way on.
-      if (isStateRefusal(error)) {
+      if (error instanceof OperationRecoveryError || isStateRefusal(error)) {
         presenter.report({ outcome: 'failed', headline: safeErrorMessage(error), details: log });
         return { status: 'done', exitCode: EXIT_CODES.failed };
       }
@@ -1872,11 +1874,16 @@ function rollbackOutcome(instanceId: string, outcome: RollbackOutcome, timezone:
         message: `Assistant ${instanceId} was rolled back to ${releaseLine(outcome.to)}.`,
         details: [
           ...(outcome.mode === 'code_only'
-            ? ['Only its code went back: every conversation, memory, and setting since the update was kept.']
+            ? [
+                outcome.onecliDatabase === 'snapshot'
+                  ? 'The assistant kept its conversations and memory.'
+                  : 'Only its code went back: every conversation, memory, and setting since the update was kept.',
+              ]
             : [
                 `Its snapshot from ${formatLocalTime(outcome.snapshotAt, timezone)} was restored.`,
-                `What it recorded since on ${releaseLine(outcome.from)} is kept in ${outcome.keptAt} until another snapshot restore replaces it, or the assistant is removed.`,
+                `What it recorded since on ${releaseLine(outcome.from)} is kept in ${outcome.keptAt} until a later quarantine replaces it or the assistant is removed.`,
               ]),
+          ...restoredOnecliDetails(outcome),
           ...signInDetails(outcome.signInNeeded),
         ],
       };

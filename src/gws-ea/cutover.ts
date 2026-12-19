@@ -14,9 +14,16 @@ import { CHAT_HEALTH_ARGS, chatReceiving, parseChatHealth } from './chat-health.
 import { observeLiveCheckout } from './checkout.js';
 import { runStep, type StepReporter } from './events.js';
 import { loadCreatedRuntime, type InstanceOperation } from './journal.js';
-import { readKeptRelease } from './kept-release.js';
+import { keptReleaseFiles, readKeptRelease, readReleaseReceipt } from './kept-release.js';
 import { runInstanceNclJson, type InstanceNclOptions } from './ncl.js';
-import { observeOnecliRuntime, reconcileOnecliRuntime } from './onecli.js';
+import {
+  backupOnecliDatabase,
+  instanceOnecliImages,
+  observeOnecliRuntime,
+  reconcileOnecliRuntime,
+  restoreOnecliDatabase,
+  type OnecliBackupPurpose,
+} from './onecli.js';
 import type { OnecliPins, OnecliRuntimeLayout } from './onecli-compose.js';
 import {
   addFollowUps,
@@ -459,6 +466,10 @@ export interface CutoverOnecli {
   reverify(layout: OnecliRuntimeLayout, pins: OnecliPins): Promise<void>;
   /** Health only, never repairing, once a release serves. */
   observe(layout: OnecliRuntimeLayout, pins: OnecliPins): Promise<Observation>;
+  /** Stop app/gateway and dump OneCLI Postgres atomically to `backupFile`. */
+  backupDatabase(layout: OnecliRuntimeLayout, backupFile: string, purpose: OnecliBackupPurpose): Promise<void>;
+  /** Stop app/gateway and restore OneCLI Postgres from `backupFile`. */
+  restoreDatabase(layout: OnecliRuntimeLayout, backupFile: string): Promise<void>;
 }
 
 export interface CutoverSeams {
@@ -496,6 +507,23 @@ export interface CutoverHost {
   readonly onecli: OnecliRuntimeLayout;
   readonly service: InstanceServiceControl;
   readonly uid: number | undefined;
+}
+
+export async function releasePins(host: CutoverHost, release: ReleaseCoordinates): Promise<OnecliPins> {
+  const { onecli } = await readReleaseReceipt(host.operation.paths, host.runtime, release.deployed_commit);
+  return { gateway: onecli.gateway };
+}
+
+/**
+ * Postgres may need to be restored before the switch can replace a broken
+ * live Compose file. Keep the same project, secrets, and working directory,
+ * but run database commands with the verified file of the release we left.
+ */
+export async function databaseGateway(host: CutoverHost, release: ReleaseCoordinates): Promise<OnecliRuntimeLayout> {
+  const kept = keptReleaseFiles(host.layout.kept(releaseName(release.deployed_commit)));
+  const layout = { ...host.onecli, composeFile: kept.compose };
+  await instanceOnecliImages(layout, await releasePins(host, release));
+  return layout;
 }
 
 async function readCutoverRuntime(
@@ -568,15 +596,14 @@ function onecliBoundaries({ run, dependencies }: CutoverHost) {
   return {
     dockerCommandRunner: run,
     ...(dependencies.ambientEnv ? { ambientEnv: dependencies.ambientEnv } : {}),
+    ...(dependencies.fetch ? { fetch: dependencies.fetch } : {}),
+    ...(dependencies.service?.sleep ? { sleep: dependencies.service.sleep } : {}),
   };
 }
 
 export function cutoverOnecli(host: CutoverHost): CutoverOnecli {
   const { dependencies } = host;
-  const boundaries = {
-    ...onecliBoundaries(host),
-    ...(dependencies.fetch ? { fetch: dependencies.fetch } : {}),
-  };
+  const boundaries = onecliBoundaries(host);
   return {
     reverify:
       dependencies.onecli?.reverify ??
@@ -585,6 +612,12 @@ export function cutoverOnecli(host: CutoverHost): CutoverOnecli {
         await reconcileOnecliRuntime(layout, pins, boundaries);
       }),
     observe: dependencies.onecli?.observe ?? ((layout, pins) => observeOnecliRuntime(layout, pins, boundaries)),
+    backupDatabase:
+      dependencies.onecli?.backupDatabase ??
+      ((layout, backupFile, purpose) => backupOnecliDatabase(layout, backupFile, purpose, boundaries)),
+    restoreDatabase:
+      dependencies.onecli?.restoreDatabase ??
+      ((layout, backupFile) => restoreOnecliDatabase(layout, backupFile, boundaries)),
   };
 }
 
@@ -674,7 +707,7 @@ export async function startRelease(host: CutoverHost, definitionChanged: boolean
 
 /**
  * Serve `move.from` again after an operation stopped short of `move.to` serving. While the live link still names
- * `move.from`, nothing of its own was touched except any recorded Node.js path change written before `pointCurrent`,
+ * `move.from` and there is no pending restore, nothing of its own was touched except any recorded Node.js path change,
  * so `move.node_path.from` (in `runtime.json` and `move.from`'s kept service definition) is restored when present and
  * its host is started. Otherwise the assistant is fenced again, `beforeSwitch` runs (a rollback puts its state back),
  * and the switch puts `move.from`'s kept files back over what the operation applied.
@@ -688,7 +721,8 @@ export async function serveLeftRelease(
   },
   beforeSwitch?: () => Promise<void>,
 ): Promise<void> {
-  if ((await readCurrent(host.layout)) === releaseName(move.from.deployed_commit)) {
+  const current = await readCurrent(host.layout);
+  if (!beforeSwitch && current === releaseName(move.from.deployed_commit)) {
     let definitionChanged = false;
     if (move.node_path) {
       const restored = await updateInstanceRuntimeNodePath(host.runtime, move.node_path.from);

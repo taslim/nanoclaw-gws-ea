@@ -17,7 +17,7 @@ import {
   readKeptHostEnvironment,
   readKeptRelease,
 } from './kept-release.js';
-import { restoreReleaseGateway, type OnecliRuntimeDependencies } from './onecli.js';
+import { restoreReleaseGateway, type GrantConversionDependencies } from './onecli.js';
 import { renderOnecliCompose, type OnecliRuntimeLayout } from './onecli-compose.js';
 import { resolveWrapperGatewayImage } from './onecli-gateway-image.js';
 import type { ControlPlanePaths } from './paths.js';
@@ -171,7 +171,7 @@ export interface ReleaseFilesTarget {
 export async function applyReleaseFiles(
   target: ReleaseFilesTarget,
   dependencies: InstanceRuntimeDependencies,
-  onecliDependencies: Pick<OnecliRuntimeDependencies, 'dockerCommandRunner' | 'ambientEnv'> = {},
+  onecliDependencies: GrantConversionDependencies = {},
 ): Promise<{ readonly definitionChanged: boolean }> {
   const { runtime, onecli, commit } = target;
   const layout = instanceLayout(runtime.instance_root);

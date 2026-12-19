@@ -126,6 +126,7 @@ describe('disconnectOperatorServer', () => {
     credentials.hold('secret-ledgerly', SENTINEL_NAME, LEDGERLY_HOST);
     credentials.hold('secret-app', appCredentialName('5b0d7f3e-2c4a-4e8b-9f61-7a3c2e1d0b9f'), LEDGERLY_HOST);
     credentials.hold('secret-google', 'google-calendar', LEDGERLY_HOST);
+    credentials.hold('secret-narrow', 'google-calendar-only', LEDGERLY_HOST);
     credentials.hold('secret-model', 'Anthropic', MODEL_HOST);
 
     expect(await disconnectOperatorServer(store, { key: 'ledgerly', host: LEDGERLY_HOST }, dependencies())).toBe(
@@ -136,7 +137,12 @@ describe('disconnectOperatorServer', () => {
     );
 
     expect(await mainServers()).toEqual({});
-    expect([...credentials.held.keys()].sort()).toEqual(['secret-app', 'secret-google', 'secret-model']);
+    expect([...credentials.held.keys()].sort()).toEqual([
+      'secret-app',
+      'secret-google',
+      'secret-model',
+      'secret-narrow',
+    ]);
     expect(credentials.listed).toEqual([LEDGERLY_HOST]);
     assertNoSentinels();
   });

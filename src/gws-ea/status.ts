@@ -16,6 +16,7 @@ import { managedResult, resultJson, type NextAction } from './result.js';
  * they observed, whatever the health; an unknown assistant ID exits 1.
  */
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 
 import { errorCode, isErrno } from '../community-portal/errors.js';
 import { getInstallScopedNames } from '../install-slug.js';
@@ -37,14 +38,16 @@ import { releaseImageTag } from './agent-image-release.js';
 import { aliasHost } from './alias.js';
 import { CHAT_HEALTH_ARGS, chatReceiving, parseChatHealth } from './chat-health.js';
 import { locateAgainstToolRelease, observeLiveCheckout } from './checkout.js';
-import { MAIN_GROUP_NAME } from './identity.js';
+import { MAIN_GROUP_NAME, resolveModelSecretId } from './identity.js';
+import { publishedGoogleSecretIds } from '../modules/gws-ea-google/gateway-grants.js';
 import { readProvisionJournal } from './journal.js';
 import { observeLocalVoice, type VoiceObservation } from './local-voice.js';
 import { runInstanceNclJson } from './ncl.js';
-import { observeOnecliRuntime } from './onecli.js';
+import { observeOnecliRuntime, readOnecliAppBoot } from './onecli.js';
+import { observeMainAccess, publishedMainGroupId, type OnecliBootReader } from './onecli-access.js';
 import type { OnecliAgent } from './onecli-admin.js';
 import { observeGoogleConnection, type GoogleConnectionReport } from './google-connection.js';
-import { createOnecliRuntimeLayout, type OnecliPins, type OnecliRuntimeLayout } from './onecli-compose.js';
+import type { OnecliPins, OnecliRuntimeLayout } from './onecli-compose.js';
 import {
   failedOutcome,
   inspectOperation,
@@ -52,6 +55,7 @@ import {
   operationContinuationArgv,
   readRollbackPoint,
   recoveryCommandLine,
+  targetMayHaveStarted,
   type OperationFollowUp,
   type OperationInspection,
   type OperationKind,
@@ -61,12 +65,14 @@ import {
 } from './operation.js';
 import { CONTROL_PLANE_ROOT, isRegularFile, type ControlPlanePaths } from './paths.js';
 import type { Observation } from './phases.js';
+import { onecliRollbackRestoresDatabase } from './pins.js';
 import { buildToolEnvironment, runSanitizedCommand, type SanitizedCommandRunner } from './process.js';
-import { readDeployedSetup } from './provision.js';
+import { instanceOnecliLayout, readDeployedSetup } from './provision.js';
 import { redact, safeErrorMessage } from './redact.js';
 import { assertInstanceId, readRegistry } from './registry.js';
-import { readCurrent } from './release-layout.js';
-import { sameSchema } from './rollback.js';
+import { readReleaseReceipt } from './kept-release.js';
+import { operationName, readCurrent, releaseName } from './release-layout.js';
+import { sameSchema, type RollbackPreview } from './rollback.js';
 import {
   hostLogFiles,
   instanceOnecliAdmin,
@@ -446,6 +452,8 @@ export interface RollbackView {
   readonly previous_commit: string | null;
   /** Whether either schema fingerprint moved since it: a rollback then restores the pre-update snapshot. */
   readonly schema_moved: boolean | null;
+  /** Independent of the assistant schema. Unknown when either release's gateway version cannot be read. */
+  readonly onecli_database: RollbackPreview['onecliDatabase'] | null;
   readonly reason: string | null;
 }
 
@@ -477,7 +485,10 @@ export interface StatusObservers {
   readonly fetch?: typeof globalThis.fetch;
   /** `ncl <args> --json` through the assistant's own host. */
   readonly ncl: (runtime: InstanceRuntimeConfig, args: readonly string[]) => Promise<unknown>;
+  readonly onecliAppBoot: OnecliBootReader;
   readonly onecliAgents: (runtime: InstanceRuntimeConfig) => Promise<readonly OnecliAgent[]>;
+  readonly onecliSecrets: (runtime: InstanceRuntimeConfig) => Promise<readonly Record<string, unknown>[]>;
+  readonly onecliAgentSecretGrants: (runtime: InstanceRuntimeConfig, agentId: string) => Promise<readonly string[]>;
   readonly onecli: (layout: OnecliRuntimeLayout, pins: OnecliPins) => Promise<Observation>;
   readonly principalBinding: (input: PrincipalBindingVerificationInput) => PrincipalBindingVerificationResult;
   readonly schema: (stateRoot: string) => SnapshotManifest;
@@ -549,18 +560,25 @@ async function probe<Facts extends object>(
 
 function resolveObservers(overrides: Partial<StatusObservers> = {}): StatusObservers {
   const runCommand = overrides.runCommand ?? runSanitizedCommand;
+  const onecliAppBoot: OnecliBootReader =
+    overrides.onecliAppBoot ?? ((layout) => readOnecliAppBoot(layout, { dockerCommandRunner: runCommand }));
   return {
     runCommand,
     ...(overrides.fetch ? { fetch: overrides.fetch } : {}),
     ncl: overrides.ncl ?? runInstanceNclJson,
+    onecliAppBoot,
     onecliAgents: overrides.onecliAgents ?? (async (runtime) => (await instanceOnecliAdmin(runtime)).listAgents()),
+    onecliSecrets: overrides.onecliSecrets ?? (async (runtime) => (await instanceOnecliAdmin(runtime)).listSecrets()),
+    onecliAgentSecretGrants:
+      overrides.onecliAgentSecretGrants ??
+      (async (runtime, agentId) => (await instanceOnecliAdmin(runtime)).listAgentSecretGrants(agentId)),
     onecli:
       overrides.onecli ?? ((layout, pins) => observeOnecliRuntime(layout, pins, { dockerCommandRunner: runCommand })),
     principalBinding: overrides.principalBinding ?? verifyPrincipalBinding,
     google:
       overrides.google ??
       ((runtime, declaredEmail) =>
-        observeGoogleConnection(runtime, declaredEmail, overrides.fetch ? { fetch: overrides.fetch } : {})),
+        observeGoogleConnection(runtime, declaredEmail, { fetch: overrides.fetch, onecliAppBoot, ncl: overrides.ncl })),
     schema: overrides.schema ?? readSchemaManifest,
     delivery: overrides.delivery ?? readLatestDelivery,
     mainTurn: overrides.mainTurn ?? readLatestProviderTurn,
@@ -577,7 +595,7 @@ const MISSING_RUNTIME = 'The assistant has no runtime record: its host has never
 async function readRuntimeRecord(paths: ControlPlanePaths, reservation: InstanceReservation): Promise<RuntimeRecord> {
   try {
     const file = paths.runtimeFile(reservation.instance_id);
-    return { state: 'recorded', config: await loadInstanceRuntimeConfig(file) };
+    return { state: 'recorded', config: await loadInstanceRuntimeConfig(file, reservation.instance_id) };
     // eslint-disable-next-line no-catch-all/no-catch-all -- An unreadable runtime is reported by each probe that needs it.
   } catch (error) {
     return isErrno(error, 'ENOENT') ? { state: 'missing', why: MISSING_RUNTIME } : { state: 'unreadable', error };
@@ -746,6 +764,7 @@ interface Subject {
   readonly runtime: RuntimeRecord;
   /** The live release, the one read the phase also reports. */
   readonly current: () => Promise<string | undefined>;
+  readonly deployedSetup: () => ReturnType<typeof readDeployedSetup>;
 }
 
 function fromObservation(seen: Observation): ProbeResult {
@@ -830,40 +849,26 @@ async function chatProbe({ reservation, runtime: record, observers }: Subject): 
     : { status: 'degraded', reason: sentence(receiving.reason), ...facts };
 }
 
-async function onecliProbe({ context, reservation, runtime: record, observers }: Subject): Promise<ProbeResult> {
+async function onecliProbe({
+  context,
+  reservation,
+  runtime: record,
+  observers,
+  deployedSetup,
+}: Subject): Promise<ProbeResult> {
   const runtime = requireRuntime(record);
-  const setup = await readDeployedSetup(context.paths, reservation);
-  const layout = createOnecliRuntimeLayout({
-    instanceId: reservation.instance_id,
-    instanceRoot: context.paths.instanceRoot(reservation.instance_id),
-    project: reservation.exclusive_resource_claims.onecli_project,
-    appPort: reservation.allocated_ports.onecli_app,
-    gatewayPort: reservation.allocated_ports.onecli_gateway,
-    dockerEndpoint: runtime.docker_endpoint,
-  });
+  const setup = await deployedSetup();
+  const layout = instanceOnecliLayout(context.paths, reservation, runtime.docker_endpoint);
   return fromObservation(await observers.onecli(layout, { gateway: setup.onecli.gateway }));
 }
 
-async function publishedMain({ runtime: record, observers }: Subject): Promise<string> {
-  const profile = unwrapData(await observers.ncl(requireRuntime(record), ['gws-ea-profile', 'get']));
-  const main = isRecord(profile) ? optionalString(profile.main_agent_group_id) : undefined;
-  if (!main)
-    throw new GwsEaError('main_unpublished', 'Main is not published: the assistant profile names no main group.');
-  return main;
-}
-
-function onecliAgents({ runtime: record, observers }: Subject): Promise<readonly OnecliAgent[]> {
-  return observers.onecliAgents(requireRuntime(record));
-}
-
-async function mainIdentityProbe(
-  subject: Subject,
-  main: () => Promise<string>,
-  listAgents: () => Promise<readonly OnecliAgent[]>,
-): Promise<ProbeResult & MainIdentityFacts> {
+async function mainIdentityProbe(subject: Subject): Promise<ProbeResult & MainIdentityFacts> {
   const runtime = requireRuntime(subject.runtime);
   const { ncl } = subject.observers;
-  const agentGroupId = await main();
+  const agentGroupId = await publishedMainGroupId(runtime, ncl);
+  if (!agentGroupId) {
+    throw new GwsEaError('main_unpublished', 'Main is not published: the assistant profile names no main group.');
+  }
   const degraded = (reason: string): ProbeResult & MainIdentityFacts => ({
     status: 'degraded',
     reason,
@@ -880,15 +885,41 @@ async function mainIdentityProbe(
   if (provider !== runtime.selected_provider) {
     return degraded(`Main runs provider ${provider ?? '(none)'}, not the assistant's ${runtime.selected_provider}.`);
   }
-  const matching = (await listAgents()).filter((agent) => agent.identifier === agentGroupId);
-  const [agent] = matching;
-  if (!agent) return degraded('Main has no OneCLI agent.');
-  if (matching.length > 1) return degraded('Several OneCLI agents claim main.');
-  if (agent.name !== MAIN_GROUP_NAME) return degraded("Main's OneCLI agent is not named main.");
-  if (agent.secretMode !== 'all') {
-    return degraded(`Main's OneCLI agent is granted ${agent.secretMode} secrets, not all.`);
+  const layout = instanceOnecliLayout(subject.context.paths, subject.reservation, runtime.docker_endpoint);
+  if (
+    runtime.instance_id !== layout.instanceId ||
+    runtime.onecli_project !== layout.project ||
+    runtime.onecli_app_url !== layout.appUrl
+  ) {
+    throw new Unobservable('The runtime and registry disagree on the OneCLI app serving this assistant.');
   }
-  return { ...OK, agent_group_id: agentGroupId };
+  const access = await observeMainAccess({
+    layout,
+    readBoot: subject.observers.onecliAppBoot,
+    mainGroupId: agentGroupId,
+    listAgents: () => subject.observers.onecliAgents(runtime),
+    check: async (mode) => {
+      if (mode.kind === 'legacy') return undefined;
+      const [setup, secrets, granted] = await Promise.all([
+        subject.deployedSetup(),
+        subject.observers.onecliSecrets(runtime),
+        subject.observers.onecliAgentSecretGrants(runtime, mode.agentId),
+      ]);
+      const grantedSet = new Set(granted);
+      const modelId = resolveModelSecretId(secrets, setup.providerCredential);
+      if (modelId === undefined) return `OneCLI holds no ${runtime.selected_provider} model credential for main.`;
+      if (!grantedSet.has(modelId)) {
+        return `Main's OneCLI agent is missing its ${runtime.selected_provider} model credential grant.`;
+      }
+      const missingGoogle = [...publishedGoogleSecretIds(secrets)]
+        .filter(([, id]) => !grantedSet.has(id))
+        .map(([name]) => name);
+      return missingGoogle.length > 0
+        ? `Main's OneCLI agent is missing Google credential grants (${missingGoogle.join(', ')}).`
+        : undefined;
+    },
+  });
+  return { ...fromObservation(access), agent_group_id: agentGroupId };
 }
 
 async function externalEmailProbe(subject: Subject): Promise<ProbeResult & ExternalEmailFacts> {
@@ -1326,32 +1357,97 @@ function schemaView(read: SchemaRead): SchemaView {
   };
 }
 
-async function observeRollback({ context, reservation }: Subject, live: SchemaRead): Promise<RollbackView> {
+/** An open update owns its own snapshot. The retained point still belongs to an earlier update. */
+async function rollbackTarget(paths: ControlPlanePaths, instanceId: string, inspection: OperationInspection) {
+  if (inspection.state === 'unreadable') throw new Unobservable(inspection.message);
+  if (inspection.state === 'failed') throw new Unobservable('The failed operation needs a newer release.');
+  if (inspection.state === 'open') {
+    const { record } = inspection;
+    if (record.no_rollback_target) throw new Unobservable('This update has no rollback target.');
+    if (record.kind === 'rollback') throw new Unobservable('A rollback is already in progress.');
+    if (record.phase !== 'snapshotted' && !targetMayHaveStarted(record)) {
+      throw new Unobservable('Reverting this update discards it before the new release can start.');
+    }
+    if (!record.manifest) throw new Unobservable('The update did not record its pre-update schema.');
+    return { release: record.from, snapshot: operationName(record.started_at), manifest: record.manifest };
+  }
+  return readRollbackPoint(paths, instanceId);
+}
+
+async function observeRollback(
+  { context, reservation, inspection, runtime, current }: Subject,
+  live: SchemaRead,
+): Promise<RollbackView> {
+  const unavailable = { available: false, previous_commit: null, schema_moved: null, onecli_database: null };
   let point;
   try {
-    point = await readRollbackPoint(context.paths, reservation.instance_id);
+    point = await rollbackTarget(context.paths, reservation.instance_id, inspection);
     // eslint-disable-next-line no-catch-all/no-catch-all -- A rollback point that cannot be read is reported, never thrown.
   } catch (error) {
-    return { available: false, previous_commit: null, schema_moved: null, reason: failure(error).reason };
+    return { ...unavailable, reason: failure(error).reason };
   }
   if (!point) {
     return {
-      available: false,
-      previous_commit: null,
-      schema_moved: null,
+      ...unavailable,
       reason: `Assistant ${reservation.instance_id} keeps no rollback point, so there is nothing to roll back to.`,
     };
   }
-  const commit = point.release.deployed_commit;
-  if ('error' in live) {
-    return { available: true, previous_commit: commit, schema_moved: null, reason: failure(live.error).reason };
-  }
-  return {
+  const rollback: RollbackView = {
     available: true,
-    previous_commit: commit,
-    schema_moved: sameSchema(live.manifest, point.manifest) !== 'same',
-    reason: null,
+    previous_commit: point.release.deployed_commit,
+    schema_moved: 'error' in live ? null : sameSchema(live.manifest, point.manifest) !== 'same',
+    onecli_database: null,
+    reason: 'error' in live ? failure(live.error).reason : null,
   };
+  let observed: RollbackView;
+  try {
+    // The registry can still name the old release after the checkout switches.
+    const running = requireRuntime(runtime);
+    const name = await current();
+    const record = inspection.state === 'open' ? inspection.record : undefined;
+    const matches = liveCheckoutCommits(reservation, record).filter((commit) => releaseName(commit) === name);
+    const [commit] = matches;
+    if (!commit || matches.length !== 1 || commit === point.release.deployed_commit) {
+      throw new Unobservable('Cannot identify a distinct live release for rollback.');
+    }
+    const [from, to] = await Promise.all([
+      readReleaseReceipt(context.paths, running, commit),
+      readReleaseReceipt(context.paths, running, point.release.deployed_commit),
+    ]);
+    observed = {
+      ...rollback,
+      onecli_database: onecliRollbackRestoresDatabase(from.onecli.gateway, to.onecli.gateway) ? 'snapshot' : 'current',
+    };
+    // eslint-disable-next-line no-catch-all/no-catch-all -- Unreadable gateway pins do not hide the assistant's schema comparison.
+  } catch (error) {
+    observed = {
+      ...rollback,
+      reason: [rollback.reason, 'Could not compare OneCLI gateway versions.', failure(error).reason]
+        .filter(Boolean)
+        .join(' '),
+    };
+  }
+  // Pin errors only obscure gateway effects. A moving checkout or operation invalidates
+  // both comparisons, including the schema sample taken before the receipt reads.
+  try {
+    const id = reservation.instance_id;
+    const [name, latest, operation] = await Promise.all([
+      current(),
+      readCurrent(context.paths.instanceLayout(id)),
+      inspect(context.paths, reservation),
+    ]);
+    if (
+      latest !== name ||
+      !isDeepStrictEqual(inspection, operation) ||
+      !isDeepStrictEqual(point, await rollbackTarget(context.paths, id, operation))
+    ) {
+      throw new Unobservable('The live release or rollback point changed during inspection. Check status again.');
+    }
+    return observed;
+    // eslint-disable-next-line no-catch-all/no-catch-all -- Missing evidence cannot confirm either effect.
+  } catch (error) {
+    return { ...rollback, schema_moved: null, reason: failure(error).reason };
+  }
 }
 
 function once<T>(observe: () => Promise<T>): () => Promise<T> {
@@ -1396,7 +1492,15 @@ export async function observeAssistantStatus(
     release,
   };
   const runtime = await readRuntimeRecord(context.paths, reservation);
-  const subject: Subject = { context, observers, reservation, inspection, runtime, current };
+  const subject: Subject = {
+    context,
+    observers,
+    reservation,
+    inspection,
+    runtime,
+    current,
+    deployedSetup: once(() => readDeployedSetup(context.paths, reservation)),
+  };
   const serviceObservation = await observeService(context, runtime);
   const active = serviceObservation.state === 'running';
   const connectors = await Promise.all(
@@ -1444,8 +1548,6 @@ export async function observeAssistantStatus(
     }),
   );
 
-  const main = once(() => publishedMain(subject));
-  const agents = once(() => onecliAgents(subject));
   const chatAgents = once(async () =>
     unwrapData(await observers.ncl(requireRuntime(runtime), ['gws-ea-chat-agents', 'health'])),
   );
@@ -1486,7 +1588,7 @@ export async function observeAssistantStatus(
     serviceObservation.state === 'off'
       ? Promise.resolve({ status: 'unknown' as const, reason: 'Assistant is off; OneCLI was not checked.' })
       : probe(() => onecliProbe(subject), {}),
-    probe<MainIdentityFacts>(() => mainIdentityProbe(subject, main, agents), { agent_group_id: null }),
+    probe<MainIdentityFacts>(() => mainIdentityProbe(subject), { agent_group_id: null }),
     probe<ExternalEmailFacts>(() => externalEmailProbe(subject), { agent_group_id: null }),
     probe<WhatsAppFacts>(() => whatsAppProbe(subject), { state: null, number: null }),
     probe<MainIdentityFacts>(() => externalChatProbe(chatAgents), { agent_group_id: null }),
@@ -1739,11 +1841,21 @@ function releaseLine(instanceId: string, release: ReleaseView): string {
 
 function rollbackLine(rollback: RollbackView): string {
   if (!rollback.available || rollback.previous_commit === null) return rollback.reason ?? 'none';
-  const to = `to ${shortCommit(rollback.previous_commit)}`;
-  if (rollback.schema_moved === null) return `${to}; whether the schema moved is unknown: ${rollback.reason ?? ''}`;
-  return rollback.schema_moved
-    ? `${to}: the schema moved, so it restores the pre-update snapshot`
-    : `${to}: code only, keeping every change since`;
+  const assistant =
+    rollback.schema_moved === null
+      ? 'It is unknown whether the assistant schema changed.'
+      : rollback.schema_moved
+        ? 'The schema changed, so rollback restores the pre-update snapshot.'
+        : 'The assistant keeps current conversations and memory.';
+  const gateway =
+    rollback.onecli_database === null
+      ? 'It is unknown whether rollback restores the OneCLI database.'
+      : rollback.onecli_database === 'snapshot'
+        ? 'Rollback restores the pre-upgrade OneCLI database. Changes to credentials and grants may revert.'
+        : 'Rollback keeps the current OneCLI database.';
+  return [`to ${shortCommit(rollback.previous_commit)}.`, assistant, gateway, rollback.reason]
+    .filter(Boolean)
+    .join(' ');
 }
 
 function probeDetail(name: (typeof PROBE_NAMES)[number], probes: AssistantProbes, timezone: string): string {

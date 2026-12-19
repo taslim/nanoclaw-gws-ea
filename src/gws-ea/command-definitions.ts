@@ -343,7 +343,8 @@ export const COMMAND_DEFINITIONS: readonly CommandDefinition[] = [
     options: [id, flag('snapshot', 'Restore the pre-update snapshot and explicitly discard post-snapshot data.'), yes],
     effects: [
       'Keeps messages since the update unless a schema change or --snapshot requires restoring the pre-update snapshot.',
-      'Shows discarded data before snapshot confirmation.',
+      'Shows data and access changes before restoring the assistant snapshot or OneCLI database. Confirm once or pass --yes.',
+      'Restoring OneCLI undoes later credential and grant changes, including revocations, even when the assistant keeps its messages.',
     ],
     prerequisites: [...assistantPrerequisites, 'A retained previous release belonging to this assistant.'],
     recovery: ['Rerun rollback to continue it; an unfinished update can also be reverted.'],

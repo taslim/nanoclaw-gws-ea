@@ -19,11 +19,14 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import {
   AGENT_GOOGLE_CREDENTIALS,
+  ONECLI_GOOGLE_CREDENTIALS,
+  type AgentGoogleCredential,
   googleCredentialFor,
   missingGoogleScopes,
   scopesOfGrant,
   type GoogleGrant,
 } from '../modules/gws-ea-google/grant.js';
+import { findGoogleSecretId } from '../modules/gws-ea-google/gateway-grants.js';
 import { readGoogleGrantFile } from '../modules/gws-ea-google/grant-file.js';
 import {
   GoogleGrantRevokedError,
@@ -41,7 +44,13 @@ import {
   writeGoogleGrant,
   type GoogleOAuthClient,
 } from './google-oauth.js';
+import { runInstanceNclJson } from './ncl.js';
+import { readOnecliAppBoot, type OnecliObservation } from './onecli.js';
+import { observeMainAccess, publishedMainGroupId, type OnecliBootReader } from './onecli-access.js';
+import type { OnecliAdmin } from './onecli-admin.js';
+import { createOnecliRuntimeLayout } from './onecli-compose.js';
 import { ABSENT, PRESENT, type Observation, type ProvisionHumanPause, type StepResource } from './phases.js';
+import { pollUntil } from './poll.js';
 import { removePrivateFile } from './secrets.js';
 import { googleGrantFile, googleOAuthClientFile, instanceOnecliAdmin, type InstanceRuntimeConfig } from './service.js';
 import { GwsEaError } from './types.js';
@@ -73,6 +82,8 @@ export interface GoogleConnectionContext extends GcpProjectContext {
 export interface GoogleConnectionDependencies {
   readonly gcloud?: GcloudDependencies;
   readonly fetch?: typeof globalThis.fetch;
+  readonly ncl?: typeof runInstanceNclJson;
+  readonly onecliAppBoot?: OnecliBootReader;
   readonly now?: () => number;
   readonly sleep?: (ms: number) => Promise<void>;
 }
@@ -128,24 +139,37 @@ function clientPause(context: GoogleConnectionContext): ProvisionHumanPause {
 }
 
 interface VaultSecret {
+  readonly id: string;
   readonly name: string;
   readonly hostPattern: string;
+}
+
+function googleOnecliLayout(runtime: InstanceRuntimeConfig) {
+  return createOnecliRuntimeLayout({
+    instanceId: runtime.instance_id,
+    instanceRoot: runtime.instance_root,
+    project: runtime.onecli_project,
+    appPort: runtime.allocated_ports.onecli_app,
+    gatewayPort: runtime.allocated_ports.onecli_gateway,
+    dockerEndpoint: runtime.docker_endpoint,
+  });
 }
 
 /**
  * Not observing the vault is no finding about it, so an unreadable answer is a
  * plain Error, which status reports as unknown.
  */
-async function listVaultSecrets(
-  runtime: InstanceRuntimeConfig,
-  fetchImpl?: typeof globalThis.fetch,
-): Promise<VaultSecret[]> {
-  const admin = await instanceOnecliAdmin(runtime, fetchImpl ? { fetch: fetchImpl } : {});
+async function listVaultSecrets(admin: OnecliAdmin): Promise<VaultSecret[]> {
   return (await admin.listSecrets()).map((entry) => {
-    if (typeof entry.name !== 'string' || typeof entry.hostPattern !== 'string') {
+    if (
+      typeof entry.id !== 'string' ||
+      entry.id.length === 0 ||
+      typeof entry.name !== 'string' ||
+      typeof entry.hostPattern !== 'string'
+    ) {
       throw new Error('OneCLI returned an unreadable secret');
     }
-    return { name: entry.name, hostPattern: entry.hostPattern };
+    return { ...entry, id: entry.id, name: entry.name, hostPattern: entry.hostPattern };
   });
 }
 
@@ -175,30 +199,32 @@ function listed(names: readonly string[]): string {
   return `${names.slice(0, -1).join(', ')}, or ${names.at(-1)}`;
 }
 
-/** `partial`: agents hold the rest of their Google access. */
-type AccessProblem = { readonly reason: string; readonly partial: boolean };
+type PublishedAccess =
+  | { readonly kind: 'ready'; readonly ids: ReadonlyMap<string, string> }
+  | { readonly kind: 'missing'; readonly reason: string; readonly partial: boolean }
+  | { readonly kind: 'conflict'; readonly reason: string };
 
-/**
- * Each credential needs exactly one secret, on its own host. Asked only of a
- * grant holding every scope this release asks for, from which the host
- * publishes every credential.
- */
-function publishedAccessProblem(secrets: readonly VaultSecret[]): AccessProblem | undefined {
+/** Setup, status and grant assignment accept only secrets the Google refresher can actually update. */
+function publishedAccess(
+  secrets: readonly VaultSecret[],
+  credentials: readonly AgentGoogleCredential[],
+): PublishedAccess {
+  const ids = new Map<string, string>();
   const missing: string[] = [];
-  for (const credential of AGENT_GOOGLE_CREDENTIALS) {
-    const named = secrets.filter((secret) => secret.name === credential.secretName);
-    if (named.length === 0) missing.push(credential.secretName);
-    else if (named.length > 1) {
-      return { reason: `OneCLI holds ${named.length} secrets named ${credential.secretName}`, partial: false };
-    } else if (named[0]!.hostPattern !== credential.host) {
-      return { reason: `OneCLI's ${credential.secretName} secret is on ${named[0]!.hostPattern}`, partial: false };
+  for (const credential of credentials) {
+    try {
+      const id = findGoogleSecretId(secrets, credential);
+      if (id === null) missing.push(credential.secretName);
+      else ids.set(credential.secretName, id);
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      const count = secrets.filter((secret) => secret.name === credential.secretName).length;
+      const reason = count > 1 ? `OneCLI holds ${count} secrets named ${credential.secretName}` : error.message;
+      return { kind: 'conflict', reason };
     }
   }
-  if (missing.length === 0) return undefined;
-  return {
-    reason: `OneCLI has no ${listed(missing)} secret yet`,
-    partial: missing.length < AGENT_GOOGLE_CREDENTIALS.length,
-  };
+  if (missing.length === 0) return { kind: 'ready', ids };
+  return { kind: 'missing', reason: `OneCLI has no ${listed(missing)} secret yet`, partial: ids.size > 0 };
 }
 
 /**
@@ -320,36 +346,92 @@ export function googleSignInResources(
   ];
 }
 
+type AccessObservers = Pick<GoogleConnectionDependencies, 'fetch' | 'ncl' | 'onecliAppBoot'>;
+
+/** Setup and status both require usable access for the profile's Main on one live app boot. */
+async function observeGoogleAccess(
+  runtime: InstanceRuntimeConfig,
+  dependencies: AccessObservers,
+  repair?: string,
+): Promise<OnecliObservation> {
+  let mainGroupId: string | undefined;
+  try {
+    mainGroupId = await publishedMainGroupId(runtime, dependencies.ncl ?? runInstanceNclJson);
+  } catch (error) {
+    // ncl exits 2 while the host's socket is absent or refusing connections.
+    // Only that transport failure is transient. A rejected profile read must surface.
+    if (
+      error instanceof GwsEaError &&
+      error.code === 'command_failed' &&
+      error.details?.exitCode === 2 &&
+      typeof error.details.stderrTail === 'string' &&
+      error.details.stderrTail.includes('ncl: cannot reach NanoClaw host')
+    ) {
+      return {
+        status: 'unknown',
+        reason: 'Waiting for the host to report Main',
+        evidence: 'ncl cannot reach the host',
+      };
+    }
+    throw error;
+  }
+  if (!mainGroupId) return { status: 'absent', reason: 'The assistant profile names no main group' };
+  const admin = await instanceOnecliAdmin(runtime, dependencies.fetch ? { fetch: dependencies.fetch } : {});
+  return observeMainAccess({
+    layout: googleOnecliLayout(runtime),
+    readBoot: dependencies.onecliAppBoot ?? readOnecliAppBoot,
+    mainGroupId,
+    listAgents: () => admin.listAgents(),
+    check: async (mode) => {
+      const secrets = await listVaultSecrets(admin);
+      if (repair) {
+        const modify = gmailModifyProblem(secrets);
+        if (modify) return modify;
+      }
+      const credentials = mode.kind === 'legacy' ? AGENT_GOOGLE_CREDENTIALS : ONECLI_GOOGLE_CREDENTIALS;
+      const access = publishedAccess(secrets, credentials);
+      if (access.kind === 'conflict') return access.reason;
+      if (access.kind === 'missing') {
+        if (!repair) return access.reason;
+        const held = access.partial ? 'only part of their' : 'no';
+        return `agents have ${held} Google access: ${access.reason}; ${repair}`;
+      }
+      if (mode.kind === 'legacy') return undefined;
+      const granted = new Set(await admin.listAgentSecretGrants(mode.agentId));
+      const missingGrants = AGENT_GOOGLE_CREDENTIALS.filter(({ secretName }) => {
+        const id = access.ids.get(secretName);
+        return id === undefined || !granted.has(id);
+      }).map((credential) => credential.secretName);
+      return missingGrants.length > 0 ? `main has not been granted ${listed(missingGrants)} yet` : undefined;
+    },
+  });
+}
+
 export function googleAccessResources(
   dependencies: GoogleConnectionDependencies = {},
 ): readonly StepResource<GoogleConnectionContext>[] {
-  const fetchImpl = dependencies.fetch;
   const sleep = dependencies.sleep ?? ((ms: number) => delay(ms));
   const tokenOptions = tokenOptionsOf(dependencies);
-  const accessProblem = async (context: GoogleConnectionContext): Promise<string | undefined> => {
-    const secrets = await listVaultSecrets(context.input.google.runtime, fetchImpl);
+  const observeAccess = async (context: GoogleConnectionContext): Promise<OnecliObservation> => {
     await requireGrant(context);
-    return publishedAccessProblem(secrets)?.reason;
+    const runtime = context.input.google.runtime;
+    return observeGoogleAccess(runtime, dependencies);
   };
   return [
     {
       name: "agents' Google access",
-      observe: async (context): Promise<Observation> => {
-        const problem = await accessProblem(context);
-        return problem ? { status: 'absent', reason: problem } : PRESENT;
-      },
+      observe: observeAccess,
       // The host publishes; this only waits for it, writing nothing.
       apply: async (context) => {
-        await requireGrant(context);
-        let problem = await accessProblem(context);
-        for (let attempt = 0; problem && attempt < PUBLISH_ATTEMPTS; attempt += 1) {
-          await sleep(PUBLISH_POLL_MS);
-          problem = await accessProblem(context);
-        }
-        if (problem) {
+        const access = await pollUntil(
+          () => observeAccess(context),
+          (answer) => answer.status === 'present',
+          { intervalMs: PUBLISH_POLL_MS, limitMs: PUBLISH_ATTEMPTS * PUBLISH_POLL_MS, sleep: (ms) => sleep(ms) },
+        );
+        if (access.status !== 'present') {
           throw new GwsEaError(
             'google_access_unpublished',
-            `The assistant's host has not published agents' Google access: ${problem}. ` +
+            `The assistant's host has not published agents' Google access: ${access.reason}. ` +
               "Check that the assistant is running, and the host's log for why.",
           );
         }
@@ -366,7 +448,7 @@ export function googleAccessResources(
         if (!token) throw new GwsEaError('google_not_signed_in', 'Cannot reach Google: the sign-in grants no Calendar');
         if (token.fallback) return { status: 'absent', reason: refusedBesideCalendar(token.fallback) };
         const read = async (url: string): Promise<{ readonly response: Response; readonly body: unknown }> => {
-          const response = await (fetchImpl ?? globalThis.fetch)(url, {
+          const response = await (dependencies.fetch ?? globalThis.fetch)(url, {
             headers: { authorization: `Bearer ${token.accessToken}` },
             signal: AbortSignal.timeout(15_000),
           });
@@ -414,7 +496,7 @@ export type GoogleConnectionReport =
 export async function observeGoogleConnection(
   runtime: InstanceRuntimeConfig,
   declaredEmail: string,
-  dependencies: { readonly fetch?: typeof globalThis.fetch } = {},
+  dependencies: AccessObservers = {},
 ): Promise<GoogleConnectionReport> {
   const repair = `connect it with gws-ea connect-google --id ${runtime.instance_id}`;
   const grant = await readGoogleGrantFile(googleGrantFile(runtime));
@@ -428,14 +510,9 @@ export async function observeGoogleConnection(
   if (calendar.revoked) return degraded(`Google no longer accepts the sign-in; ${repair}`);
   const scopes = scopeProblem(grant);
   if (scopes) return degraded(`${scopes}; ${repair}`);
-  const secrets = await listVaultSecrets(runtime, dependencies.fetch);
-  const modify = gmailModifyProblem(secrets);
-  if (modify) return degraded(modify);
-  const access = publishedAccessProblem(secrets);
-  if (access) {
-    const held = access.partial ? 'only part of their' : 'no';
-    return degraded(`agents have ${held} Google access: ${access.reason}; ${repair}`);
-  }
+  const observed = await observeGoogleAccess(runtime, dependencies, repair);
+  if (observed.status === 'unknown') return degraded(`Cannot verify Google access: ${observed.evidence}`);
+  if (observed.status === 'absent') return degraded(observed.reason);
   if (calendar.fallback) {
     return degraded(
       `${refusedBesideCalendar(calendar.fallback)}; check that the Workspace admin allows the app, then ${repair}`,

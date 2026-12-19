@@ -446,8 +446,14 @@ export function readInstanceHostEnvironment(root: string): Record<string, string
 }
 
 /** `file` must be where the record itself says it lives: its own `state/`. */
-export async function loadInstanceRuntimeConfig(file: string): Promise<InstanceRuntimeConfig> {
+export async function loadInstanceRuntimeConfig(
+  file: string,
+  expectedInstanceId?: string,
+): Promise<InstanceRuntimeConfig> {
   const config = validateRuntimeConfig(await readOwnerOnlyJson(file, 'Runtime config', INVALID_RUNTIME));
+  if (expectedInstanceId !== undefined && config.instance_id !== expectedInstanceId) {
+    throw new GwsEaError('runtime_mismatch', "The assistant's runtime record belongs to another instance");
+  }
   if (file !== instanceRuntimeFile(config.state_root)) {
     throw new GwsEaError('runtime_mismatch', "Runtime config path does not match the instance's own state");
   }
@@ -814,6 +820,7 @@ async function buildInstanceHostEnvironment(
     ...instanceHostConfiguration(config),
     CONTAINER_IMAGE: containerImage,
     ONECLI_API_KEY: onecliRuntimeApiKey.trim(),
+    ONECLI_GATEWAY_URL: config.onecli_gateway_url,
     [GOOGLE_GRANT_FILE_ENV]: googleGrantFile(config),
     [GCHAT_SUBSCRIBER_KEY_FILE_ENV]: config.secret_files.gchat_subscriber_key,
     [GCHAT_PROJECT_ID_ENV]: deriveGcpProjectId(config.instance_id),
@@ -831,7 +838,10 @@ export async function instanceOnecliAdmin(
   dependencies: OnecliAdminDependencies = {},
 ): Promise<OnecliAdmin> {
   const config = validateRuntimeConfig(configInput);
-  return createOnecliAdmin(config.onecli_app_url, await readOnecliAdminApiKey(config), dependencies);
+  return createOnecliAdmin(config.onecli_app_url, await readOnecliAdminApiKey(config), {
+    ...dependencies,
+    gatewayUrl: config.onecli_gateway_url,
+  });
 }
 
 /**

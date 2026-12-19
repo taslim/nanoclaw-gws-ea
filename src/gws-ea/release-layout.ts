@@ -57,7 +57,7 @@ import path from 'node:path';
 import { isErrno } from '../community-portal/errors.js';
 import { writePrivate } from '../community-portal/private-file.js';
 import { GwsEaError } from './types.js';
-import { canonicalTimestamp, isRecord } from './validation.js';
+import { canonicalTimestamp, isRecord, UUID_V4_PATTERN } from './validation.js';
 
 /** `.env` is a file; the other state roots are directories. */
 export const STATE_ROOTS = ['.env', 'data', 'groups', 'store'] as const;
@@ -73,7 +73,10 @@ const COMMIT = /^[0-9a-f]{40}$/u;
 const OPERATION_NAME = /^\d{8}T\d{9}Z$/u;
 const RECEIPT = 'release-preflight.json';
 const SNAPSHOT_RECORD = 'snapshot.json';
+const ONECLI_DUMP = 'onecli-db.sql';
 const RETURNED = '-returned';
+const QUARANTINE_DUMP = `-${ONECLI_DUMP}`;
+const RETURNED_DUMP = '-onecli-db-returned.sql';
 
 export interface InstanceLayout {
   readonly root: string;
@@ -87,6 +90,11 @@ export interface InstanceLayout {
   receipt(name: string): string;
   snapshot(op: string): string;
   quarantine(op: string): string;
+  /** Pre-upgrade OneCLI PostgreSQL dump kept inside `snapshots/<op>/`. */
+  onecliSnapshotBackup(op: string): string;
+  /** Current OneCLI PostgreSQL dump quarantined beside `quarantine/<op>/` before restoring a snapshot DB. */
+  onecliQuarantineBackup(op: string): string;
+  onecliReturnedBackup(op: string): string;
 }
 
 export function instanceLayout(root: string): InstanceLayout {
@@ -101,6 +109,10 @@ export function instanceLayout(root: string): InstanceLayout {
     receipt: (name) => path.join(keptRoot(resolved), requireReleaseName(name), RECEIPT),
     snapshot: (op) => path.join(snapshotsRoot(resolved), requireOperationName(op)),
     quarantine: (op) => path.join(quarantineRoot(resolved), requireOperationName(op)),
+    onecliSnapshotBackup: (op) => path.join(snapshotsRoot(resolved), requireOperationName(op), ONECLI_DUMP),
+    onecliQuarantineBackup: (op) =>
+      path.join(quarantineRoot(resolved), `${requireOperationName(op)}${QUARANTINE_DUMP}`),
+    onecliReturnedBackup: (op) => path.join(quarantineRoot(resolved), `${requireOperationName(op)}${RETURNED_DUMP}`),
   };
 }
 
@@ -258,9 +270,13 @@ async function readRecordFile(file: string): Promise<Record<string, unknown> | u
   return isRecord(value) ? value : undefined;
 }
 
+function validEpoch(epoch: unknown): epoch is string {
+  return typeof epoch === 'string' && UUID_V4_PATTERN.test(epoch);
+}
+
 async function readEpoch(file: string): Promise<string | undefined> {
   const epoch = (await readRecordFile(file))?.epoch;
-  return typeof epoch === 'string' && epoch ? epoch : undefined;
+  return validEpoch(epoch) ? epoch : undefined;
 }
 
 /**
@@ -368,17 +384,31 @@ async function copyTree(source: string, destination: string): Promise<void> {
  * Copy `from`'s state roots into `to`, which does not exist: built aside and
  * renamed into place whole, so a copy cut short is never mistaken for one.
  */
-async function copyState(from: string, to: string, record?: Readonly<Record<string, string>>): Promise<void> {
+async function copyState(from: string, to: string, complete?: (building: string) => Promise<void>): Promise<void> {
   const building = `${to}.building`;
   await rm(building, { recursive: true, force: true });
   await mkdir(building, { mode: 0o700 });
-  for (const root of STATE_ROOTS) {
-    const source = path.join(from, root);
-    if (await lstatIfPresent(source)) await copyTree(source, path.join(building, root));
+  try {
+    for (const root of STATE_ROOTS) {
+      const source = path.join(from, root);
+      if (await lstatIfPresent(source)) await copyTree(source, path.join(building, root));
+    }
+    await complete?.(building);
+    await rename(building, to);
+  } catch (error) {
+    // Only the unpublished staging directory can be removed here. A retry also cleans up after a hard kill.
+    await rm(building, { recursive: true, force: true }).catch(() => undefined);
+    throw error;
   }
-  if (record) await writePrivate(path.join(building, SNAPSHOT_RECORD), record);
-  await rename(building, to);
   await syncDirectory(path.dirname(to));
+}
+
+/** A failed publish or a process exit between the two renames leaves the old snapshot here. */
+async function recoverSnapshot(snapshot: string, previous: string): Promise<void> {
+  if (!(await exists(snapshot)) && (await exists(previous))) {
+    await rename(previous, snapshot);
+    await syncDirectory(path.dirname(snapshot));
+  }
 }
 
 /**
@@ -386,16 +416,49 @@ async function copyState(from: string, to: string, record?: Readonly<Record<stri
  * release it was taken from and the fence it was taken under. A snapshot `op`
  * already took under this fence is kept; one from an earlier fence is taken
  * again, since the release that fence ended may have written the state since.
+ * An upgrade's PostgreSQL dump and the state become visible in the same
+ * rename. Re-entering the fence after migration cannot replace either one.
  * The caller has proven nothing holds the state.
  */
-export async function takeSnapshot(layout: InstanceLayout, op: string, release: string): Promise<string> {
+export async function takeSnapshot(
+  layout: InstanceLayout,
+  op: string,
+  release: string,
+  backupOnecli?: (file: string) => Promise<void>,
+): Promise<string> {
   requireReleaseName(release);
   const snapshot = layout.snapshot(op);
+  const previous = `${snapshot}.previous`;
   const epoch = await assertFenced(layout, 'no snapshot is taken');
-  if ((await readEpoch(path.join(snapshot, SNAPSHOT_RECORD))) === epoch) return snapshot;
+  await recoverSnapshot(snapshot, previous);
+  const replacing = await exists(snapshot);
+  if (replacing) {
+    const record = await readRecordFile(path.join(snapshot, SNAPSHOT_RECORD));
+    if (record?.release !== release || !validEpoch(record.epoch) || !canonicalTimestamp(record.taken_at)) {
+      throw unsafe(`Snapshot ${op} has no valid fence record and cannot be replaced safely.`);
+    }
+    // A retry may see the rename before its directory sync, even on the first publication.
+    await syncDirectory(path.dirname(snapshot));
+    if (await exists(previous)) await rm(previous, { recursive: true });
+    if (record.epoch === epoch) return snapshot;
+  }
   await mkdir(snapshotsRoot(layout.root), { recursive: true, mode: 0o700 });
-  await rm(snapshot, { recursive: true, force: true });
-  await copyState(layout.state, snapshot, { release, epoch, taken_at: new Date().toISOString() });
+  try {
+    await copyState(layout.state, snapshot, async (building) => {
+      await backupOnecli?.(path.join(building, ONECLI_DUMP));
+      await writePrivate(path.join(building, SNAPSHOT_RECORD), { release, epoch, taken_at: new Date().toISOString() });
+      // A nonempty directory cannot be replaced in one rename. Keep its state and dump together until publication.
+      if (replacing) {
+        await rename(snapshot, previous);
+        await syncDirectory(path.dirname(snapshot));
+      }
+    });
+  } catch (error) {
+    // If even this rename fails, the next fenced attempt recovers the same private copy before building anything.
+    if (replacing) await recoverSnapshot(snapshot, previous).catch(() => undefined);
+    throw error;
+  }
+  if (replacing) await rm(previous, { recursive: true });
   return snapshot;
 }
 
@@ -459,6 +522,17 @@ export async function returnQuarantinedState(layout: InstanceLayout, op: string)
   await syncDirectory(layout.root);
 }
 
+/** A code-only rollback may have a dump without a state directory. Both name the same quarantine. */
+function quarantineName(entry: string): string | undefined {
+  if (OPERATION_NAME.test(entry)) return entry;
+  for (const suffix of [RETURNED, QUARANTINE_DUMP, RETURNED_DUMP]) {
+    if (!entry.endsWith(suffix)) continue;
+    const op = entry.slice(0, -suffix.length);
+    if (OPERATION_NAME.test(op)) return suffix === QUARANTINE_DUMP ? op : `${op}${RETURNED}`;
+  }
+  return undefined;
+}
+
 /** What a prune keeps besides the live release. */
 export interface PruneKeep {
   /** The release a rollback returns to, and the snapshot taken as the assistant left it. */
@@ -513,10 +587,14 @@ export async function pruneInstance(
     }
   }
   // Operation names sort by start time, and an operation's returned state sorts after what it quarantined first.
-  const quarantines = (await entries(quarantineRoot(layout.root))).sort();
-  const newest = quarantines.filter((entry) => OPERATION_NAME.test(entry.replace(RETURNED, ''))).at(-1);
-  for (const entry of quarantines) {
-    if (entry !== newest) await rm(path.join(quarantineRoot(layout.root), entry), { recursive: true, force: true });
+  const root = quarantineRoot(layout.root);
+  const quarantines = (await entries(root)).map((entry) => ({ entry, name: quarantineName(entry) }));
+  const newest = quarantines
+    .flatMap(({ name }) => (name ? [name] : []))
+    .sort()
+    .at(-1);
+  for (const { entry, name } of quarantines) {
+    if (!name || name !== newest) await rm(path.join(root, entry), { recursive: true, force: true });
   }
   return pruned;
 }

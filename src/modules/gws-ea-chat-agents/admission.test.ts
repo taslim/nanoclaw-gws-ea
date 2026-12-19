@@ -60,6 +60,9 @@ import {
   reconcileGwsEaProfile,
 } from '../gws-ea-profile/db.js';
 import { recordWebAlias } from '../gws-ea-profile/testing/web-alias.js';
+import { DATA_DIR } from '../../config.js';
+import { recordProviderCredentials } from '../../gateway-providers/onecli-provider-credentials.js';
+import { agentGrantsResponse } from '../gws-ea-sealed-gateway/testing/fake-gateway.js';
 import { ensureExternalChatGroup, reconcileChatAgents, chatAgentHealth } from './index.js';
 import { createJobAgent, activateJobAgent, getJobAgentForChat, listJobAgents } from './jobs.js';
 import { EXTERNAL_CHAT_CAPABILITIES } from './shape.js';
@@ -82,7 +85,9 @@ beforeEach(async () => {
   fs.rmSync(ROOT, { recursive: true, force: true });
   agents.clear();
   nextId = 0;
+  await recordProviderCredentials(DATA_DIR, 'claude', ['model']);
   vi.stubEnv('ONECLI_URL', 'http://gateway.test');
+  vi.stubEnv('ONECLI_GATEWAY_URL', 'http://127.0.0.1:15001');
   vi.stubEnv('ONECLI_API_KEY', `oc_${'k'.repeat(32)}`);
   vi.stubEnv('NANOCLAW_INSTALL_ID', '11111111111141118111111111111111');
   vi.stubEnv('GWS_EA_BROWSER_ROOT', BROWSER_ROOT);
@@ -91,6 +96,8 @@ beforeEach(async () => {
     vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(String(input));
       const body: unknown = init?.body ? JSON.parse(String(init.body)) : undefined;
+      if (url.href === 'http://127.0.0.1:15001/v1/cache/invalidate' && init?.method === 'POST')
+        return Response.json({ invalidated: true });
       if (url.pathname === '/v1/secrets')
         return Response.json([
           { id: 'model', name: 'Anthropic', type: 'anthropic', hostPattern: 'api.anthropic.com' },
@@ -98,17 +105,31 @@ beforeEach(async () => {
         ]);
       if (url.pathname === '/v1/agents' && init?.method === 'POST') {
         const agent = body as { name: string; identifier: string };
-        agents.set(agent.identifier, { ...agent, id: `oc-agent-${++nextId}`, secretMode: 'all', secrets: [] });
+        agents.set(agent.identifier, { ...agent, id: `oc-agent-${++nextId}`, secretMode: 'selective', secrets: [] });
         return Response.json({}, { status: 201 });
       }
       if (url.pathname === '/v1/agents') return Response.json([...agents.values()]);
-      const match = /^\/v1\/agents\/([^/]+)\/(secret-mode|secrets)$/u.exec(url.pathname);
-      const agent = [...agents.values()].find((entry) => entry.id === match?.[1]);
-      if (!agent) throw new Error(`Unexpected OneCLI request ${url.pathname}`);
-      if (match?.[2] === 'secret-mode') agent.secretMode = (body as { mode: string }).mode;
-      else if (init?.method === 'PUT') agent.secrets = (body as { secretIds: string[] }).secretIds;
-      else return Response.json(agent.secrets);
-      return Response.json({ success: true });
+      const grantsMatch = /^\/v1\/agents\/([^/]+)\/grants$/u.exec(url.pathname);
+      if (grantsMatch && (init?.method ?? 'GET') === 'GET') {
+        const agent = [...agents.values()].find((entry) => entry.id === decodeURIComponent(grantsMatch[1]!));
+        if (!agent) throw new Error(`Unexpected OneCLI request ${url.pathname}`);
+        return agentGrantsResponse({ ...agent, connections: [] });
+      }
+      const secretGrantMatch = /^\/v1\/agents\/([^/]+)\/grants\/secrets\/([^/]+)$/u.exec(url.pathname);
+      if (secretGrantMatch) {
+        const agent = [...agents.values()].find((entry) => entry.id === decodeURIComponent(secretGrantMatch[1]!));
+        const secretId = decodeURIComponent(secretGrantMatch[2]!);
+        if (!agent) throw new Error(`Unexpected OneCLI request ${url.pathname}`);
+        if (init?.method === 'PUT') {
+          if (!agent.secrets.includes(secretId)) agent.secrets.push(secretId);
+          return Response.json({ success: true });
+        }
+        if (init?.method === 'DELETE') {
+          agent.secrets = agent.secrets.filter((id) => id !== secretId);
+          return Response.json({ success: true });
+        }
+      }
+      throw new Error(`Unexpected OneCLI request ${url.pathname}`);
     }),
   );
   await runMigrations(await initTestDb());
@@ -398,6 +419,7 @@ it('refuses secret assignment drift until host reconciliation restores only the 
   await expect(admit(external)).resolves.toBeUndefined();
   identity.secretMode = 'all';
   await expect(admit(external)).rejects.toThrow('secret mode');
+  identity.secretMode = 'selective';
   await reconcileChatAgents();
   agents.delete(external);
   await expect(admit(external)).rejects.toThrow('identity is missing');

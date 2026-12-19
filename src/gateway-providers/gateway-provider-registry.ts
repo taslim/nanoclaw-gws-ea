@@ -34,6 +34,8 @@ export interface GatewaySessionInput {
   key: SessionKey;
   /** Adoption must never provision replacement identity for a surviving runtime. */
   disposition?: 'create' | 'adopt';
+  /** A host policy owns this group's identity and grants. Even on create, only use the existing identity. */
+  agentProvisioning?: 'existing';
   /** Stable across host restarts and runtime adoption. */
   runtimeIdentity: string;
   /** The agent group's display name, for gateways that register an agent identity. */

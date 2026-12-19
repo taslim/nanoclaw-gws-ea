@@ -10,10 +10,10 @@ import path from 'node:path';
 
 import type { ProviderCredentialMetadata } from '../provider-credential.js';
 import { sameCredentialMetadata } from '../provider-credential.js';
-import { preparePrivateDirectory } from './paths.js';
+import { preparePrivateDirectory, type ControlPlanePaths } from './paths.js';
 import type { ReleasePreflightResult } from './release-preflight.js';
 import { readOwnerOnlyFile, readOwnerOnlyJson, writePrivateTextFile } from './secrets.js';
-import { INSTANCE_HOST_ENV_KEYS } from './service.js';
+import { INSTANCE_HOST_ENV_KEYS, type InstanceRuntimeConfig } from './service.js';
 import { GwsEaError } from './types.js';
 import { isRecord, requireRecord, requireString } from './validation.js';
 
@@ -162,6 +162,19 @@ export async function loadReleasePreflightReceipt(
     await readOwnerOnlyJson(file, 'Release preflight receipt', INVALID_RECEIPT),
     expectation,
   );
+}
+
+/** Release pins must remain readable while a switch is repairing the live Compose file. */
+export function readReleaseReceipt(
+  paths: ControlPlanePaths,
+  runtime: InstanceRuntimeConfig,
+  commit: string,
+): Promise<ReleasePreflightReceipt> {
+  return loadReleasePreflightReceipt(paths.releasePreflightFile(runtime.instance_id, commit), {
+    instanceId: runtime.instance_id,
+    deployedCommits: [commit],
+    provider: runtime.selected_provider,
+  });
 }
 
 async function writeReleasePreflightReceipt(

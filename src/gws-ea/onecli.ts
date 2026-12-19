@@ -1,9 +1,13 @@
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import { isErrno } from '../community-portal/errors.js';
 import { createOnecliAdmin, fetchOnecliApiKey, onecliInjection } from './onecli-admin.js';
+import { POSTGRES_DUMP_MAX_BYTES, readOnecliBackup, writeOnecliBackup } from './onecli-backup.js';
+import { assertConvertiblePolicies, POLICY_LOSS_QUERY } from './onecli-upgrade-policy.js';
 import { isRegularFile, preparePrivateDirectory } from './paths.js';
 import { PRESENT, type Observation } from './phases.js';
+import { EXACT_VERSION_PATTERN, onecliUsesAgentGrants } from './pins.js';
 import { findPortHolder, portInUseError, type PortHolder } from './ports.js';
 import {
   buildToolEnvironment,
@@ -54,6 +58,10 @@ const ONECLI_BUILD_TIMEOUT_MS = 10 * 60_000;
 /** `up --wait` itself waits `ONECLI_WAIT_TIMEOUT_SECONDS`; the margin covers creating the containers. */
 const UP_TIMEOUT_MS = (ONECLI_WAIT_TIMEOUT_SECONDS + 120) * 1_000;
 const INSPECT_TIMEOUT_MS = 30_000;
+const POSTGRES_DUMP_TIMEOUT_MS = 120_000;
+const CONVERSION_POLL_MS = 1_000;
+// Health can precede the background grant conversion. Leave room for it and the final API checks.
+const CONVERSION_LIMIT_MS = 90_000;
 
 export type OnecliCommand = SanitizedCommand;
 export type OnecliCommandRunner = SanitizedCommandRunner;
@@ -61,6 +69,8 @@ export type OnecliCommandRunner = SanitizedCommandRunner;
 interface ObservedOnecliContainer {
   readonly id: string;
   readonly service: string;
+  readonly image: string | undefined;
+  readonly startedAt: string | undefined;
   readonly instanceId: string | undefined;
   readonly project: string | undefined;
   readonly configHash: string | undefined;
@@ -84,7 +94,7 @@ interface ObservedOnecliVolume {
 }
 
 /** Unlike an `Observation`, an absence always says why. */
-type ServicesObservation =
+export type OnecliObservation =
   | { readonly status: 'present' }
   | { readonly status: 'absent'; readonly reason: string }
   | { readonly status: 'unknown'; readonly reason: string; readonly evidence: string };
@@ -206,7 +216,10 @@ interface InstanceOnecliImages extends OnecliServiceImages {
  * wrapper tag, whose hash its image's provenance label carries. A missing file
  * raises the underlying ENOENT for the caller to interpret.
  */
-async function instanceOnecliImages(layout: OnecliRuntimeLayout, pins: OnecliPins): Promise<InstanceOnecliImages> {
+export async function instanceOnecliImages(
+  layout: OnecliRuntimeLayout,
+  pins: OnecliPins,
+): Promise<InstanceOnecliImages> {
   const images = parseOnecliComposeImages(await readOwnerOnlyFile(layout.composeFile));
   const pinned = onecliGatewayImage(pins);
   if (images.app !== pinned) {
@@ -278,24 +291,348 @@ async function ensureWrapperGatewayImage(
 export interface GatewayImageChange {
   readonly current: string;
   readonly release: string;
+  readonly currentVersion: string;
+  readonly releaseVersion: string;
+}
+
+export interface GatewayImagePins {
+  readonly from: OnecliPins;
+  readonly to: OnecliPins;
+}
+
+/** Extract the OneCLI tag from `ghcr.io/onecli/onecli:<tag>`; undefined for any other reference. */
+function parseOnecliGatewayVersionFromImage(image: string): string | undefined {
+  const match = /^ghcr\.io\/onecli\/onecli:([^\s:@]+)$/u.exec(image);
+  return match?.[1];
+}
+
+async function ensureOnecliBaseImage(
+  docker: OnecliDocker,
+  pins: OnecliPins,
+  recordEffect?: OnecliRuntimeDependencies['recordEffect'],
+): Promise<void> {
+  const baseImage = onecliGatewayImage(pins);
+  const present = await docker.runner({
+    command: 'docker',
+    args: ['image', 'ls', '--quiet', baseImage],
+    cwd: docker.layout.rootDirectory,
+    env: docker.environment,
+    timeoutMs: INSPECT_TIMEOUT_MS,
+  });
+  if (present.stdout.trim().length > 0) return;
+  recordEffect?.(null);
+  await docker.runner({
+    command: 'docker',
+    args: ['image', 'pull', baseImage],
+    cwd: docker.layout.rootDirectory,
+    env: docker.environment,
+    timeoutMs: ONECLI_PULL_TIMEOUT_MS,
+    stream: true,
+  });
+  recordEffect?.(true);
 }
 
 /**
  * Runs before an update's stop, from this tool's tree, which is the release it
- * deploys. Content-addressed tags never collide, so a build never replaces what
- * another assistant runs. The Compose file and the running runtime are left for
- * the switch.
+ * deploys. Validates the live Compose file against the currently deployed pins,
+ * pulls the new OneCLI base image when the version changes, and builds the
+ * content-addressed wrapper tag. The Compose file and running runtime are left
+ * for the switch.
  */
 export async function prepareReleaseGatewayImage(
   layout: OnecliRuntimeLayout,
-  pins: OnecliPins,
+  pins: GatewayImagePins,
   dependencies: Pick<OnecliRuntimeDependencies, 'dockerCommandRunner' | 'ambientEnv' | 'recordEffect'> = {},
 ): Promise<GatewayImageChange> {
-  const { gateway: current } = await instanceOnecliImages(layout, pins);
-  const { image: release } = await resolveWrapperGatewayImage(pins);
-  if (release !== current)
-    await ensureWrapperGatewayImage(dockerContext(layout, dependencies), pins, release, dependencies.recordEffect);
-  return { current, release };
+  const { gateway: current } = await instanceOnecliImages(layout, pins.from);
+  const { image: release } = await resolveWrapperGatewayImage(pins.to);
+  const docker = dockerContext(layout, dependencies);
+  if (pins.to.gateway !== pins.from.gateway) {
+    await ensureOnecliBaseImage(docker, pins.to, dependencies.recordEffect);
+  }
+  if (release !== current) {
+    await ensureWrapperGatewayImage(docker, pins.to, release, dependencies.recordEffect);
+  }
+  return { current, release, currentVersion: pins.from.gateway, releaseVersion: pins.to.gateway };
+}
+
+async function stopOnecliServices(docker: OnecliDocker): Promise<'stopped' | 'already-stopped'> {
+  const containers = await inspectProjectContainers(docker);
+  assertOwnedContainers(docker.layout, containers);
+  const runningIds = containers.filter((container) => container.running).map((container) => container.id);
+  if (runningIds.length === 0) return 'already-stopped';
+  await docker.runner({
+    command: 'docker',
+    args: ['container', 'stop', ...runningIds],
+    cwd: path.dirname(docker.layout.rootDirectory),
+    env: docker.environment,
+    timeoutMs: 120_000,
+    stream: true,
+  });
+  const remaining = (await inspectProjectContainers(docker)).filter((container) => container.running);
+  if (remaining.length > 0) {
+    throw new GwsEaError(
+      'onecli_stop_incomplete',
+      `OneCLI containers still running after stop: ${remaining.map((container) => container.id).join(', ')}`,
+    );
+  }
+  return 'stopped';
+}
+
+async function composeUp(docker: OnecliDocker, args: readonly string[] = []): Promise<void> {
+  await docker.runner({
+    ...buildComposeInvocation(docker.layout, [
+      'up',
+      '--detach',
+      '--wait',
+      '--wait-timeout',
+      String(ONECLI_WAIT_TIMEOUT_SECONDS),
+      '--pull',
+      'never',
+      ...args,
+    ]),
+    env: docker.environment,
+    timeoutMs: UP_TIMEOUT_MS,
+    stream: true,
+  });
+}
+
+async function ensureOnecliPostgresRunning(docker: OnecliDocker): Promise<void> {
+  const containers = await inspectProjectContainers(docker);
+  assertOwnedContainers(docker.layout, containers);
+  const postgres = containers.find((container) => container.service === 'postgres');
+  if (postgres?.running && postgres.health === 'healthy') return;
+  await composeUp(docker, ['postgres']);
+}
+
+export type OnecliBackupPurpose = 'grant_conversion' | 'archive';
+
+/**
+ * Quiesce every owned service, including retired writers. Start only Postgres
+ * for the policy check and the atomic, owner-only dump to `backupFile`.
+ */
+export async function backupOnecliDatabase(
+  layout: OnecliRuntimeLayout,
+  backupFile: string,
+  purpose: OnecliBackupPurpose,
+  dependencies: Pick<OnecliRuntimeDependencies, 'dockerCommandRunner' | 'ambientEnv'> = {},
+): Promise<void> {
+  const docker = dockerContext(layout, dependencies);
+  await stopOnecliServices(docker);
+  await ensureOnecliPostgresRunning(docker);
+  // Run this before the first new boot, while neither the policy editor nor the gateway can write.
+  if (purpose === 'grant_conversion') {
+    const inspection = await docker
+      .runner({
+        ...buildComposeInvocation(layout, [
+          'exec',
+          '-T',
+          'postgres',
+          'sh',
+          '-ceu',
+          'psql -XqAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" "$POSTGRES_DB"',
+        ]),
+        env: docker.environment,
+        input: POLICY_LOSS_QUERY,
+        privateOutput: true,
+        outputLimitBytes: 1024 * 1024,
+        timeoutMs: INSPECT_TIMEOUT_MS,
+      })
+      .catch((cause: unknown) => {
+        throw new GwsEaError(
+          'onecli_policy_unreadable',
+          'Cannot inspect OneCLI project policies. Check the legacy database before upgrading.',
+          { cause },
+        );
+      });
+    assertConvertiblePolicies(inspection.stdout);
+  }
+  const dump = await docker.runner({
+    ...buildComposeInvocation(layout, [
+      'exec',
+      '-T',
+      'postgres',
+      'sh',
+      '-ceu',
+      'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"',
+    ]),
+    env: docker.environment,
+    timeoutMs: POSTGRES_DUMP_TIMEOUT_MS,
+    outputLimitBytes: POSTGRES_DUMP_MAX_BYTES,
+    privateOutput: true,
+  });
+  await writeOnecliBackup(backupFile, layout.instanceId, dump.stdout);
+}
+
+/**
+ * Validate the backup before touching the running stack. A killed Docker
+ * client can leave dropdb, createdb or psql running inside the container.
+ * Stop the owned Postgres container too, so no earlier import can race a
+ * retry. Bring up only Postgres and wait for its health check before dropping.
+ */
+export async function restoreOnecliDatabase(
+  layout: OnecliRuntimeLayout,
+  backupFile: string,
+  dependencies: Pick<OnecliRuntimeDependencies, 'dockerCommandRunner' | 'ambientEnv'> = {},
+): Promise<void> {
+  const sql = await readOnecliBackup(backupFile, layout.instanceId);
+  const docker = dockerContext(layout, dependencies);
+  await stopOnecliServices(docker);
+  await ensureOnecliPostgresRunning(docker);
+  await docker.runner({
+    ...buildComposeInvocation(layout, [
+      'exec',
+      '-T',
+      'postgres',
+      'sh',
+      '-ceu',
+      'dropdb --if-exists --force -U "$POSTGRES_USER" "$POSTGRES_DB" && createdb -U "$POSTGRES_USER" "$POSTGRES_DB"',
+    ]),
+    env: docker.environment,
+    timeoutMs: 60_000,
+  });
+  await docker.runner({
+    ...buildComposeInvocation(layout, [
+      'exec',
+      '-T',
+      'postgres',
+      'sh',
+      '-ceu',
+      'psql -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" "$POSTGRES_DB"',
+    ]),
+    env: docker.environment,
+    timeoutMs: POSTGRES_DUMP_TIMEOUT_MS,
+    input: sql,
+    privateOutput: true,
+  });
+}
+
+export interface OnecliAppBoot {
+  readonly id: string;
+  readonly startedAt: string;
+  readonly version: string;
+}
+
+export function sameOnecliAppBoot(before: OnecliAppBoot, after: OnecliAppBoot): boolean {
+  return before.id === after.id && before.startedAt === after.startedAt && before.version === after.version;
+}
+
+/** The app serving this instance's REST port, from one Docker inspection. */
+export async function readOnecliAppBoot(
+  layout: OnecliRuntimeLayout,
+  dependencies: Pick<OnecliRuntimeDependencies, 'dockerCommandRunner' | 'ambientEnv'> = {},
+): Promise<OnecliAppBoot> {
+  const containers = await inspectProjectContainers(dockerContext(layout, dependencies));
+  assertOwnedContainers(layout, containers);
+  const apps = containers.filter((container) => container.service === 'app');
+  const app = apps[0];
+  const binding = app?.publishedPorts['10254/tcp'];
+  if (
+    apps.length !== 1 ||
+    !app?.running ||
+    binding?.length !== 1 ||
+    binding[0]?.hostIp !== '127.0.0.1' ||
+    binding[0].hostPort !== String(layout.appPort)
+  ) {
+    throw new GwsEaError(INVALID_RUNTIME, 'Could not identify one running OneCLI app on the instance port.');
+  }
+  const version = parseOnecliGatewayVersionFromImage(app.image ?? '');
+  if (
+    !version ||
+    !EXACT_VERSION_PATTERN.test(version) ||
+    !app.startedAt ||
+    !Number.isFinite(Date.parse(app.startedAt))
+  ) {
+    throw new GwsEaError(INVALID_RUNTIME, 'Could not verify the OneCLI app image and start time.');
+  }
+  return { id: app.id, startedAt: app.startedAt, version };
+}
+
+export interface GrantConversionDependencies extends Pick<
+  OnecliRuntimeDependencies,
+  'dockerCommandRunner' | 'ambientEnv' | 'fetch'
+> {
+  readonly sleep?: (milliseconds: number) => Promise<void>;
+}
+
+/**
+ * Prove OneCLI 1.44+'s one-time `[grant-conversion]` completed cleanly on this
+ * boot of the `app` container (`0 failed`, `0 verify-failed`, `0 preempted`),
+ * no agent remains in `all` mode, and the `/v1/agents/{id}/grants` route answers.
+ */
+export async function verifyOnecliGrantConversion(
+  layout: OnecliRuntimeLayout,
+  dependencies: GrantConversionDependencies = {},
+): Promise<void> {
+  const deadline = performance.now() + CONVERSION_LIMIT_MS;
+  function remaining(): number {
+    const ms = Math.ceil(deadline - performance.now());
+    if (ms <= 0)
+      throw new GwsEaError('onecli_grant_conversion_failed', 'OneCLI did not confirm grant conversion in time.');
+    return ms;
+  }
+  const run = dependencies.dockerCommandRunner ?? runSanitizedCommand;
+  const dockerCommandRunner: OnecliCommandRunner = async (command) => {
+    const result = await run({ ...command, timeoutMs: Math.min(remaining(), command.timeoutMs ?? INSPECT_TIMEOUT_MS) });
+    remaining();
+    return result;
+  };
+  const bounded = { ...dependencies, dockerCommandRunner };
+  const app = await readOnecliAppBoot(layout, bounded);
+  if (!onecliUsesAgentGrants(app.version)) {
+    throw new GwsEaError('onecli_grant_conversion_failed', 'The running OneCLI app does not support grants.');
+  }
+  const docker = dockerContext(layout, bounded);
+  const sleep = dependencies.sleep ?? delay;
+  let conversionLine: string | undefined;
+  while (!conversionLine) {
+    const logs = await docker.runner({
+      command: 'docker',
+      args: ['container', 'logs', '--since', app.startedAt, app.id],
+      cwd: layout.rootDirectory,
+      env: docker.environment,
+      privateOutput: true,
+    });
+    conversionLine = `${logs.stdout}\n${logs.stderr}`
+      .split(/\r?\n/u)
+      .filter((line) => line.includes('[grant-conversion] projects:'))
+      .at(-1);
+    if (!conversionLine) await sleep(Math.min(CONVERSION_POLL_MS, remaining()));
+  }
+  // Only the completed project summary covers every conversion on this boot.
+  const failures =
+    /\[grant-conversion\] projects: \d+ converted, \d+ skipped, (?<failed>\d+) failed, (?<preempted>\d+) preempted, (?<verifyFailed>\d+) verify-failed;/u.exec(
+      conversionLine,
+    )?.groups;
+  if (!failures || Object.values(failures).some((count) => count !== '0')) {
+    throw new GwsEaError(
+      'onecli_grant_conversion_failed',
+      'OneCLI grant conversion did not succeed cleanly on this boot.',
+    );
+  }
+
+  const fetchImpl: typeof globalThis.fetch = (input, init) => {
+    const timeout = AbortSignal.timeout(remaining());
+    const signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
+    return (dependencies.fetch ?? globalThis.fetch)(input, { ...init, signal });
+  };
+  const apiKey = await fetchOnecliApiKey(layout.appUrl, { fetch: fetchImpl });
+  const admin = createOnecliAdmin(layout.appUrl, apiKey, { fetch: fetchImpl });
+  const agents = await admin.listAgents();
+  const stillAll = agents.filter((agent) => agent.secretMode === 'all');
+  if (stillAll.length > 0) {
+    throw new GwsEaError(
+      'onecli_grant_conversion_failed',
+      `${stillAll.length} OneCLI agent(s) remain in legacy all-secrets mode after conversion.`,
+    );
+  }
+  if (agents.length > 0) {
+    await admin.listAgentSecretGrants(agents[0]!.id);
+  }
+  const after = await readOnecliAppBoot(layout, bounded);
+  if (!sameOnecliAppBoot(app, after)) {
+    throw new GwsEaError('onecli_grant_conversion_failed', 'The OneCLI app changed during grant verification.');
+  }
 }
 
 /** The Compose file a switch applies, and the one the release it leaves ran with. */
@@ -317,16 +654,19 @@ interface GatewaySwitch {
  * The isolation probe then runs before returning when a container was
  * recreated, or when the file differs from `left`: a switch cut short after
  * its `up` recreated a service and before the probe passed recreates nothing
- * when it is resumed, so only the file shows what is still unproven.
+ * when it is resumed, so only the file shows what is still unproven. When
+ * crossing from a pre-1.44 gateway to a 1.44+ grants gateway, the conversion
+ * gate also verifies `[grant-conversion]` succeeded before NanoClaw starts.
  */
 export async function restoreReleaseGateway(
   layout: OnecliRuntimeLayout,
   pins: OnecliPins,
   { compose, left }: GatewaySwitch,
-  dependencies: Pick<OnecliRuntimeDependencies, 'dockerCommandRunner' | 'ambientEnv' | 'recordEffect'> = {},
+  dependencies: GrantConversionDependencies & Pick<OnecliRuntimeDependencies, 'recordEffect'> = {},
 ): Promise<void> {
   const docker = dockerContext(layout, dependencies);
   const { gateway } = parseOnecliComposeImages(compose);
+  const leftVersion = parseOnecliGatewayVersionFromImage(parseOnecliComposeImages(left).app);
   if (wrapperImageHash(gateway) === undefined) {
     throw new GwsEaError('unsafe_onecli_image', `OneCLI gateway image ${gateway} is not a gws-ea wrapper image`);
   }
@@ -334,23 +674,13 @@ export async function restoreReleaseGateway(
   if ((await readOwnerOnlyFile(layout.composeFile)) !== compose)
     await writePrivateTextFile(layout.composeFile, compose);
   const before = new Set(await projectContainerIds(docker));
-  await docker.runner({
-    ...buildComposeInvocation(layout, [
-      'up',
-      '--detach',
-      '--wait',
-      '--wait-timeout',
-      String(ONECLI_WAIT_TIMEOUT_SECONDS),
-      '--pull',
-      'never',
-    ]),
-    env: docker.environment,
-    timeoutMs: UP_TIMEOUT_MS,
-    stream: true,
-  });
+  await composeUp(docker);
   // A recreated container is a new one, with a new ID, whose egress no probe has seen.
   const recreated = (await projectContainerIds(docker)).some((id) => !before.has(id));
   if (recreated || compose !== left) await verifyAgentNetworkIsolation(docker, pins);
+  if (leftVersion !== undefined && !onecliUsesAgentGrants(leftVersion) && onecliUsesAgentGrants(pins.gateway)) {
+    await verifyOnecliGrantConversion(layout, dependencies);
+  }
 }
 
 /**
@@ -455,7 +785,7 @@ export async function observeOnecliRuntime(
 async function configDrift(
   docker: OnecliDocker,
   containers: readonly ObservedOnecliContainer[],
-): Promise<ServicesObservation> {
+): Promise<OnecliObservation> {
   const { stdout } = await docker.runner({
     ...buildComposeInvocation(docker.layout, ['config', '--hash', '*']),
     env: docker.environment,
@@ -480,7 +810,7 @@ async function configDrift(
 function serviceObservation(
   layout: OnecliRuntimeLayout,
   containers: readonly ObservedOnecliContainer[],
-): ServicesObservation {
+): OnecliObservation {
   if (containers.length === 0) return { status: 'absent', reason: 'it has not been created' };
   assertOwnedContainers(layout, containers);
   const starting: string[] = [];
@@ -610,28 +940,12 @@ export async function reconcileOnecliRuntime(
     stream: true,
   });
   await ensureWrapperGatewayImage(docker, pins, gatewayImage, dependencies.recordEffect);
-  const up = (args: readonly string[]): Promise<unknown> =>
-    runner({
-      ...buildComposeInvocation(layout, [
-        'up',
-        '--detach',
-        '--wait',
-        '--wait-timeout',
-        String(ONECLI_WAIT_TIMEOUT_SECONDS),
-        '--pull',
-        'never',
-        ...args,
-      ]),
-      env: environment,
-      timeoutMs: UP_TIMEOUT_MS,
-      stream: true,
-    });
   const unhealthy = kept.filter((container) => container.running && container.health === 'unhealthy');
   try {
     if (unhealthy.length > 0) {
-      await up(['--no-deps', '--force-recreate', ...unhealthy.map((container) => container.service)]);
+      await composeUp(docker, ['--no-deps', '--force-recreate', ...unhealthy.map((container) => container.service)]);
     }
-    await up(['--remove-orphans']);
+    await composeUp(docker, ['--remove-orphans']);
   } catch (error) {
     throw (await foreignPortError(docker, dependencies, error)) ?? error;
   }
@@ -717,27 +1031,7 @@ export async function stopOnecliRuntime(
   layout: OnecliRuntimeLayout,
   dependencies: Pick<OnecliRuntimeDependencies, 'dockerCommandRunner' | 'ambientEnv'> = {},
 ): Promise<'stopped' | 'already-stopped'> {
-  const docker = dockerContext(layout, dependencies);
-  const containers = await inspectProjectContainers(docker);
-  assertOwnedContainers(layout, containers);
-  const runningIds = containers.filter((container) => container.running).map((container) => container.id);
-  if (runningIds.length === 0) return 'already-stopped';
-  await docker.runner({
-    command: 'docker',
-    args: ['container', 'stop', ...runningIds],
-    cwd: path.dirname(layout.rootDirectory),
-    env: docker.environment,
-    timeoutMs: 120_000,
-    stream: true,
-  });
-  const running = (await inspectProjectContainers(docker)).filter((container) => container.running);
-  if (running.length > 0) {
-    throw new GwsEaError(
-      'onecli_stop_incomplete',
-      `OneCLI containers still running after stop: ${running.map((container) => container.id).join(', ')}`,
-    );
-  }
-  return 'stopped';
+  return stopOnecliServices(dockerContext(layout, dependencies));
 }
 
 interface NamedDockerResource {
@@ -878,6 +1172,7 @@ async function inspectProjectContainers(docker: OnecliDocker): Promise<readonly 
   const inspection = await runner({
     command: 'docker',
     args: ['container', 'inspect', ...ids],
+    privateOutput: true,
     cwd: path.dirname(layout.rootDirectory),
     env: environment,
     timeoutMs: INSPECT_TIMEOUT_MS,
@@ -974,6 +1269,8 @@ function parseDockerContainers(source: string): readonly ObservedOnecliContainer
       instanceId: optionalString(labels[ONECLI_INSTANCE_LABEL]),
       project: optionalString(labels['com.docker.compose.project']),
       configHash: optionalString(labels[CONFIG_HASH_LABEL]),
+      image: optionalString(config.Image),
+      startedAt: optionalString(state.StartedAt),
       running: state.Running === true,
       health: optionalString(health?.Status),
       publishedPorts: parseDockerPorts(networkSettings.Ports),

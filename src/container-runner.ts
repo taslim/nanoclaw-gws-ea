@@ -715,6 +715,7 @@ async function spawnContainer(session: Session): Promise<void> {
       if (armGatewayAvailability(session.id, gatewaySession)) {
         throw new Error('Gateway session became unavailable before agent start');
       }
+      for (const check of gatewaySession.identityChecks) await check.verifyGatewayIdentity();
       const fresh = await getSession(session.id);
       if (
         currentWakeAbortVersion(session.id) !== abortVersion ||
@@ -860,8 +861,16 @@ export interface SessionAdmissionInput {
   readonly key: GatewaySessionInput['key'];
 }
 
+/** A policy that owns the gateway identity forbids provisioning and checks it again after driver preparation. */
+export interface ExistingGatewayIdentity {
+  verifyGatewayIdentity(): Promise<void>;
+}
+
+type SessionAdmissionResult = void | ExistingGatewayIdentity;
 /** Refuses a session by throwing. */
-export type SessionAdmissionPolicy = (input: SessionAdmissionInput) => void | Promise<void>;
+export type SessionAdmissionPolicy = (
+  input: SessionAdmissionInput,
+) => SessionAdmissionResult | Promise<SessionAdmissionResult>;
 
 const sessionAdmissionPolicies = new Map<string, SessionAdmissionPolicy>();
 const SESSION_ADMISSION_POLICY_ID = /^[a-z0-9][a-z0-9._-]*:[a-z0-9][a-z0-9._-]*$/u;
@@ -873,22 +882,54 @@ export function registerSessionAdmissionPolicy(id: string, policy: SessionAdmiss
   sessionAdmissionPolicies.set(id, policy);
 }
 
-export async function assertSessionAdmitted(input: SessionAdmissionInput): Promise<void> {
-  for (const policy of sessionAdmissionPolicies.values()) await policy(input);
+export async function assertSessionAdmitted(
+  input: SessionAdmissionInput,
+  onIdentity?: (identity: ExistingGatewayIdentity) => void,
+): Promise<void> {
+  for (const policy of sessionAdmissionPolicies.values()) {
+    const identity = await policy(input);
+    if (identity) onIdentity?.(identity);
+  }
 }
 
-async function ensureGatewaySession(input: GatewaySessionInput): Promise<GatewaySessionControl> {
+async function ensureGatewaySession(
+  input: GatewaySessionInput,
+): Promise<GatewaySessionControl & { identityChecks: ExistingGatewayIdentity[] }> {
   if (gatewayUnavailableReason) {
     throw new Error(`Gateway session admission is closed: ${gatewayUnavailableReason}`);
   }
   // Before the gateway is asked: no session starts that a registered
   // admission policy refuses.
   const gatewayProvider = getGatewayProvider();
-  await assertSessionAdmitted({ disposition: input.disposition ?? 'create', key: input.key });
+  const identityChecks: ExistingGatewayIdentity[] = [];
+  await assertSessionAdmitted({ disposition: input.disposition ?? 'create', key: input.key }, (identity) => {
+    identityChecks.push(identity);
+  });
+  if (identityChecks.length) input = { ...input, agentProvisioning: 'existing' };
   const controller = new AbortController();
   const generation = gatewayAdmissionGeneration;
   try {
-    const session = { lease: await gatewayProvider.sessions.ensure(input, controller.signal), controller };
+    const session = {
+      lease: await gatewayProvider.sessions.ensure(input, controller.signal),
+      controller,
+      identityChecks,
+    };
+    // Adoption has no driver preparation or beforeStart. Recheck the sealed
+    // identity after acquiring the lease on both startup and deferred adoption.
+    if (input.disposition === 'adopt') {
+      try {
+        for (const check of identityChecks) await check.verifyGatewayIdentity();
+      } catch (error) {
+        await releaseGatewaySession(session, { kind: 'host-detached', reason: 'gateway-adoption-failed' }).catch(
+          (err: unknown) =>
+            log.warn('Failed to release gateway lease after identity rejection', {
+              sessionId: input.key.sessionId,
+              err,
+            }),
+        );
+        throw error;
+      }
+    }
     if (gatewayUnavailableReason || generation !== gatewayAdmissionGeneration) {
       await releaseGatewaySession(session, { kind: 'host-detached', reason: 'admission-closed' });
       throw new Error('Gateway session admission closed while acquiring lease');

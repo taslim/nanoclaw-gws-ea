@@ -29,19 +29,25 @@ import {
   swapInstanceRelease,
   validateReleaseCoordinates,
 } from './registry.js';
-import { operationName } from './release-layout.js';
+import { operationName, readCurrent, releaseName } from './release-layout.js';
 import { readOwnerOnlyJson, removePrivateFile } from './secrets.js';
 import {
   GwsEaError,
   releaseOf,
   sameRelease,
   shortCommit,
+  type GwsEaErrorDetails,
+  type GwsEaErrorOptions,
   type InstanceReservation,
   type ReleaseCoordinates,
 } from './types.js';
 import { isRecord, requireCanonicalTimestamp, requirePath, requireString } from './validation.js';
 
-const OPERATION_RECORD_SCHEMA_VERSION = 2 as const;
+/** Older launchers ignore unknown fields. They must refuse the whole record before
+ * a OneCLI import, including when a committed update leaves only its rollback point. */
+export type OnecliDatabase = 'current' | 'snapshot';
+const OPERATION_SCHEMA = { current: 2, snapshot: 3 } as const;
+const ROLLBACK_POINT_SCHEMA = { current: 1, snapshot: 2 } as const;
 
 export const OPERATION_PHASES = [
   'staged',
@@ -72,6 +78,7 @@ export type OperationCommitPoint = (typeof COMMIT_POINTS)[number];
  * the state it replaces in `quarantine/<op>/`.
  */
 const ROLLBACK_MODES = ['code_only', 'snapshot'] as const;
+const ONECLI_UPGRADE_STATES = ['captured', 'restoring', 'restored'] as const;
 export type RollbackMode = (typeof ROLLBACK_MODES)[number];
 
 export interface OperationStop {
@@ -104,7 +111,7 @@ export interface OperationNodePathChange {
 }
 
 export interface OperationRecord {
-  readonly schema_version: typeof OPERATION_RECORD_SCHEMA_VERSION;
+  readonly schema_version: (typeof OPERATION_SCHEMA)[OnecliDatabase];
   readonly instance_id: string;
   readonly kind: OperationKind;
   readonly commit_point: OperationCommitPoint;
@@ -122,6 +129,8 @@ export interface OperationRecord {
   readonly node_path?: OperationNodePathChange;
   /** A rollback's mode, decided while fenced; required from `snapshotted` on. */
   readonly mode?: RollbackMode;
+  /** The update's PostgreSQL snapshot is protected until an import completes before the old release can serve. */
+  readonly onecli_upgrade?: (typeof ONECLI_UPGRADE_STATES)[number];
   /** Planned by `verified`; what is left of it once committed. */
   readonly follow_ups: readonly OperationFollowUp[];
   /** An update with no release to return to: once its target started, a failure closes it. */
@@ -133,10 +142,15 @@ export interface OperationRecord {
 }
 
 /** Each fact given replaces what the record held. */
-export type OperationFacts = Partial<Pick<OperationRecord, 'stop' | 'manifest' | 'mode' | 'follow_ups'>>;
+export type OperationFacts = Partial<
+  Pick<OperationRecord, 'stop' | 'manifest' | 'mode' | 'onecli_upgrade' | 'follow_ups'>
+>;
 
 export type OperationStart = Pick<OperationRecord, 'kind' | 'from' | 'to'> &
-  Partial<Pick<OperationRecord, 'manifest' | 'node_path' | 'no_rollback_target'>>;
+  Partial<Pick<OperationRecord, 'manifest' | 'node_path' | 'no_rollback_target'>> & {
+    /** What rolling back across this pair of releases does to OneCLI. */
+    readonly onecliDatabase?: OnecliDatabase;
+  };
 
 /**
  * A command the operation gate admits, and for `update` the release it would
@@ -291,12 +305,13 @@ function recreate(instanceId: string): string {
 /** For a record read from disk or about to be written; unknown fields are dropped. */
 function parseOperationRecord(value: unknown, instanceId: string): OperationRecord {
   if (!isRecord(value)) throw invalid('Operation record is invalid');
-  if (value.schema_version !== OPERATION_RECORD_SCHEMA_VERSION) {
+  const schema = value.schema_version;
+  if (schema !== OPERATION_SCHEMA.current && schema !== OPERATION_SCHEMA.snapshot) {
     const version = typeof value.schema_version === 'number' ? value.schema_version : 'unknown';
     throw new GwsEaError(
       'unsupported_operation',
       `This assistant's unfinished update or rollback was recorded by a different gws-ea ` +
-        `(operation record schema ${version}; this one reads ${OPERATION_RECORD_SCHEMA_VERSION}). ` +
+        `(operation record schema ${version}; this one reads ${OPERATION_SCHEMA.current} and ${OPERATION_SCHEMA.snapshot}). ` +
         `Continue it with that gws-ea, or ${recreate(instanceId)}.`,
     );
   }
@@ -314,6 +329,14 @@ function parseOperationRecord(value: unknown, instanceId: string): OperationReco
     throw invalid(`Operation record at ${phase} must record its stop`);
   }
   const mode = value.mode === undefined ? undefined : oneOf(ROLLBACK_MODES, value.mode, 'rollback mode');
+  const upgrade =
+    value.onecli_upgrade === undefined
+      ? undefined
+      : oneOf(ONECLI_UPGRADE_STATES, value.onecli_upgrade, 'OneCLI upgrade state');
+  const hasImport = upgrade === 'restoring' || upgrade === 'restored';
+  if (upgrade && (kind !== 'update' || rank(phase) < rank('snapshotted') || (hasImport && phase !== 'snapshotted'))) {
+    throw invalid('OneCLI upgrade state is inconsistent with this operation');
+  }
   const noRollbackTarget = flag(value.no_rollback_target, 'rollback target');
   const returning = flag(value.returning, 'return');
   if (value.closed !== undefined && value.closed !== 'failed') throw invalid('Operation record closing is invalid');
@@ -326,7 +349,9 @@ function parseOperationRecord(value: unknown, instanceId: string): OperationReco
   }
   if (returning && commitPoint === 'record') throw invalid('A rollback reverting an update never goes back to it');
   return {
-    schema_version: OPERATION_RECORD_SCHEMA_VERSION,
+    // Earlier builds recorded imports in schema 2. Keep their claim and protect
+    // the next write even if it replaces 'restored' with a new capture.
+    schema_version: hasImport ? OPERATION_SCHEMA.snapshot : schema,
     instance_id: instanceId,
     kind,
     commit_point: commitPoint,
@@ -339,6 +364,7 @@ function parseOperationRecord(value: unknown, instanceId: string): OperationReco
     ...(value.manifest === undefined ? {} : { manifest: parseManifest(value.manifest) }),
     ...(value.node_path === undefined ? {} : { node_path: parseNodePathChange(value.node_path) }),
     ...(mode ? { mode } : {}),
+    ...(upgrade ? { onecli_upgrade: upgrade } : {}),
     follow_ups: list(value.follow_ups, 'follow-ups', parseFollowUp),
     ...(noRollbackTarget ? { no_rollback_target: true as const } : {}),
     ...(returning ? { returning: true as const } : {}),
@@ -376,7 +402,11 @@ async function writeRecord(
 }
 
 function parseRollbackPoint(value: unknown, instanceId: string): RollbackPoint {
-  if (!isRecord(value) || value.schema_version !== 1 || value.instance_id !== instanceId) {
+  if (
+    !isRecord(value) ||
+    value.instance_id !== instanceId ||
+    (value.schema_version !== ROLLBACK_POINT_SCHEMA.current && value.schema_version !== ROLLBACK_POINT_SCHEMA.snapshot)
+  ) {
     throw new GwsEaError('invalid_rollback_point', `Assistant ${instanceId}'s rollback point is not its own.`);
   }
   return {
@@ -419,7 +449,10 @@ async function settleRollbackPoint(paths: ControlPlanePaths, record: OperationRe
   }
   if (!record.manifest || !record.stop) throw invalid('A committed update must record its fence');
   await writePrivate(file, {
-    schema_version: 1,
+    schema_version:
+      record.schema_version === OPERATION_SCHEMA.snapshot
+        ? ROLLBACK_POINT_SCHEMA.snapshot
+        : ROLLBACK_POINT_SCHEMA.current,
     instance_id: record.instance_id,
     release: record.from,
     snapshot: operationName(record.started_at),
@@ -592,21 +625,50 @@ export async function admitInstanceCommand(
   if (refused) throw refused;
 }
 
+/** Recovery owns the next safe command. Retrying the initiating command can contradict the durable phase. */
+export class OperationRecoveryError extends GwsEaError {
+  constructor(
+    code: 'operation_recovery_unknown' | 'update_recovery_failed' | 'rollback_return_unfinished',
+    message: string,
+    readonly nextCommand: readonly string[],
+    options: GwsEaErrorOptions,
+  ) {
+    super(code, message, options);
+  }
+}
+
+export function recoveryUnavailable(instanceId: string, cause: unknown, failure: string, error: unknown): GwsEaError {
+  return new OperationRecoveryError(
+    'operation_recovery_unknown',
+    `${failure} Recovery could not confirm the operation record. ${safeErrorMessage(error)} ` +
+      `Inspect it with gws-ea status --id ${instanceId} --details before continuing.`,
+    ['gws-ea', 'status', '--id', instanceId, '--details'],
+    { cause },
+  );
+}
+
 /**
  * Recovery's first read, the resolution the gate makes: an operation that
  * failed before it was committed may have passed its commit point anyway.
  * When the registry already names its target, the compare-and-swap ran and
  * only the writes after it failed, so the release stands and nothing may
  * revert it: this throws `cause` reported that way, naming the command whose
- * gate settles the record and runs its follow-ups. Nothing is written, since
- * the write that failed may fail again. Otherwise it returns, and recovery
- * goes on.
+ * gate settles the record and runs its follow-ups. Otherwise use the durable
+ * phase, including a live switch whose first journal write failed. Never
+ * attempt recovery using a stale record when that evidence is unreadable.
  */
-export async function assertNotCommitted(operation: InstanceOperation, cause: unknown): Promise<void> {
+export async function operationForRecovery(operation: InstanceOperation, cause: unknown): Promise<OperationRecord> {
   operation.assertActive();
   const { paths, instanceId } = operation;
-  const record = await readOperationRecord(paths, instanceId);
-  if (!record || !committedByRegistry(record, await getInstanceReservation(paths, instanceId))) return;
+  let record: OperationRecord;
+  try {
+    record = await currentRecord(operation);
+    if (record.phase !== 'committed' && !committedByRegistry(record, await getInstanceReservation(paths, instanceId))) {
+      return await recordPublishedSwitch(operation, record);
+    }
+  } catch (error) {
+    throw recoveryUnavailable(instanceId, cause, safeErrorMessage(cause), error);
+  }
   const continueWith = `gws-ea ${record.kind} --id ${instanceId}`;
   throw new GwsEaError(
     'operation_unsettled',
@@ -642,6 +704,25 @@ async function currentRecord(operation: InstanceOperation): Promise<OperationRec
   const record = await readOperationRecord(operation.paths, operation.instanceId);
   if (!record) throw new GwsEaError('operation_missing', 'This assistant has no update or rollback under way');
   return record;
+}
+
+/**
+ * pointCurrent publishes the link before the journal advances. After a crash the
+ * target may already have served, so record the switch before removing that
+ * evidence, replaying a restore, or deciding an update can simply be discarded.
+ */
+export async function readContinuingOperation(operation: InstanceOperation): Promise<OperationRecord | undefined> {
+  operation.assertActive();
+  const { paths, instanceId } = operation;
+  const record = await readOperationRecord(paths, instanceId);
+  return record && recordPublishedSwitch(operation, record);
+}
+
+async function recordPublishedSwitch(operation: InstanceOperation, record: OperationRecord): Promise<OperationRecord> {
+  if (record.phase !== 'snapshotted' || record.returning || record.closed) return record;
+  const { paths, instanceId } = operation;
+  if ((await readCurrent(paths.instanceLayout(instanceId))) !== releaseName(record.to.deployed_commit)) return record;
+  return advanceOperation(operation, 'switched');
 }
 
 /**
@@ -723,7 +804,7 @@ export async function beginOperation(operation: InstanceOperation, start: Operat
   return writeRecord(
     paths,
     {
-      schema_version: OPERATION_RECORD_SCHEMA_VERSION,
+      schema_version: OPERATION_SCHEMA[start.onecliDatabase ?? 'current'],
       instance_id: instanceId,
       kind: start.kind,
       commit_point: commitPoint,
@@ -815,6 +896,25 @@ export async function closeOperationFailed(operation: InstanceOperation): Promis
   );
 }
 
+/** A failed close may have reached either side of rename. Recommend a new release only after a confirmed close. */
+export async function closeForFixForward(
+  operation: InstanceOperation,
+  cause: unknown,
+  failure: string,
+  details?: GwsEaErrorDetails,
+): Promise<never> {
+  const id = operation.instanceId;
+  const record = await closeOperationFailed(operation).catch((error: unknown) => {
+    throw recoveryUnavailable(id, cause, `${failure} Closing the operation also failed.`, error);
+  });
+  const continueWith = `gws-ea update --id ${id}`;
+  throw new GwsEaError(
+    record.kind === 'update' ? 'update_failed' : 'rollback_return_failed',
+    `${failure} Fix it forward: update it to a newer release with ${continueWith}.`,
+    { cause, details: { ...details, continueWith } },
+  );
+}
+
 /**
  * End an operation that will not commit: an update refused before its
  * release started, or a rollback declined or gone back. Its record is
@@ -827,7 +927,7 @@ export async function discardOperation(operation: InstanceOperation): Promise<vo
   if (record.phase === 'committed') throw new GwsEaError('operation_phase', 'A committed operation is not discarded');
   if (record.kind === 'rollback' && record.commit_point === 'registry' && record.follow_ups.length > 0) {
     await settleFollowUps(operation.paths, {
-      schema_version: OPERATION_RECORD_SCHEMA_VERSION,
+      schema_version: record.schema_version,
       instance_id: record.instance_id,
       kind: 'update',
       commit_point: 'registry',

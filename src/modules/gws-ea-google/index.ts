@@ -1,26 +1,37 @@
 /**
  * GWS-EA's Google access. Each Google service agents reach is a capability:
- * a group holding the key is handed the service's skill and gog's commands
- * for it, and a group without it gets neither. The keys are on by default,
+ * a group holding the key is handed its skill and the gog commands its
+ * credentials can serve. The keys are on by default,
  * so a group on `all`, `main` among them, holds every one. Nothing here
  * rewrites a group's configuration.
  */
 import { setTimeout as delay } from 'node:timers/promises';
 
-import { registerCapability } from '../../capabilities.js';
+import { onGroupCapabilityChange, registerCapability } from '../../capabilities.js';
+import { protectedGroupReason } from '../../cli/guard.js';
 import { registerContainerEnv } from '../../container-env.js';
+import { registerSessionAdmissionPolicy } from '../../container-runner.js';
+import { getAgentGroup } from '../../db/agent-groups.js';
 import { getGatewayProvider, withholdGatewayAgentSkills } from '../../gateway-providers/index.js';
 import { onHostStart } from '../../host-lifecycle.js';
 import { log } from '../../log.js';
-import { knownMainAgentGroupId } from '../gws-ea-profile/db.js';
+import { knownMainAgentGroupId, readMainAgentGroupId } from '../gws-ea-profile/db.js';
+import {
+  entitledGoogleCredentials,
+  hostOnecliAdmin,
+  prepareGroupGoogleGrants,
+  reconcileAllGoogleGrants,
+  reconcileGroupGoogleGrants,
+} from './gateway-grants.js';
 import {
   AGENT_GOOGLE_SERVICES,
   EXPOSED_GOOGLE_SERVICES,
+  ONECLI_GOOGLE_CREDENTIALS,
   type GoogleCapability,
   type HostGoogleServiceId,
 } from './grant.js';
 import { googleGrantFilePath, readGoogleGrantFile } from './grant-file.js';
-import { createGoogleTokenRefresher, GATEWAY_TOKEN_PLACEHOLDER } from './refresher.js';
+import { createGoogleTokenRefresher, GATEWAY_TOKEN_PLACEHOLDER, type GoogleTokenRefresher } from './refresher.js';
 import { createHostTokenSource, GoogleNotSignedInError, type HostTokenSource } from './tokens.js';
 import { WORKSPACE_GOG_COMMANDS } from './workspace-commands.js';
 
@@ -32,7 +43,7 @@ const CAPABILITY_DESCRIPTIONS: Readonly<Record<GoogleCapability, string>> = {
   'google-mail-read': "the assistant's Gmail, read-only: the gmail skill and a gmail.readonly token",
   'google-directory': 'the Workspace directory, read-only: the gpeople skill and a directory.readonly token',
   'google-workspace':
-    "Drive, Docs, Sheets, Slides and Forms as the assistant: the gworkspace skill, the assistant's tokens for them, and, for the profile's main alone, gog's whole surface for them",
+    "The gworkspace skill. Only the profile's main receives Docs, Sheets, Slides and Forms access. Drive also requires google-calendar.",
 };
 
 /**
@@ -53,13 +64,6 @@ export const GOG_COMMANDS: Readonly<Record<GoogleCapability, readonly string[]>>
 const GOOGLE_KEYS: ReadonlyMap<GoogleCapability, string> = new Map(
   EXPOSED_GOOGLE_SERVICES.map((id) => [AGENT_GOOGLE_SERVICES[id].capability, AGENT_GOOGLE_SERVICES[id].skill]),
 );
-
-/**
- * Keys whose gog commands only the profile's `main` is given, since a new
- * group stores `all` and so holds every key. The skill still follows the key,
- * as every Google skill does.
- */
-const MAIN_ONLY_KEYS: ReadonlySet<GoogleCapability> = new Set(['google-workspace']);
 
 for (const [capability, skill] of GOOGLE_KEYS) {
   registerCapability(capability, {
@@ -88,9 +92,14 @@ withholdGatewayAgentSkills();
  */
 registerContainerEnv('gws-ea-google:gog', ({ agentGroupId, capabilities }): Record<string, string> => {
   const main = agentGroupId === knownMainAgentGroupId();
-  const commands = [...GOOGLE_KEYS.keys()]
-    .filter((key) => capabilities.has(key) && (main || !MAIN_ONLY_KEYS.has(key)))
-    .flatMap((key) => GOG_COMMANDS[key]);
+  const services = new Set(entitledGoogleCredentials(capabilities, main).flatMap((credential) => credential.services));
+  const enabled = new Set(
+    EXPOSED_GOOGLE_SERVICES.filter((id) => services.has(id)).map((id) => AGENT_GOOGLE_SERVICES[id].capability),
+  );
+  // Workspace's other products have their own hosts. Drive shares Calendar's token.
+  const commands = [...enabled]
+    .flatMap((key) => GOG_COMMANDS[key])
+    .filter((command) => services.has('drive') || !/^(?:api\.)?drive\./u.test(command));
   if (commands.length === 0) return {};
   return {
     GOG_ACCESS_TOKEN: GATEWAY_TOKEN_PLACEHOLDER,
@@ -102,6 +111,47 @@ registerContainerEnv('gws-ea-google:gog', ({ agentGroupId, capabilities }): Reco
 });
 
 const grantFile = googleGrantFilePath();
+let refresher: GoogleTokenRefresher | undefined;
+
+async function managesGoogleAccess(agentGroupId: string): Promise<boolean> {
+  return (
+    grantFile !== undefined &&
+    getGatewayProvider().kind === 'onecli' &&
+    (await protectedGroupReason(agentGroupId)) === undefined
+  );
+}
+
+onGroupCapabilityChange(async (agentGroupId, next) => {
+  if (!(await managesGoogleAccess(agentGroupId))) return;
+  refresher?.requestGrantSync();
+  const selectsAllGoogleCapabilities = [...GOOGLE_KEYS.keys()].every((key) => next.has(key));
+  if (selectsAllGoogleCapabilities && (await readMainAgentGroupId()) === null) return;
+  const apply = await prepareGroupGoogleGrants(agentGroupId, {
+    admin: hostOnecliAdmin(),
+    getCapabilities: async () => next,
+  });
+  if (!apply) return;
+  return async () => {
+    try {
+      await apply();
+    } catch (error) {
+      throw new Error('Capabilities saved. OneCLI could not grant Google access and the host will retry.', {
+        cause: error,
+      });
+    }
+  };
+});
+
+registerSessionAdmissionPolicy('gws-ea-google:gateway-grants', async ({ disposition, key }) => {
+  if (!(await managesGoogleAccess(key.agentGroupId))) return;
+  const group = await getAgentGroup(key.agentGroupId);
+  if (!group) throw new Error(`Missing Google access group ${key.agentGroupId}`);
+  await reconcileGroupGoogleGrants(key.agentGroupId, {
+    admin: hostOnecliAdmin(),
+    groupName: group.name,
+    createMissingAgent: disposition === 'create',
+  });
+});
 
 /**
  * Built as the module loads from the grant alone: channels start before the
@@ -121,15 +171,18 @@ onHostStart(async ({ signal }) => {
     });
     return;
   }
-  const refresher = createGoogleTokenRefresher({
+  const active = createGoogleTokenRefresher({
     readGrant: () => readGoogleGrantFile(grantFile),
     connection: (target) => credentials.connection(target),
+    credentials: gateway.kind === 'onecli' ? ONECLI_GOOGLE_CREDENTIALS : undefined,
+    onPublished: gateway.kind === 'onecli' ? () => reconcileAllGoogleGrants(hostOnecliAdmin()) : undefined,
     log,
   });
+  refresher = active;
   // Started, not awaited: host startup never waits on Google.
   void (async () => {
     while (!signal.aborted) {
-      await refresher.tick();
+      await active.tick();
       await delay(TICK_MS, undefined, { signal }).catch(() => undefined);
     }
   })();

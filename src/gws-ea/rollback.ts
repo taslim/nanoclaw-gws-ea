@@ -4,20 +4,18 @@
  * its last update left, and the snapshot that update took of the state as the
  * release left it. Its mode is decided while the assistant is fenced, from the
  * schema as it is then: when neither the central migrations nor the session
- * tables moved since the snapshot, and no restore was asked for, only the code
- * goes back and every message, memory, and setting since is kept; otherwise
- * the snapshot is restored, once its time and what it discards are shown and
- * confirmed. A restore moves the state aside whole into `quarantine/<op>/`;
- * the switch itself moves no state.
+ * tables moved and no snapshot was requested, the assistant keeps its state.
+ * The gateway version can independently require a OneCLI database restore.
+ * The operator confirms one preview covering both decisions before either restore.
  *
  * Each phase is recorded as it completes, so a rollback cut short anywhere is
  * continued by the next `rollback --id`. One that fails goes back to the
- * release it left; when that fails too, the record is closed for fix-forward
- * once the state it replaced is back.
+ * release it left. The return stays resumable through restart. A release
+ * that starts and fails verification closes the record for fix-forward.
  */
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readdir, readFile, readlink, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, readlink, rename, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -31,11 +29,14 @@ import { provideReleaseImage, readInstallCjkFonts } from './agent-image-release.
 import { committedTree } from './checkout.js';
 import {
   assistantImageDocker,
+  cutoverOnecli,
+  databaseGateway,
   fenceInstance,
   finishFollowUps,
   openCutoverHost,
   reconcileMainSkills,
   releaseFollowUps,
+  releasePins,
   serveLeftRelease,
   startRelease,
   switchTo,
@@ -47,27 +48,33 @@ import { runStep } from './events.js';
 import { refuseTurnedOff } from './assistant-power.js';
 import { createServiceControl, runtimeServiceTarget } from './service-control.js';
 import { assertInstanceCreated, loadCreatedRuntime, type InstanceOperation } from './journal.js';
+import { readOnecliBackup } from './onecli-backup.js';
 import {
   advanceOperation,
-  assertNotCommitted,
   beginOperation,
   beginOperationReturn,
-  closeOperationFailed,
+  closeForFixForward,
   commitOperationRelease,
   discardOperation,
+  inspectOperation,
+  operationContinuationArgv,
+  operationForRecovery,
+  OperationRecoveryError,
   planFollowUps,
-  readOperationRecord,
+  readContinuingOperation,
   readRollbackPoint,
   recordOperationFacts,
+  recoveryUnavailable,
   reservationAt,
   targetMayHaveStarted,
   type OperationNodePathChange,
   type OperationRecord,
+  type OnecliDatabase,
   type RollbackMode,
   type SnapshotManifest,
 } from './operation.js';
 import { instanceRuntimeFile } from './paths.js';
-import { readDeployedSetup } from './provision.js';
+import { onecliRollbackRestoresDatabase } from './pins.js';
 import { safeErrorMessage } from './redact.js';
 import {
   exists,
@@ -78,6 +85,7 @@ import {
   restoreSnapshot,
   returnQuarantinedState,
   snapshotTakenAt,
+  syncDirectory,
 } from './release-layout.js';
 import { activeStep } from './run-log.js';
 import { readOwnerOnlyJson } from './secrets.js';
@@ -119,24 +127,36 @@ export interface DiscardedRows {
 
 export type SnapshotReason = 'central_schema' | 'session_schema' | 'requested';
 
-export interface RollbackPreview {
+interface RestoreSource {
   readonly instanceId: string;
   readonly from: ReleaseCoordinates;
   readonly to: ReleaseCoordinates;
   /** When the update being undone fenced the assistant, which is when the snapshot was taken. */
   readonly snapshotAt: string;
-  readonly reason: SnapshotReason;
-  readonly discarded: DiscardSummary;
-  /** Where the discarded state is kept. */
-  readonly keptAt: string;
 }
+
+export type RollbackPreview = RestoreSource &
+  (
+    | {
+        readonly reason: SnapshotReason;
+        readonly onecliDatabase: OnecliDatabase;
+        readonly discarded: DiscardSummary;
+        readonly keptAt: string;
+      }
+    | {
+        readonly reason: 'onecli_database';
+        readonly onecliDatabase: 'snapshot';
+        /** A partial migration before the release went live has no serving database to keep. */
+        readonly keptAt: string | null;
+      }
+  );
 
 export interface RollbackRequest {
   /** `--snapshot`: restore the snapshot even when neither schema moved. */
   readonly snapshot?: boolean;
-  /** Shows what a snapshot restore discards, before it is confirmed. */
+  /** Shows the effects of both restores before either begins. */
   readonly present: (preview: RollbackPreview) => void;
-  /** Asks to restore the snapshot; absent when nobody can be asked. */
+  /** Absent when nobody can confirm the restore. */
   readonly confirm?: (preview: RollbackPreview) => Promise<boolean>;
 }
 
@@ -145,7 +165,8 @@ export type RollbackOutcome =
       readonly kind: 'rolled_back';
       readonly from: ReleaseCoordinates;
       readonly to: ReleaseCoordinates;
-      /** The snapshot restored in snapshot mode; in code-only mode, the one left unused. */
+      /** OneCLI can require its own restore even when the assistant's schema did not change. */
+      readonly onecliDatabase: OnecliDatabase;
       readonly snapshotAt: string;
       /** Why its Google Chat waits on a new sign-in, which still counts as serving; null otherwise. */
       readonly signInNeeded: string | null;
@@ -161,7 +182,7 @@ export type RollbackOutcome =
   | { readonly kind: 'update_discarded'; readonly release: ReleaseCoordinates; readonly discarded: ReleaseCoordinates }
   /** The follow-ups an earlier rollback left were run. */
   | { readonly kind: 'follow_ups_finished'; readonly release: ReleaseCoordinates }
-  /** The snapshot restore was declined; the assistant runs `release` as before. */
+  /** The restore was declined. The assistant runs `release` as before. */
   | { readonly kind: 'declined'; readonly release: ReleaseCoordinates };
 
 export function sameSchema(left: SnapshotManifest, right: SnapshotManifest): 'same' | SnapshotReason {
@@ -344,6 +365,7 @@ function jobAgents(database: Database.Database): DiscardSummary['jobAgents'] {
 async function centralGains(
   current: string,
   snapshot: string,
+  onecliDatabase: OnecliDatabase,
 ): Promise<Pick<DiscardSummary, 'centralRows' | 'orphanedAgents' | 'jobAgents'>> {
   const before = await withCentralCopy(snapshot, (database) => ({
     keys: new Map(userTables(database).map((table) => [table, rowKeys(database, table)])),
@@ -360,7 +382,7 @@ async function centralGains(
     }
     return {
       centralRows,
-      orphanedAgents: agentGroups(database).filter((id) => !before.groups.has(id)),
+      orphanedAgents: onecliDatabase === 'snapshot' ? [] : agentGroups(database).filter((id) => !before.groups.has(id)),
       jobAgents: jobAgents(database).filter((job) => !before.jobs.has(job.agent_group_id)),
     };
   });
@@ -397,7 +419,11 @@ async function groupFiles(root: string): Promise<Map<string, string>> {
 }
 
 /** What restoring `snapshot` over `current` discards; both are only read. */
-export async function summarizeDiscard(current: string, snapshot: string): Promise<DiscardSummary> {
+export async function summarizeDiscard(
+  current: string,
+  snapshot: string,
+  onecliDatabase: OnecliDatabase = 'current',
+): Promise<DiscardSummary> {
   const inbound = new RowTally();
   const rerun = new RowTally();
   const taskFirings = new RowTally();
@@ -431,7 +457,7 @@ export async function summarizeDiscard(current: string, snapshot: string): Promi
     rerun: rerun.rows,
     taskFirings: taskFirings.rows,
     redelivered: redelivered.rows,
-    ...(await centralGains(current, snapshot)),
+    ...(await centralGains(current, snapshot, onecliDatabase)),
     files: { count: changed.length, paths: changed.slice(0, LISTED) },
   };
 }
@@ -459,15 +485,30 @@ const REASONS: Readonly<Record<SnapshotReason, string>> = {
   requested: 'it was asked for',
 };
 
+const ONECLI_RESTORE_WARNING =
+  'Restoring OneCLI undoes later credential and grant changes. Previously revoked access may return.';
+
 export function rollbackPreviewLines(preview: RollbackPreview, timezone: string): string[] {
-  const { discarded } = preview;
+  const at = formatLocalTime(preview.snapshotAt, timezone);
   const lines = [
     `Assistant: ${preview.instanceId}`,
     `From: ${releaseLine(preview.from)}`,
     `To: ${releaseLine(preview.to)}`,
-    `Restores the snapshot taken ${formatLocalTime(preview.snapshotAt, timezone)}, because ${REASONS[preview.reason]}.`,
+    preview.reason === 'onecli_database'
+      ? `The assistant keeps its conversations and memory. OneCLI returns to its database from ${at}.`
+      : `Restores the snapshot taken ${at}, because ${REASONS[preview.reason]}.`,
   ];
-  if (isLossless(discarded)) return [...lines, 'Nothing recorded since the snapshot is lost: the restore is lossless.'];
+  if (preview.onecliDatabase === 'snapshot') {
+    lines.push(
+      ONECLI_RESTORE_WARNING,
+      preview.keptAt === null
+        ? 'The interrupted upgrade never went live. Its partial database will not be kept.'
+        : `An owner-only copy of the newer OneCLI database stays in ${preview.keptAt} until a later quarantine replaces it or the assistant is removed.`,
+    );
+  }
+  if (preview.reason === 'onecli_database') return lines;
+  const { discarded } = preview;
+  if (isLossless(discarded)) return [...lines, 'All assistant messages, memory and group files are retained.'];
   const tables = discarded.centralRows.map(({ table, count }) => `${printableName(table)} ${count}`).join(', ');
   const more = discarded.files.count > discarded.files.paths.length ? ', …' : '';
   return [
@@ -479,10 +520,22 @@ export function rollbackPreviewLines(preview: RollbackPreview, timezone: string)
     `  Replies delivered again: ${listed(discarded.redelivered)}`,
     `  Central rows added since: ${tables || 'none'}`,
     `  Memory and group files changed since: ${discarded.files.count === 0 ? 'none' : `${discarded.files.count} (${discarded.files.paths.map(printableName).join(', ')}${more})`}`,
-    `  OneCLI agents left orphaned with their grants: ${discarded.orphanedAgents.map(printableName).join(', ') || 'none'}`,
+    ...(preview.onecliDatabase === 'current'
+      ? [
+          `  OneCLI agents left orphaned with their grants: ${discarded.orphanedAgents.map(printableName).join(', ') || 'none'}`,
+        ]
+      : []),
     `  Job agents created since: ${discarded.jobAgents.map((job) => `${printableName(job.agent_group_id)} (chat ${printableName(job.messaging_group_id)}, ${printableName(job.state)})`).join(', ') || 'none'}`,
-    `The discarded state is kept in ${preview.keptAt} until another snapshot restore replaces it, or the assistant is removed.`,
+    `The discarded state is kept in ${preview.keptAt} until a later quarantine replaces it or the assistant is removed.`,
   ];
+}
+
+export function restoredOnecliDetails(outcome: Extract<RollbackOutcome, { kind: 'rolled_back' }>): string[] {
+  if (outcome.onecliDatabase !== 'snapshot') return [];
+  const details = ['OneCLI credentials and grants were restored to their pre-upgrade state.'];
+  if (outcome.mode === 'code_only')
+    details.push('Check access for groups created since the upgrade before sending them new work.');
+  return details;
 }
 
 /** A sentence's tail, for the caller to begin. */
@@ -491,23 +544,29 @@ export function describeRollback(outcome: RollbackOutcome, timezone: string): st
     case 'rolled_back': {
       const runs =
         outcome.mode === 'code_only'
-          ? `the assistant runs ${releaseLine(outcome.to)} again, with everything it recorded since kept.`
+          ? `the assistant runs ${releaseLine(outcome.to)} again with its current conversations and memory.`
           : `the assistant runs ${releaseLine(outcome.to)} again on its snapshot from ${formatLocalTime(outcome.snapshotAt, timezone)}; what it recorded since is kept in ${outcome.keptAt}.`;
-      return outcome.signInNeeded ? `${runs} ${outcome.signInNeeded}.` : runs;
+      return [
+        runs,
+        ...restoredOnecliDetails(outcome),
+        ...(outcome.signInNeeded ? [`${outcome.signInNeeded}.`] : []),
+      ].join(' ');
     }
     case 'update_discarded':
       return `the update to ${releaseLine(outcome.discarded)} was discarded, and the assistant runs ${releaseLine(outcome.release)} again.`;
     case 'follow_ups_finished':
       return `the assistant runs ${releaseLine(outcome.release)}, and its rollback is finished.`;
     case 'declined':
-      return `the snapshot restore was declined, and the assistant runs ${releaseLine(outcome.release)} as before.`;
+      return `the restore was declined, and the assistant runs ${releaseLine(outcome.release)} as before.`;
   }
 }
 
-function confirmationRequired(instanceId: string): GwsEaError {
+function confirmationRequired(preview: RollbackPreview): GwsEaError {
+  const effect =
+    preview.onecliDatabase === 'snapshot' ? ONECLI_RESTORE_WARNING : 'This restores the pre-update snapshot.';
   return new GwsEaError(
     'input_required',
-    `Rolling back assistant ${instanceId} restores its pre-update snapshot, which needs confirmation: pass --yes, or run gws-ea rollback in a terminal to be asked.`,
+    `Rolling back assistant ${preview.instanceId} requires confirmation. ${effect} Pass --yes or run gws-ea rollback in a terminal to be asked.`,
   );
 }
 
@@ -567,54 +626,58 @@ async function rollbackOf(host: CutoverHost, record: OperationRecord, request: R
   };
 }
 
-function decideMode(
-  current: SnapshotManifest,
-  snapshot: SnapshotManifest,
-  requested: boolean,
-): { readonly mode: RollbackMode; readonly reason: SnapshotReason | undefined } {
-  const moved = sameSchema(current, snapshot);
-  if (moved !== 'same') return { mode: 'snapshot', reason: moved };
-  return requested ? { mode: 'snapshot', reason: 'requested' } : { mode: 'code_only', reason: undefined };
-}
-
-/** Presents what the restore discards, then asks for it; undefined when nobody can be asked. */
-async function confirmSnapshot(
+async function restoreSource(
   host: CutoverHost,
-  plan: RollbackPlan,
-  reason: SnapshotReason,
-  current: string,
-): Promise<boolean | undefined> {
-  const { layout, operation } = host;
-  const preview: RollbackPreview = {
-    instanceId: operation.instanceId,
+  plan: Pick<RollbackPlan, 'from' | 'to' | 'snapshot'>,
+): Promise<RestoreSource> {
+  return {
+    instanceId: host.operation.instanceId,
     from: plan.from,
     to: plan.to,
-    snapshotAt: await snapshotTakenAt(layout, plan.snapshot),
-    reason,
-    discarded: await summarizeDiscard(current, layout.snapshot(plan.snapshot)),
-    keptAt: path.join(layout.root, 'quarantine'),
+    snapshotAt: await snapshotTakenAt(host.layout, plan.snapshot),
   };
-  plan.request.present(preview);
-  return plan.request.confirm ? plan.request.confirm(preview) : undefined;
 }
 
-/**
- * Before anything changes, judge the mode from the state as it is while the
- * assistant serves: a snapshot restore nobody can confirm is refused here,
- * showing what it would discard. It is decided again, and confirmed, once
- * fenced.
- */
+/** A code-only rollback needs no decision unless it replaces OneCLI's database. */
+async function restorePreview(
+  host: CutoverHost,
+  plan: RollbackPlan,
+  current: SnapshotManifest,
+): Promise<RollbackPreview | undefined> {
+  const { layout } = host;
+  const snapshot = layout.snapshot(plan.snapshot);
+  const moved = sameSchema(current, readSchemaManifest(snapshot));
+  const reason = moved !== 'same' ? moved : plan.request.snapshot ? 'requested' : undefined;
+  const onecliDatabase = (await rollbackRestoresOnecliDb(host, plan.from, plan.to)) ? 'snapshot' : 'current';
+  if (!reason && onecliDatabase === 'current') return undefined;
+  const source = await restoreSource(host, plan);
+  const keptAt = path.join(layout.root, 'quarantine');
+  if (!reason) return { ...source, reason: 'onecli_database', onecliDatabase: 'snapshot', keptAt };
+  return {
+    ...source,
+    onecliDatabase,
+    reason,
+    discarded: await summarizeDiscard(layout.state, snapshot, onecliDatabase),
+    keptAt,
+  };
+}
+
+type Refusal = { readonly kind: 'declined' | 'unconfirmable'; readonly preview: RollbackPreview };
+
+async function confirmRestore(request: RollbackRequest, preview: RollbackPreview): Promise<Refusal | undefined> {
+  request.present(preview);
+  if (!request.confirm) return { kind: 'unconfirmable', preview };
+  if ((await request.confirm(preview)) !== true) return { kind: 'declined', preview };
+  return undefined;
+}
+
+/** Refuse an unattended restore before stopping the assistant. Recheck the actual schema once fenced. */
 async function assertConfirmable(host: CutoverHost, plan: RollbackPlan): Promise<void> {
   if (plan.request.confirm) return;
-  const { layout } = host;
-  const { mode, reason } = decideMode(
-    readSchemaManifest(layout.state),
-    readSchemaManifest(layout.snapshot(plan.snapshot)),
-    plan.request.snapshot === true,
-  );
-  if (mode !== 'snapshot' || !reason) return;
-  await confirmSnapshot(host, plan, reason, layout.state);
-  throw confirmationRequired(host.operation.instanceId);
+  const preview = await restorePreview(host, plan, readSchemaManifest(host.layout.state));
+  if (!preview) return;
+  plan.request.present(preview);
+  throw confirmationRequired(preview);
 }
 
 /**
@@ -633,7 +696,7 @@ async function handOffForgets(rollback: Rollback): Promise<void> {
   await writePeopleForgetHandoff(peopleForgetHandoffFile(path.join(layout.state, 'data')), { fingerprints: missing });
 }
 
-type Decision = RollbackMode | 'declined' | 'unconfirmable';
+type Decision = { readonly kind: 'accepted'; readonly mode: RollbackMode } | Refusal;
 
 /**
  * `fenced` → `snapshotted`, deciding from the schema the fence read. A restore
@@ -642,31 +705,24 @@ type Decision = RollbackMode | 'declined' | 'unconfirmable';
  */
 async function decideAndRestore(rollback: Rollback, record: OperationRecord): Promise<Decision> {
   const { layout, reporter } = rollback;
-  let mode: RollbackMode = 'snapshot';
   if (!(await exists(layout.quarantine(rollback.op)))) {
-    const decided = decideMode(
-      record.manifest ?? readSchemaManifest(layout.state),
-      readSchemaManifest(layout.snapshot(rollback.snapshot)),
-      rollback.request.snapshot === true,
-    );
-    mode = decided.mode;
-    if (decided.reason) {
-      const confirmed = await confirmSnapshot(rollback, rollback, decided.reason, layout.state);
-      if (confirmed !== true) return confirmed === undefined ? 'unconfirmable' : 'declined';
-    }
+    const preview = await restorePreview(rollback, rollback, record.manifest ?? readSchemaManifest(layout.state));
+    if (!preview) return { kind: 'accepted', mode: 'code_only' };
+    const refusal = await confirmRestore(rollback.request, preview);
+    if (refusal) return refusal;
+    if (preview.reason === 'onecli_database') return { kind: 'accepted', mode: 'code_only' };
   }
-  if (mode === 'snapshot') {
-    await runStep(reporter, { id: 'restore_snapshot', label: 'Restoring the pre-update snapshot…' }, async () => {
-      await restoreSnapshot(layout, rollback.snapshot, rollback.op);
-      await handOffForgets(rollback);
-    });
-  }
-  return mode;
+  await runStep(reporter, { id: 'restore_snapshot', label: 'Restoring the pre-update snapshot…' }, async () => {
+    await restoreSnapshot(layout, rollback.snapshot, rollback.op);
+    await handOffForgets(rollback);
+  });
+  return { kind: 'accepted', mode: 'snapshot' };
 }
 
 async function writeRollbackReceipt(rollback: Rollback, record: OperationRecord): Promise<void> {
   const { layout, operation } = rollback;
   const snapshot = layout.snapshot(rollback.snapshot);
+  const onecliDatabase = await restoredGatewayDatabase(rollback);
   await writePrivate(path.join(layout.kept(releaseName(rollback.to.deployed_commit)), 'rollback.json'), {
     schema_version: 1,
     instance_id: operation.instanceId,
@@ -676,35 +732,180 @@ async function writeRollbackReceipt(rollback: Rollback, record: OperationRecord)
     stopped_at: record.stop?.at ?? null,
     snapshot_at: await snapshotTakenAt(layout, rollback.snapshot),
     schema: { left: record.manifest ?? null, restored: readSchemaManifest(snapshot) },
-    discarded: record.mode === 'snapshot' ? await summarizeDiscard(layout.quarantine(rollback.op), snapshot) : null,
+    onecli_database: onecliDatabase,
+    discarded:
+      record.mode === 'snapshot'
+        ? await summarizeDiscard(layout.quarantine(rollback.op), snapshot, onecliDatabase)
+        : null,
   });
 }
 
-async function pinsOf(rollback: Rollback, release: ReleaseCoordinates): Promise<{ readonly gateway: string }> {
-  const { onecli } = await readDeployedSetup(rollback.operation.paths, reservationAt(rollback.reservation, release));
-  return { gateway: onecli.gateway };
+/** Rolling back from a 1.44+ grants gateway to a pre-1.44 gateway requires restoring the pre-upgrade Postgres dump. */
+async function rollbackRestoresOnecliDb(
+  host: CutoverHost,
+  from: ReleaseCoordinates,
+  to: ReleaseCoordinates,
+): Promise<boolean> {
+  const [fromPins, toPins] = await Promise.all([releasePins(host, from), releasePins(host, to)]);
+  return onecliRollbackRestoresDatabase(fromPins.gateway, toPins.gateway);
+}
+
+/** Validate before taking a working assistant down. The restore itself verifies the bytes again. */
+async function requireGatewayBackup(
+  host: CutoverHost,
+  from: ReleaseCoordinates,
+  to: ReleaseCoordinates,
+  snapshot: string,
+): Promise<OnecliDatabase> {
+  if (!(await rollbackRestoresOnecliDb(host, from, to))) return 'current';
+  await verifyGatewayBackup(host, snapshot);
+  return 'snapshot';
+}
+
+export async function verifyGatewayBackup(host: CutoverHost, snapshot: string): Promise<void> {
+  const file = host.layout.onecliSnapshotBackup(snapshot);
+  try {
+    await readOnecliBackup(file, host.onecli.instanceId);
+  } catch (error) {
+    if (!isErrno(error, 'ENOENT')) throw error;
+    throw new GwsEaError(
+      'rollback_unavailable',
+      `Assistant ${host.operation.instanceId} has no pre-upgrade OneCLI database backup, so there is nothing to roll back to.`,
+    );
+  }
+}
+
+/** Claim the import under the operation lock before dropdb. Neither direction may boot a partial database. */
+export async function restoreUpdateGateway(host: CutoverHost, update: OperationRecord): Promise<OperationRecord> {
+  const snapshot = operationName(update.started_at);
+  await verifyGatewayBackup(host, snapshot);
+  const gateway = await databaseGateway(host, update.from);
+  await recordOperationFacts(host.operation, { onecli_upgrade: 'restoring' });
+  await cutoverOnecli(host).restoreDatabase(gateway, host.layout.onecliSnapshotBackup(snapshot));
+  return recordOperationFacts(host.operation, { onecli_upgrade: 'restored' });
+}
+
+/** A completed import can precede a start and another fence. Never replace the old release's subsequent writes. */
+export async function serveBeforeUpdate(
+  host: CutoverHost,
+  update: OperationRecord,
+  request: RollbackRequest | 'update_recovery',
+): Promise<void> {
+  const restore =
+    update.phase === 'snapshotted' &&
+    update.onecli_upgrade !== 'restored' &&
+    (update.onecli_upgrade === 'restoring' ||
+      (await readCurrent(host.layout)) !== releaseName(update.from.deployed_commit)) &&
+    (await rollbackRestoresOnecliDb(host, update.to, update.from));
+  // The app can migrate before the release link changes. An explicit rollback
+  // needs permission here too, unless a confirmed import is already underway.
+  if (restore && request !== 'update_recovery' && update.onecli_upgrade !== 'restoring') {
+    const snapshot = operationName(update.started_at);
+    await verifyGatewayBackup(host, snapshot);
+    const source = await restoreSource(host, { from: update.to, to: update.from, snapshot });
+    const refusal = await confirmRestore(request, {
+      ...source,
+      reason: 'onecli_database',
+      onecliDatabase: 'snapshot',
+      keptAt: null,
+    });
+    if (refusal) throw unconfirmedRevert(refusal);
+  }
+  await serveLeftRelease(
+    host,
+    update,
+    restore
+      ? async () => {
+          await restoreUpdateGateway(host, update);
+        }
+      : undefined,
+  );
+}
+
+async function restoreOnecliForRollback(rollback: Rollback): Promise<void> {
+  if (!(await rollbackRestoresOnecliDb(rollback, rollback.from, rollback.to))) return;
+  const { layout, reporter } = rollback;
+  const quarantineBackup = layout.onecliQuarantineBackup(rollback.op);
+  const snapshotBackup = layout.onecliSnapshotBackup(rollback.snapshot);
+  await runStep(
+    reporter,
+    { id: 'restore_gateway_database', label: "Restoring OneCLI's pre-upgrade database…" },
+    async () => {
+      const gateway = await databaseGateway(rollback, rollback.from);
+      if (!(await exists(quarantineBackup))) {
+        await cutoverOnecli(rollback).backupDatabase(gateway, quarantineBackup, 'archive');
+      }
+      await readOnecliBackup(quarantineBackup, rollback.onecli.instanceId);
+      await cutoverOnecli(rollback).restoreDatabase(gateway, snapshotBackup);
+    },
+  );
 }
 
 /**
  * Go back to the release a rollback left, recorded first so a return cut short
  * is finished by the next `rollback --id`. The state the rollback's target
- * produced is kept in `quarantine/<op>-returned/`. A record that carried a
- * committed update's follow-ups gives them back.
+ * produced is kept in `quarantine/<op>-returned/`, and any quarantined OneCLI
+ * Postgres dump is restored back before bringing the left release up. A record
+ * that carried a committed update's follow-ups gives them back.
  */
-async function goBack(rollback: Rollback): Promise<void> {
+async function restoreAndStartLeftRelease(rollback: Rollback): Promise<void> {
   const { operation, layout } = rollback;
   await beginOperationReturn(operation);
-  await serveLeftRelease(rollback, rollback, () => returnQuarantinedState(layout, rollback.op));
-  await runStep(rollback.reporter, { id: 'verify_release', label: 'Checking the release it left serves…' }, async () =>
-    verifyServingRelease(rollback, {
-      view: reservationAt(rollback.reservation, rollback.from),
-      pins: await pinsOf(rollback, rollback.from),
-      // The return's fence may have killed the host the rollback started, whose lease then delays this one's.
-      leaseHeld: true,
-      subject: 'The release the rollback left',
-    }),
-  );
-  await discardOperation(operation);
+  const quarantineBackup = layout.onecliQuarantineBackup(rollback.op);
+  const returnedBackup = layout.onecliReturnedBackup(rollback.op);
+  const restore = async () => {
+    await returnQuarantinedState(layout, rollback.op);
+    if (await exists(quarantineBackup)) {
+      await cutoverOnecli(rollback).restoreDatabase(await databaseGateway(rollback, rollback.from), quarantineBackup);
+      await rename(quarantineBackup, returnedBackup);
+      await syncDirectory(path.dirname(quarantineBackup));
+    }
+  };
+  // A crash after the rename can leave its directory sync unfinished. Never replay that import.
+  if (await exists(returnedBackup)) await syncDirectory(path.dirname(returnedBackup));
+  const pending = (await exists(quarantineBackup)) || (await exists(layout.quarantine(rollback.op)));
+  await serveLeftRelease(rollback, rollback, pending ? restore : undefined);
+}
+
+/** Only a release that started and then failed verification needs a fix-forward.
+ * A failed restore, switch, start or journal cleanup is still a resumable return. */
+async function goBack(rollback: Rollback, why: string): Promise<void> {
+  let step: 'restore' | 'verify' | 'finish' = 'restore';
+  try {
+    await restoreAndStartLeftRelease(rollback);
+    step = 'verify';
+    await runStep(
+      rollback.reporter,
+      { id: 'verify_release', label: 'Checking the release it left serves…' },
+      async () =>
+        verifyServingRelease(rollback, {
+          view: reservationAt(rollback.reservation, rollback.from),
+          pins: await releasePins(rollback, rollback.from),
+          // The return's fence may have killed the host the rollback started, whose lease then delays this one's.
+          leaseHeld: true,
+          subject: 'The release the rollback left',
+        }),
+    );
+    step = 'finish';
+    await discardOperation(rollback.operation);
+  } catch (cause) {
+    if (step === 'verify') return closeForFixForward(rollback.operation, cause, `${safeErrorMessage(cause)} ${why}`);
+    const { paths, instanceId } = rollback.operation;
+    // The return claim may have failed, or unlink or replacement may have
+    // succeeded before directory sync failed. Only a recorded return can resume.
+    const current = await inspectOperation(paths, rollback.reservation);
+    const failure = step === 'finish' ? `${releaseLine(rollback.from)} is serving again, but cleanup failed.` : why;
+    if (current.state !== 'open' || !current.record.returning) {
+      throw recoveryUnavailable(instanceId, cause, failure, cause);
+    }
+    const { continueWith } = current.next;
+    throw new OperationRecoveryError(
+      'rollback_return_unfinished',
+      `${safeErrorMessage(cause)} ${failure} Continue going back with ${continueWith}.`,
+      operationContinuationArgv(instanceId, current.record),
+      { cause, details: { continueWith } },
+    );
+  }
 }
 
 function returned(rollback: Rollback, mode: RollbackMode | undefined, cause: unknown): GwsEaError {
@@ -720,37 +921,22 @@ function returned(rollback: Rollback, mode: RollbackMode | undefined, cause: unk
   );
 }
 
-async function closedForFixForward(rollback: Rollback, cause: unknown, why: string): Promise<GwsEaError> {
-  await closeOperationFailed(rollback.operation);
-  const id = rollback.operation.instanceId;
-  return new GwsEaError(
-    'rollback_return_failed',
-    `${safeErrorMessage(cause)} ${why} Fix it forward: update it to a newer release with gws-ea update --id ${id}.`,
-    { cause, details: { continueWith: `gws-ea update --id ${id}` } },
+/** Neither a refusal nor a failure handling one should start another return. */
+function handlingRefusal(error: unknown): boolean {
+  if (error instanceof OperationRecoveryError) return true;
+  return (
+    error instanceof GwsEaError &&
+    (error.code === 'input_required' || error.code === 'rollback_declined' || error.code === 'rollback_return_failed')
   );
 }
 
-/**
- * A rollback whose return failed too: closed for fix-forward once the state
- * its restore replaced is back, or when it restored none. Until the return
- * has put that state back, the record stays open and going back, so the next
- * `rollback --id` finishes the return, rather than a fix-forward building on
- * the restored snapshot while what the assistant recorded since stays in
- * quarantine.
- */
-async function returnFailed(rollback: Rollback, cause: unknown, why: string): Promise<GwsEaError> {
-  if (!(await exists(rollback.layout.quarantine(rollback.op)))) return closedForFixForward(rollback, cause, why);
-  const id = rollback.operation.instanceId;
+function unconfirmedRevert(refusal: Refusal): GwsEaError {
+  if (refusal.kind === 'unconfirmable') return confirmationRequired(refusal.preview);
+  const id = refusal.preview.instanceId;
   return new GwsEaError(
-    'rollback_return_unfinished',
-    `${safeErrorMessage(cause)} ${why} The state it replaced is not back yet. Continue going back with gws-ea rollback --id ${id}.`,
-    { cause, details: { continueWith: `gws-ea rollback --id ${id}` } },
+    'rollback_declined',
+    `The restore was declined. Assistant ${id} remains stopped. Continue with gws-ea rollback --id ${id} to confirm the restore or pass --yes.`,
   );
-}
-
-/** Refusals a rollback makes on purpose, which never send it back. */
-function deliberate(error: unknown): boolean {
-  return error instanceof GwsEaError && (error.code === 'input_required' || error.code === 'rollback_declined');
 }
 
 /**
@@ -782,15 +968,10 @@ async function fenceForRollback(rollback: Rollback): Promise<OperationRecord> {
 async function runRollback(rollback: Rollback, start: OperationRecord): Promise<RollbackOutcome> {
   const { operation, layout, reporter } = rollback;
   if (start.returning) {
-    try {
-      await goBack(rollback);
-    } catch (error) {
-      throw await returnFailed(
-        rollback,
-        error,
-        `Going back from the rollback to ${releaseLine(rollback.to)} to ${releaseLine(rollback.from)} failed.`,
-      );
-    }
+    await goBack(
+      rollback,
+      `Going back from the rollback to ${releaseLine(rollback.to)} to ${releaseLine(rollback.from)} failed.`,
+    );
     throw returned(rollback, start.mode, undefined);
   }
   let record = start;
@@ -807,21 +988,17 @@ async function runRollback(rollback: Rollback, start: OperationRecord): Promise<
           break;
         case 'fenced': {
           const decision = await decideAndRestore(rollback, record);
-          if (decision === 'declined' || decision === 'unconfirmable') {
-            if (rollback.reverting) {
-              throw new GwsEaError(
-                decision === 'declined' ? 'rollback_declined' : 'input_required',
-                `The rollback needs its pre-update snapshot restored, which was not confirmed, so it stopped with assistant ${operation.instanceId} stopped. Continue it with gws-ea rollback --id ${operation.instanceId}, confirming the restore or passing --yes.`,
-              );
-            }
-            await goBack(rollback);
-            if (decision === 'unconfirmable') throw confirmationRequired(operation.instanceId);
+          if (decision.kind !== 'accepted') {
+            if (rollback.reverting) throw unconfirmedRevert(decision);
+            await goBack(rollback, `The restore was not confirmed. Restarting ${releaseLine(rollback.from)} failed.`);
+            if (decision.kind === 'unconfirmable') throw confirmationRequired(decision.preview);
             return { kind: 'declined', release: rollback.from };
           }
-          record = await advanceOperation(operation, 'snapshotted', { mode: decision });
+          record = await advanceOperation(operation, 'snapshotted', { mode: decision.mode });
           break;
         }
         case 'snapshotted':
+          await restoreOnecliForRollback(rollback);
           definitionChanged = await switchTo(
             rollback,
             record.to,
@@ -858,7 +1035,7 @@ async function runRollback(rollback: Rollback, start: OperationRecord): Promise<
             async () =>
               verifyServingRelease(rollback, {
                 view: reservationAt(rollback.reservation, started.to),
-                pins: await pinsOf(rollback, started.to),
+                pins: await releasePins(rollback, started.to),
                 leaseHeld: started.stop?.graceful === false,
                 subject: 'The restored release',
               }),
@@ -881,27 +1058,34 @@ async function runRollback(rollback: Rollback, start: OperationRecord): Promise<
       }
     }
   } catch (error) {
-    if (deliberate(error)) throw error;
-    await assertNotCommitted(operation, error);
-    const failed = (await readOperationRecord(operation.paths, operation.instanceId)) ?? record;
+    if (handlingRefusal(error)) throw error;
+    const failed = await operationForRecovery(operation, error);
     if (rollback.reverting) {
-      throw await closedForFixForward(
-        rollback,
+      // After quarantine, the database may be empty or partially imported. A fix-forward must never use it.
+      if (failed.phase === 'snapshotted' && (await exists(layout.onecliQuarantineBackup(rollback.op)))) {
+        const continueWith = `gws-ea rollback --id ${operation.instanceId}`;
+        throw new GwsEaError(
+          'rollback_restore_unfinished',
+          `${safeErrorMessage(error)} The OneCLI restore is unfinished. Resume it with ${continueWith}.`,
+          { cause: error, details: { continueWith } },
+        );
+      }
+      return closeForFixForward(
+        operation,
         error,
-        `The rollback to ${releaseLine(rollback.to)} failed, and the update it reverts has no release to go back to.`,
+        `${safeErrorMessage(error)} The rollback to ${releaseLine(rollback.to)} failed, and the update it reverts has no release to go back to.`,
       );
     }
-    try {
-      await goBack(rollback);
-    } catch (returnError) {
-      throw await returnFailed(
-        rollback,
-        returnError,
-        `The rollback to ${releaseLine(rollback.to)} failed (${safeErrorMessage(error)}), and going back to ${releaseLine(rollback.from)} failed too.`,
-      );
-    }
+    await goBack(
+      rollback,
+      `The rollback to ${releaseLine(rollback.to)} failed (${safeErrorMessage(error)}), and going back to ${releaseLine(rollback.from)} failed too.`,
+    );
     throw returned(rollback, failed.mode, error);
   }
+}
+
+async function restoredGatewayDatabase(rollback: Rollback): Promise<OnecliDatabase> {
+  return (await exists(rollback.layout.onecliQuarantineBackup(rollback.op))) ? 'snapshot' : 'current';
 }
 
 async function rolledBack(
@@ -912,9 +1096,19 @@ async function rolledBack(
   const mode = record.mode ?? 'code_only';
   const { from, to } = rollback;
   const snapshotAt = await snapshotTakenAt(rollback.layout, rollback.snapshot);
+  const onecliDatabase = await restoredGatewayDatabase(rollback);
   return mode === 'snapshot'
-    ? { kind: 'rolled_back', from, to, mode, snapshotAt, signInNeeded, keptAt: rollback.layout.quarantine(rollback.op) }
-    : { kind: 'rolled_back', from, to, mode, snapshotAt, signInNeeded };
+    ? {
+        kind: 'rolled_back',
+        from,
+        to,
+        mode,
+        snapshotAt,
+        signInNeeded,
+        onecliDatabase,
+        keptAt: rollback.layout.quarantine(rollback.op),
+      }
+    : { kind: 'rolled_back', from, to, mode, snapshotAt, signInNeeded, onecliDatabase };
 }
 
 /**
@@ -940,16 +1134,18 @@ async function revertOpenUpdate(
   }
   const host = await openCutoverHost(operation, dependencies);
   if (!targetMayHaveStarted(update)) {
-    await serveLeftRelease(host, update);
+    await serveBeforeUpdate(host, update, request);
     await discardOperation(operation);
     return { kind: 'update_discarded', release: update.from, discarded: update.to };
   }
   const plan = { from: update.to, to: update.from, snapshot: operationName(update.started_at), request };
+  const onecliDatabase = await requireGatewayBackup(host, plan.from, plan.to, plan.snapshot);
   await assertConfirmable(host, plan);
   const record = await beginOperation(operation, {
     kind: 'rollback',
     from: plan.from,
     to: plan.to,
+    onecliDatabase,
     ...(update.node_path ? { node_path: { from: update.node_path.to, to: update.node_path.from } } : {}),
   });
   const rollback = await rollbackOf(host, record, request);
@@ -980,6 +1176,8 @@ async function rollBackCommitted(
   }
   const name = releaseName(to.deployed_commit);
   if (!(await isReleaseComplete(layout, name))) throw unavailable(`no longer keeps ${releaseLine(to)} whole`);
+  const onecliDatabase = await requireGatewayBackup(host, from, to, point.snapshot);
+  await assertConfirmable(host, { from, to, snapshot: point.snapshot, request });
   await runStep(
     host.reporter,
     { id: 'prepare_agent_image', label: "Preparing the previous release's agent image…" },
@@ -996,12 +1194,12 @@ async function rollBackCommitted(
         },
       }),
   );
-  await assertConfirmable(host, { from, to, snapshot: point.snapshot, request });
   const snapshotNodePath = await readSnapshotNodePath(layout.snapshot(point.snapshot));
   const record = await beginOperation(operation, {
     kind: 'rollback',
     from,
     to,
+    onecliDatabase,
     ...(snapshotNodePath !== undefined && snapshotNodePath !== runtime.node_path
       ? { node_path: { from: runtime.node_path, to: snapshotNodePath } }
       : {}),
@@ -1018,7 +1216,7 @@ export async function rollBack(
   operation.assertActive();
   const { paths, instanceId } = operation;
   await assertInstanceCreated(paths, instanceId);
-  const record = await readOperationRecord(paths, instanceId);
+  const record = await readContinuingOperation(operation);
   // An open record blocks stop, so only a committed one can meet an assistant the operator turned off.
   if (!record || record.phase === 'committed') {
     const runtime = await loadCreatedRuntime(paths, instanceId);
@@ -1039,7 +1237,7 @@ export async function rollBack(
   return rollBackCommitted(operation, dependencies, request);
 }
 
-/** Shows what a snapshot restore discards in the step log; the update's own confirmation covers it. */
+/** The update's confirmation covers automatic recovery. Log the effects of either restore. */
 const AUTOMATIC: RollbackRequest = {
   present: (preview) => activeStep()?.write(`${rollbackPreviewLines(preview, localTimezone()).join('\n')}\n`),
   confirm: async () => true,

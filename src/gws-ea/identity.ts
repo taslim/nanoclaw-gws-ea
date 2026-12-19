@@ -1,6 +1,9 @@
 import { instanceOnecliAdmin, validateRuntimeConfig, type InstanceRuntimeConfig } from './service.js';
 import { runInstanceNclJson } from './ncl.js';
+import { findCredentialSecret } from './onecli.js';
 import type { OnecliAdmin, OnecliAgent } from './onecli-admin.js';
+import type { OnecliPins } from './onecli-compose.js';
+import { onecliUsesAgentGrants } from './pins.js';
 import { GwsEaError } from './types.js';
 import {
   EMAIL_PATTERN,
@@ -11,6 +14,8 @@ import {
   unwrapData,
 } from './validation.js';
 import { normalizePersonName, type PersonName, type NameOwner } from './person-name.js';
+import { publishedGoogleSecretIds } from '../modules/gws-ea-google/gateway-grants.js';
+import type { ProviderCredentialMetadata } from '../provider-credential.js';
 import { ianaTimezone } from '../timezone.js';
 
 export const MAIN_TEMPLATE = 'gws-ea/main';
@@ -43,8 +48,10 @@ export interface MainIdentityResult {
 }
 
 export interface MainIdentityDependencies {
+  readonly onecliPins: OnecliPins;
   readonly runNcl?: (config: InstanceRuntimeConfig, args: readonly string[]) => Promise<unknown>;
   readonly onecliAdmin?: (config: InstanceRuntimeConfig) => Promise<OnecliAdmin>;
+  readonly providerCredential: ProviderCredentialMetadata;
 }
 
 function safeString(value: unknown, label: string, maxLength = 256): string {
@@ -153,28 +160,84 @@ function sameAddresses(held: unknown, declared: readonly string[]): boolean {
   return holding.size === held.length && held.length === declared.length && declared.every((e) => holding.has(e));
 }
 
-async function reconcileAllSecretMode(admin: OnecliAdmin, agentGroupId: string): Promise<string> {
+// Endpoint ownership alone does not identify a provider credential. Use the
+// release's complete injection metadata, including the path and header.
+export function resolveModelSecretId(
+  secrets: readonly Record<string, unknown>[],
+  providerCredential: ProviderCredentialMetadata,
+): string | undefined {
+  const found = findCredentialSecret(secrets, providerCredential, {
+    ambiguous: `More than one OneCLI secret matches ${providerCredential.name}`,
+    conflict: `An existing OneCLI secret named ${providerCredential.name} has incompatible metadata`,
+  });
+  return typeof found?.id === 'string' && found.id.length > 0 ? found.id : undefined;
+}
+
+/**
+ * A resume can still target a legacy release whose main has all-secret access.
+ * On grants-based releases, attach the model and published Google credentials
+ * while preserving any other grants the operator made.
+ */
+async function reconcileMainGatewayAccess(
+  admin: OnecliAdmin,
+  agentGroupId: string,
+  provider: string,
+  pins: OnecliPins,
+  providerCredential: ProviderCredentialMetadata,
+): Promise<string> {
   let agent = exactAgent(await admin.listAgents(), agentGroupId);
   if (!agent) {
     await admin.createAgent({ name: MAIN_GROUP_NAME, identifier: agentGroupId });
     agent = exactAgent(await admin.listAgents(), agentGroupId);
     if (!agent) throw new GwsEaError('onecli_agent_missing', 'OneCLI did not create canonical main');
   }
+  if (!onecliUsesAgentGrants(pins.gateway)) {
+    if (agent.secretMode !== 'all') {
+      throw new GwsEaError(
+        'onecli_secret_mode_mismatch',
+        `Legacy OneCLI requires all-secret access for main. Verify that agent ${agent.id} belongs to group ${agentGroupId}. ` +
+          'Only if you trust main with every secret, restore its all mode in legacy OneCLI and run gws-ea resume. See the operator guide for recovery.',
+      );
+    }
+    return agent.id;
+  }
+  if (agent.secretMode === 'all') {
+    throw new GwsEaError(
+      'onecli_secret_mode_mismatch',
+      'Canonical main is still in legacy all-secrets mode; upgrade or reconvert OneCLI',
+    );
+  }
 
-  if (agent.secretMode !== 'all') await admin.setSecretMode(agent.id, 'all');
+  const secrets = await admin.listSecrets();
+  const modelId = resolveModelSecretId(secrets, providerCredential);
+  if (modelId === undefined) {
+    throw new GwsEaError(
+      'onecli_model_credential_missing',
+      `OneCLI holds no model credential for provider ${provider}`,
+    );
+  }
+  const required = [...new Set([modelId, ...publishedGoogleSecretIds(secrets).values()])];
+  const granted = new Set(await admin.listAgentSecretGrants(agent.id));
+  for (const secretId of required) {
+    if (!granted.has(secretId)) await admin.attachAgentSecretGrant(agent.id, secretId);
+  }
 
   const verified = exactAgent(await admin.listAgents(), agentGroupId);
-  if (!verified || verified.id !== agent.id || verified.secretMode !== 'all') {
-    throw new GwsEaError('onecli_secret_mode_mismatch', 'Canonical main does not have verified all secret mode');
+  if (!verified || verified.id !== agent.id || verified.secretMode === 'all') {
+    throw new GwsEaError('onecli_secret_mode_mismatch', 'Canonical main does not have verified OneCLI grants');
+  }
+  const verifiedGrants = new Set(await admin.listAgentSecretGrants(verified.id));
+  if (required.some((secretId) => !verifiedGrants.has(secretId))) {
+    throw new GwsEaError('onecli_grants_mismatch', 'Canonical main did not retain its required OneCLI secret grants');
   }
   return verified.id;
 }
 
 /**
  * The profile pointer is published last, so principal binding cannot observe a
- * canonical main until its provider, its shared skills, and instance-vault-wide
- * OneCLI access have been verified. Main's container runs in the principal's
- * timezone, which the host derives from the profile in the same transaction
+ * canonical main until its provider, shared skills, and OneCLI access have
+ * been verified. Main's container runs in the principal's timezone, which
+ * the host derives from the profile in the same transaction
  * that publishes or reconciles it, so nothing here sets it. The principal
  * seeds the profile only with main's first publication: after it, a reconcile
  * writes none of the principal's profile. Main is stamped from its template
@@ -184,7 +247,7 @@ async function reconcileAllSecretMode(admin: OnecliAdmin, agentGroupId: string):
 export async function reconcileMainIdentity(
   configInput: InstanceRuntimeConfig,
   inputValue: MainIdentityInput,
-  dependencies: MainIdentityDependencies = {},
+  dependencies: MainIdentityDependencies,
 ): Promise<MainIdentityResult> {
   const config = validateRuntimeConfig(configInput);
   const input = validateInput(inputValue);
@@ -218,7 +281,13 @@ export async function reconcileMainIdentity(
     throw new GwsEaError('main_group_mismatch', "Canonical main's skills did not reconcile to the release's list");
   }
 
-  const onecliAgentId = await reconcileAllSecretMode(await onecliAdmin(config), group.id);
+  const onecliAgentId = await reconcileMainGatewayAccess(
+    await onecliAdmin(config),
+    group.id,
+    config.selected_provider,
+    dependencies.onecliPins,
+    dependencies.providerCredential,
+  );
   const { principal } = input;
   const profile = unwrapData(
     await runNcl(config, [

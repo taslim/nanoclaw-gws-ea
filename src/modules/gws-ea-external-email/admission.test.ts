@@ -11,6 +11,13 @@ import type { SupervisedHandle, SupervisedSnapshot } from '../../drivers/session
 
 const TEST_ROOT = '/tmp/nanoclaw-gws-ea-external-email-admission-test';
 
+// The installed OneCLI adapter captures its management endpoint at import time.
+await vi.hoisted(async () => {
+  const { GATEWAY_URL } = await import('../gws-ea-sealed-gateway/testing/fake-gateway.js');
+  vi.stubEnv('ONECLI_URL', GATEWAY_URL);
+  vi.stubEnv('ONECLI_API_KEY', 'unused');
+});
+
 vi.mock('../../config.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../config.js')>()),
   GROUPS_DIR: '/tmp/nanoclaw-gws-ea-external-email-admission-test/groups',
@@ -23,8 +30,9 @@ vi.mock('../../log.js', () => ({
 }));
 
 const snapshots: SupervisedSnapshot[] = [];
+const prepare = vi.fn<() => Promise<SupervisedHandle>>();
 vi.mock('../../drivers/index.js', () => ({
-  getSessionDriver: () => ({ listSessions: async () => snapshots, capabilities: () => ({}) }),
+  getSessionDriver: () => ({ listSessions: async () => snapshots, capabilities: () => ({}), prepare }),
   isSessionEventsDriver: () => false,
 }));
 
@@ -34,12 +42,14 @@ import {
   assertSessionAdmitted,
   isContainerRunning,
   killContainer,
+  wakeContainer,
 } from '../../container-runner.js';
 import {
   ensureContainerConfig,
   updateContainerConfigJson,
   updateContainerConfigScalars,
 } from '../../db/container-configs.js';
+import { getSessionClaim } from '../../db/coordination.js';
 import {
   closeDb,
   createAgentGroup,
@@ -49,15 +59,20 @@ import {
   initTestDb,
   runMigrations,
 } from '../../db/index.js';
-import { resetGatewayProvider } from '../../gateway-providers/index.js';
+import { getGatewayProviderRegistration, resetGatewayProvider } from '../../gateway-providers/index.js';
+import {
+  readProviderCredentials,
+  recordProviderCredentials,
+} from '../../gateway-providers/onecli-provider-credentials.js';
 import { getHostStartCallbacks } from '../../host-lifecycle.js';
-import type { AgentGroup } from '../../types.js';
+import { log } from '../../log.js';
+import type { AgentGroup, Session } from '../../types.js';
 import { EXTERNAL_EMAIL_CAPABILITIES, externalEmailHealth, getExternalEmailAgentGroupId } from './index.js';
 import '../gws-ea-profile/index.js';
 import {
   APP_SECRET,
   MODEL_SECRET,
-  useFakeGateway,
+  useFakeGatewayApi,
   type FakeGateway,
 } from '../gws-ea-sealed-gateway/testing/fake-gateway.js';
 
@@ -88,6 +103,22 @@ function admit(agentGroupId: string): Promise<void> {
     disposition: 'create',
     key: { installSlug: 'test-install', agentGroupId, sessionId: SESSION },
   });
+}
+
+async function sessionFor(agentGroupId: string): Promise<Session> {
+  const session: Session = {
+    id: SESSION,
+    agent_group_id: agentGroupId,
+    messaging_group_id: null,
+    thread_id: null,
+    agent_provider: null,
+    status: 'active',
+    container_status: 'running',
+    last_active: new Date().toISOString(),
+    created_at: new Date().toISOString(),
+  };
+  await createSession(session);
+  return session;
 }
 
 function fakeHandle(agentGroupId: string): { handle: SupervisedHandle; stopped: string[] } {
@@ -175,14 +206,14 @@ const DRIFTS: ReadonlyArray<readonly [string, (group: AgentGroup) => Promise<voi
     async (g) => {
       gateway.createDefault(g.id, g.name).secretMode = 'all';
     },
-    /gateway secret mode is not selective/,
+    /gateway secret mode is all/,
   ],
   [
     'an app credential assigned beside the model credential',
     async (g) => {
       gateway.createDefault(g.id, g.name).secrets.push(APP_SECRET.id);
     },
-    /gateway secret assignments are not model-only/,
+    /gateway secret grants are not model-only/,
   ],
   [
     'a template skill',
@@ -194,11 +225,13 @@ const DRIFTS: ReadonlyArray<readonly [string, (group: AgentGroup) => Promise<voi
 ];
 
 beforeEach(async () => {
-  gateway = useFakeGateway();
+  gateway = useFakeGatewayApi();
   fs.rmSync(TEST_ROOT, { recursive: true, force: true });
   fs.mkdirSync(TEST_ROOT, { recursive: true });
+  await recordProviderCredentials(DATA_DIR, 'claude', [MODEL_SECRET.id]);
   snapshots.length = 0;
   ensure.mockClear();
+  prepare.mockReset();
   _resetAdoptionRetryStateForTesting();
   resetGatewayProvider({
     kind: 'admission-fixture',
@@ -227,22 +260,78 @@ describe('the session admission external-email registers', () => {
     expect((await externalEmailHealth()).problems).toEqual([]);
   });
 
-  it('gives it a gateway identity holding only the model credential at each start, and leaves main all', async () => {
+  it('refuses a secret on the model host when the setup record authorizes a different ID', async () => {
+    const { id } = await externalEmail();
+    await recordProviderCredentials(DATA_DIR, 'claude', ['another-model'], { replace: true });
+    vi.mocked(fetch).mockClear();
+    await expect(admit(id)).rejects.toThrow(/model credential is not recorded/);
+    expect((await externalEmailHealth()).problems.join(' ')).toMatch(/model credential is not recorded/);
+    expect(vi.mocked(fetch).mock.calls.every(([, init]) => init?.method === 'GET')).toBe(true);
+  });
+
+  it.each(['sealed', 'ordinary'])('applies only the allowed OneCLI grants at a %s session start', async (kind) => {
+    const group = kind === 'sealed' ? (await externalEmail()).id : 'ag-other';
+    if (kind === 'ordinary') {
+      await createAgentGroup({ id: group, name: 'other', folder: 'other', agent_provider: null, created_at: '' });
+      await ensureContainerConfig(group);
+    }
+    await recordProviderCredentials(DATA_DIR, 'claude', [APP_SECRET.id]);
+    resetGatewayProvider(getGatewayProviderRegistration('onecli')!);
+    const { handle } = fakeHandle(group);
+    const grantsAtStart: string[] = [];
+    handle.start = async () => {
+      grantsAtStart.push(...gateway.agents.get(group)!.secrets);
+    };
+    prepare.mockResolvedValue(handle);
+
+    vi.mocked(fetch).mockClear();
+    expect(await wakeContainer(await sessionFor(group))).toBe(true);
+    expect(grantsAtStart).toEqual(kind === 'sealed' ? [MODEL_SECRET.id] : [MODEL_SECRET.id, APP_SECRET.id]);
+    if (kind === 'sealed') {
+      const writes = vi.mocked(fetch).mock.calls.filter(([, init]) => (init?.method ?? 'GET') !== 'GET');
+      expect(writes.map(([url, init]) => [String(url), init?.method])).toEqual([
+        ['http://127.0.0.1:15001/v1/cache/invalidate', 'POST'],
+      ]);
+    }
+    expect(readProviderCredentials(DATA_DIR).providers.claude).toEqual([MODEL_SECRET.id, APP_SECRET.id]);
+  });
+
+  it.each(['secrets', 'connections'] as const)(
+    'refuses to start if sealed %s drift during driver preparation',
+    async (kind) => {
+      const { id } = await externalEmail();
+      const { handle, stopped } = fakeHandle(id);
+      const start = vi.spyOn(handle, 'start');
+      prepare.mockImplementation(async () => {
+        gateway.agents.get(id)![kind].push(APP_SECRET.id);
+        return handle;
+      });
+
+      expect(await wakeContainer(await sessionFor(id))).toBe(false);
+      expect(start).not.toHaveBeenCalled();
+      expect(stopped).toContain('start-failed');
+      expect(isContainerRunning(SESSION)).toBe(false);
+      expect(await getSessionClaim(SESSION)).toMatchObject({ claimed_by: null, container_ref: null });
+    },
+  );
+
+  it('gives it a gateway identity holding only the model credential at each start, and leaves main grants untouched', async () => {
     const ee = await externalEmail();
     expect(gateway.agents.get(ee.id)).toMatchObject({ secretMode: 'selective', secrets: [MODEL_SECRET.id] });
     expect(gateway.injected(ee.id, APP_SECRET.hostPattern)).toEqual([]);
     expect(gateway.injected(ee.id, MODEL_SECRET.hostPattern)).toEqual([MODEL_SECRET.id]);
 
     const main = gateway.createDefault('ag-main', 'main');
-    Object.assign(gateway.agents.get(ee.id)!, { secretMode: 'all', secrets: [MODEL_SECRET.id, APP_SECRET.id] });
+    main.secrets.push(MODEL_SECRET.id, APP_SECRET.id);
+    gateway.agents.get(ee.id)!.secrets.push(APP_SECRET.id);
     await expect(admit(ee.id)).rejects.toThrow(
-      'external-email may not start: its gateway secret mode is not selective',
+      'external-email may not start: its gateway secret grants are not model-only',
     );
     await startHost();
 
     expect(gateway.agents.get(ee.id)).toMatchObject({ secretMode: 'selective', secrets: [MODEL_SECRET.id] });
     await expect(admit(ee.id)).resolves.toBeUndefined();
-    expect(main).toMatchObject({ secretMode: 'all', secrets: [] });
+    expect(main).toMatchObject({ secretMode: 'selective', secrets: [MODEL_SECRET.id, APP_SECRET.id] });
     expect(gateway.injected('ag-main', APP_SECRET.hostPattern)).toEqual([APP_SECRET.id]);
   });
 
@@ -271,19 +360,50 @@ describe('the session admission external-email registers', () => {
     await expect(admit(other.id)).resolves.toBeUndefined();
   });
 
+  it.each(['success', 'failure'])(
+    'stops a surviving session on identity drift and reports it after lease cleanup (%s)',
+    async (cleanup) => {
+      const { id } = await externalEmail();
+      const { handle, stopped } = fakeHandle(id);
+      await sessionFor(id);
+      snapshots.push({ handle, phase: 'running' } as SupervisedSnapshot);
+      vi.mocked(log.error).mockClear();
+      vi.mocked(log.warn).mockClear();
+      const releaseError = new Error('lease release failed');
+      const release = vi.fn(async () => {
+        if (cleanup === 'failure') throw releaseError;
+      });
+      ensure.mockImplementationOnce(async () => {
+        gateway.agents.get(id)!.connections.push('late-connection');
+        return {
+          contribution: { networkAccess: { endpoint: 'localhost', target: { kind: 'host' as const } } },
+          release,
+        };
+      });
+      expect(await adoptRunningSessions()).toEqual({ adopted: 0, stopped: 1 });
+      expect(release).toHaveBeenCalledOnce();
+      expect(log.error).toHaveBeenCalledWith(
+        expect.stringContaining('could not adopt'),
+        expect.objectContaining({
+          sessionId: SESSION,
+          err: expect.objectContaining({ message: expect.stringContaining('app connection grants') }),
+        }),
+      );
+      if (cleanup === 'failure') {
+        expect(log.warn).toHaveBeenCalledWith(
+          expect.stringContaining('lease'),
+          expect.objectContaining({ sessionId: SESSION, err: releaseError }),
+        );
+      }
+      expect(stopped).toEqual(['gateway-adoption-failed']);
+      expect(isContainerRunning(SESSION)).toBe(false);
+      expect(await getSessionClaim(SESSION)).toMatchObject({ claimed_by: null, container_ref: null });
+    },
+  );
+
   it('stops a drifted running external-email at adoption without asking the gateway, and adopts one as stamped', async () => {
     const ee = await externalEmail();
-    await createSession({
-      id: SESSION,
-      agent_group_id: ee.id,
-      messaging_group_id: null,
-      thread_id: null,
-      agent_provider: null,
-      status: 'active',
-      container_status: 'running',
-      last_active: new Date().toISOString(),
-      created_at: new Date().toISOString(),
-    });
+    await sessionFor(ee.id);
     await updateContainerConfigJson(ee.id, 'packages_apt', ['curl']);
     const drifted = fakeHandle(ee.id);
     snapshots.push({ handle: drifted.handle, phase: 'running' } as SupervisedSnapshot);

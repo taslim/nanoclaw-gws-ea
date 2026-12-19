@@ -26,7 +26,7 @@ import type { ToolProviderSetup } from '../src/gws-ea/release-target.js';
 import type { HostStatusHelpers } from '../src/gws-ea/service.js';
 import type { NanoclawServiceHelpers } from '../src/gws-ea/service-control.js';
 import type { ToolCheckout } from '../src/gws-ea/stray-install.js';
-import { GwsEaError } from '../src/gws-ea/types.js';
+import { GwsEaError, releaseLine } from '../src/gws-ea/types.js';
 import { offerDiagnosis } from './gws-ea-assist.js';
 import { authenticateGwsEaProvider, collectGwsEaCreateInput } from './gws-ea-input.js';
 import { attendPause } from './gws-ea-pause.js';
@@ -295,12 +295,17 @@ export async function main(argv: readonly string[], options: { readonly interact
         })) === true
       );
     },
-    confirmRollback: async (preview) =>
-      (await p.confirm({
-        message: `Restore assistant ${preview.instanceId}'s pre-update snapshot on ${preview.to.release_track} ${preview.to.deployed_commit.slice(0, 12)}, discarding what it recorded since?`,
-        initialValue: false,
-        output: process.stderr,
-      })) === true,
+    confirmRollback: async (preview) => {
+      const target = releaseLine(preview.to);
+      const subject = `Restore assistant ${preview.instanceId}'s`;
+      const message =
+        preview.reason === 'onecli_database'
+          ? `${subject} OneCLI database on ${target}, undoing later credential and grant changes?`
+          : preview.onecliDatabase === 'snapshot'
+            ? `${subject} snapshot and OneCLI database on ${target}, undoing later data and access changes?`
+            : `${subject} pre-update snapshot on ${target}, discarding what it recorded since?`;
+      return (await p.confirm({ message, initialValue: false, output: process.stderr })) === true;
+    },
     onFailure: handleFailure,
   });
 }

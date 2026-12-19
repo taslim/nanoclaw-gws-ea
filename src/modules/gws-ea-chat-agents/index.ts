@@ -19,7 +19,7 @@ import { registerGuidance } from '../gws-ea-profile/guidance.js';
 import { escapeMarkdownInline } from '../gws-ea-profile/markdown.js';
 import { chatAgentDrift } from './drift.js';
 import { ensureExternalChatGroup, reconcileChatShape } from './external-chat.js';
-import { reconcileSealedGateway } from '../gws-ea-sealed-gateway/gateway.js';
+import { reconcileSealedGateway, sealedGatewayAdmission } from '../gws-ea-sealed-gateway/gateway.js';
 import { CHAT_AGENT, retiredChatGatewayDrift } from './gateway.js';
 import { safeErrorMessage } from '../../gws-ea/redact.js';
 import { getJobAgent, listJobAgents } from './jobs.js';
@@ -105,16 +105,26 @@ registerProtectedGroupPolicy('gws-ea-chat-agents:host-owned', async (group) =>
 
 export async function chatAgentHealth(group: string, sessionProvider?: string | null): Promise<string[]> {
   const type = await kind(group);
-  if (!type) return [];
+  return type ? chatAgentProblems(group, type, sessionProvider) : [];
+}
+
+async function chatAgentProblems(
+  group: string,
+  type: 'external-chat' | 'job',
+  sessionProvider?: string | null,
+): Promise<string[]> {
   const job = type === 'job' ? await getJobAgent(group) : undefined;
   const state = job && job.state !== 'active' ? [`its job-agent state is ${job.state}`] : [];
   return [...state, ...(await chatAgentDrift(group, type, sessionProvider))];
 }
 
 registerSessionAdmissionPolicy('gws-ea-chat-agents:authorized-shape', async ({ key }) => {
+  const type = await kind(key.agentGroupId);
+  if (!type) return;
   const session = await getSession(key.sessionId);
-  const problems = await chatAgentHealth(key.agentGroupId, session?.agent_provider);
+  const problems = await chatAgentProblems(key.agentGroupId, type, session?.agent_provider);
   if (problems.length > 0) throw new Error(`Chat agent may not start: ${problems.join('; ')}`);
+  return sealedGatewayAdmission(key.agentGroupId, CHAT_AGENT);
 });
 
 registerRequiredProjectDocSection('gws-ea-chat-agents:principal', async (group) => {
