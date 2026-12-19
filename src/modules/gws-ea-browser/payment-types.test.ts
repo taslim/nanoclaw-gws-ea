@@ -260,6 +260,8 @@ describe('a booking declared free', () => {
     ['Amount due 25.00', false],
     ['Amount due 25', false],
     ['Amount due\n25\nReserve', false],
+    ['Amount due 0.25\nItems\n1', false],
+    ['Amount due 25\nItems', false],
     ['Amount due 0', true],
     ['Pay with Visa ending 4242', true],
     ['Pay at the venue, Jun 15', true],

@@ -154,6 +154,7 @@ interface FrameDocumentRead {
   readonly address: string;
   readonly text: string;
   readonly references: readonly string[];
+  readonly headings: readonly string[];
   readonly hasCompleteOrderButton?: boolean;
   readonly documentToken?: string;
   readonly recordTexts?: Readonly<Record<string, string>>;
@@ -536,11 +537,15 @@ async function readFrameDocument(frame: Frame, stampDocumentToken?: string): Pro
           }
         }
       }
-      return { address: location.href, text, refs, hasCompleteOrderButton, documentToken, recordTexts };
+      const headings = [...document.querySelectorAll('h1, h2, [role=heading]')]
+        .filter(isRenderedElement)
+        .map((node) => visibleTextOf(node).trim());
+      return { address: location.href, text, refs, headings, hasCompleteOrderButton, documentToken, recordTexts };
     })()`)) as {
       address?: string;
       text?: string;
       refs?: unknown;
+      headings?: unknown;
       hasCompleteOrderButton?: unknown;
       documentToken?: unknown;
       recordTexts?: unknown;
@@ -558,6 +563,9 @@ async function readFrameDocument(frame: Frame, stampDocumentToken?: string): Pro
     return {
       address: raw.address,
       text: raw.text,
+      headings: Array.isArray(raw.headings)
+        ? raw.headings.filter((item): item is string => typeof item === 'string')
+        : [],
       references: refs,
       ...(typeof raw.hasCompleteOrderButton === 'boolean'
         ? { hasCompleteOrderButton: raw.hasCompleteOrderButton }
@@ -742,7 +750,7 @@ async function observeFrame(
     scope.confirmationAllowed &&
     (isMainFrame || !scope.merchant) &&
     !isOrderHistoryUrl(url) &&
-    !showsOrderHistory(doc.text.split('\n'))
+    !showsOrderHistory(doc.headings)
       ? placedNoticeLines(doc.text)
       : [];
   return {
@@ -852,8 +860,9 @@ export async function waitForPaymentResult<T>(
     if (context.remaining() > 0 || (context.signal.aborted && context.signal.reason !== 'timeout')) {
       await context.assertActive();
     }
-    // While the payment is still moving, declined or unclear, a mere notice proves nothing.
-    const settled = progress.kind === 'quiet' || progress.kind === 'paid';
+    // While the merchant declines, processes or contradicts itself, a mere notice proves nothing. A processor's own
+    // frame may lag behind the merchant and does not count against it.
+    const settled = progress.kind === 'quiet' || progress.kind === 'paid' || progress.kind === 'processor';
     const placed = await receipt(confirmations, settled ? notices : []);
     if (placed) {
       if (context.remaining() > 0 || (context.signal.aborted && context.signal.reason !== 'timeout')) {

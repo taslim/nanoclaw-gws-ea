@@ -123,13 +123,14 @@ describe('payment-result checkout frame scoping', () => {
   it.each([
     ['', 'Your booking is confirmed'],
     ['Processing your payment', undefined],
-  ])('takes a placed notice only once the payment is no longer moving (%s)', async (status, line) => {
+    ['My orders', 'Your booking is confirmed'],
+  ])('takes a placed notice unless the merchant is still processing (%s)', async (status, line) => {
     const checkout = { site: 'atelier.example', origin: 'https://shop.atelier.example' };
     const frame = fakeFrame('https://shop.atelier.example/checkout', `Your booking is confirmed\n${status}`);
     Object.assign(frame, { parentFrame: () => null });
     const waited = await waitForPaymentResult(
       { remaining: () => 50, signal: new AbortController().signal, assertActive: async () => undefined },
-      fakePage([frame]),
+      fakePage([frame, fakeFrame('https://js.stripe.com/v3/elements-inner', 'Payment successful')]),
       checkout,
       { kind: 'quiet' },
       async (_confirmations, notices) => notices[0]?.line,

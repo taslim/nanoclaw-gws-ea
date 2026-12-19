@@ -539,8 +539,8 @@ const NOT_A_PRICE = new RegExp(
   [
     String.raw`(?:\bending(?:\s+in)?|[•*]{2,})\s*\d{4}\b`,
     String.raw`\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+20\d{2})?\b`,
-    String.raw`\b\d{1,2}(?::\d{2}(?:\s?[ap]m)?|\s?[ap]m)\b`,
-    String.raw`\b\d{1,2}\s+(?:guests?|people|persons?|adults?|children|tickets?|seats?|items?|nights?|hours?)\b`,
+    String.raw`(?<![\d.,])\d{1,2}(?::\d{2}(?:\s?[ap]m)?|\s?[ap]m)\b`,
+    String.raw`(?<![\d.,])\d{1,2}[^\S\n]+(?:guests?|people|persons?|adults?|children|tickets?|seats?|items?|nights?|hours?)\b`,
   ].join('|'),
   'giu',
 );
