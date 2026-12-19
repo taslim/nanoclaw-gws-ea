@@ -1658,13 +1658,13 @@ describe('Access public paths across the client-document update', () => {
         method: 'PUT',
         resource: f.appPath,
         body: {
-          name: 'Web views.example.test',
+          name: 'Views',
           type: 'self_hosted',
           destinations: [{ type: 'public', uri: 'views.example.test', overrides: [ARTIFACTS, CLIENT_DOCUMENTS] }],
           allowed_idps: [f.api.idps[0].id],
           auto_redirect_to_identity: true,
           app_launcher_visible: false,
-          session_duration: '1h',
+          session_duration: '168h',
           policies: [{ id: f.owned.policyId, precedence: 1 }],
         },
       },
@@ -1682,6 +1682,33 @@ describe('Access public paths across the client-document update', () => {
     expect((await readWebOperatorConfig(f.files.configFile))?.assistants[f.a.instanceId]).toEqual(f.owned);
     const policy = await readWebPolicy(policyFile);
     expect(policy).toMatchObject({ enabled: true, config: { publicPaths: PUBLIC_PATHS } });
+    expect(f.restarts).toHaveLength(restarts);
+    expect(await inspectWebCapability(f.paths, f.a.instanceId, { ...f.dependencies, check: true })).toMatchObject({
+      ready: true,
+    });
+  });
+
+  it('moves an Access app with the earlier one-hour sign-in to seven days without interrupting web', async () => {
+    const f = await readyAssistant();
+    const policyFile = instanceWebPolicyFile(f.a.runtime);
+    const policy = await readFile(policyFile, 'utf8');
+    const before = await readWebOperatorConfig(f.files.configFile);
+    const restarts = f.restarts.length;
+    f.api.apps[0].session_duration = '1h';
+    await expect(runtimeCheck(f, PUBLIC_PATHS)).resolves.toMatchObject({ verified: true, clientDocumentPath: true });
+    expect(await inspectWebCapability(f.paths, f.a.instanceId, { ...f.dependencies, check: true })).toMatchObject({
+      ready: false,
+      reason_code: 'web_access_mismatch',
+    });
+    const start = f.api.requests.length;
+    const result = await withInstanceOperation(f.paths, f.a.instanceId, (operation) =>
+      provisionAssistantWeb(operation, f.dependencies),
+    );
+    expect(result).toMatchObject({ outcome: 'ready', changed: true });
+    expect(f.api.apps).toEqual([expect.objectContaining({ name: 'Views', session_duration: '168h' })]);
+    expect(f.api.requests.slice(start).some((request) => request.resource.endsWith('/revoke_tokens'))).toBe(false);
+    expect(await readFile(policyFile, 'utf8')).toBe(policy);
+    expect(await readWebOperatorConfig(f.files.configFile)).toEqual(before);
     expect(f.restarts).toHaveLength(restarts);
     expect(await inspectWebCapability(f.paths, f.a.instanceId, { ...f.dependencies, check: true })).toMatchObject({
       ready: true,
@@ -1709,6 +1736,7 @@ describe('Access public paths across the client-document update', () => {
   it.each([
     { outcome: 'still artifact-only', reason: 'web_access_mismatch' },
     { outcome: 'gained a policy', reason: 'web_access_unverified' },
+    { outcome: 'kept its one-hour sign-in', reason: 'web_access_unverified' },
   ] as const)('fails provisioning when the updated Access app read back $outcome', async ({ outcome, reason }) => {
     const f = await previousReleaseAssistant();
     const before = await readWebOperatorConfig(f.files.configFile);
@@ -1719,7 +1747,8 @@ describe('Access public paths across the client-document update', () => {
         if (outcome === 'still artifact-only')
           return new Response(JSON.stringify({ success: true, result: f.api.apps[0] }), { status: 200 });
         const response = await f.api.transport(input, init);
-        f.api.policies.get(String(f.owned.applicationId))?.push({ id: 'unrecorded-policy' });
+        if (outcome === 'kept its one-hour sign-in') f.api.apps[0].session_duration = '1h';
+        else f.api.policies.get(String(f.owned.applicationId))?.push({ id: 'unrecorded-policy' });
         return response;
       }) satisfies typeof fetch,
     };
