@@ -73,6 +73,11 @@ bot-fighting or challenge setting on the zone that covers the assistant's
 hostname blocks sign-in services from fetching client documents, so apps that
 use them cannot connect.
 
+A sign-in lasts seven days on each assistant's address. `gws-ea update` applies
+that length to an existing Access app in place. The host still checks every
+request against its current readers, so someone removed loses access at once.
+Removing any reader also ends every current sign-in on that assistant.
+
 Only an install still on the older artifacts-only Cloudflare route, from before
 Access covered the whole hostname, needs a reinstall instead: uninstall web
 using the **current checkout before updating to this release**. Then pull the

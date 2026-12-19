@@ -447,10 +447,18 @@ export function verifiedPolicyEmails(value: unknown): string[] {
 }
 export const WEB_PUBLIC_PATHS = ['/artifacts/public/*', '/oauth-client/*'] as const;
 const LEGACY_PUBLIC_PATHS = ['/artifacts/public/*'] as const;
+/** The origin re-checks every reader on each request, so a long sign-in never outlasts removed access. */
+const WEB_SESSION_DURATION = '168h';
+
+/** Cloudflare's sign-in page shows this name to readers. */
+function webAccessApplicationName(claim: WebNamespaceClaim): string {
+  const label = claim.hostname.split('.')[0];
+  return label.charAt(0).toUpperCase() + label.slice(1);
+}
 
 export function webAccessApplication(claim: WebNamespaceClaim, pinId: string): Record<string, unknown> {
   return {
-    name: `Web ${claim.hostname}`,
+    name: webAccessApplicationName(claim),
     type: 'self_hosted',
     destinations: [
       {
@@ -462,7 +470,7 @@ export function webAccessApplication(claim: WebNamespaceClaim, pinId: string): R
     allowed_idps: [pinId],
     auto_redirect_to_identity: true,
     app_launcher_visible: false,
-    session_duration: '1h',
+    session_duration: WEB_SESSION_DURATION,
   };
 }
 
@@ -480,6 +488,11 @@ function publicOverridePaths(destination: Record<string, unknown>): string[] | u
     paths.push(override.path_pattern);
   }
   return paths.sort();
+}
+
+/** Kept out of assertWebApplication: an older duration is no reason for a running host to stop serving. */
+export function webSessionDurationCurrent(application: unknown): boolean {
+  return isRecord(application) && application.session_duration === WEB_SESSION_DURATION;
 }
 
 export type WebAccessShape = 'current' | 'legacy';

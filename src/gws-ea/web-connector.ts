@@ -19,6 +19,7 @@ import {
   webIngress,
   webOperatorFiles,
   assertWebApplication,
+  webSessionDurationCurrent,
   cloudflareId,
   createWebCloudflareApi,
   parseWebOperatorConfig,
@@ -823,13 +824,19 @@ async function provision(
       assistant = config.assistants[instanceId];
     } else if (policies.length !== 1 || policies[0].id !== assistant.policyId)
       throw new GwsEaError('web_access_conflict', 'The owned application has unexpected policies.');
-    if (shape === 'legacy') {
+    if (shape === 'legacy' || !webSessionDurationCurrent(app)) {
       // A full update replaces the policy list too, so it names the recorded policy rather than rely on a default.
       await api.request('PUT', appPath, {
         ...webAccessApplication(claim, config.pin!.id),
         policies: [{ id: assistant.policyId, precedence: 1 }],
       });
-      assertWebApplication(await readOwnedResource(api, appPath), assistant, config, 'current');
+      const updated = await readOwnedResource(api, appPath);
+      assertWebApplication(updated, assistant, config, 'current');
+      if (!webSessionDurationCurrent(updated))
+        throw new GwsEaError(
+          'web_access_unverified',
+          'The updated Access application kept its earlier sign-in length.',
+        );
       const kept = await api.list(`${appPath}/policies`);
       if (kept.length !== 1 || kept[0].id !== assistant.policyId)
         throw new GwsEaError(
@@ -1295,12 +1302,13 @@ export async function inspectWebCapability(
       const idp = await api.request('GET', `${account}/access/identity_providers/${config.pin.id}`);
       if (!isRecord(idp) || idp.type !== 'onetimepin')
         throw new GwsEaError('web_pin_missing', 'The recorded PIN provider is missing.');
-      assertWebApplication(
-        await readOwnedResource(api, `${account}/access/apps/${assistant.applicationId}`),
-        assistant,
-        config,
-        'current',
-      );
+      const application = await readOwnedResource(api, `${account}/access/apps/${assistant.applicationId}`);
+      assertWebApplication(application, assistant, config, 'current');
+      if (!webSessionDurationCurrent(application))
+        throw new GwsEaError(
+          'web_access_mismatch',
+          'The owned Access application does not have the current sign-in length.',
+        );
       // Until the policy records the public paths, the running host has not verified the current Access shape.
       if (policy.enabled && !coordinates.publicPaths)
         throw new GwsEaError('web_access_mismatch', 'Web policy does not record the verified public paths.');
