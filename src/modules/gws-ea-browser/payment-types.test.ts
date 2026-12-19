@@ -130,6 +130,9 @@ describe('payment-types checkPaymentVerdictAlignment total parsing', () => {
     ['Subtotal $70.00\nTax $5.00\nAmount due\n$75.00', true],
     ['Order total $75.00\nAmount due $79.00', false],
     ['Total €75.00', false],
+    ['Total ₺75.00', false],
+    ['Total A$75.00', false],
+    ['Total US$75.00', true],
   ])('looks an unread total up in the page text (%s)', (text, totalVerified) => {
     expect(
       checkPaymentVerdictAlignment(
@@ -155,9 +158,14 @@ describe('a question the site asks while the host pays', () => {
     ['Charge $1,250.00 plus a 3% surcharge?', false],
     ['Are you sure? You cannot cancel this order.', true],
     ['Cancel your existing reservation?', false],
+    ['Cancel reservation?', false],
+    ['You can cancel within 24 hours. Continue?', true],
     ['Leave this page?', false],
     ['Share your location?', false],
     ['Charge €1,250.00?', false],
+    ['Charge ₺1,250.00?', false],
+    ['Charge CA$1,250.00?', false],
+    ['Charge US$1,250.00?', true],
     ['Pay 11 250,00 USD?', false],
     ['Pay 1300?', false],
     ['Confirm payment of 1300?', false],

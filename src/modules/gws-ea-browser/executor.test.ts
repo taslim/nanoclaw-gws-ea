@@ -1711,6 +1711,29 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       expect(deliver).toHaveBeenCalledTimes(2);
     });
 
+    it('answers a question the site asks late, while the possible effect is still on record', async () => {
+      const late = `<button id="confirm" onclick="setTimeout(()=>{if(confirm('Go on?'))this.dataset.pressed=1},250)">Confirm booking</button>`;
+      const reviewed = () => judged({ observed_action: 'browse_or_filter', verdict: 'allow' });
+      const state = await asking(late, reviewed());
+      const stopped = await state.act({ ...click(state.at), effect: 'navigate' });
+      expect(deliver.mock.calls[0]![4]).toContain('Go on?');
+      const card = (await state.coordinator.getDecision(stopped.decision_id!))!.approval_id!;
+      expect(await handleApprovalsResponse(decisionReply(card, 'approve'))).toBe('accepted');
+      const effects: unknown[] = [];
+      page.once('dialog', () => {
+        void state.coordinator.getErrand(state.errand.id).then((errand) => effects.push(errand?.effect_state));
+      });
+      const done = await executeConfirmedAction(
+        state.context,
+        { decision_id: stopped.decision_id! },
+        { evaluateJudge: reviewed() },
+      );
+      expect(done).toMatchObject({ status: 'completed', dialogs: [{ answer: 'ok' }] });
+      expect(effects).toEqual(['unknown']);
+      expect((await state.coordinator.getErrand(state.errand.id))?.effect_state).toBe('none');
+      expect(await pressed()).toBe('1');
+    });
+
     it('keeps a control it can neither name nor picture out of chat', async () => {
       const privacy = await import('./page-privacy.js');
       vi.spyOn(privacy, 'pageMayShowSecret').mockResolvedValue(true);

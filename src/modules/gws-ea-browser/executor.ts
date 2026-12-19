@@ -719,9 +719,13 @@ class BatchDialogs {
 
   constructor(private readonly approvedQuestion: string | undefined) {}
 
-  /** Lets the approved question be answered OK once, from the moment the approval is spent. */
+  /** Lets the approved question be answered OK once, from the moment the approval is spent until the page settles. */
   arm(): void {
     this.armed = this.approvedQuestion !== undefined;
+  }
+
+  disarm(): void {
+    this.armed = false;
   }
 
   async attend(page: Page): Promise<void> {
@@ -1099,13 +1103,25 @@ async function executeLeanBatch(
       let witness: PinnedHandleWitness | undefined;
       let approved: ApprovedPress | undefined;
       let askWith: ((question: string) => Promise<LeanBatchStop>) | undefined;
-      const press = (input: () => Promise<void>): Promise<void> =>
-        approved
-          ? pressApproved(page, approved, witness, () => {
-              dialogs.arm();
-              return input();
-            })
-          : input();
+      // Settling belongs to the press: a site may ask its question late, and its answer needs the same effect record.
+      const press = async (
+        input: () => Promise<void>,
+        settle?: Parameters<typeof settleAfterAction>[2],
+      ): Promise<void> => {
+        const pressAndSettle = async () => {
+          if (settle) await settleAfterAction(page, input, settle);
+          else await input();
+        };
+        if (!approved) return pressAndSettle();
+        return pressApproved(page, approved, witness, async () => {
+          dialogs.arm();
+          try {
+            await pressAndSettle();
+          } finally {
+            dialogs.disarm();
+          }
+        });
+      };
 
       try {
         await context.assertActive();
@@ -1379,16 +1395,11 @@ async function executeLeanBatch(
             if ('x' in action) {
               await runModalRaced(page, async () => {
                 await assertWitnessFresh(page, witness, 'Target changed before coordinate click.');
-                await settleAfterAction(
-                  page,
+                await press(
                   () =>
-                    press(() =>
-                      witness
-                        ? clickControl(witness.handle, {
-                            timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()),
-                          })
-                        : page.mouse.click(action.x, action.y),
-                    ),
+                    witness
+                      ? clickControl(witness.handle, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) })
+                      : page.mouse.click(action.x, action.y),
                   settleBudget,
                 );
               });
@@ -1396,12 +1407,8 @@ async function executeLeanBatch(
               await runModalRaced(page, async () => {
                 const clickHandle: ElementHandle = witness ? witness.handle : target.element;
                 await assertWitnessFresh(page, witness, 'Target changed before click.');
-                await settleAfterAction(
-                  page,
-                  () =>
-                    press(() =>
-                      clickControl(clickHandle, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) }),
-                    ),
+                await press(
+                  () => clickControl(clickHandle, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) }),
                   settleBudget,
                 );
               });
@@ -1459,17 +1466,13 @@ async function executeLeanBatch(
             await runModalRaced(page, async () => {
               await assertWitnessFresh(page, witness, 'Target changed before key activation.');
               const keyHandle: ElementHandle | undefined = witness ? witness.handle : target?.element;
-              const pressKey = (): Promise<void> =>
-                press(() =>
+              await press(
+                () =>
                   keyHandle
                     ? keyHandle.press(action.key, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) })
                     : page.keyboard.press(action.key),
-                );
-              if (isActivating) {
-                await settleAfterAction(page, pressKey, settleBudget);
-              } else {
-                await pressKey();
-              }
+                isActivating ? settleBudget : undefined,
+              );
             });
             break;
           }
@@ -1574,6 +1577,7 @@ async function executeLeanBatch(
           }
         }
 
+        dialogs.disarm();
         const question = dialogs.takeDeclined();
         if (question && INPUT_KINDS.has(action.kind)) {
           if (dialogs.answeredOk) {

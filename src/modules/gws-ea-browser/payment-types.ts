@@ -377,10 +377,36 @@ const NON_DOLLAR_CURRENCIES: ReadonlySet<string> = new Set([
   'ZAR',
 ]);
 
+/** Dollar signs that name their country. Another prefix names no currency the host can match. */
+const DOLLAR_PREFIXES: Readonly<Record<string, string>> = {
+  US: 'USD',
+  C: 'CAD',
+  CA: 'CAD',
+  A: 'AUD',
+  AU: 'AUD',
+  NZ: 'NZD',
+  HK: 'HKD',
+  S: 'SGD',
+  SG: 'SGD',
+  NT: 'TWD',
+  MX: 'MXN',
+  R: 'BRL',
+};
+
+const currencySymbol = (currency: string): string | undefined =>
+  new Intl.NumberFormat('en', { style: 'currency', currency, currencyDisplay: 'narrowSymbol' })
+    .formatToParts(0)
+    .find(({ type }) => type === 'currency')?.value;
+
 function detectConflictingCurrencyHint(visibleTotal: string, expectedCurrency: string): string | undefined {
   for (const [symbol, allowed] of UNAMBIGUOUS_CURRENCY_SYMBOLS) {
     if (visibleTotal.includes(symbol) && !allowed.has(expectedCurrency)) return symbol;
   }
+  for (const [symbol] of visibleTotal.matchAll(/(?![$€£₦¥₹₩])\p{Sc}/gu)) {
+    if (symbol !== currencySymbol(expectedCurrency)) return symbol;
+  }
+  const [marked, country] = /\b([A-Z]{1,2})\$/u.exec(visibleTotal) ?? [];
+  if (marked && country && DOLLAR_PREFIXES[country] !== expectedCurrency) return marked;
   if (visibleTotal.includes('$') && NON_DOLLAR_CURRENCIES.has(expectedCurrency)) return '$';
   for (const match of visibleTotal.matchAll(/\b([A-Z]{3})\b/gu)) {
     const code = match[1];
@@ -439,7 +465,7 @@ function parseVisibleTotalMinor(visibleTotal: string, currency: string): number 
 // A thousands group may be set off by a space, so "1 250,00" is one number and never 250,00.
 const NUMBER = String.raw`\d{1,3}(?:[ \u00A0\u202F]\d{3})+(?:[.,]\d+)?(?!\d)|\d(?:[\d.,'\u00A0\u202F]*\d)?`;
 const MONEY_PATTERN = new RegExp(
-  String.raw`(?:\p{Sc}|\b[A-Z]{3})\s?(${NUMBER})|(${NUMBER})\s?(?:\p{Sc}|[A-Z]{3}\b)`,
+  String.raw`(?:(?:\b[A-Z]{1,2})?\p{Sc}|\b[A-Z]{3})\s?(${NUMBER})|(${NUMBER})\s?(?:\p{Sc}|[A-Z]{3}\b)`,
   'gu',
 );
 
@@ -485,7 +511,7 @@ const ADDS_TO_ORDER =
 const GOES_AHEAD =
   /\b(?:orders?|pay\w*|purchase|buy|book(?:ing)?|reserv\w+|check\s?out|charged?|confirm\w*|proceed|continue|submit|place|sure)\b/iu;
 const UNDOES =
-  /(?<!(?:not|n['’]t|never) )\b(?:cancel|delete|remove|replace|discard|leave|change|lose)\s+(?:your|the|this|that|my|an?|all|any|existing|current|previous|page)\b/iu;
+  /(?<!(?:not|n['’]t|never) )\b(?:cancel|delete|remove|replace|discard|leave|change|lose)\b(?!\s+(?:within|until|up\s+to|before|any\s?time|at\s+any|later|for\s+free|free)\b)/iu;
 const PRICE_WORD = /\b(?:pay\w*|charged?|total|amount|costs?|price|fees?)\b/iu;
 const PRICE_WORD_THEN_NUMBER = /\b(?:pay\w*|charged?|total|amount|costs?|price|fees?)\s*:?\s*(?:of\s+)?\d/iu;
 const UNREAD_DIGIT = /[^\P{Nd}0-9]/u;
