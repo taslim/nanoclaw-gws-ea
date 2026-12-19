@@ -42,8 +42,8 @@ importers:
         specifier: 2.5.0
         version: 2.5.0
       jose:
-        specifier: 6.2.18
-        version: 6.2.18
+        specifier: 6.3.0
+        version: 6.3.0
       kleur:
         specifier: ^4.1.5
         version: 4.1.5
@@ -1541,8 +1541,8 @@ packages:
   jackspeak@3.4.3:
     resolution: {integrity: sha512-OGlZQpz2yfahA/Rd1Y8Cd9SIEsqvXkLVoSw/cgwhnhFMDbsQFeZYoJJ7bIZBS9BcamUW96asq/npPWugM+RQBw==}
 
-  jose@6.2.18:
-    resolution: {integrity: sha512-doV4thUwgkrycJH4yLeqwTGIIZphHl+pk7CPReuMIhYhncmgzdko85MaCG4YQFTxqMFr1/oEH32tZuKKovcDEg==}
+  jose@6.3.0:
+    resolution: {integrity: sha512-LlJZRLi7aBKfJWPFaikQ28HrxWWDU6a0j6zW0L/N+4rpZ5zdTWuf6QlBwGlsJufZuh/rajqt1Hx4JIZ6LaSqFg==}
 
   js-yaml@4.3.2:
     resolution: {integrity: sha512-SFNOvSJ+Dgf/9An904Yx+CgSlIPCkIpao4qo51lpee25TIRejdH3rhR4EZMGoNx3/TP3O+wzWuiTFl4sqbltzA==}
@@ -1998,6 +1998,7 @@ packages:
   protococktail@2.1057646942.0:
     resolution: {integrity: sha512-nBFPhfqnjsgE9qvfo3Gj7GBm0MCSJCrQDhwmyhooLhIADJ9bIWbkm/WXOxACUh9i4Qwh2I2UYAyViVDZUT76iA==}
     engines: {node: '>=20.0.0'}
+    deprecated: Published before review; use 2.1029496320.0 or protococktail@3
 
   proxy-addr@2.0.8:
     resolution: {integrity: sha512-5nnx0yGyVUcY6t9RnWcARWtwT9F1D8O9rt08htPvnd49W1IgZtmLkhu9WfMzQj1cFxjHIO6connUNVW5k7AVyQ==}
@@ -2836,7 +2837,7 @@ snapshots:
       cross-spawn: 7.1.2
       eventsource: 3.0.7
       eventsource-parser: 3.1.1
-      jose: 6.2.18
+      jose: 6.3.0
       pkce-challenge: 5.0.1
       zod: 4.6.7
 
@@ -2857,7 +2858,7 @@ snapshots:
       express: 5.3.0
       express-rate-limit: 8.7.4(express@5.3.0)
       hono: 4.13.18
-      jose: 6.2.18
+      jose: 6.3.0
       json-schema-typed: 8.0.2
       pkce-challenge: 5.0.1
       raw-body: 3.0.2
@@ -3777,7 +3778,7 @@ snapshots:
     optionalDependencies:
       '@pkgjs/parseargs': 0.11.0
 
-  jose@6.2.18: {}
+  jose@6.3.0: {}
 
   js-yaml@4.3.2:
     dependencies:
