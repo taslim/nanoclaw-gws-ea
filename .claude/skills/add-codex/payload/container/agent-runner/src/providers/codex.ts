@@ -1,6 +1,7 @@
 // This module never imports the runtime contract (provider-contracts/codex.ts):
 // registration is two-step, so it compiles and runs on a core that predates the
 // contract seam. The contract attaches itself through registerProviderContract.
+import { toolEnded, toolStarted, type ToolOutcome } from '../tool-log.js';
 import { registerProvider } from './provider-registry.js';
 import type {
   AgentProvider,
@@ -263,6 +264,45 @@ export class CodexProvider implements AgentProvider {
   }
 }
 
+interface CodexItem {
+  id?: string;
+  type?: string;
+  status?: string;
+  text?: string;
+  savedPath?: string;
+  server?: string;
+  tool?: string;
+}
+
+/** The thread items that are tool calls. The rest are messages and bookkeeping. */
+const TOOL_ITEMS: ReadonlySet<string> = new Set([
+  'collabAgentToolCall',
+  'commandExecution',
+  'dynamicToolCall',
+  'fileChange',
+  'imageGeneration',
+  'imageView',
+  'mcpToolCall',
+  'sleep',
+  'webSearch',
+]);
+
+const ITEM_OUTCOMES: ReadonlyMap<string, ToolOutcome> = new Map([
+  ['declined', 'denied'],
+  ['failed', 'failed'],
+  ['interrupted', 'failed'],
+]);
+
+function isToolItem(item: CodexItem | undefined): item is CodexItem & { id: string; type: string } {
+  return item?.id !== undefined && item.type !== undefined && TOOL_ITEMS.has(item.type);
+}
+
+function logToolItem(item: CodexItem | undefined): void {
+  if (!isToolItem(item)) return;
+  const tool = item.type === 'mcpToolCall' ? `mcp__${item.server}__${item.tool}` : item.type;
+  toolEnded(item.id, tool, ITEM_OUTCOMES.get(item.status ?? '') ?? 'ok');
+}
+
 async function* runOneTurn(
   server: AppServer,
   threadId: string,
@@ -329,8 +369,14 @@ async function* runOneTurn(
         if (delta) resultText += delta;
         break;
       }
+      case 'item/started': {
+        const item = params.item as CodexItem | undefined;
+        if (isToolItem(item)) toolStarted(item.id);
+        break;
+      }
       case 'item/completed': {
-        const item = params.item as { type?: string; text?: string; savedPath?: string } | undefined;
+        const item = params.item as CodexItem | undefined;
+        logToolItem(item);
         if (item?.type === 'agentMessage' && item.text) resultText = item.text;
         const { threadId: itemThread, turnId: itemTurn } = params as { threadId?: string; turnId?: string };
         if (item?.type === 'imageGeneration' && item.savedPath && itemThread && itemTurn) {
