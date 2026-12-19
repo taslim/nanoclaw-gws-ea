@@ -537,14 +537,14 @@ const NOT_A_PRICE = new RegExp(
   'giu',
 );
 
-/** Whether the question bills no differently: once the approved rhythm is taken out, no other may remain. */
-function sameCadence(question: string, { interval, intervalCount }: PaymentRecurringTerms): boolean {
+/** The question with the approved rhythm taken out, so that any other one left in it shows. */
+function withoutCadence(question: string, { interval, intervalCount }: PaymentRecurringTerms): string {
   const [unit, adverb] = CADENCE[interval];
   const approved =
     intervalCount === 1
       ? `\\b(?:per|every|each|a)\\s+(?:1\\s+)?${unit}\\b|/\\s*${unit}\\b|(?<![\\w-])${adverb}\\b`
       : `\\bevery\\s+${intervalCount}\\s+${unit}\\b`;
-  return !NAMES_A_RHYTHM.test(question.replace(new RegExp(approved, 'giu'), ' '));
+  return question.replace(new RegExp(approved, 'giu'), ' ');
 }
 
 /** Whether every number in the question is either the approved charge or plainly not a price. */
@@ -564,8 +564,9 @@ export function asksOnlyForCharge(
   charge: { readonly totalMinor: number; readonly currency: string; readonly recurring?: PaymentRecurringTerms },
 ): boolean {
   if (!GOES_AHEAD.test(question) || UNDOES.test(question) || ADDS_TO_ORDER.test(question)) return false;
-  if (charge.recurring ? !sameCadence(question, charge.recurring) : RENEWS.test(question)) return false;
-  return namesOnlyTheCharge(question, charge);
+  if (!charge.recurring) return !RENEWS.test(question) && namesOnlyTheCharge(question, charge);
+  const rest = withoutCadence(question, charge.recurring);
+  return !NAMES_A_RHYTHM.test(rest) && namesOnlyTheCharge(rest, charge);
 }
 
 /**

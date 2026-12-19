@@ -195,6 +195,7 @@ describe('a question the site asks while the host pays', () => {
     ['Pay $1,250.00 every other month?', false],
     ['Pay $1,250.00 quarterly?', false],
     ['Pay $1,250.00 five times a month?', false],
+    ['Pay $1,250.00 billed 5x per month?', false],
     ['Pay $1,250.00 every third month?', false],
     ['Pay $1,250.00 semi-monthly?', false],
     ['Pay $1,250.00/mo?', true],
@@ -202,6 +203,17 @@ describe('a question the site asks while the host pays', () => {
     const recurring = { interval: 'month', intervalCount: 1 } as const;
     expect(asksOnlyForCharge(question, { totalMinor: 125_000, currency: 'USD', recurring })).toBe(covered);
   });
+});
+
+it('covers an approved charge every few months only at that rhythm', () => {
+  const charge = {
+    totalMinor: 125_000,
+    currency: 'USD',
+    recurring: { interval: 'month', intervalCount: 3 },
+  } as const;
+  expect(asksOnlyForCharge('Pay $1,250.00 every 3 months?', charge)).toBe(true);
+  expect(asksOnlyForCharge('Pay $1,250.00 every 2 months?', charge)).toBe(false);
+  expect(asksOnlyForCharge('Pay $1,250.00 every month?', charge)).toBe(false);
 });
 
 describe('a booking declared free', () => {
