@@ -537,7 +537,7 @@ async function readFrameDocument(frame: Frame, stampDocumentToken?: string): Pro
           }
         }
       }
-      const headings = [...document.querySelectorAll('h1, h2, [role=heading]')]
+      const headings = [...document.querySelectorAll('h1, h2, h3, h4, h5, h6, [role=heading]')]
         .filter(isRenderedElement)
         .map((node) => visibleTextOf(node).trim());
       return { address: location.href, text, refs, headings, hasCompleteOrderButton, documentToken, recordTexts };
@@ -691,10 +691,12 @@ function extractConfirmations(url: string, doc: FrameDocumentRead, frame?: Frame
   });
 }
 
+const showsProcessing = (text: string): boolean => /^\s*processing (?:your )?payment[.…]*\s*$/imu.test(text);
+
 async function readProgress(frame: Frame, merchant: boolean, doc: FrameDocumentRead): Promise<PaymentProgress> {
   const lines = doc.text.split('\n').map((line) => line.trim());
   const decline = findDeclineLine(lines);
-  const processing = lines.some((line) => /^processing (?:your )?payment[.…]*$/iu.test(line));
+  const processing = showsProcessing(doc.text);
   const paid = lines.some((line) => /^payment (?:was )?(?:successful|succeeded|complete|received)[.!]?$/iu.test(line));
   if (decline) return paid || processing ? { kind: 'unreadable' } : { kind: 'declined', wording: decline };
   if (!merchant) return { kind: paid || processing ? 'processor' : 'quiet' };
@@ -750,7 +752,8 @@ async function observeFrame(
     scope.confirmationAllowed &&
     (isMainFrame || !scope.merchant) &&
     !isOrderHistoryUrl(url) &&
-    !showsOrderHistory(doc.headings)
+    !showsOrderHistory(doc.headings) &&
+    !showsProcessing(doc.text)
       ? placedNoticeLines(doc.text)
       : [];
   return {
