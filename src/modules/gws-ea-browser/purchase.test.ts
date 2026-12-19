@@ -1533,6 +1533,12 @@ describe.skipIf(!chromePath)('lean pay tool end-to-end in real Chromium on arbit
       ['a slot lost to someone else', '', '<p>Sorry, this table has been booked by another guest.</p>'],
       ['a step that is ready for payment', '', '<h1>You’re all set to pay</h1>'],
       ['thanks for something other than the order', '', '<p>Thank you for reviewing your order</p>'],
+      ['thanks for choosing the service', '', '<p>Thank you for choosing our booking service</p>'],
+      [
+        'a notice beside a decline and a payment',
+        '',
+        '<p>Your booking is confirmed</p><p>Your card was declined</p><p>Payment received</p>',
+      ],
       ['a step that still asks for payment', '', '<h1>You’re all set. Please pay in full.</h1>'],
       [
         'an older notice that outlives another one',

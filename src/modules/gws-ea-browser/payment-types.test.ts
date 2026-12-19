@@ -12,6 +12,28 @@ const BASE_VERDICT = {
 };
 
 describe('payment-types checkPaymentVerdictAlignment total parsing', () => {
+  it.each(['Total €75.00', 'Total ₺75.00', 'Total A$75.00', 'Total $75.00 CAD'])(
+    'stops when the page totals only in another currency (%s)',
+    (text) => {
+      expect(
+        checkPaymentVerdictAlignment(
+          { ...BASE_VERDICT, visible_total: null, visible_currency: null },
+          { currency: 'USD', totalMinor: 7_500 },
+          text,
+        ),
+      ).toMatchObject({ ok: false, reason: 'currency_drift' });
+    },
+  );
+
+  it('takes a bare $ as dollars of some kind, never as a currency written another way', () => {
+    const shown = { ...BASE_VERDICT, visible_total: '$12.99', visible_currency: null };
+    expect(checkPaymentVerdictAlignment(shown, { currency: 'KWD', totalMinor: 75_500 })).toMatchObject({
+      ok: false,
+      reason: 'currency_drift',
+    });
+    expect(checkPaymentVerdictAlignment(shown, { currency: 'CAD', totalMinor: 1_299 })).toMatchObject({ ok: true });
+  });
+
   it('accepts unambiguous trailing-zero totals like 1234.500 EUR and reports ambiguous ones like 1.000 EUR as unverified', () => {
     expect(
       checkPaymentVerdictAlignment(
@@ -129,10 +151,7 @@ describe('payment-types checkPaymentVerdictAlignment total parsing', () => {
     ['Total before tax $75.00', false],
     ['Subtotal $70.00\nTax $5.00\nAmount due\n$75.00', true],
     ['Order total $75.00\nAmount due $79.00', false],
-    ['Total €75.00', false],
-    ['Total ₺75.00', false],
-    ['Total A$75.00', false],
-    ['Total $75.00 CAD', false],
+    ['Total $75.00\nTotal €69.00', false],
     ['Total US$75.00', true],
   ])('looks an unread total up in the page text (%s)', (text, totalVerified) => {
     expect(
@@ -163,6 +182,8 @@ describe('a question the site asks while the host pays', () => {
     ['Cancel before you place this order?', false],
     ['Confirm we can cancel your existing reservation?', false],
     ['Confirm you can cancel your order?', false],
+    ['Confirm you can cancel your order', false],
+    ['You may change your booking up to 2 hours before. Place this order?', true],
     ["You can't change this later. Continue?", true],
     ['You can cancel within 24 hours. Continue?', true],
     ['Leave this page?', false],
@@ -223,7 +244,9 @@ describe('a booking declared free', () => {
   it.each([
     ['Table for 2, Friday 7 PM', true],
     ['Amount due $25.00', false],
-    ['Amount due $25.00 CAD', false],
+    ['Amount due 25.00', false],
+    ['Total $0.00\nRated 4.50', true],
+    ['Total 0.00', true],
   ])('is checked against the page (%s)', (text, totalVerified) => {
     expect(
       checkPaymentVerdictAlignment(
@@ -232,6 +255,17 @@ describe('a booking declared free', () => {
         text,
       ),
     ).toMatchObject({ ok: true, totalVerified });
+  });
+
+  it('is not verified by a read zero while the page asks for more', () => {
+    const read = { ...BASE_VERDICT, observed_action: 'submit_order_or_booking', visible_total: '0.00' } as const;
+    const free = { currency: 'USD', totalMinor: 0 };
+    expect(checkPaymentVerdictAlignment(read, free, 'Amount due $25.00')).toEqual({
+      ok: true,
+      totalVerified: false,
+      higherTotalMinor: 2_500,
+    });
+    expect(checkPaymentVerdictAlignment(read, free, 'Total $0.00')).toEqual({ ok: true, totalVerified: true });
   });
 });
 

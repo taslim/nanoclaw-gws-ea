@@ -576,11 +576,12 @@ async function pressApproved(
   page: Page,
   approved: ApprovedPress,
   witness: PinnedHandleWitness | undefined,
+  byPointer: boolean,
   press: () => Promise<void>,
 ): Promise<void> {
   const { coordinator, request } = approved;
   const outcome = await coordinator.runApprovedInput(request, async (authorized) => {
-    if (witness) {
+    if (witness && byPointer) {
       const ready = await prepareClick(witness.handle, ACTIONABLE_WAIT_MS).then(
         () => true,
         () => false,
@@ -807,7 +808,10 @@ async function askToConfirm(
 ): Promise<LeanBatchStop> {
   const binding = { ...review.binding, action };
   const siteAsks = binding.confirm_dialog === undefined ? undefined : redactPageText(page, binding.confirm_dialog);
-  const reason = siteAsks === undefined ? review.reason : `${review.reason} The site then asks: “${siteAsks}”`;
+  const reason =
+    siteAsks === undefined
+      ? review.reason
+      : `${review.reason} ${siteAsks ? `The site then asks: “${siteAsks}”` : 'The site then asks for an OK without saying what for.'}`;
   const title = 'Confirm browser action';
   const url = sanitizeBrowserUrl(page, page.url()) ?? page.url();
   const stop = (card: {
@@ -834,9 +838,10 @@ async function askToConfirm(
       }),
     );
   }
-  // Chat shows exactly what would be answered, so a question with a private value in it goes to the browser page.
-  const described =
-    siteAsks === binding.confirm_dialog
+  // Chat shows exactly what would be answered, so an empty question, or one with a private value in it, goes to the
+  // browser page.
+  const confirmation =
+    siteAsks !== '' && siteAsks === binding.confirm_dialog
       ? describeConfirmation(
           binding.origin,
           redactPageText(page, review.label),
@@ -845,9 +850,7 @@ async function askToConfirm(
           siteAsks,
         )
       : undefined;
-  const picture = described ? await captureViewportPicture(page, new URL(binding.origin).hostname) : null;
-  // A card with neither the control's name nor its picture would not say what it approves.
-  const confirmation = described?.control || picture ? described : undefined;
+  const picture = confirmation ? await captureViewportPicture(page, new URL(binding.origin).hostname) : null;
   const publish = async () => {
     const opened = await openErrandDecision({
       errandId: errand.id,
@@ -1118,7 +1121,7 @@ async function executeLeanBatch(
           else await input();
         };
         if (!approved) return pressAndSettle();
-        return pressApproved(page, approved, witness, async () => {
+        return pressApproved(page, approved, witness, action.kind !== 'key', async () => {
           dialogs.arm();
           try {
             await pressAndSettle();
@@ -1255,7 +1258,7 @@ async function executeLeanBatch(
             const alignment = await verifyBrowserActionAlignment({
               ...review,
               confirmedByPrincipal: approval !== undefined,
-              ...(approval?.confirm_dialog ? { confirmDialog: approval.confirm_dialog } : {}),
+              ...(approval?.confirm_dialog !== undefined ? { confirmDialog: approval.confirm_dialog } : {}),
               timeoutMs: reviewTimeout(),
             });
             if (alignment.status !== 'allow') throw await stopFor(alignment);

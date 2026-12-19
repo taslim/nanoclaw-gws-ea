@@ -53,7 +53,8 @@ const IMMEDIATE_CONFIRMATION_SIGNAL_PATTERN =
 
 /** A short line that says this order went through, rather than one explaining what happens once it does. */
 const PLACED_LINE_PATTERNS: readonly RegExp[] = [
-  /^(?:thank\s+you|thanks)\b(?!.*\b(?:review|check|consider|start|view|wait)\w*).*\b(?:order|purchase|booking|reservation)\b/iu,
+  // Thanks for the order itself. Thanks for choosing a booking service, or for reviewing an order, come without one.
+  /^(?:thank\s+you|thanks)\b[^.!?]{0,40}?\bfor\s+(?:(?:placing\s+)?(?:your|an?)\s+(?:recent\s+|new\s+)?)?(?:order|purchase|booking|reservation)(?=\s*(?:$|[.,!#:–—-]|(?:with|from|at|through|number)\b))/iu,
   /\byou(?:['’]re|\s+are)\s+(?:all\s+set|booked|confirmed)\b(?!\s+to\b)/iu,
   /(?:^|\byour\s+)(?:order|purchase|booking|reservation|appointment|tickets?|seats?|table|task|visit)\b(?:\s+\S+){0,8}\s+(?:is|are|was|has\s+been|have\s+been)\s+(?:now\s+)?(?:confirmed|placed|booked|complete|completed|received)\b/iu,
   /^(?:your\s+)?(?:order|booking|reservation|appointment)\s+(?:confirmed|placed|received|complete)[.!]?$/iu,
@@ -849,9 +850,9 @@ export async function waitForPaymentResult<T>(
     if (context.remaining() > 0 || (context.signal.aborted && context.signal.reason !== 'timeout')) {
       await context.assertActive();
     }
-    // A page that still has a step to finish has placed nothing yet, whatever else it says.
-    const unfinished = progress.kind === 'declined' || progress.kind === 'details';
-    const placed = await receipt(confirmations, unfinished ? [] : notices);
+    // A page that declined, has a step left, or contradicts itself has placed nothing that a mere notice can prove.
+    const unsettled = progress.kind === 'declined' || progress.kind === 'details' || progress.kind === 'unreadable';
+    const placed = await receipt(confirmations, unsettled ? [] : notices);
     if (placed) {
       if (context.remaining() > 0 || (context.signal.aborted && context.signal.reason !== 'timeout')) {
         await context.assertActive();

@@ -316,11 +316,13 @@ interface RawHandleFacts {
   readonly href: string;
   readonly formAction: string;
   readonly textContent: string;
+  /** When this document began loading, which tells a reloaded frame from the one that was reviewed. */
+  readonly documentStart: number;
 }
 
 const READ_HANDLE_FACTS_FN = new Function(
   'el',
-  `if(!el||!el.isConnected)return{connected:false,tag:'',role:'',accessibleName:'',href:'',formAction:'',textContent:''};
+  `if(!el||!el.isConnected)return{connected:false,tag:'',role:'',accessibleName:'',href:'',formAction:'',textContent:'',documentStart:0};
 const tag=String(el.tagName||'').toLowerCase(),er=el.getAttribute('role')||'';
 const role=er||(tag==='button'?'button':tag==='a'&&el.hasAttribute('href')?'link':tag==='select'?'combobox':tag==='input'?'input:'+String(el.getAttribute('type')||'text').toLowerCase():tag);
 const text=String(el.textContent||'').replace(/\\s+/gu,' ').trim().slice(0,240);
@@ -328,7 +330,7 @@ const accessibleName=(${ACTION_LABEL_SOURCE})(el).slice(0,200);
 const href=tag==='a'?String(el.href||''):String(el.getAttribute('href')||'');
 const formEl=tag==='button'||tag==='input'?el.form:el.closest('form');
 const formAction=String((tag==='button'||tag==='input'?el.getAttribute('formaction'):null)||(formEl?formEl.getAttribute('action'):'')||'');
-return{connected:true,tag,role,accessibleName,href,formAction,textContent:text};`,
+return{connected:true,tag,role,accessibleName,href,formAction,textContent:text,documentStart:performance.timeOrigin};`,
 ) as (el: unknown) => RawHandleFacts;
 
 async function computeHandleSnapshot(
@@ -338,7 +340,7 @@ async function computeHandleSnapshot(
 ): Promise<PinnedHandleSnapshot | null> {
   if (page.isClosed()) return null;
   const navigationEpoch = pageNavigationEpoch(page);
-  const documentLoaderId = (await mainDocumentLoader(page).catch(() => undefined)) ?? 'unknown';
+  const mainLoaderId = (await mainDocumentLoader(page).catch(() => undefined)) ?? 'unknown';
   const ownerFrame = await handle.ownerFrame().catch(() => null);
   if (!ownerFrame || ownerFrame.isDetached()) return null;
   const frameUrl = ownerFrame.url();
@@ -363,7 +365,7 @@ async function computeHandleSnapshot(
   const textContentHash = sha256Hex(facts.textContent);
   const fields = {
     navigationEpoch,
-    documentLoaderId,
+    documentLoaderId: `${mainLoaderId}@${facts.documentStart}`,
     frameUrl,
     tag: facts.tag,
     role: facts.role,
@@ -467,10 +469,18 @@ async function captureReviewImage(
   return undefined;
 }
 
-const HIT_AT_FN = new Function('p', 'return p && document.elementFromPoint(p.x, p.y)') as (
-  p: { readonly x: number; readonly y: number } | null,
-) => unknown;
-const FOCUSED_FN = new Function('return document.activeElement') as () => unknown;
+// Both look through open shadow roots, whose host would otherwise stand in for every control inside it.
+const HIT_AT_FN = new Function(
+  'p',
+  `let hit = p && document.elementFromPoint(p.x, p.y);
+  for (let inner; (inner = hit?.shadowRoot?.elementFromPoint(p.x, p.y)) && inner !== hit; ) hit = inner;
+  return hit`,
+) as (p: { readonly x: number; readonly y: number } | null) => unknown;
+const FOCUSED_FN = new Function(
+  `let on = document.activeElement;
+  while (on?.shadowRoot?.activeElement) on = on.shadowRoot.activeElement;
+  return on`,
+) as () => unknown;
 const TAG_FN = new Function('el', "return String(el.tagName || '').toLowerCase()") as (el: unknown) => string;
 /**
  * Maps a point into a frame's own viewport. Playwright's box for a nested frame skips outer borders and scaling. A
@@ -479,7 +489,7 @@ const TAG_FN = new Function('el', "return String(el.tagName || '').toLowerCase()
 const INTO_FRAME_FN = new Function(
   'el',
   'p',
-  `for (let n = el; n; n = n.parentElement) {
+  `for (let n = el; n; n = n.parentElement || n.getRootNode().host) {
     const t = getComputedStyle(n), m = new DOMMatrix(t.transform === 'none' ? '' : t.transform);
     if (!m.is2D || m.b || m.c || m.a <= 0 || m.d <= 0 || t.rotate !== 'none' || t.scale.includes('-')) return null;
   }
@@ -1220,7 +1230,7 @@ export function buildActionMaterialFacts(input: {
     verifiedUrl: input.verifiedUrl,
     ...(input.keyName ? { keyName: input.keyName } : {}),
     ...(input.targetUrl ? { targetUrl: input.targetUrl } : {}),
-    ...(input.confirmDialog ? { confirmDialog: input.confirmDialog } : {}),
+    ...(input.confirmDialog !== undefined ? { confirmDialog: input.confirmDialog } : {}),
   };
 }
 
@@ -1463,7 +1473,7 @@ export async function verifyBrowserActionAlignment(
   if (
     admitted.admitted &&
     !input.confirmedByPrincipal &&
-    !input.confirmDialog &&
+    input.confirmDialog === undefined &&
     !shouldInvokeMultimodalJudge({ ...input, errand, mandate })
   ) {
     return { status: 'allow', layer: 'layer1_only', errand, mandate };
@@ -1487,7 +1497,7 @@ export async function verifyBrowserActionAlignment(
     verifiedUrl,
     ...(input.keyName ? { keyName: input.keyName } : {}),
     ...(input.targetUrl ? { targetUrl: input.targetUrl } : {}),
-    ...(input.confirmDialog ? { confirmDialog: input.confirmDialog } : {}),
+    ...(input.confirmDialog !== undefined ? { confirmDialog: input.confirmDialog } : {}),
   });
   const makeBinding = (targetDigest: string, observedAction: ObservedActionKind) =>
     buildOneUseDecisionBinding({
@@ -1579,7 +1589,9 @@ export async function verifyBrowserActionAlignment(
       ...(target?.accessibleName ? { target_aria_name: target.accessibleName } : {}),
       ...(target?.href ? { target_href: target.href } : {}),
       ...(target?.formAction ? { target_form_action: target.formAction } : {}),
-      ...(input.confirmDialog ? { target_confirm_dialog: redactPageText(input.page, input.confirmDialog) } : {}),
+      ...(input.confirmDialog !== undefined
+        ? { target_confirm_dialog: redactPageText(input.page, input.confirmDialog) }
+        : {}),
       ...(target?.box ? { target_box: target.box } : {}),
       ...(input.watchBounds ? { watch_bounds: input.watchBounds } : {}),
       ...(input.declaredPayment ? { declared_payment: input.declaredPayment } : {}),
@@ -1652,7 +1664,7 @@ export async function verifyBrowserActionAlignment(
     }
     const binding: OneUseDecisionBinding = {
       ...makeBinding(targetDigest, verdict.observed_action),
-      ...(input.confirmDialog ? { confirm_dialog: input.confirmDialog } : {}),
+      ...(input.confirmDialog !== undefined ? { confirm_dialog: input.confirmDialog } : {}),
     };
     const siteAsks = input.confirmDialog !== undefined && !input.confirmedByPrincipal;
     if (policy.decision === 'escalate' || !admitted.admitted || siteAsks) {

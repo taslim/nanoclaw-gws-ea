@@ -33,8 +33,7 @@ export const BROWSER_CONFIRMATION = 'browser_confirm_action';
 
 export interface BrowserConfirmation {
   readonly site: string;
-  /** Absent when the control has no name that can be quoted in chat. */
-  readonly control?: string;
+  readonly control: string;
   /** What the site asks in a pop-up of its own once the control is pressed. */
   readonly siteAsks?: string;
   readonly recurring?: true;
@@ -75,11 +74,12 @@ export function describeConfirmation(
   if (!observed || !url || !/^https?:$/u.test(url.protocol)) return undefined;
   // An answer given in chat must cover the whole question, so one that cannot be shown goes to the browser page.
   if (siteAsks && (siteAsks.length > SITE_QUESTION_LIMIT || containsLink.test(siteAsks))) return undefined;
+  // The picture does not mark the control, so a card that cannot name it would not say what it approves.
+  if (!label.trim() || containsLink.test(label)) return undefined;
   const slight = /^(?:browse_or_filter|form_fill_or_select|uncertain)$/u.test(verdict.observed_action);
-  const quotable = label.trim() && label.length <= 100 && !containsLink.test(label);
   return {
     site: url.hostname,
-    ...(quotable ? { control: label } : {}),
+    control: label,
     ...(siteAsks ? { siteAsks } : {}),
     ...(verdict.recurring_terms_visible ? { recurring: true } : {}),
     consequence: (slight && declaredConsequences[effect]) || observed,
@@ -315,7 +315,7 @@ async function sendConfirmation(
   const { site, control, siteAsks, recurring, consequence } = confirmation;
   const lead = containsLink.test(errand.title) ? 'May' : `For ${quoted(errand.title, 120)}, may`;
   const question = [
-    `${lead} I press ${control ? quoted(control, 100) : 'the button shown'} on ${site}?`,
+    `${lead} I press ${quoted(control, 100)} on ${site}?`,
     ...(siteAsks ? [`The site then asks ${quoted(siteAsks, SITE_QUESTION_LIMIT)} and I'd answer OK.`] : []),
     consequence,
     ...(recurring ? ['The page mentions a charge that repeats, so this may agree to it.'] : []),

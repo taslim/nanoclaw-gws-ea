@@ -1623,6 +1623,15 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
         },
       ],
       ['Enter on the control', async (at: Record<string, unknown>) => ({ kind: 'key', key: 'Enter', ...at })],
+      [
+        'Enter on a control that something covers',
+        async (at: Record<string, unknown>) => {
+          await page.evaluate(
+            `document.body.insertAdjacentHTML('beforeend', '<div style="position:fixed;inset:0"></div>')`,
+          );
+          return { kind: 'key', key: 'Enter', ...at };
+        },
+      ],
     ] as const)('also covers %s', async (_name, make) => {
       const state = await asking();
       const stopped = await state.act(await make(state.at));
@@ -1734,9 +1743,7 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       expect(await pressed()).toBe('1');
     });
 
-    it('keeps a control it can neither name nor picture out of chat', async () => {
-      const privacy = await import('./page-privacy.js');
-      vi.spyOn(privacy, 'pageMayShowSecret').mockResolvedValue(true);
+    it('keeps a control it cannot name out of chat, where nothing would say which one is meant', async () => {
       const unnamed = await asking(
         BOOKING.replace('Confirm booking', '<i></i>').replace(
           'id="confirm"',
@@ -1843,6 +1850,20 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       expect(deliver).not.toHaveBeenCalled();
       await mirror('scale(.5)');
 
+      await page.evaluate(`document.body.insertAdjacentHTML('beforeend', '<div id="host" style="transform:scale(-1,1)"></div>');
+        document.querySelector('#host').attachShadow({ mode: 'open' }).innerHTML =
+          '<iframe width="300" height="100" srcdoc="<button style=width:280px;height:80px>Confirm booking</button>"></iframe>'`);
+      const hosted = (await page.locator('#host').boundingBox())!;
+      expect(
+        await state.act({
+          kind: 'click',
+          effect: 'book',
+          x: Math.round(hosted.x + hosted.width - 150),
+          y: Math.round(hosted.y + 50),
+        }),
+      ).toMatchObject({ cause: 'unreadable_control' });
+      expect(deliver).not.toHaveBeenCalled();
+
       const stopped = await state.act({ kind: 'click', effect: 'book', ...onButton });
       expect(deliver.mock.calls[0]![4]).toContain('Confirm booking');
       const card = (await state.coordinator.getDecision(stopped.decision_id!))!.approval_id!;
@@ -1854,6 +1875,18 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
         executeConfirmedAction(state.context, { decision_id: stopped.decision_id! }, { evaluateJudge: judged() });
       expect(await perform()).toMatchObject({ status: 'stopped' });
       expect(await button.getAttribute('data-pressed')).toBeNull();
+    });
+
+    it('names the control itself inside a web component, for a point and for what has focus', async () => {
+      const state = await asking('<div id="app"></div>');
+      await page.evaluate(`document.querySelector('#app').attachShadow({ mode: 'open' }).innerHTML =
+        '<button id="other">Cancel booking</button><button id="book">Book now</button>'`);
+      const { x, y } = (await page.locator('#book').boundingBox())!;
+      await state.act({ kind: 'click', effect: 'book', x: Math.round(x + 5), y: Math.round(y + 5) });
+      expect(deliver.mock.calls[0]![4]).toContain('Book now');
+      await page.locator('#book').focus();
+      await state.act({ kind: 'key', key: 'Enter', effect: 'book' });
+      expect(deliver.mock.calls.at(-1)![4]).toContain('Book now');
     });
 
     it('binds a bare Enter to whatever has focus when it asks', async () => {
@@ -1903,6 +1936,41 @@ describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
       );
       expect(done.status).toBe('completed');
       expect(await button.getAttribute('data-pressed')).toBe('1');
+    });
+
+    it('does not carry an approval over to a frame that was loaded again', async () => {
+      const state = await asking(`<iframe id="widget" width="600" height="400" srcdoc='${BOOKING}'></iframe>`);
+      const button = page.frameLocator('#widget').locator('#confirm');
+      await button.waitFor();
+      const { x, y } = (await button.boundingBox())!;
+      const stopped = await state.act({ kind: 'click', effect: 'book', x: Math.round(x + 5), y: Math.round(y + 5) });
+      const card = (await state.coordinator.getDecision(stopped.decision_id!))!.approval_id!;
+      expect(await handleApprovalsResponse(decisionReply(card, 'approve'))).toBe('accepted');
+      await page.locator('#widget').evaluate(async (frame) => {
+        const loaded = new Promise((resolve) => frame.addEventListener('load', resolve, { once: true }));
+        frame.setAttribute('srcdoc', frame.getAttribute('srcdoc')!);
+        await loaded;
+      });
+      const done = await executeConfirmedAction(
+        state.context,
+        { decision_id: stopped.decision_id! },
+        { evaluateJudge: judged() },
+      );
+      expect(done).toMatchObject({ status: 'stopped', cause: 'judge_confirm' });
+      expect(await button.getAttribute('data-pressed')).toBeNull();
+    });
+
+    it('sends a question with no words to the browser page, and answers it once approved there', async () => {
+      const state = await asking(
+        `<button id="confirm" onclick="if(confirm(''))this.dataset.pressed=1">Confirm booking</button>`,
+        judged({ observed_action: 'browse_or_filter', verdict: 'allow' }),
+      );
+      const stopped = await state.act({ ...click(state.at), effect: 'navigate' });
+      expect(stopped).toMatchObject({ cause: 'judge_confirm', detail: expect.stringContaining('without saying') });
+      expect(stopped.chat_approval).not.toBe('sent');
+      expect(deliver).not.toHaveBeenCalled();
+      const binding = (await state.coordinator.getDecision(stopped.decision_id!))!.binding_json!;
+      expect(JSON.parse(binding)).toMatchObject({ confirm_dialog: '' });
     });
 
     it('waits out a screenshot check that fails once', async () => {

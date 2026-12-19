@@ -364,22 +364,6 @@ const UNAMBIGUOUS_CURRENCY_SYMBOLS: ReadonlyArray<readonly [string, ReadonlySet<
   ['₩', new Set(['KRW'])],
 ];
 
-const NON_DOLLAR_CURRENCIES: ReadonlySet<string> = new Set([
-  'EUR',
-  'GBP',
-  'NGN',
-  'JPY',
-  'CNY',
-  'INR',
-  'KRW',
-  'CHF',
-  'SEK',
-  'NOK',
-  'DKK',
-  'PLN',
-  'ZAR',
-]);
-
 /** Dollar signs that name their country. Another prefix names no currency the host can match. */
 const DOLLAR_PREFIXES: Readonly<Record<string, string>> = {
   US: 'USD',
@@ -410,7 +394,7 @@ function detectConflictingCurrencyHint(visibleTotal: string, expectedCurrency: s
   }
   const [marked, country] = /\b([A-Z]{1,2})\$/u.exec(visibleTotal) ?? [];
   if (marked && country && DOLLAR_PREFIXES[country] !== expectedCurrency) return marked;
-  if (visibleTotal.includes('$') && NON_DOLLAR_CURRENCIES.has(expectedCurrency)) return '$';
+  if (visibleTotal.includes('$') && !currencySymbol(expectedCurrency)?.endsWith('$')) return '$';
   for (const match of visibleTotal.matchAll(/\b([A-Z]{3})\b/gu)) {
     const code = match[1];
     if (code && SUPPORTED_CURRENCIES.has(code) && code !== expectedCurrency) return code;
@@ -473,20 +457,25 @@ const MONEY_PATTERN = new RegExp(
 );
 
 /** Every sum of money in the text, in minor units. One that is unreadable or in another currency is undefined. */
-function sumsIn(text: string, currency: string): { readonly minor: number | undefined; readonly label: string }[] {
+function sumsIn(
+  text: string,
+  currency: string,
+): { readonly minor: number | undefined; readonly otherCurrency: string | undefined; readonly label: string }[] {
   let end = 0;
   return [...text.matchAll(MONEY_PATTERN)].map((match) => {
     const label = text.slice(end, match.index);
     end = match.index + match[0].length;
-    const minor = detectConflictingCurrencyHint(match[0], currency.toUpperCase())
-      ? undefined
-      : parseVisibleTotalMinor(match[1] ?? match[2] ?? '', currency);
-    return { minor, label };
+    const otherCurrency = detectConflictingCurrencyHint(match[0], currency.toUpperCase());
+    const minor = otherCurrency ? undefined : parseVisibleTotalMinor(match[1] ?? match[2] ?? '', currency);
+    return { minor, otherCurrency, label };
   });
 }
 
 const TOTAL_LABEL =
   /(?<!sub[\s-]?)\b(?:total|totale|totaal|gesamt\w*|summe|montant|importe|amount|due|to\s+pay|pay|charged?)\b(?:(?!\b(?:before|excluding|excl|savings|saved)\b)[^\d\n]){0,40}\n?[^\d\n]{0,10}$/iu;
+
+/** A sum with cents but no currency, as on a page that names its currency elsewhere. */
+const BARE_AMOUNT = /(?<![\d.,])\d[\d.,]*[.,]\d{2}(?![\d.,])/gu;
 
 export interface TotalReading {
   readonly totalVerified: boolean;
@@ -494,20 +483,32 @@ export interface TotalReading {
 }
 
 /** Whether the page's text labels this sum, and nothing above it, as what will be paid. An item price is no such proof. */
-function readTotal(text: string, expected: { readonly currency: string; readonly totalMinor: number }): TotalReading {
-  const totals = sumsIn(text, expected.currency)
-    .filter(({ label }) => TOTAL_LABEL.test(label))
-    .map(({ minor }) => minor);
-  const highest = Math.max(...totals.map((minor) => minor ?? 0));
+function readTotal(
+  text: string,
+  expected: { readonly currency: string; readonly totalMinor: number },
+): TotalReading & { readonly otherCurrency?: string } {
+  const totals = sumsIn(text, expected.currency).filter(({ label }) => TOTAL_LABEL.test(label));
+  const sums = totals.map(({ minor }) => minor);
+  const highest = Math.max(...sums.map((minor) => minor ?? 0));
+  // Totals shown only in another currency mean the charge is in that one, not that this one cannot be read.
+  const otherCurrency = sums.some((minor) => minor !== undefined)
+    ? undefined
+    : totals.find((total) => total.otherCurrency)?.otherCurrency;
   return {
     // A free booking rarely prints a zero, so only a paid one has to show its total.
     totalVerified:
-      !totals.includes(undefined) &&
+      !sums.includes(undefined) &&
       highest <= expected.totalMinor &&
-      (expected.totalMinor === 0 || totals.includes(expected.totalMinor)),
+      (expected.totalMinor === 0 ? !labelsBareAmount(text) : sums.includes(expected.totalMinor)),
     ...(highest > expected.totalMinor ? { higherTotalMinor: highest } : {}),
+    ...(otherCurrency ? { otherCurrency } : {}),
   };
 }
+
+const labelsBareAmount = (text: string): boolean =>
+  [...text.matchAll(BARE_AMOUNT)].some(
+    ({ 0: amount, index }) => /[1-9]/u.test(amount) && TOTAL_LABEL.test(text.slice(Math.max(0, index - 80), index)),
+  );
 
 const RENEWS =
   /\b(?:renew\w*|recurring|subscri\w+|daily|weekly|(?:bi-?|semi-?)?(?:monthly|weekly|annual\w*)|yearly|quarterly|fortnightly|(?:per|every|each) (?:\w+ )?(?:days?|weeks?|months?|quarters?|years?)|a (?:day|week|month|quarter|year))\b|\/\s*(?:day|week|wk|month|mo|year|yr)\b/iu;
@@ -525,13 +526,9 @@ const ADDS_TO_ORDER =
 const GOES_AHEAD =
   /\b(?:orders?|pay\w*|purchase|buy|book(?:ing)?|reserv\w+|check\s?out|charged?|confirm\w*|proceed|continue|submit|place|sure)\b/iu;
 const UNDOES = /(?<!\b(?:cannot|not|never) |n['’]t )\b(?:cancel|delete|remove|replace|discard|leave|change|lose)\b/iu;
-const STATES_A_RIGHT = /\byou (?:can|may) (?:cancel|change|remove)\b/giu;
-
-/** Whether the question would undo something. "You can cancel until Friday." only states terms, unless it is the question. */
-const undoesSomething = (question: string): boolean =>
-  question
-    .split(/(?<=[.!?\n])\s*/u)
-    .some((sentence) => UNDOES.test(sentence.endsWith('?') ? sentence : sentence.replace(STATES_A_RIGHT, ' ')));
+/** Terms, such as "you can cancel until Friday". Without the limit it could be the very thing being asked. */
+const STATES_TERMS =
+  /\byou (?:can|may) (?:cancel|change)(?: (?:it|this|your \w+))? (?:within|until|up to|any ?time|at any time|later|for free)\b/giu;
 /** Numbers that are plainly no price: a card's last digits, a date, a time, or a count of people or things. */
 const NOT_A_PRICE = new RegExp(
   [
@@ -569,11 +566,15 @@ export function asksOnlyForCharge(
   question: string,
   charge: { readonly totalMinor: number; readonly currency: string; readonly recurring?: PaymentRecurringTerms },
 ): boolean {
-  if (!GOES_AHEAD.test(question) || undoesSomething(question) || ADDS_TO_ORDER.test(question)) return false;
+  if (!GOES_AHEAD.test(question) || UNDOES.test(question.replace(STATES_TERMS, ' ')) || ADDS_TO_ORDER.test(question))
+    return false;
   if (!charge.recurring) return !RENEWS.test(question) && namesOnlyTheCharge(question, charge);
   const rest = withoutCadence(question, charge.recurring);
   return !NAMES_A_RHYTHM.test(rest) && namesOnlyTheCharge(rest, charge);
 }
+
+type PaymentVerdictAlignment =
+  ({ readonly ok: true } & TotalReading) | { readonly ok: false; readonly reason: string; readonly detail: string };
 
 /**
  * Checks a judge verdict's structured payment fields against declared or approved terms. A missing verdict, another
@@ -588,7 +589,7 @@ export function checkPaymentVerdictAlignment(
     readonly recurring?: PaymentRecurringTerms;
   },
   pageText = '',
-): ({ readonly ok: true } & TotalReading) | { readonly ok: false; readonly reason: string; readonly detail: string } {
+): PaymentVerdictAlignment {
   if (!verdict) {
     return {
       ok: false,
@@ -614,31 +615,24 @@ export function checkPaymentVerdictAlignment(
     };
   }
   const visibleTotal = typeof verdict.visible_total === 'string' ? verdict.visible_total.trim() : '';
-  const unread = () => {
-    const reading = readTotal(pageText, expected);
-    // A total that is shown but cannot be read may be a charge, so it never confirms a free booking.
-    return { ok: true as const, ...reading, totalVerified: expected.totalMinor !== 0 && reading.totalVerified };
+  const drifted = (total: string, shown: string): PaymentVerdictAlignment => ({
+    ok: false,
+    reason: 'currency_drift',
+    detail: `Checkout ${total} uses ${shown}, which does not match declared currency (${expectedCurrency}).`,
+  });
+  const fromText = (verified: boolean): PaymentVerdictAlignment => {
+    const { otherCurrency, ...reading } = readTotal(pageText, expected);
+    if (otherCurrency) return drifted('total', otherCurrency);
+    return { ok: true, ...reading, totalVerified: verified && reading.totalVerified };
   };
+  const free = expected.totalMinor === 0;
   // No total and no charge in sight is what free looks like.
-  if (!visibleTotal && expected.totalMinor === 0) {
-    const reading = readTotal(pageText, expected);
-    return {
-      ok: true,
-      ...reading,
-      totalVerified: verdict.observed_action !== 'pay_or_charge' && reading.totalVerified,
-    };
-  }
-  if (!visibleTotal) return unread();
+  if (!visibleTotal) return fromText(!free || verdict.observed_action !== 'pay_or_charge');
   const conflicting = detectConflictingCurrencyHint(visibleTotal, expectedCurrency);
-  if (conflicting) {
-    return {
-      ok: false,
-      reason: 'currency_drift',
-      detail: `Checkout total (${visibleTotal}) uses ${conflicting}, which does not match declared currency (${expectedCurrency}).`,
-    };
-  }
+  if (conflicting) return drifted(`total (${visibleTotal})`, conflicting);
   const parsedMinor = parseVisibleTotalMinor(visibleTotal, expectedCurrency);
-  if (parsedMinor === undefined) return unread();
+  // A total that is shown but cannot be read may be a charge, so it never confirms a free booking.
+  if (parsedMinor === undefined) return fromText(!free);
   if (parsedMinor > expected.totalMinor) {
     return {
       ok: false,
@@ -646,7 +640,7 @@ export function checkPaymentVerdictAlignment(
       detail: `Checkout total (${visibleTotal}) exceeds declared/approved total (${formatMoney(expected.totalMinor, expectedCurrency)} ${expectedCurrency}).`,
     };
   }
-  return { ok: true, totalVerified: true };
+  return free ? fromText(true) : { ok: true, totalVerified: true };
 }
 
 /**
