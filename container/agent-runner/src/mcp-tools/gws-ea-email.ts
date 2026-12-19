@@ -222,6 +222,11 @@ export const tellMain = requestTool({
       description:
         "In plain language: what you did, what you learned that the thread's mail doesn't say, and where the thread stands, including anything you wait on main for. Up to 2,000 characters.",
     },
+    emailed: {
+      type: 'boolean',
+      description:
+        "Whether you emailed anyone here since main's latest words, or since the thread began if main has said nothing. The host checks a true against what it sent.",
+    },
     wake: {
       type: 'boolean',
       description: 'true only when main must act now, such as when you need its answer before you go on.',
@@ -231,7 +236,7 @@ export const tellMain = requestTool({
       description: `Paths of files that came in this thread, under ${INBOX}/, for main to have, such as an invoice someone sent. Up to 10, only with wake.`,
     },
   },
-  required: ['account'],
+  required: ['account', 'emailed'],
   repeatable: false,
   prepare: (fields, requestId) => stageFiles(fields, requestId, true),
 });

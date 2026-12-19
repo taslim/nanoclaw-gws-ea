@@ -60,7 +60,7 @@ function answerId(requestId: string): string {
 /** A request refused as asked: the agent reads why and can ask differently. */
 export class ActionRefusal extends Error {
   constructor(
-    readonly code: Extract<ErrorCode, 'invalid-args' | 'forbidden'>,
+    readonly code: Extract<ErrorCode, 'invalid-args' | 'forbidden' | 'claimed_email_not_sent'>,
     message: string,
   ) {
     super(message);

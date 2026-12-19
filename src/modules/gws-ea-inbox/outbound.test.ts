@@ -116,6 +116,7 @@ import {
 } from './claims.js';
 import { parseGmailMessage } from './mime.js';
 import { emailMessagingGroupIds, reserveSignInMessage } from './db.js';
+import { outsideSends } from './thread-handoffs.js';
 import { createThread, findThreadFor, getThread, recordThreadAddresses, threadMessages } from './thread-map.js';
 import { LINKS_UNCHECKED } from '../gws-ea-workspace/link-access.js';
 import { FakeDrive } from '../gws-ea-workspace/testing/fake-drive.js';
@@ -819,21 +820,23 @@ describe("external-email's reply by email_send", () => {
   });
 
   it('says the email may have gone, and not to send it again, when Gmail stops answering before confirming it', async () => {
-    const { session } = await arrives({ threadId: 'g-1', from: SAM, body: 'Next week?' });
+    const { key, session } = await arrives({ threadId: 'g-1', from: SAM, body: 'Next week?' });
     gmail.sendFailures.push({ accepted: true, status: 503, thenDown: true });
     expect(refusalOf(await emailSend(session, { text: 'Tuesday works.' }))).toBe(
       'Gmail stopped answering before it confirmed your email, so it may have gone out. Do not send it again; report it as unconfirmed.',
     );
     expect(gmail.sent).toHaveLength(1);
+    expect(await outsideSends(key)).toMatchObject({ last: { confirmed: false }, sentSinceHandoff: true });
   });
 
   it('says the email was not sent, and to report it, when Gmail took none of the tries', async () => {
-    const { session } = await arrives({ threadId: 'g-1', from: SAM, body: 'Next week?' });
+    const { key, session } = await arrives({ threadId: 'g-1', from: SAM, body: 'Next week?' });
     gmail.sendFailures.push(...Array.from({ length: 3 }, () => ({ accepted: false, status: 503 })));
     expect(refusalOf(await emailSend(session, { text: 'Tuesday works.' }))).toBe(
       'Your email was not sent: Gmail could not be reached. Try again shortly, and report it if it still does not go.',
     );
     expect(gmail.sent).toEqual([]);
+    expect(await outsideSends(key)).toEqual({ sentSinceHandoff: false, handedOver: false });
   });
 
   it.each([

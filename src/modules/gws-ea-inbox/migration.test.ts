@@ -46,6 +46,7 @@ const THREAD_AUTHENTICATION = 'module:gws-ea-inbox:thread-sender-authentication'
 const MESSAGE_ORIGIN = 'module:gws-ea-inbox:message-origin';
 const SIGN_IN_WINDOWS = 'module:gws-ea-inbox:sign-in-windows';
 const REFUSED_SENDS = 'module:gws-ea-inbox:refused-sends';
+const THREAD_HANDOFFS = 'module:gws-ea-inbox:thread-handoffs';
 
 /** The inbox's tables and its thread map's after the squash, with none of the scheduling tables the earlier chain dropped. */
 const INBOX_TABLES = [
@@ -66,6 +67,7 @@ const ALL_INBOX_TABLES = [
   'gws_ea_inbox_unsigned_notices',
   'gws_ea_inbox_calendar_access',
   'gws_ea_inbox_sign_in_windows',
+  'gws_ea_thread_handoffs',
 ].sort();
 
 /** The banned constructs of `src/db/migrations/portability.test.ts`, which covers built-in migrations only. */
@@ -245,6 +247,7 @@ describe('the inbox migrations', () => {
       MESSAGE_ORIGIN,
       SIGN_IN_WINDOWS,
       REFUSED_SENDS,
+      THREAD_HANDOFFS,
     ]);
     expect(
       getRegisteredMigrations()
@@ -302,6 +305,7 @@ describe('squashed migrations', () => {
       MESSAGE_ORIGIN,
       SIGN_IN_WINDOWS,
       REFUSED_SENDS,
+      THREAD_HANDOFFS,
       bookingsMigration.name,
     ]);
     for (const table of INBOX_TABLES) expect(before[table], table).not.toEqual([]);

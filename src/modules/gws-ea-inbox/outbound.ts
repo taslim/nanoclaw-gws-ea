@@ -96,6 +96,7 @@ import {
   type EmailWords,
 } from './send.js';
 import {
+  deleteSends,
   findThreadFile,
   readThreadFile,
   getThread,
@@ -496,7 +497,15 @@ async function inThread(
     throw error instanceof OutboundRefusedError ? invalidArgs(error.reason) : error;
   }
   const files = stagedFiles(session, requestId, content.files);
-  await deliverEmail(INBOX_PLATFORM_ID, threadKey, email, files);
+  try {
+    await deliverEmail(INBOX_PLATFORM_ID, threadKey, email, files);
+  } catch (error) {
+    // Left pending, a send Gmail never took would count as one that may have gone out.
+    if (!(error instanceof SendUnconfirmedError)) {
+      await deleteSends({ threadKey, side: 'outside' }, sendKey(threadKey, email), 'pending');
+    }
+    throw error;
+  }
   return { thread_key: threadKey, message: SENT };
 }
 

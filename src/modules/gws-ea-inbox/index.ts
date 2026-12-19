@@ -88,6 +88,7 @@ import {
 import { ensureInbox, ensurePrincipalConversation } from './wiring-policy.js';
 import { threadAuthenticationMigration } from './thread-authentication-migration.js';
 import { signInWindowsMigration } from './sign-in-windows.js';
+import { gwsEaInboxThreadHandoffsMigration } from './thread-handoffs.js';
 import '../gws-ea-whereabouts/index.js';
 
 registerMigration(gwsEaInboxMigration);
@@ -102,6 +103,7 @@ registerMigration(threadAuthenticationMigration);
 registerMigration(gwsEaInboxMessageOriginMigration);
 registerMigration(signInWindowsMigration);
 registerMigration(gwsEaInboxRefusedSendsMigration);
+registerMigration(gwsEaInboxThreadHandoffsMigration);
 
 let live: Inbox | undefined;
 

@@ -23,7 +23,7 @@ import { registerSessionAdmissionPolicy } from '../../container-runner.js';
 import { getDb } from '../../db/connection.js';
 import { getSession } from '../../db/sessions.js';
 import { registerDeliveryAction } from '../../delivery.js';
-import { onHostStart } from '../../host-lifecycle.js';
+import { onContainerStopped, onHostStart } from '../../host-lifecycle.js';
 import { registerRequiredProjectDocSection } from '../../project-doc-sections.js';
 import { resolveTimezone } from '../../timezone.js';
 import { getGwsEaProfile, getExternalEmailAgentGroupId as readExternalEmailPointer } from '../gws-ea-profile/db.js';
@@ -33,6 +33,7 @@ import { reconcileSealedGateway } from '../gws-ea-sealed-gateway/gateway.js';
 import { BRIDGE_ACTIONS } from './bridge.js';
 import { destinationViolations } from './destination-policy.js';
 import { EXTERNAL_EMAIL_NAME, ensureExternalEmailGroup, externalEmailDrift } from './group.js';
+import { checkAllHandoffs, checkThreadHandoff } from './unsettled-handoffs.js';
 
 export {
   EXTERNAL_EMAIL_CAPABILITIES,
@@ -51,6 +52,12 @@ export async function getExternalEmailAgentGroupId(): Promise<string | null> {
 onHostStart(async () => {
   if (!(await getDb().hasTable('gws_ea_profile'))) return;
   await reconcileSealedGateway(await ensureExternalEmailGroup(), EXTERNAL_EMAIL_NAME);
+  await checkAllHandoffs();
+});
+
+onContainerStopped(async (sessionId) => {
+  const session = await getSession(sessionId);
+  if (session && session.agent_group_id === (await getExternalEmailAgentGroupId())) await checkThreadHandoff(session);
 });
 
 for (const [action, handler, guard] of BRIDGE_ACTIONS) registerDeliveryAction(action, handler, guard);

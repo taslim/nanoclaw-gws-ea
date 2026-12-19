@@ -45,6 +45,7 @@ import {
   parseGmailMessage,
 } from '../gws-ea-inbox/mime.js';
 import { assistantAddressesOf } from '../gws-ea-inbox/runtime.js';
+import { outsideSends, outsideSendsWords, type OutsideSends } from '../gws-ea-inbox/thread-handoffs.js';
 import { getThread, THREAD_ACCOUNT_MAX, threadAccount, type ThreadAccount } from '../gws-ea-inbox/thread-map.js';
 import { untrusted } from '../gws-ea-inbox/untrusted.js';
 import { readBrowserJob } from '../gws-ea-browser/cancel.js';
@@ -95,6 +96,8 @@ export interface LiveSources {
    * while it has left none. Without this reader, no account is shown.
    */
   readonly threadAccount?: (threadKey: string) => Promise<ThreadAccount | undefined>;
+  /** What the host knows went out in a thread another agent works; shown beside that agent's account. */
+  readonly outsideSends?: (threadKey: string) => Promise<OutsideSends>;
   /** Live WhatsApp transport state when WhatsApp is configured on the host; undefined when unconfigured. */
   readonly whatsappTransport?: () => Promise<WhatsAppTransportState | undefined>;
 }
@@ -126,6 +129,7 @@ export function hostSources(): LiveSources {
     calendar: createMeetingsCalendarApi({ token: () => hostGoogleAccessToken('calendar-host') }),
     drive: createDriveApi({ token: () => hostGoogleAccessToken('drive-host') }),
     threadAccount,
+    outsideSends,
     whatsappTransport: hostWhatsAppTransport,
   };
   return host;
@@ -511,12 +515,19 @@ async function handlerLines(link: MatterLink, sources: LiveSources, lens: Lens):
   }
   const accountOf = sources.threadAccount;
   if (link.kind !== 'thread' || accountOf === undefined) return [handled];
-  const account = await within(`account on ${link.reference}`, () => accountOf(link.reference));
-  if (!account.ok) return [`${handled}; its account: ${UNREAD}`];
-  if (account.value === undefined) return [handled];
+  const sendsOf = sources.outsideSends;
+  const [account, sends] = await Promise.all([
+    within(`account on ${link.reference}`, () => accountOf(link.reference)),
+    sendsOf && within(`sends in ${link.reference}`, () => sendsOf(link.reference)),
+  ]);
+  const when = (at: string): string => formatLocalTime(at, lensZoneAt(lens, at));
+  const sent = sends?.ok ? [`  ${outsideSendsWords(sends.value, when)}`] : [];
+  if (!account.ok) return [`${handled}; its account: ${UNREAD}`, ...sent];
+  if (account.value === undefined) return [handled, ...sent];
   return [
-    `${handled}; its account, ${formatLocalTime(account.value.at, lensZoneAt(lens, account.value.at))}:`,
+    `${handled}; its account, ${when(account.value.at)}:`,
     untrusted(account.value.text, THREAD_ACCOUNT_MAX, link.handler),
+    ...sent,
   ];
 }
 
