@@ -587,10 +587,12 @@ async function pressApproved(
       );
       if (!ready) return 'changed';
     }
-    // The control is compared last, so nothing can swap it while the approval is being checked.
-    if (!(await authorized())) return 'changed';
-    if (witness && !(await verifyPinnedHandleWitness(page, witness)).ok) return 'changed';
-    if (!approved.current()) return 'changed';
+    // Checked together, so neither the control nor the approval can go stale while waiting for the other.
+    const [granted, control] = await Promise.all([
+      authorized(),
+      witness ? verifyPinnedHandleWitness(page, witness) : { ok: true },
+    ]);
+    if (!granted || !control.ok || !approved.current()) return 'changed';
     return press().then(
       () => 'activated' as const,
       () => 'uncertain' as const,

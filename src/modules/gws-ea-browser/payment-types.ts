@@ -500,11 +500,11 @@ function readTotal(text: string, expected: { readonly currency: string; readonly
     .map(({ minor }) => minor);
   const highest = Math.max(...totals.map((minor) => minor ?? 0));
   return {
+    // A free booking rarely prints a zero, so only a paid one has to show its total.
     totalVerified:
-      expected.totalMinor !== 0 &&
-      totals.includes(expected.totalMinor) &&
       !totals.includes(undefined) &&
-      highest === expected.totalMinor,
+      highest <= expected.totalMinor &&
+      (expected.totalMinor === 0 || totals.includes(expected.totalMinor)),
     ...(highest > expected.totalMinor ? { higherTotalMinor: highest } : {}),
   };
 }
@@ -524,8 +524,14 @@ const ADDS_TO_ORDER =
 
 const GOES_AHEAD =
   /\b(?:orders?|pay\w*|purchase|buy|book(?:ing)?|reserv\w+|check\s?out|charged?|confirm\w*|proceed|continue|submit|place|sure)\b/iu;
-const UNDOES =
-  /(?<!\b(?:can|may|could|cannot|not|n['’]t|never) )\b(?:cancel|delete|remove|replace|discard|leave|change|lose)\b/iu;
+const UNDOES = /(?<!\b(?:cannot|not|never) |n['’]t )\b(?:cancel|delete|remove|replace|discard|leave|change|lose)\b/iu;
+const STATES_A_RIGHT = /\byou (?:can|may) (?:cancel|change|remove)\b/giu;
+
+/** Whether the question would undo something. "You can cancel until Friday." only states terms, unless it is the question. */
+const undoesSomething = (question: string): boolean =>
+  question
+    .split(/(?<=[.!?\n])\s*/u)
+    .some((sentence) => UNDOES.test(sentence.endsWith('?') ? sentence : sentence.replace(STATES_A_RIGHT, ' ')));
 /** Numbers that are plainly no price: a card's last digits, a date, a time, or a count of people or things. */
 const NOT_A_PRICE = new RegExp(
   [
@@ -563,7 +569,7 @@ export function asksOnlyForCharge(
   question: string,
   charge: { readonly totalMinor: number; readonly currency: string; readonly recurring?: PaymentRecurringTerms },
 ): boolean {
-  if (!GOES_AHEAD.test(question) || UNDOES.test(question) || ADDS_TO_ORDER.test(question)) return false;
+  if (!GOES_AHEAD.test(question) || undoesSomething(question) || ADDS_TO_ORDER.test(question)) return false;
   if (!charge.recurring) return !RENEWS.test(question) && namesOnlyTheCharge(question, charge);
   const rest = withoutCadence(question, charge.recurring);
   return !NAMES_A_RHYTHM.test(rest) && namesOnlyTheCharge(rest, charge);
@@ -608,14 +614,18 @@ export function checkPaymentVerdictAlignment(
     };
   }
   const visibleTotal = typeof verdict.visible_total === 'string' ? verdict.visible_total.trim() : '';
-  const unread = () => ({ ok: true as const, ...readTotal(pageText, expected) });
-  // A free booking rarely prints a zero. No total and no charge in sight is what free looks like.
+  const unread = () => {
+    const reading = readTotal(pageText, expected);
+    // A total that is shown but cannot be read may be a charge, so it never confirms a free booking.
+    return { ok: true as const, ...reading, totalVerified: expected.totalMinor !== 0 && reading.totalVerified };
+  };
+  // No total and no charge in sight is what free looks like.
   if (!visibleTotal && expected.totalMinor === 0) {
-    const { higherTotalMinor } = readTotal(pageText, expected);
+    const reading = readTotal(pageText, expected);
     return {
       ok: true,
-      totalVerified: verdict.observed_action !== 'pay_or_charge' && higherTotalMinor === undefined,
-      ...(higherTotalMinor === undefined ? {} : { higherTotalMinor }),
+      ...reading,
+      totalVerified: verdict.observed_action !== 'pay_or_charge' && reading.totalVerified,
     };
   }
   if (!visibleTotal) return unread();

@@ -161,6 +161,9 @@ describe('a question the site asks while the host pays', () => {
     ['Cancel your existing reservation?', false],
     ['Cancel reservation?', false],
     ['Cancel before you place this order?', false],
+    ['Confirm we can cancel your existing reservation?', false],
+    ['Confirm you can cancel your order?', false],
+    ["You can't change this later. Continue?", true],
     ['You can cancel within 24 hours. Continue?', true],
     ['Leave this page?', false],
     ['Share your location?', false],
@@ -220,6 +223,7 @@ describe('a booking declared free', () => {
   it.each([
     ['Table for 2, Friday 7 PM', true],
     ['Amount due $25.00', false],
+    ['Amount due $25.00 CAD', false],
   ])('is checked against the page (%s)', (text, totalVerified) => {
     expect(
       checkPaymentVerdictAlignment(
