@@ -2,6 +2,7 @@ import type { Page } from 'playwright-core';
 
 import { getDb } from '../../db/connection.js';
 import { getPendingApproval, getSession } from '../../db/sessions.js';
+import { getMessagingGroup } from '../../db/messaging-groups.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import { log } from '../../log.js';
 import type { PendingApproval } from '../../types.js';
@@ -13,9 +14,9 @@ import {
   type RequestPicture,
 } from '../approvals/index.js';
 import { queueApprovalCardRetirement } from '../approvals/lifecycle.js';
-import { reachesPrincipal } from '../approvals/principal-recipient.js';
 import { quoted } from '../approvals/request-text.js';
-import { principalApproverUserId } from '../gws-ea-profile/db.js';
+import { isVerifiedPrincipalUser, principalApproverUserId } from '../gws-ea-profile/db.js';
+import { getUserDm } from '../permissions/db/user-dms.js';
 import type { BrowserChatApproval } from './actions.js';
 import {
   ErrandControlCoordinator,
@@ -100,11 +101,26 @@ export async function captureViewportPicture(page: Page, site: string): Promise<
   }
 }
 
+async function currentRecipient(approval: PendingApproval): Promise<boolean> {
+  const { approver_user_id: userId, channel_type: channel } = approval;
+  if (!userId || !channel || !(await isVerifiedPrincipalUser(userId))) return false;
+  const dm = await getUserDm(userId, channel);
+  const group = dm && (await getMessagingGroup(dm.messaging_group_id));
+  return (
+    !!group &&
+    !group.is_group &&
+    !group.detached_at &&
+    group.channel_type === channel &&
+    group.platform_id === approval.platform_id &&
+    group.instance === approval.instance
+  );
+}
+
 registerApprovalHandler(
   BROWSER_CONFIRMATION,
   {
     async bind(approval) {
-      if (!(await reachesPrincipal(approval))) return false;
+      if (!(await currentRecipient(approval))) return false;
       const payload: unknown = JSON.parse(approval.payload);
       if (!isRecord(payload) || typeof payload.decisionId !== 'string') return false;
       const result = await getDb().run(
@@ -126,7 +142,7 @@ registerApprovalHandler(
       return result.changes === 1;
     },
     async decide(approval, userId, choice) {
-      if (userId !== approval.approver_user_id || !(await reachesPrincipal(approval))) return 'refused';
+      if (userId !== approval.approver_user_id || !(await currentRecipient(approval))) return 'refused';
       const decision = await getDb().get<BrowserDecisionRow>(
         `SELECT d.* FROM gws_ea_browser_decisions d JOIN gws_ea_browser_errands e ON e.id = d.errand_id
        JOIN sessions s ON s.id = e.browser_session_id
@@ -258,7 +274,7 @@ export async function decisionChatApproval(decision: BrowserDecisionRow): Promis
     card.platform_message_id &&
     card.expires_at &&
     Date.parse(card.expires_at) > Date.now() &&
-    (await reachesPrincipal(card))
+    (await currentRecipient(card))
     ? 'sent'
     : 'unavailable';
 }

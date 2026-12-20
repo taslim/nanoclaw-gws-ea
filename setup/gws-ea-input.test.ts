@@ -335,7 +335,6 @@ describe('GWS-EA interactive create input', () => {
 
       expect(asked).toMatchObject({ operatorAssistant, questions: ['Is this your own assistant?'] });
       expect(asked.notes).toContain('morgan@example.test will get alerts about every assistant on this machine');
-      expect(asked.notes).toContain('raw logs will open without asking');
     });
 
     it('is not asked once one is chosen', async () => {

@@ -387,30 +387,21 @@ answered; the view says when a session has no tool log. An assistant on a releas
 
 ### Read what people wrote
 
-`--raw` opens the host's own log, and `--raw --session` prints one conversation.
-Both can hold what people wrote, so they open only for your own chosen assistant
-and for one that has no principal yet. For any other assistant, its principal
-decides about one conversation at a time:
+Usually the content-free log is enough. When it is not, `--raw` opens the host's own
+log, and `--raw --session` prints one conversation, from the last day or from
+`--since`:
 
 ```sh
-gws-ea logs share --id 01234567-89ab-4def-8123-456789abcdef \
-  --session sess-1766000000000-ab12cd --from 2026-12-18T09:00 --to 2026-12-18T13:00
-gws-ea logs --id 01234567-89ab-4def-8123-456789abcdef --raw --session sess-1766000000000-ab12cd
+gws-ea logs --id 01234567-89ab-4def-8123-456789abcdef --raw --session sess-1766000000000-ab12cd --since 2026-12-18T09:00
 ```
 
-The assistant sends its principal one card naming the conversation, the window (at
-most 48 hours, and already over), what you would see and that access ends after 7
-days. Run the same `logs share` again to see the answer. After a yes, `--raw
---session` prints that window: the messages, what the agent asked the host to do
-with its inputs, and its tool calls. It leaves out tool results, context copied
-from elsewhere and the agent's transcript, which hold things from outside the
-window, and saves no copy. A no, or no answer within two days, shows nothing. The
-assistant must be running to ask, but not to read.
-
-This governs `gws-ea`, not the disk. The raw logs, session databases and
-transcripts stay ordinary files that the machine's account can open, so whoever
-runs the machine could still read them. Before opening one for an assistant that is
-not your own, ask its principal.
+Both can hold what people wrote. `gws-ea` does not stop you: whoever runs the
+machine can open these files anyway. Before you use either on an assistant that is
+not your own, ask its principal, and prefer `--session`, which shows only the
+conversation they agreed to. It prints the messages, what the agent asked the host
+to do with its inputs, and its tool calls. It leaves out tool results, context
+copied from elsewhere and the agent's transcript, which hold things from other
+conversations, and saves no copy.
 
 ## Create and continue
 

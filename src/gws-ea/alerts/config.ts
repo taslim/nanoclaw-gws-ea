@@ -89,12 +89,6 @@ export async function readAlertsChoice(paths: ControlPlanePaths): Promise<Alerts
   return choice;
 }
 
-/** The operator's own assistant, from the moment it is chosen; undefined while alerts are off. */
-export async function chosenAssistantId(paths: ControlPlanePaths): Promise<string | undefined> {
-  const choice = await readAlertsChoice(paths);
-  return choice.state === 'off' ? undefined : choice.instance_id;
-}
-
 /** Applies one transition; `next` returns the current choice itself to leave it as it is. */
 async function change(
   paths: ControlPlanePaths,

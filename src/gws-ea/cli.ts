@@ -34,7 +34,6 @@ import path from 'node:path';
 import { formatLocalTime } from '../timezone.js';
 import { errorCode } from '../community-portal/errors.js';
 import { localTimezone } from './log-entries.js';
-import { requestShare, shareRequestLine } from './share-request.js';
 import { READ_ONLY_COMMANDS, targetInstance, type CommandEnd } from './cli-read-only.js';
 import { observeAssistantHealth } from './status.js';
 import type { AttemptCommand as Command } from './command-definitions.js';
@@ -236,7 +235,6 @@ type RemoveAssistantRunner = (
 
 export interface CliRuntime {
   whatsappNcl?: typeof runInstanceNclJson;
-  shareNcl?: typeof runInstanceNclJson;
   aliasNcl?: import('./alias.js').AliasStepOptions['ncl'];
   browserInspection?: import('./browser-isolation.js').BrowserIsolationInspection;
   web?: WebCapabilityDependencies;
@@ -2836,28 +2834,6 @@ export async function runCli(args: readonly string[], runtime: CliRuntime = {}):
           ],
           typeof error.details?.stderrTail === 'string' ? error.details.stderrTail : undefined,
         );
-      } finally {
-        stop();
-      }
-    }
-    case 'share': {
-      const commandPath = invocation.definition.path.join(' ');
-      const instanceId = targetInstance(options);
-      let changed: Changed = false;
-      const asking = (): void => {
-        changed = null;
-      };
-      const stop = observeInterruption(() => ({ changed, data: null }));
-      try {
-        const paths = runtime.paths ?? resolveControlPlanePaths();
-        const { request, asked } = await requestShare({ paths, ncl: runtime.shareNcl, asking }, instanceId, options);
-        if (!json) output(shareRequestLine(request, asked));
-        emitResult(managedResult(commandPath, { outcome: 'succeeded', changed: asked, data: request }));
-        return EXIT_CODES.ready;
-        // eslint-disable-next-line no-catch-all/no-catch-all -- the CLI boundary reports every failure as a redacted managed result
-      } catch (error) {
-        emitResult(managedResult(commandPath, { outcome: 'failed', changed, error }));
-        return reportStop(presenter, error);
       } finally {
         stop();
       }

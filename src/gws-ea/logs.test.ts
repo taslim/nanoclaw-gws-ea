@@ -1,30 +1,24 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import { appendFile, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
 import Database from 'better-sqlite3';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { recordEnd } from '../diagnostics/reader.js';
 import { INBOUND_SCHEMA, OUTBOUND_SCHEMA } from '../mailbox/sqlite/schema.js';
-import { conversationSharesMigration } from '../modules/gws-ea-diagnostics/migration.js';
 import { formatLocalStamp } from '../timezone.js';
-import { chooseOperatorAssistant } from './alerts/config.js';
 import { runCli } from './cli.js';
 import { deriveGcpClaims } from './gcp-identity.js';
-import { recordStepCompleted, reserveInstance, withInstanceOperation } from './journal.js';
+import { reserveInstance } from './journal.js';
 import { entryLine, followRecord } from './log-entries.js';
-import { parseTime } from './logs.js';
+import { parseSince } from './logs.js';
 import { resolveControlPlanePaths, type ControlPlanePaths } from './paths.js';
 import type { InstanceLayout } from './release-layout.js';
 import { hostLogFiles } from './service-control.js';
-import { finishCreating } from './testing/alerts-fixture.js';
 import { LISTED_TEXT, writeRecords, writeReleaseCatalog } from './testing/diagnostics-fixture.js';
 import { expectResultContract } from './testing/result-contract.js';
-import { GwsEaError } from './types.js';
-import { centralDatabaseFile } from './verify.js';
 
 const ID = randomUUID();
 const RELEASE = '1a2b3c4d';
@@ -90,16 +84,6 @@ function answer(time: string, action: string, fields: Readonly<Record<string, un
     session: THREAD,
     ...fields,
   };
-}
-
-/** An assistant with a bound principal, as its central database holds one. */
-async function bindPrincipal(): Promise<void> {
-  const file = centralDatabaseFile(layout.state);
-  await mkdir(path.dirname(file), { recursive: true });
-  const db = new Database(file);
-  db.exec('CREATE TABLE gws_ea_principal_users (user_id TEXT PRIMARY KEY, verified_at TEXT NOT NULL)');
-  db.prepare('INSERT INTO gws_ea_principal_users VALUES (?, ?)').run('gchat:users/2001', ago(60));
-  db.close();
 }
 
 async function writeHostLog(): Promise<string> {
@@ -299,78 +283,16 @@ describe('gws-ea logs', () => {
 });
 
 describe('gws-ea logs --raw', () => {
-  it("is refused for another principal's assistant, naming how to ask and opening no file", async () => {
-    await bindPrincipal();
-    const file = await writeHostLog();
-
-    const { code, err, out } = await logs('--raw');
-
-    expect(code).toBe(1);
-    expect(out).toEqual([]);
-    expect(err.join('\n')).toContain(`gws-ea logs share --id ${ID}`);
-    expect(err.join('\n')).not.toMatch(/alerts/u);
-    expect(err.join('\n')).not.toContain(file);
-  });
-
-  it("streams the operator's own assistant, and one with no principal yet", async () => {
+  it("streams the host's own log, for any assistant", async () => {
     const file = await writeHostLog();
     await expect(logs('--raw')).rejects.toThrow(`streamed cat ${file}`);
-
-    await bindPrincipal();
-    await chooseOperatorAssistant(paths, ID);
     await expect(logs('--raw', '--follow')).rejects.toThrow(`streamed tail -f ${file}`);
-  });
-
-  it('stays closed while a rollback has the state of an assistant with a principal set aside', async () => {
-    await withInstanceOperation(paths, ID, (operation) => recordStepCompleted(operation, 'bind_principal'));
-    await writeHostLog();
-    expect(existsSync(centralDatabaseFile(layout.state))).toBe(false);
-
-    expect((await logs('--raw')).code).toBe(1);
-  });
-
-  it('stays closed when whether there is a principal cannot be told', async () => {
-    const file = centralDatabaseFile(layout.state);
-    await mkdir(path.dirname(file), { recursive: true });
-    await writeFile(file, 'not a database, but long enough to be taken for one'.repeat(20));
-    await writeHostLog();
-
-    expect((await logs('--raw')).code).toBe(1);
   });
 });
 
 describe('one conversation in words', () => {
-  const FROM = '2026-12-18T17:00:00.000Z';
-  const TO = '2026-12-18T19:00:00.000Z';
-  const INSIDE = '2026-12-18T18:00:00.000Z';
-
-  interface Share {
-    readonly session?: string;
-    readonly state: 'asked' | 'granted' | 'declined' | 'expired';
-    readonly from?: string;
-    readonly to?: string;
-    readonly answerBy?: string;
-    readonly endsAt?: string;
-  }
-
-  /** The principal's answers, in the table the assistant's host keeps them in. */
-  async function shares(...rows: readonly Share[]): Promise<void> {
-    await bindPrincipal();
-    const db = new Database(centralDatabaseFile(layout.state));
-    db.exec('CREATE TABLE sessions (id TEXT PRIMARY KEY)');
-    for (const id of [THREAD, OTHER]) db.prepare('INSERT INTO sessions VALUES (?)').run(id);
-    await conversationSharesMigration.up({
-      exec: async (sql: string) => void db.exec(sql),
-    } as never);
-    for (const { session = THREAD, state, from = FROM, to = TO, answerBy = ago(-60), endsAt = ago(-60) } of rows) {
-      db.prepare(
-        `INSERT INTO gws_ea_conversation_shares
-           (id, session_id, window_from, window_to, state, asked_at, answer_by, access_ends_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(randomUUID(), session, from, to, state, ago(1), answerBy, state === 'granted' ? endsAt : null);
-    }
-    db.close();
-  }
+  const SINCE = '2026-12-18T17:00:00.000Z';
+  const LATER = '2026-12-18T18:00:00.000Z';
 
   interface Row {
     readonly id?: string;
@@ -396,7 +318,7 @@ describe('one conversation in words', () => {
       const insert = db.prepare(
         `INSERT INTO ${table} (id, seq, timestamp, kind, channel_type, content) VALUES (?, ?, ?, ?, ?, ?)`,
       );
-      rows.forEach(({ id = randomUUID(), at = INSIDE, kind = 'chat', channel = null, content }, index) =>
+      rows.forEach(({ id = randomUUID(), at = LATER, kind = 'chat', channel = null, content }, index) =>
         insert.run(id, index + 1, at, kind, channel, JSON.stringify(content)),
       );
       db.close();
@@ -404,16 +326,14 @@ describe('one conversation in words', () => {
     await writeFile(path.join(directory, '.tool-log.jsonl'), calls.map((call) => `${JSON.stringify(call)}\n`).join(''));
   }
 
-  const read = (...args: readonly string[]) => logs('--raw', '--session', THREAD, ...args);
+  const read = (...args: readonly string[]) => logs('--raw', '--session', THREAD, '--since', SINCE, ...args);
 
-  it('shows the agreed window of the agreed session: messages, requests with inputs, and tools', async () => {
+  it('shows only that session from the start given: messages, requests with inputs, and tools', async () => {
     await writeReleaseCatalog(layout, RELEASE);
-    await shares({ state: 'granted' });
     await conversation(THREAD, {
       received: [
         { at: '2026-12-18T16:59:59.000Z', content: { text: 'one second early', sender: 'Remy Vance' } },
-        { at: FROM, content: { text: 'Is Monday still on?\nAnd where?', sender: 'Remy Vance' } },
-        { at: '2026-12-18T19:00:01.000Z', content: { text: 'one second late', sender: 'Remy Vance' } },
+        { at: SINCE, content: { text: 'Is Monday still on?\nAnd where?', sender: 'Remy Vance' } },
       ],
       sent: [
         {
@@ -423,8 +343,8 @@ describe('one conversation in words', () => {
         },
       ],
       calls: [
+        { time: '2026-12-18T16:59:59.000Z', tool: 'Read', outcome: 'ok', durationMs: 10 },
         { time: '2026-12-18T17:05:00.000Z', tool: 'Read', outcome: 'ok', durationMs: 10 },
-        { time: '2026-12-18T19:00:01.000Z', tool: 'Read', outcome: 'ok', durationMs: 10 },
       ],
     });
     await conversation(OTHER, { received: [{ content: { text: 'another thread', sender: 'Juno Hale' } }] });
@@ -446,7 +366,6 @@ describe('one conversation in words', () => {
 
   it('leaves out what the host answered a tool and what it copied in from before or from elsewhere', async () => {
     await writeReleaseCatalog(layout, RELEASE);
-    await shares({ state: 'granted' });
     const old = { text: 'the surgeon confirmed in November', sender: 'system' };
     await conversation(THREAD, {
       received: [
@@ -459,47 +378,31 @@ describe('one conversation in words', () => {
     const { code, out, err } = await read();
     expect(code).toBe(0);
     expect(out).toEqual([]);
-    expect(err.join('\n')).toContain('Nothing was said or done then');
+    expect(err.join('\n')).toContain('Nothing was said or done since');
   });
 
   it("shows another person's text as text, whatever it tries on the terminal", async () => {
     await writeReleaseCatalog(layout, RELEASE);
-    await shares({ state: 'granted' });
     await conversation(THREAD, { received: [{ content: { text: 'hi\u001b[2J\u202e\u009b', sender: 'R\u0007' } }] });
     const { out } = await read();
     expect(out.slice(1)).toEqual(['    R\\u0007:', '    hi\\u001b[2J\\u202e\\u009b']);
   });
 
-  it.each<[string, readonly Share[], string]>([
-    ['never asked', [], 'has not agreed'],
-    ['unanswered', [{ state: 'asked' }], 'has not answered'],
-    ['unanswered in time', [{ state: 'asked', answerBy: ago(1) }], 'did not answer the last request in time'],
-    ['declined', [{ state: 'declined' }], 'declined'],
-    ['over', [{ state: 'granted', endsAt: ago(1) }], 'has ended'],
-    ['for another session', [{ state: 'granted', session: OTHER }], 'has not agreed'],
-  ])('shows nothing when the agreement is %s', async (_, rows, reason) => {
-    await writeReleaseCatalog(layout, RELEASE);
-    await shares(...rows);
-    await conversation(THREAD, { received: [{ content: { text: 'private words', sender: 'Remy Vance' } }] });
-    const { code, out, err } = await read();
-    expect(code).toBe(1);
-    expect(out).toEqual([]);
-    expect(err.join('\n')).toContain(reason);
-    expect(err.join('\n')).not.toContain('private words');
-  });
-
-  it("needs no agreement for the operator's own assistant, whose last day it shows", async () => {
-    await writeReleaseCatalog(layout, RELEASE);
-    await bindPrincipal();
-    await chooseOperatorAssistant(paths, ID);
+  it('shows the last day when no start is given', async () => {
     await conversation(THREAD, {
       received: [
         { at: ago(3 * 24 * 60), content: { text: 'three days ago' } },
         { at: ago(5), content: { text: 'just now' } },
       ],
     });
-    expect((await read()).out.slice(1)).toEqual(['    just now']);
-    expect((await read('--since', '7d')).out).toContain('    three days ago');
+    const { out } = await logs('--raw', '--session', THREAD);
+    expect(out.slice(1)).toEqual(['    just now']);
+  });
+
+  it('says when the assistant has no such session', async () => {
+    const { code, err } = await read();
+    expect(code).toBe(1);
+    expect(err.join('\n')).toContain(`no session ${THREAD}`);
   });
 
   it.each(['--errors', '--follow', '--json'])('does not take %s', async (option) => {
@@ -509,110 +412,7 @@ describe('one conversation in words', () => {
   });
 });
 
-describe('gws-ea logs share', () => {
-  const TIMES = ['--from', '2026-12-18T09:00Z', '--to', '2026-12-18T13:00Z'];
-
-  async function ask(
-    ncl: (args: readonly string[]) => Promise<unknown>,
-    ...args: readonly string[]
-  ): Promise<{ code: number; out: string[]; err: string[] }> {
-    const out: string[] = [];
-    const err: string[] = [];
-    const code = await runCli(['logs', 'share', '--id', ID, '--session', THREAD, ...args], {
-      paths,
-      stdout: (line: string) => out.push(line),
-      stderr: (line: string) => err.push(line),
-      shareNcl: (_config, command) => ncl(command),
-    });
-    return { code, out, err };
-  }
-
-  beforeEach(async () => {
-    await bindPrincipal();
-    await withInstanceOperation(paths, ID, (operation) => finishCreating(paths, operation));
-  });
-
-  it('asks the host for exactly that session and window, and reports each answer', async () => {
-    const asked: (readonly string[])[] = [];
-    const replies = [
-      { state: 'asked', answer_by: ago(-60), new_request: true },
-      { state: 'asked', answer_by: ago(-60), new_request: false },
-      { state: 'granted', access_ends_at: ago(-120) },
-      { state: 'declined' },
-    ];
-    const results = [];
-    for (const reply of replies) {
-      const { code, out } = await ask(
-        async (args) => {
-          asked.push(args);
-          return reply;
-        },
-        ...TIMES,
-        '--json',
-      );
-      const result = JSON.parse(out.join('\n')) as { changed: boolean; data: { state: string } };
-      expectResultContract('logs share', result);
-      results.push([code, result.changed, result.data.state]);
-    }
-    expect(asked[0]).toEqual([
-      'gws-ea-share-conversation',
-      '--session',
-      THREAD,
-      '--from',
-      '2026-12-18T09:00:00.000Z',
-      '--to',
-      '2026-12-18T13:00:00.000Z',
-    ]);
-    expect(results).toEqual([
-      [0, true, 'asked'],
-      [0, false, 'asked'],
-      [0, false, 'granted'],
-      [0, false, 'declined'],
-    ]);
-  });
-
-  it('says what to do when the host is stopped, or its release cannot ask', async () => {
-    const stopped = await ask(
-      async () => {
-        throw new GwsEaError('command_failed', 'Command failed (exit code 2)', {
-          details: { stderrTail: 'ncl: cannot reach NanoClaw host (connect ENOENT ncl.sock).' },
-        });
-      },
-      ...TIMES,
-    );
-    expect(stopped.code).toBe(1);
-    expect(stopped.err.join('\n')).toContain(`gws-ea start --id ${ID}`);
-
-    const earlier = await ask(
-      async () => {
-        throw new GwsEaError('ncl_failed', 'ncl failed', { details: { nclCode: 'unknown-command' } });
-      },
-      ...TIMES,
-    );
-    expect(earlier.err.join('\n')).toContain(`gws-ea update --id ${ID}`);
-  });
-
-  it.each([
-    ['a span, which would never find the earlier request', ['--from', '6h', '--to', '1h']],
-    ['more than 48 hours', ['--from', '2026-12-15T09:00', '--to', '2026-12-18T09:00']],
-    ['a window that is not over', ['--from', ago(60), '--to', ago(-60)]],
-  ])('refuses %s without asking', async (_, times) => {
-    const ncl = vi.fn(async () => ({ state: 'declined' }));
-    expect((await ask(ncl, ...times)).code).not.toBe(0);
-    expect(ncl).not.toHaveBeenCalled();
-  });
-
-  it("does not ask about the operator's own assistant", async () => {
-    await chooseOperatorAssistant(paths, ID);
-    const ncl = vi.fn(async () => ({ state: 'declined' }));
-    const { code, err } = await ask(ncl, ...TIMES);
-    expect(code).toBe(1);
-    expect(err.join('\n')).toContain(`gws-ea logs --id ${ID} --raw --session ${THREAD}`);
-    expect(ncl).not.toHaveBeenCalled();
-  });
-});
-
-describe('a time option', () => {
+describe('--since', () => {
   const now = new Date('2026-12-19T15:00:00.000Z');
 
   it.each([
@@ -622,6 +422,6 @@ describe('a time option', () => {
     ['2026-12-18T09:30', '2026-12-18T14:30:00.000Z'],
     ['2026-12-18T09:30:00Z', '2026-12-18T09:30:00.000Z'],
   ])('reads %s', (value, expected) => {
-    expect(parseTime('since', value, now, 'America/New_York').toISOString()).toBe(expected);
+    expect(parseSince(value, now, 'America/New_York').toISOString()).toBe(expected);
   });
 });

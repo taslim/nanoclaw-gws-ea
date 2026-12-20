@@ -704,7 +704,7 @@ export async function setPersonLevel(input: SetPersonLevelInput): Promise<Person
   return requirePerson(id);
 }
 
-export const CHAT_CHANNEL_NAMES: Readonly<Record<string, string>> = { gchat: 'Google Chat', whatsapp: 'WhatsApp' };
+const CHAT_CHANNEL_NAMES: Readonly<Record<string, string>> = { gchat: 'Google Chat', whatsapp: 'WhatsApp' };
 
 /** How the principal recognizes an identity: an email address as itself, a chat handle by its app. */
 function accessIdentity(userId: string): string {

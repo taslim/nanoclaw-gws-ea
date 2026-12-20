@@ -62,7 +62,7 @@ export function operatorEmailProblem(address: string, principalAddress: string):
 }
 
 export function operatorChoiceEffect(principalAddress: string): string {
-  return `${principalAddress} will get alerts about every assistant on this machine, and this assistant's raw logs will open without asking.`;
+  return `${principalAddress} will get alerts about every assistant on this machine.`;
 }
 
 /** One flag per create prompt, so `create` can run without a person. */

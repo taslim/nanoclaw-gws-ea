@@ -53,7 +53,7 @@ Use `gws-ea list` and `gws-ea status` to inspect assistants, `gws-ea start`, `st
 
 ### Alerts and diagnosis
 
-`gws-ea alerts set --id <instance_id>` names your own assistant, which then tells you in a Google Chat space of its own when any assistant on the machine runs into trouble. `gws-ea logs` shows what an assistant did and what went wrong without anything anyone wrote; reading another principal's conversation takes their agreement, which `gws-ea logs share` asks for. See the [operator guide](docs/gws-ea-cli.md#alerts).
+`gws-ea alerts set --id <instance_id>` names your own assistant, which then tells you in a Google Chat space of its own when any assistant on the machine runs into trouble. `gws-ea logs` shows what an assistant did and what went wrong without anything anyone wrote. See the [operator guide](docs/gws-ea-cli.md#alerts).
 
 ### Optional connectors
 

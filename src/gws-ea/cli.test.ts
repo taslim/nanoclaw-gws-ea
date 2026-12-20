@@ -8,7 +8,6 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { chooseOperatorAssistant } from './alerts/config.js';
 import * as connectorProvisioning from './connector-provisioning.js';
 import { connectorDefinition } from './connectors.js';
 import * as productionProvisioning from './provision.js';
@@ -2159,13 +2158,6 @@ async function createdAssistant(paths: ControlPlanePaths, port: number): Promise
   return runtime;
 }
 
-/** The operator's own, whose raw logs need nobody's agreement. */
-async function operatorsAssistant(paths: ControlPlanePaths, port: number): Promise<InstanceRuntimeConfig> {
-  const runtime = await createdAssistant(paths, port);
-  await chooseOperatorAssistant(paths, runtime.instance_id);
-  return runtime;
-}
-
 /** The host's two log files, written in the assistant's physical logs, where its service definition sends them. */
 async function writeHostLogs(instanceRoot: string): Promise<{ readonly output: string; readonly errors: string }> {
   const logs = hostLogFiles(instanceRoot);
@@ -2752,7 +2744,7 @@ describe('gws-ea ncl', () => {
 describe('gws-ea logs', () => {
   it('shows the host log with cat, or the error log with --errors, and follows with tail -f, at the paths its service definition names', async () => {
     const paths = await testPaths();
-    const a = await operatorsAssistant(paths, 35_001);
+    const a = await createdAssistant(paths, 35_001);
     const logs = await writeHostLogs(a.instance_root);
     const environment = { PATH: '/usr/bin:/bin', ANTHROPIC_API_KEY: 'provider-secret-canary' };
 
@@ -2777,7 +2769,7 @@ describe('gws-ea logs', () => {
 
   it("shows the host log from the assistant's physical logs while no release is live", async () => {
     const paths = await testPaths();
-    const a = await operatorsAssistant(paths, 35_001);
+    const a = await createdAssistant(paths, 35_001);
     const logs = await writeHostLogs(a.instance_root);
     // A switch has removed the live link.
     await rm(a.checkout_root);
@@ -2793,7 +2785,7 @@ describe('gws-ea logs', () => {
 
   it('streams the host log as the file holds it', async () => {
     const paths = await testPaths();
-    const a = await operatorsAssistant(paths, 35_001);
+    const a = await createdAssistant(paths, 35_001);
     await writeHostLogs(a.instance_root);
 
     const { exitCode, stdout, stderr } = await runCliInChild(paths, ['logs', '--raw', '--id', a.instance_id]);
@@ -2805,7 +2797,7 @@ describe('gws-ea logs', () => {
 
   it('names a log file that does not exist yet', async () => {
     const paths = await testPaths();
-    const a = await operatorsAssistant(paths, 35_001);
+    const a = await createdAssistant(paths, 35_001);
     const io = lines();
 
     const { exitCode, replacement } = await runReplacing(['logs', '--raw', '--id', a.instance_id, '--errors'], {
@@ -2834,7 +2826,7 @@ describe('gws-ea logs', () => {
     ],
   ] as const)('refuses a host log that is %s before any tool opens it', async (_kind, place) => {
     const paths = await testPaths();
-    const a = await operatorsAssistant(paths, 35_001);
+    const a = await createdAssistant(paths, 35_001);
     const log = hostLogFiles(a.instance_root).output;
     await mkdir(path.dirname(log), { recursive: true });
     await place(log, path.join(path.dirname(paths.configRoot), 'elsewhere'));
@@ -2962,7 +2954,7 @@ describe('gws-ea on an assistant that is not ready to operate', () => {
 
   it('refuses start, stop, restart, and ncl mid-update, naming what continues or reverts it, while logs names the update and still shows the host log', async () => {
     const paths = await testPaths();
-    const a = await operatorsAssistant(paths, 35_001);
+    const a = await createdAssistant(paths, 35_001);
     const logs = await writeHostLogs(a.instance_root);
     await interruptUpdate(paths, a.instance_id);
     const { helpers } = nanoclawServices({ [a.install_id]: false });

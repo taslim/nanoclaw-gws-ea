@@ -12,7 +12,6 @@ import {
   ALERTS_PASS_SCHEMA,
   LESSONS_DATA_SCHEMA,
   LOGS_DATA_SCHEMA,
-  SHARE_DATA_SCHEMA,
 } from './result-schema.js';
 export type AttemptCommand =
   'create' | 'resume' | 'connect-google' | 'start' | 'stop' | 'restart' | 'update' | 'rollback' | 'remove' | 'cleanup';
@@ -26,7 +25,6 @@ export type CommandHandler =
   | { readonly kind: 'connector'; readonly command: ConnectorAction; readonly name: ConnectorName }
   | { readonly kind: 'alias' }
   | { readonly kind: 'alerts'; readonly command: 'show' | 'set' | 'off' | 'run' }
-  | { readonly kind: 'share' }
   | { readonly kind: 'discovery'; readonly command: 'help' | 'schema' | 'completion' | 'version' };
 
 export type OutputMode = 'human' | 'json' | 'native' | 'shell';
@@ -420,7 +418,7 @@ export const COMMAND_DEFINITIONS: readonly CommandDefinition[] = [
       flag('follow', 'Keep showing entries as the host records them.'),
       flag(
         'raw',
-        "Stream the host's own log, or with --session print one conversation. Both can hold what people wrote, so they open only for your own assistant, one with no principal yet, or a conversation its principal agreed to share.",
+        "Stream the host's own log, or with --session print one conversation. Both can hold what people wrote: ask the principal first when the assistant is not your own.",
       ),
     ],
     effects: ['Reads local records; works while the host is stopped and never repairs state.'],
@@ -432,30 +430,6 @@ export const COMMAND_DEFINITIONS: readonly CommandDefinition[] = [
     ],
     outputModes: ['human', 'json', 'native'],
     resultSchema: managedResultSchema(LOGS_DATA_SCHEMA),
-  },
-  {
-    path: ['logs', 'share'],
-    group: 'Advanced',
-    handler: { kind: 'share' },
-    summary: 'Ask the principal to let you read one conversation, or see what they answered.',
-    scope: 'assistant',
-    options: [
-      id,
-      value('session', 'reference', 'The session, as an alert or log entry names it.', true),
-      value('from', 'time', 'Where the window starts, in local time, such as 2026-12-18T09:30.', true),
-      value('to', 'time', 'Where it ends: in the past, and at most 48 hours after the start.', true),
-    ],
-    effects: [
-      'Sends the principal one card from their assistant, naming the conversation and the window.',
-      'If they agree, gws-ea logs --raw --session shows that window for 7 days; a decline or no answer shows nothing.',
-    ],
-    prerequisites: [...assistantPrerequisites, 'The assistant is running.'],
-    recovery: ['Run it again with the same times to see the answer; it never sends a second card while one is open.'],
-    examples: [
-      'gws-ea logs share --id <instance_id> --session <reference> --from 2026-12-18T09:00 --to 2026-12-18T13:00',
-    ],
-    outputModes: managedModes,
-    resultSchema: managedResultSchema(SHARE_DATA_SCHEMA),
   },
   {
     path: ['ncl'],
@@ -580,7 +554,7 @@ export const COMMAND_DEFINITIONS: readonly CommandDefinition[] = [
     scope: 'assistant',
     options: [id, operatorEmail],
     effects: [
-      "Alerts about every assistant on this machine go to this assistant's principal, and its raw logs open without asking.",
+      "Alerts about every assistant on this machine go to this assistant's principal.",
       'Creates one Google Chat space as the assistant, with its principal in it; the assistant does not read or answer there.',
       'Choosing another assistant creates a new space under it and leaves the earlier space as it is.',
     ],

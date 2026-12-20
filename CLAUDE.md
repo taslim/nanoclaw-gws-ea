@@ -87,7 +87,6 @@ For ad-hoc central queries from skills or scripts, use the in-tree wrapper rathe
 | `src/modules/gws-ea-web/{home,mounts,page-link,kit/}` | Principal home at `/`, the principal-page mount registry, the `principal_page` link tool and the shared page kit. Each module that serves pages keeps them in its own `web/` (`mount.ts`, `page.ts` for requests, `view.ts` for HTML, `client.ts` for the browser script) |
 | `src/modules/gws-ea-connections/` | The principal's custom remote MCP apps for main: host-held encrypted app store and OAuth/token credentials (none in gateway), host MCP relay and container stdio relay, isolated tool sorter with deterministic floors, held 👍/👎 call approval cards, Connections page with tool-approval review and held-call details, and main's approval-gated add/delete/label-change actions. Curated catalog (`catalog.ts`) listed under Available: remote apps, plus host-run CLI apps like Link spawned only from receipt-verified installs behind a public-only proxy; tools the app confirms itself skip the held card |
 | `src/diagnostics/` | Content-free record of what each host logged, answered and refused (`logs/diagnostics/`), accepted only against a catalog generated from source at build (`dist/diagnostics-catalog.json`); reads the runner's per-session tool log |
-| `src/modules/gws-ea-diagnostics/` | The principal's agreement to show the operator one conversation over one window; asked only by the host-only command behind `gws-ea logs share` |
 | `src/gws-ea/alerts/` | Operator alerts: the chosen assistant, its Google Chat space (which that assistant's agents never see) and the five-minute scheduled pass that opens, worsens and clears problems |
 | `src/command-gate.ts` | Router-side admin command gate — queries `user_roles` directly (no env var, no container-side check) |
 | `src/modules/permissions/user-dm.ts` | Cold-DM resolution + `user_dms` cache |
@@ -559,11 +558,11 @@ bash start-nanoclaw.sh  # start or restart
 For a GWS-EA assistant, start with `gws-ea logs --id <instance_id> --errors`, then
 `--session <reference>` to follow one conversation. Neither shows anything anyone
 wrote. An assistant that is not the operator's own (`gws-ea alerts` names theirs)
-holds another person's private life: ask its principal through `gws-ea logs share`
-before opening a transcript, a session database or a raw log of it, and read what
-they agreed to with `gws-ea logs --raw --session`. The files below being readable
-is not their agreement. See the
-[operator guide](docs/gws-ea-cli.md#diagnose-an-assistant).
+holds another person's private life. Do not open its raw logs, transcripts or
+session databases, or run `gws-ea logs --raw` on it, unless the operator says that
+person agreed. Being able to read the files is not agreement. Once they have, `gws-ea
+logs --raw --session <reference> --since <time>` prints that one conversation and
+nothing else. See the [operator guide](docs/gws-ea-cli.md#diagnose-an-assistant).
 
 For a plain NanoClaw install, check these first when something goes wrong:
 

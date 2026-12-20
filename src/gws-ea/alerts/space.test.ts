@@ -18,7 +18,7 @@ import {
   OPERATOR_USER,
 } from '../testing/alerts-fixture.js';
 import { expectResultContract } from '../testing/result-contract.js';
-import { chosenAssistantId, readAlertsChoice, type AlertsChoice } from './config.js';
+import { readAlertsChoice, type AlertsChoice } from './config.js';
 import { OPERATOR_SPACE_DESCRIPTION } from './marker.js';
 import { operatorSpaceCompatibility } from './space.js';
 import { GwsEaError } from '../types.js';
@@ -252,14 +252,7 @@ describe('showing alerts and turning them off', () => {
 
     expect(await alerts('off')).toMatchObject({ outcome: 'succeeded', changed: true, data: { state: 'off' } });
     expect(await alerts('off')).toMatchObject({ outcome: 'succeeded', changed: false, data: { state: 'off' } });
-    expect(await chosenAssistantId(paths)).toBeUndefined();
-  });
-
-  it('names the chosen assistant from the moment it is chosen', async () => {
-    expect(await chosenAssistantId(paths)).toBeUndefined();
-    const id = await createdAssistant(paths, { knowsMarker: false });
-    await choose(id);
-    expect(await chosenAssistantId(paths)).toBe(id);
+    expect(await readAlertsChoice(paths)).toEqual({ state: 'off' });
   });
 
   it('refuses settings it cannot read and names the file to delete', async () => {
@@ -267,7 +260,7 @@ describe('showing alerts and turning them off', () => {
     await mkdir(path.dirname(file), { mode: 0o700 });
     await writeFile(file, JSON.stringify({ schema_version: 1, state: 'ready' }), { mode: 0o600 });
 
-    await expect(chosenAssistantId(paths)).rejects.toMatchObject({ code: 'invalid_alerts_config' });
+    await expect(readAlertsChoice(paths)).rejects.toMatchObject({ code: 'invalid_alerts_config' });
     expect(await alerts()).toMatchObject({ data: { state: 'unknown', message: expect.stringContaining(file) } });
   });
 });
