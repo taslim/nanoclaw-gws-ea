@@ -62,12 +62,22 @@ function sightings(problem: OpenProblem): Sightings | undefined {
   return 'seen' in problem ? problem.seen : undefined;
 }
 
+/** Early enough to include `time` in every timezone, since `--since` reads a date as local. */
+function dayBefore(time: string): string {
+  return new Date(new Date(time).getTime() - 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
 /** The command that repairs it, or shows more. */
 export function problemCommand(problem: OpenProblem): readonly string[] {
   const id = ['--id', problem.instance_id];
-  if (problem.subject.signal === 'health') return ['gws-ea', ...HEALTH[problem.subject.condition].command, ...id];
-  const session = sightings(problem)?.session ?? null;
-  return ['gws-ea', 'logs', ...id, ...(session === null ? ['--errors', '--since', '2d'] : ['--session', session])];
+  if (!('seen' in problem)) return ['gws-ea', ...HEALTH[problem.subject.condition].command, ...id];
+  const { session, last_at: lastAt } = problem.seen;
+  return [
+    'gws-ea',
+    'logs',
+    ...id,
+    ...(session === null ? ['--errors', '--since', dayBefore(lastAt)] : ['--session', session]),
+  ];
 }
 
 export function problemSummary(problem: OpenProblem): string {

@@ -30,7 +30,9 @@ function whatsAppVerdict(state: WhatsAppFacts['state']): Verdict {
 }
 
 function isChanging({ created, phase, operation, removal_in_progress: removing }: AssistantHealth): boolean {
-  return !created || removing || phase.state === 'fenced' || operation.state === 'open' || operation.state === 'failed';
+  if (!created || removing || operation.state === 'open') return true;
+  // Nothing is under way any more, so what it left broken is worth an alert.
+  return phase.state === 'fenced' && operation.state !== 'failed';
 }
 
 export function healthReading(health: AssistantHealth): HealthReading {

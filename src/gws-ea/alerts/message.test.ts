@@ -73,6 +73,18 @@ describe('the alerts message', () => {
     expect(text).toContain(`${warnings.length + 1 - kept} more: \`gws-ea alerts\``);
   });
 
+  it('names a time that takes in the last entry, however long ago it was', () => {
+    expect(problemCommand(open(pollError, ONE, 1, null))).toEqual([
+      'gws-ea',
+      'logs',
+      '--id',
+      ONE,
+      '--errors',
+      '--since',
+      '2026-11-01',
+    ]);
+  });
+
   it('only ever names commands gws-ea accepts', () => {
     const problems = [
       ...HEALTH_CONDITIONS.map((condition) => open({ signal: 'health', condition })),

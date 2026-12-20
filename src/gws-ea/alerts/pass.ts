@@ -2,6 +2,7 @@
 import path from 'node:path';
 
 import { processLock } from '../../community-portal/process-lock.js';
+import { readCatalog } from '../../diagnostics/catalog.js';
 import { recordEnd, readRecords } from '../../diagnostics/reader.js';
 import { googleJson } from '../../modules/gws-ea-inbox/gmail-api.js';
 import { catalogOf, recordDirectory } from '../log-entries.js';
@@ -61,7 +62,9 @@ async function look(
     reading.state === 'observed' && health.service.running === true && health.phase.state === 'live'
       ? health.phase.release
       : undefined;
-  const steady = steadyRun(before?.steady ?? null, running, now);
+  // A release that keeps no record is silent whatever goes wrong in it.
+  const heard = running !== undefined && readCatalog(layout.release(running)) !== undefined ? running : undefined;
+  const steady = steadyRun(before?.steady ?? null, heard, now);
   return { reading: { records, health: reading, steady }, watched: { position: next, steady } };
 }
 

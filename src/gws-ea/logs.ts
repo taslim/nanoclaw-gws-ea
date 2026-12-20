@@ -13,6 +13,7 @@ import { SESSION_REFERENCE } from '../diagnostics/record.js';
 import { formatLocalStamp, parseZonedToUtc } from '../timezone.js';
 import { chosenAssistantId } from './alerts/config.js';
 import type { CommandOptions } from './command-parser.js';
+import { readProvisionJournal } from './journal.js';
 import {
   catalogOf,
   entryLine,
@@ -24,7 +25,7 @@ import {
 } from './log-entries.js';
 import type { ControlPlanePaths } from './paths.js';
 import { buildToolEnvironment, type SanitizedCommand } from './process.js';
-import { readCurrent, type InstanceLayout } from './release-layout.js';
+import { readCurrent } from './release-layout.js';
 import { managedResult, resultJson } from './result.js';
 import { hostLogFiles } from './service.js';
 import type { ShareWindow } from './share-contract.js';
@@ -80,11 +81,12 @@ function entryJson(entry: LogEntry): Record<string, unknown> {
 }
 
 /** Fails closed: an assistant whose principal cannot be looked up is treated as having one. */
-function hasPrincipal(layout: InstanceLayout): boolean {
-  const file = centralDatabaseFile(layout.state);
-  if (!existsSync(file)) return false;
+async function hasPrincipal(paths: ControlPlanePaths, instanceId: string): Promise<boolean> {
+  const file = centralDatabaseFile(paths.instanceLayout(instanceId).state);
   /* eslint-disable no-catch-all/no-catch-all -- any failure to look must keep the raw logs closed */
   try {
+    // A rollback sets the state aside before it restores the snapshot, and the raw logs stay where they are.
+    if (!existsSync(file)) return (await readProvisionJournal(paths, instanceId)).steps.bind_principal !== undefined;
     const db = openWithoutSideFiles(file);
     try {
       return (
@@ -101,7 +103,7 @@ function hasPrincipal(layout: InstanceLayout): boolean {
 }
 
 export async function rawContentIsOperators(paths: ControlPlanePaths, instanceId: string): Promise<boolean> {
-  return (await chosenAssistantId(paths)) === instanceId || !hasPrincipal(paths.instanceLayout(instanceId));
+  return (await chosenAssistantId(paths)) === instanceId || !(await hasPrincipal(paths, instanceId));
 }
 
 async function assertLogFile(file: string, name: string): Promise<void> {
@@ -258,7 +260,8 @@ export async function runLogsCommand(
     const data = {
       instance_id: instanceId,
       since: query.since.toISOString(),
-      unreadable_calls: read.unreadableCalls,
+      unreadable_calls: read.toolLog.state === 'read' ? read.toolLog.unreadable : 0,
+      ...(session !== undefined && { tool_log: read.toolLog.state === 'read' }),
       entries: read.entries.map(entryJson),
     };
     context.output(resultJson(managedResult('logs', { outcome: 'succeeded', changed: false, data })));
@@ -269,8 +272,12 @@ export async function runLogsCommand(
     read.entries.length === 0 ? `Nothing recorded${from} (${timezone}).` : `Recorded${from}, times in ${timezone}:`,
   );
   for (const entry of read.entries) context.output(entryLine(entry, timezone));
-  if (read.unreadableCalls > 0) {
-    context.errorOutput(`${read.unreadableCalls} lines of the session's tool log are not tool calls.`);
+  if (read.toolLog.state === 'none') {
+    context.errorOutput(
+      'This session has no tool log: its agent made no calls, or runs on a provider that keeps none.',
+    );
+  } else if (read.toolLog.state === 'read' && read.toolLog.unreadable > 0) {
+    context.errorOutput(`${read.toolLog.unreadable} lines of the session's tool log are not tool calls.`);
   }
   if (follow) {
     await followRecord(

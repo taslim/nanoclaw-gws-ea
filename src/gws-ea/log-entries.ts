@@ -8,6 +8,7 @@ import type { DiagnosticRecord } from '../diagnostics/record.js';
 import { readToolLog, type ToolCall } from '../diagnostics/tool-log.js';
 import { DIAGNOSTICS_DIRECTORY } from '../diagnostics/writer.js';
 import { formatLocalStamp } from '../timezone.js';
+import { FAILED_STATUSES } from './alerts/thresholds.js';
 import { entries, releaseRoots, type InstanceLayout } from './release-layout.js';
 import { GwsEaError } from './types.js';
 
@@ -38,7 +39,7 @@ function isProblem(entry: LogEntry): boolean {
     case 'outcome':
       return true;
     case 'answer':
-      return !entry.ok || entry.code !== undefined;
+      return !entry.ok || entry.code !== undefined || (entry.status !== undefined && FAILED_STATUSES.has(entry.status));
     case 'call':
       return entry.outcome !== 'ok';
   }
@@ -54,8 +55,8 @@ interface LogRead {
   readonly entries: readonly LogEntry[];
   /** Where the record continues. */
   readonly next: RecordPosition;
-  /** Lines of the session's tool log that are not a tool call. */
-  readonly unreadableCalls: number;
+  /** The asked session's own tool log, with the lines in it that are no tool call. */
+  readonly toolLog: { readonly state: 'not_asked' | 'none' } | { readonly state: 'read'; readonly unreadable: number };
 }
 
 function selected(records: readonly DiagnosticRecord[], query: LogQuery): DiagnosticRecord[] {
@@ -82,7 +83,10 @@ export async function readLog(layout: InstanceLayout, catalog: DiagnosticsCatalo
       .filter(({ time }) => time >= since)
       .sort((left, right) => (left.time < right.time ? -1 : Number(left.time > right.time))),
     next: read.next,
-    unreadableCalls: tools?.malformed ?? 0,
+    toolLog:
+      tools !== undefined
+        ? { state: 'read', unreadable: tools.malformed }
+        : { state: session === undefined ? 'not_asked' : 'none' },
   };
 }
 

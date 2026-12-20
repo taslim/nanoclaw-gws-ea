@@ -1,8 +1,10 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { processLock } from '../../community-portal/process-lock.js';
+import { CATALOG_FILE } from '../../diagnostics/catalog.js';
 import { resolveControlPlanePaths, type ControlPlanePaths } from '../paths.js';
 import type { AssistantHealth, ServiceState } from '../status.js';
 import { createdAssistant, FakeGoogle, OPERATOR_USER } from '../testing/alerts-fixture.js';
@@ -227,6 +229,38 @@ describe('an alerts pass', () => {
       now: () => new Date(now),
     });
     expect(outcome).toEqual({ state: 'completed', announced: 1, unread: [remy] });
+  });
+
+  it('takes silence for an end only from a release that keeps a record', async () => {
+    const juno = await assistant('Juno');
+    await alertThrough(juno);
+    await pass();
+    await failed(juno);
+    await pass();
+    const catalog = path.join(paths.instanceLayout(juno).release(RELEASE), CATALOG_FILE);
+    await rename(catalog, `${catalog}.away`);
+    now += 8 * 24 * 60 * 60 * 1000;
+    expect(await pass()).toMatchObject({ announced: 0 });
+    now += 8 * 24 * 60 * 60 * 1000;
+    expect(await pass()).toMatchObject({ announced: 0 });
+
+    await rename(`${catalog}.away`, catalog);
+    await pass();
+    now += 8 * 24 * 60 * 60 * 1000;
+    expect(await pass()).toMatchObject({ announced: 1 });
+    expect(texts().at(-1)).toMatch(/^Over/u);
+  });
+
+  it('leaves the work to a pass already under way', async () => {
+    const juno = await assistant('Juno');
+    await alertThrough(juno);
+    await pass();
+    await failed(juno);
+    const release = await processLock(alertsFile(paths, 'pass.lock'));
+    expect(await pass()).toEqual({ state: 'busy' });
+    expect(google.posted).toEqual([]);
+    release?.();
+    expect(await pass()).toMatchObject({ announced: 1 });
   });
 
   it('does nothing until there is a space, and starts from the present in a new one', async () => {

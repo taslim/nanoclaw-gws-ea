@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { appendFile, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -13,7 +14,7 @@ import { formatLocalStamp } from '../timezone.js';
 import { chooseOperatorAssistant } from './alerts/config.js';
 import { runCli } from './cli.js';
 import { deriveGcpClaims } from './gcp-identity.js';
-import { reserveInstance, withInstanceOperation } from './journal.js';
+import { recordStepCompleted, reserveInstance, withInstanceOperation } from './journal.js';
 import { entryLine, followRecord } from './log-entries.js';
 import { parseTime } from './logs.js';
 import { resolveControlPlanePaths, type ControlPlanePaths } from './paths.js';
@@ -198,6 +199,31 @@ describe('gws-ea logs', () => {
     expect(problems.join('\n')).not.toContain('Read');
   });
 
+  it('counts an answer that only says it failed in its status as a problem', async () => {
+    await writeReleaseCatalog(layout, RELEASE);
+    await writeRecords(layout, [
+      answer(ago(2), 'email_send', { status: 'unconfirmed' }),
+      answer(ago(1), 'tell_main', { status: 'sent' }),
+    ]);
+    const { out } = await logs('--errors');
+    expect(out).toHaveLength(1);
+    expect(out[0]).toContain('email_send');
+  });
+
+  it('says when a session has no tool log', async () => {
+    await writeReleaseCatalog(layout, RELEASE);
+    await writeRecords(layout, [answer(ago(1), 'email_send')]);
+    const shown = await logs('--session', THREAD);
+    expect(shown.out).toHaveLength(1);
+    expect(shown.err.join('\n')).toContain('This session has no tool log');
+    const result = JSON.parse((await logs('--session', THREAD, '--json')).out.join('\n')) as {
+      data: { tool_log: boolean };
+    };
+    expectResultContract('logs', result);
+    expect(result.data.tool_log).toBe(false);
+    expect((await logs()).err.join('\n')).not.toContain('tool log');
+  });
+
   it('shows nothing a line holds beyond the listed values', async () => {
     await writeReleaseCatalog(layout, RELEASE);
     await writeRecords(layout, [
@@ -293,6 +319,14 @@ describe('gws-ea logs --raw', () => {
     await bindPrincipal();
     await chooseOperatorAssistant(paths, ID);
     await expect(logs('--raw', '--follow')).rejects.toThrow(`streamed tail -f ${file}`);
+  });
+
+  it('stays closed while a rollback has the state of an assistant with a principal set aside', async () => {
+    await withInstanceOperation(paths, ID, (operation) => recordStepCompleted(operation, 'bind_principal'));
+    await writeHostLog();
+    expect(existsSync(centralDatabaseFile(layout.state))).toBe(false);
+
+    expect((await logs('--raw')).code).toBe(1);
   });
 
   it('stays closed when whether there is a principal cannot be told', async () => {

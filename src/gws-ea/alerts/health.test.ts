@@ -5,6 +5,22 @@ import { healthReading } from './health.js';
 
 type Watched = NonNullable<AssistantHealth['watched']>;
 
+const release = {
+  release_track: 'dogfood',
+  source_remote: 'https://example.com/repo.git',
+  deployed_commit: 'a'.repeat(40),
+} as const;
+const update = {
+  kind: 'update',
+  phase: 'switched',
+  from: release,
+  to: release,
+  started_at: '2026-11-02T09:00:00.000Z',
+  updated_at: '2026-11-02T09:00:00.000Z',
+  continue_with: 'gws-ea update',
+  revert_with: null,
+  outcome: '',
+} as const;
 const ok = { status: 'ok', reason: null } as const;
 const bad = { status: 'degraded', reason: 'Why' } as const;
 const unseen = { status: 'unknown', reason: 'Why' } as const;
@@ -94,8 +110,16 @@ describe('reading health for alerts', () => {
       { created: false },
       { removal_in_progress: true },
       { phase: { state: 'fenced' } },
+      { operation: { state: 'open', ...update } },
     ];
     for (const facts of during)
       expect(found(health({}, { ...facts, service: stopped, watched: null }))).toBe('changing');
+  });
+
+  it('reports what a failed update left stopped', () => {
+    const left = { service: { ...bad, state: 'stopped', running: false }, watched: null } as const;
+    const operation = { state: 'failed', ...update } as const;
+    expect(found(health({}, { ...left, operation }))).toEqual(['service_stopped']);
+    expect(found(health({}, { ...left, operation, phase: { state: 'fenced' } }))).toEqual(['service_stopped']);
   });
 });

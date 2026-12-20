@@ -714,49 +714,53 @@ export const SHARE_DATA_SCHEMA = object(
   },
   ['instance_id', 'session', 'from', 'to', 'state'],
 );
-export const LOGS_DATA_SCHEMA = object({
-  instance_id: text,
-  since: time,
-  unreadable_calls: count,
-  entries: array({
-    oneOf: [
-      object(
-        {
-          ...logFacts,
-          kind: { const: 'log' },
-          level: choices('warn', 'error', 'fatal'),
-          text,
-          at: text,
-          error_class: text,
-          code: text,
-        },
-        ['time', 'kind', 'level', 'text'],
-      ),
-      object(
-        {
-          ...logFacts,
-          kind: { const: 'answer' },
-          role: text,
-          action: text,
-          ok: bool,
-          code: text,
-          status: text,
+export const LOGS_DATA_SCHEMA = object(
+  {
+    instance_id: text,
+    since: time,
+    unreadable_calls: count,
+    tool_log: { type: 'boolean' },
+    entries: array({
+      oneOf: [
+        object(
+          {
+            ...logFacts,
+            kind: { const: 'log' },
+            level: choices('warn', 'error', 'fatal'),
+            text,
+            at: text,
+            error_class: text,
+            code: text,
+          },
+          ['time', 'kind', 'level', 'text'],
+        ),
+        object(
+          {
+            ...logFacts,
+            kind: { const: 'answer' },
+            role: text,
+            action: text,
+            ok: bool,
+            code: text,
+            status: text,
+            duration_ms: count,
+          },
+          ['time', 'kind', 'role', 'action', 'ok'],
+        ),
+        object({ ...logFacts, kind: { const: 'outcome' }, area: text, code: text }, ['time', 'kind', 'area', 'code']),
+        object({
+          time,
+          kind: { const: 'call' },
+          session: text,
+          tool: text,
+          outcome: choices('ok', 'failed', 'denied'),
           duration_ms: count,
-        },
-        ['time', 'kind', 'role', 'action', 'ok'],
-      ),
-      object({ ...logFacts, kind: { const: 'outcome' }, area: text, code: text }, ['time', 'kind', 'area', 'code']),
-      object({
-        time,
-        kind: { const: 'call' },
-        session: text,
-        tool: text,
-        outcome: choices('ok', 'failed', 'denied'),
-        duration_ms: count,
-      }),
-    ],
-  }),
-});
+        }),
+      ],
+    }),
+  },
+  ['instance_id', 'since', 'unreadable_calls', 'entries'],
+);
 export const LESSONS_DATA_SCHEMA = object({
   instance_id: text,
   lessons: array(

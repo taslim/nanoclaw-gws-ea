@@ -355,7 +355,7 @@ it also reports an assistant that has stopped. It posts one message when:
 A continuing problem is announced once, again only if it becomes much worse, and
 once more when it is over. Each line names the command that repairs it or shows
 more. An assistant turned off with `gws-ea stop` is not reported, nor is one being
-updated. `gws-ea alerts` and `gws-ea status` list what is still open and warn when
+updated; one that a failed update left stopped is. `gws-ea alerts` and `gws-ea status` list what is still open and warn when
 the checks themselves have stopped.
 
 Alerts cannot reach you while the machine is offline or asleep, or while the
@@ -383,7 +383,7 @@ message text and tool inputs are never recorded.
 
 `--session` follows one conversation, with its agent's tool calls in order.
 OpenCode and Cursor agents record no tool calls of their own, only what the host
-answered. An assistant on a release from before this record says to update it.
+answered; the view says when a session has no tool log. An assistant on a release from before this record says to update it.
 
 ### Read what people wrote
 
