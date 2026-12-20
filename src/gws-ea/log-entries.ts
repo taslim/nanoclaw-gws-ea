@@ -68,13 +68,19 @@ function selected(records: readonly DiagnosticRecord[], query: LogQuery): Diagno
 
 export const recordDirectory = (layout: InstanceLayout): string => path.join(layout.logs, DIAGNOSTICS_DIRECTORY);
 
+/** Whether any record kept names the session, however old: its directory may be gone. */
+function isRecorded(layout: InstanceLayout, catalog: DiagnosticsCatalog, session: string): boolean {
+  const { records } = readRecords(recordDirectory(layout), catalog, { day: '', offset: 0 });
+  return records.some((record) => record.session === session);
+}
+
 export async function readLog(layout: InstanceLayout, catalog: DiagnosticsCatalog, query: LogQuery): Promise<LogRead> {
   const since = query.since.toISOString();
   const read = readRecords(recordDirectory(layout), catalog, { day: since.slice(0, 10), offset: 0 });
   const records = selected(read.records, query);
   const { session } = query;
   const directory = session === undefined ? undefined : await sessionDirectory(layout, session);
-  if (session !== undefined && directory === undefined && !read.records.some((record) => record.session === session)) {
+  if (session !== undefined && directory === undefined && !isRecorded(layout, catalog, session)) {
     throw new GwsEaError('unknown_session', `This assistant has no session ${session}.`);
   }
   const tools = directory === undefined ? undefined : readToolLog(directory, catalog);

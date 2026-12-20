@@ -216,6 +216,15 @@ describe('gws-ea logs', () => {
     expect(err.join('\n')).toContain(`no session ${OTHER}`);
   });
 
+  it('knows a session by an old record though nothing happened since the start given', async () => {
+    await writeReleaseCatalog(layout, RELEASE);
+    await writeRecords(layout, [answer(ago(3 * 24 * 60), 'email_send')]);
+    const { code, out, err } = await logs('--session', THREAD, '--since', '1h');
+    expect(code).toBe(0);
+    expect(out).toEqual([]);
+    expect(err.join('\n')).toContain('Nothing recorded');
+  });
+
   it('shows nothing a line holds beyond the listed values', async () => {
     await writeReleaseCatalog(layout, RELEASE);
     await writeRecords(layout, [
