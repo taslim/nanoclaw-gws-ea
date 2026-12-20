@@ -324,6 +324,94 @@ cover every agent or establish that all external effects of a turn succeeded.
 `gws-ea --version` identifies this tool's package version and exact checkout
 revision. An assistant's deployed revision is a separate fact in `status`.
 
+## Alerts
+
+When an assistant runs into trouble, its operator hears about it in Google Chat
+instead of waiting for someone to report it. One assistant on the machine, your
+own, carries the alerts for all of them.
+
+```sh
+gws-ea alerts set --id 01234567-89ab-4def-8123-456789abcdef
+gws-ea alerts
+gws-ea alerts off
+```
+
+`create` asks “Is this your own assistant?” until one is chosen; the question can
+be skipped, and an unattended create answers yes with `--operator-email`. On an
+existing install use `alerts set`. Either way the chosen assistant creates a space
+named for alerts with you in it. Accept the invitation and turn on notifications
+for the space: a new problem mentions you, and Chat decides whether your phone
+shows it. The assistant neither reads nor answers there. Choosing another
+assistant creates a new space under it and leaves the old one for you to delete.
+
+A scheduled job checks every assistant every five minutes, outside all of them, so
+it also reports an assistant that has stopped. It posts one message when:
+
+- an assistant's service, host, Google sign-in, inbox or replies stop working;
+- the host logs an error, or the same warning keeps coming back;
+- one tool keeps answering with the same refusal;
+- an agent says it emailed someone and the host has no record of the email.
+
+A continuing problem is announced once, again only if it becomes much worse, and
+once more when it is over. Each line names the command that repairs it or shows
+more. An assistant turned off with `gws-ea stop` is not reported, nor is one being
+updated. `gws-ea alerts` and `gws-ea status` list what is still open and warn when
+the checks themselves have stopped.
+
+Alerts cannot reach you while the machine is offline or asleep, or while the
+chosen assistant's own Google sign-in is broken. `gws-ea status` shows both.
+
+The job runs from the checkout that last ran a `gws-ea` command which changed an
+assistant or the alerts. It starts by itself at login and stops with `alerts off`,
+or when the chosen assistant is removed.
+
+## Diagnose an assistant
+
+```sh
+gws-ea logs --id 01234567-89ab-4def-8123-456789abcdef --errors --since 2d
+gws-ea logs --id 01234567-89ab-4def-8123-456789abcdef --session sess-1766000000000-ab12cd
+```
+
+`gws-ea logs` shows what the assistant did and what went wrong without anything
+anyone wrote. Each assistant's host keeps this record for 30 days: the fixed text
+of its own warnings and errors, error codes and classes, where in the code they
+came from, which tool an agent used, how it was answered and how long it took, the
+release, and a session reference. Every word in it has to exist in the
+release's own source; anything else, such as an error message from a website, is
+written as `unlisted` with its place in the code. Names, addresses, subjects,
+message text and tool inputs are never recorded.
+
+`--session` follows one conversation, with its agent's tool calls in order.
+OpenCode and Cursor agents record no tool calls of their own, only what the host
+answered. An assistant on a release from before this record says to update it.
+
+### Read what people wrote
+
+`--raw` opens the host's own log, and `--raw --session` prints one conversation.
+Both can hold what people wrote, so they open only for your own chosen assistant
+and for one that has no principal yet. For any other assistant, its principal
+decides about one conversation at a time:
+
+```sh
+gws-ea logs share --id 01234567-89ab-4def-8123-456789abcdef \
+  --session sess-1766000000000-ab12cd --from 2026-12-18T09:00 --to 2026-12-18T13:00
+gws-ea logs --id 01234567-89ab-4def-8123-456789abcdef --raw --session sess-1766000000000-ab12cd
+```
+
+The assistant sends its principal one card naming the conversation, the window (at
+most 48 hours, and already over), what you would see and that access ends after 7
+days. Run the same `logs share` again to see the answer. After a yes, `--raw
+--session` prints that window: the messages, what the agent asked the host to do
+with its inputs, and its tool calls. It leaves out tool results, context copied
+from elsewhere and the agent's transcript, which hold things from outside the
+window, and saves no copy. A no, or no answer within two days, shows nothing. The
+assistant must be running to ask, but not to read.
+
+This governs `gws-ea`, not the disk. The raw logs, session databases and
+transcripts stay ordinary files that the machine's account can open, so whoever
+runs the machine could still read them. Before opening one for an assistant that is
+not your own, ask its principal.
+
 ## Create and continue
 
 Setup retains the assistant's and principal's first names and optional last
@@ -785,7 +873,8 @@ consent or every future human decision.
 | 75           | Busy operation                              |
 | 128 + signal | Interrupted                                 |
 
-`logs` and `ncl` keep native output and exits. Child arguments after `--` are
+`logs --raw` and `ncl` keep native output and exits, and `logs --follow` streams
+text; other `logs` output has a `--json` result with UTC times. Child arguments after `--` are
 unchanged; put child JSON flags there, as in
 `gws-ea ncl --id <full-id> -- groups list --json`. Outer no-input flags do not
 change the delegated command's interactive behavior.

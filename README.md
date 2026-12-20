@@ -51,6 +51,10 @@ Each update stages the new release beside the running assistant, dry-runs centra
 
 Use `gws-ea list` and `gws-ea status` to inspect assistants, `gws-ea start`, `stop`, and `restart` to control them (`stop` keeps an assistant off until `start`), `gws-ea alias` to configure an assistant's web email alias, and `gws-ea remove` to tear one down.
 
+### Alerts and diagnosis
+
+`gws-ea alerts set --id <instance_id>` names your own assistant, which then tells you in a Google Chat space of its own when any assistant on the machine runs into trouble. `gws-ea logs` shows what an assistant did and what went wrong without anything anyone wrote; reading another principal's conversation takes their agreement, which `gws-ea logs share` asks for. See the [operator guide](docs/gws-ea-cli.md#alerts).
+
 ### Optional connectors
 
 Install, inspect, verify, or uninstall host connectors with `gws-ea connectors <install|show|check|uninstall> <name>`:
