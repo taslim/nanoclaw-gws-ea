@@ -327,7 +327,7 @@ it.each(['declined', 'detached'])('downloads no media and reads no reaction for 
   reacted(reaction);
   await deliver!(reactionEvent(reaction));
   expect(api.calls('media/closed-voice')).toEqual([]);
-  expect(api.calls(reaction)).toEqual([]);
+  expect(api.calls(`${ROOM}/messages/closed.1/reactions`)).toEqual([]);
   expect(routed).toEqual([]);
 });
 
