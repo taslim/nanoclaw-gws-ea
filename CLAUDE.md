@@ -557,12 +557,13 @@ bash start-nanoclaw.sh  # start or restart
 
 For a GWS-EA assistant, start with `gws-ea logs --id <instance_id> --errors`, then
 `--session <reference>` to follow one conversation. Neither shows anything anyone
-wrote. An assistant that is not the operator's own (`gws-ea alerts` names theirs)
-holds another person's private life. Do not open its raw logs, transcripts or
-session databases, or run `gws-ea logs --raw` on it, unless the operator says that
-person agreed. Being able to read the files is not agreement. Once they have, `gws-ea
-logs --raw --session <reference> --since <time>` prints that one conversation and
-nothing else. See the [operator guide](docs/gws-ea-cli.md#diagnose-an-assistant).
+wrote. When that is not enough, read the raw logs and session databases of the
+operator's own assistant (`gws-ea alerts` names it) as you need them. Any other
+assistant holds another person's private life: do not open its raw logs, transcripts
+or session databases, or run `gws-ea logs --raw` on it, unless the operator explicitly
+asked you to. Then prefer `gws-ea logs --raw --session <reference> --since <time>`,
+which prints that one conversation and nothing else. See the
+[operator guide](docs/gws-ea-cli.md#diagnose-an-assistant).
 
 For a plain NanoClaw install, check these first when something goes wrong:
 

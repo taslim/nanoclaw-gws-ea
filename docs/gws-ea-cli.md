@@ -403,6 +403,10 @@ to do with its inputs, and its tool calls. It leaves out tool results, context
 copied from elsewhere and the agent's transcript, which hold things from other
 conversations, and saves no copy.
 
+A coding agent diagnosing from this repository starts with the content-free log. It
+may go on to the raw logs of the assistant you chose as your own, and opens another
+person's only when you explicitly ask.
+
 ## Create and continue
 
 Setup retains the assistant's and principal's first names and optional last
