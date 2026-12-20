@@ -702,6 +702,18 @@ export function managedResultSchema(data: ResultSchema): ResultSchema {
 }
 
 const logFacts = { time, kind: text, release: text, session: text };
+export const SHARE_DATA_SCHEMA = object(
+  {
+    instance_id: text,
+    session: text,
+    from: time,
+    to: time,
+    state: choices('asked', 'granted', 'declined'),
+    answer_by: time,
+    access_ends_at: time,
+  },
+  ['instance_id', 'session', 'from', 'to', 'state'],
+);
 export const LOGS_DATA_SCHEMA = object({
   instance_id: text,
   since: time,

@@ -23,7 +23,8 @@ export async function catalogOf(layout: InstanceLayout): Promise<DiagnosticsCata
   return releasesCatalog(await releaseRoots(layout));
 }
 
-async function sessionDirectory(layout: InstanceLayout, session: string): Promise<string | undefined> {
+/** The host's side of the session's `/workspace`. */
+export async function sessionDirectory(layout: InstanceLayout, session: string): Promise<string | undefined> {
   const root = path.join(layout.state, 'data', 'v2-sessions');
   return (await entries(root))
     .map((group) => path.join(root, group, session))

@@ -1,6 +1,7 @@
 /**
- * The `logs` command. Its default view holds nothing anyone wrote. The raw host logs can, so they open only for the
- * operator's own assistant, and for one that has no principal yet.
+ * The `logs` command. Its default view holds nothing anyone wrote. The raw host logs and conversations can, so they
+ * open only for the operator's own assistant and for one that has no principal yet. Any other assistant's principal can
+ * agree to show one conversation.
  */
 import { existsSync } from 'node:fs';
 import { lstat } from 'node:fs/promises';
@@ -26,6 +27,8 @@ import { buildToolEnvironment, type SanitizedCommand } from './process.js';
 import { readCurrent, type InstanceLayout } from './release-layout.js';
 import { managedResult, resultJson } from './result.js';
 import { hostLogFiles } from './service.js';
+import type { ShareWindow } from './share-contract.js';
+import { conversationLines, shareAnswer, type ShareAnswer } from './shared-conversation.js';
 import { GwsEaError } from './types.js';
 import { centralDatabaseFile, openWithoutSideFiles } from './verify.js';
 
@@ -33,25 +36,29 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const UNIT_MS = { m: 60_000, h: 60 * 60_000, d: DAY_MS } as const;
 const FOLLOW_MS = 1_000;
 
-function invalid(message: string): GwsEaError {
+export function invalidArgument(message: string): GwsEaError {
   return new GwsEaError('invalid_arguments', message);
+}
+
+/** A date and time as an option gives it, local unless it names its offset. */
+export function writtenTime(value: string, timezone: string): Date | undefined {
+  const written = /^(\d{4}-\d{2}-\d{2})(T\d{2}:\d{2}(?::\d{2}(?:\.\d{3})?)?(?:Z|[+-]\d{2}:\d{2})?)?$/u.exec(value);
+  const at = written ? parseZonedToUtc(`${written[1]}${written[2] ?? 'T00:00'}`, timezone) : undefined;
+  return at === undefined || Number.isNaN(at.getTime()) ? undefined : at;
 }
 
 /** A span back from now (`30m`, `6h`, `2d`), or a date and time, local unless it names its offset. */
 export function parseTime(option: string, value: string, now: Date, timezone: string): Date {
   const span = /^(\d{1,4})([mhd])$/u.exec(value);
   if (span) return new Date(now.getTime() - Number(span[1]) * UNIT_MS[span[2] as keyof typeof UNIT_MS]);
-  const written = /^(\d{4}-\d{2}-\d{2})(T\d{2}:\d{2}(?::\d{2}(?:\.\d{3})?)?(?:Z|[+-]\d{2}:\d{2})?)?$/u.exec(value);
-  const at = written ? parseZonedToUtc(`${written[1]}${written[2] ?? 'T00:00'}`, timezone) : undefined;
-  if (!at || Number.isNaN(at.getTime())) {
-    throw invalid(`--${option} takes a span such as 6h or 2d, or a time such as 2026-12-18T09:30.`);
-  }
+  const at = writtenTime(value, timezone);
+  if (!at) throw invalidArgument(`--${option} takes a span such as 6h or 2d, or a time such as 2026-12-18T09:30.`);
   return at;
 }
 
 export function sessionReference(value: string): string {
   if (!SESSION_REFERENCE.test(value)) {
-    throw invalid(
+    throw invalidArgument(
       '--session takes a session reference as an alert or log entry gives it, such as sess-1766000000000-ab12cd.',
     );
   }
@@ -108,6 +115,10 @@ async function assertLogFile(file: string, name: string): Promise<void> {
   if (!isFile) throw new GwsEaError('unsafe_log', `The ${name} ${file} is not a regular file.`);
 }
 
+function shareCommand(instanceId: string, session = '<reference>'): string {
+  return `gws-ea logs share --id ${instanceId} --session ${session} --from <time> --to <time>`;
+}
+
 /** Hands the process to `cat` or `tail -f`, so the log streams exactly as the file holds it. */
 async function rawHostLog(
   context: LogsContext,
@@ -115,12 +126,12 @@ async function rawHostLog(
   options: CommandOptions,
 ): Promise<SanitizedCommand> {
   for (const option of ['since', 'json'] as const) {
-    if (options[option]) throw invalid(`--raw streams the host's own log file and does not take --${option}.`);
+    if (options[option]) throw invalidArgument(`--raw streams the host's own log file and does not take --${option}.`);
   }
   if (!(await rawContentIsOperators(context.paths, instanceId))) {
     throw new GwsEaError(
       'principal_agreement_required',
-      `The raw logs can hold what this assistant's principal and their contacts wrote. Ask the principal to share one conversation with gws-ea logs share --id ${instanceId} --session <reference> --from <time> --to <time>.`,
+      `The raw logs can hold what this assistant's principal and their contacts wrote. Ask the principal to share one conversation with ${shareCommand(instanceId)}.`,
     );
   }
   const logs = hostLogFiles(context.paths.instanceRoot(instanceId));
@@ -132,6 +143,70 @@ async function rawHostLog(
     cwd: path.dirname(file),
     env: buildToolEnvironment(context.environment),
   };
+}
+
+function notShared(
+  instanceId: string,
+  session: string,
+  answer: Exclude<ShareAnswer, { state: 'granted' }>,
+): GwsEaError {
+  const ask = `Ask with ${shareCommand(instanceId, session)}.`;
+  switch (answer.state) {
+    case 'none':
+      return new GwsEaError(
+        'principal_agreement_required',
+        `This assistant's principal has not agreed to share this conversation. ${ask}`,
+      );
+    case 'asked':
+      return new GwsEaError('principal_agreement_required', 'The principal has not answered the request yet.');
+    case 'declined':
+      return new GwsEaError('principal_declined', 'The principal declined to share this conversation.');
+    case 'expired':
+      return new GwsEaError(
+        'principal_agreement_required',
+        `The principal did not answer the last request in time. ${ask}`,
+      );
+    case 'ended':
+      return new GwsEaError(
+        'principal_agreement_required',
+        `The principal's agreement to share this conversation has ended. ${ask}`,
+      );
+  }
+}
+
+/** Printed and never saved, with the principal's agreement checked each time. */
+async function rawConversation(
+  context: LogsContext,
+  instanceId: string,
+  session: string,
+  options: CommandOptions,
+): Promise<void> {
+  for (const option of ['errors', 'follow', 'json'] as const) {
+    if (options[option])
+      throw invalidArgument(`--raw --session prints one conversation and does not take --${option}.`);
+  }
+  const layout = context.paths.instanceLayout(instanceId);
+  const timezone = localTimezone();
+  const now = new Date();
+  const since =
+    options.since === undefined ? undefined : parseTime('since', options.since, now, timezone).toISOString();
+  let windows: readonly ShareWindow[];
+  if (await rawContentIsOperators(context.paths, instanceId)) {
+    windows = [{ from: since ?? new Date(now.getTime() - DAY_MS).toISOString(), to: now.toISOString() }];
+  } else {
+    const answer = shareAnswer(layout, session, now);
+    if (answer.state !== 'granted') throw notShared(instanceId, session, answer);
+    windows = answer.windows
+      .map(({ from, to }) => ({ from: since !== undefined && since > from ? since : from, to }))
+      .filter(({ from, to }) => from <= to);
+  }
+  const lines = await conversationLines(layout, session, windows, timezone);
+  for (const { from, to } of windows) {
+    const [start, end] = [from, to].map((time) => formatLocalStamp(new Date(time), timezone));
+    context.errorOutput(`${session} from ${start} to ${end} (${timezone}):`);
+  }
+  if (lines.length === 0) context.errorOutput('Nothing was said or done then.');
+  for (const line of lines) context.output(line);
 }
 
 export interface LogsContext {
@@ -146,11 +221,16 @@ export async function runLogsCommand(
   instanceId: string,
   options: CommandOptions,
 ): Promise<{ readonly exitCode: number } | { readonly replaceWith: SanitizedCommand }> {
+  if (options.raw && options.session !== undefined) {
+    await rawConversation(context, instanceId, sessionReference(options.session), options);
+    return { exitCode: 0 };
+  }
   if (options.raw) return { replaceWith: await rawHostLog(context, instanceId, options) };
   const json = options.json === 'true';
   const follow = options.follow === 'true';
-  if (follow && json) throw invalid('--follow prints entries as they come and does not take --json.');
-  if (follow && options.session) throw invalid('--follow shows the whole assistant and does not take --session.');
+  if (follow && json) throw invalidArgument('--follow prints entries as they come and does not take --json.');
+  if (follow && options.session)
+    throw invalidArgument('--follow shows the whole assistant and does not take --session.');
   const layout = context.paths.instanceLayout(instanceId);
   const catalog = await catalogOf(layout);
   if (catalog === undefined) {
