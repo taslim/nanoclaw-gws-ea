@@ -286,7 +286,7 @@ function messageEvent(name: string): WorkspaceEvent {
   };
 }
 
-it.each(['declined', 'detached'])('downloads no media for a %s chat', async (state) => {
+it.each(['declined', 'detached'])('downloads no media and reads no reaction for a %s chat', async (state) => {
   await runMigrations(getDb(), [chatsMigration]);
   await createAgentGroup({
     id: 'closed-chat-agent',
@@ -323,7 +323,11 @@ it.each(['declined', 'detached'])('downloads no media for a %s chat', async (sta
     }),
   );
   await deliver!(messageEvent(`${ROOM}/messages/closed.1`));
+  const reaction = `${ROOM}/messages/closed.1/reactions/r1`;
+  reacted(reaction);
+  await deliver!(reactionEvent(reaction));
   expect(api.calls('media/closed-voice')).toEqual([]);
+  expect(api.calls(reaction)).toEqual([]);
   expect(routed).toEqual([]);
 });
 
