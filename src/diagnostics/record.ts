@@ -8,11 +8,11 @@ import type { DiagnosticsCatalog } from './catalog.js';
 export const UNLISTED = 'unlisted';
 
 /** A job agent's own name can describe its job, so it is only ever `job`. */
-export const AGENT_ROLES = ['main', 'external-email', 'external-chat', 'browser', 'job', 'other'] as const;
+const AGENT_ROLES = ['main', 'external-email', 'external-chat', 'browser', 'job', 'other'] as const;
 export type AgentRole = (typeof AGENT_ROLES)[number];
 
 /** What the host was doing when it decided something no tool call shows. */
-export const OUTCOME_AREAS = ['inbox', 'email-handoff'] as const;
+const OUTCOME_AREAS = ['inbox', 'email-handoff'] as const;
 export type OutcomeArea = (typeof OUTCOME_AREAS)[number];
 
 const LOG_LEVELS = ['warn', 'error', 'fatal'] as const;

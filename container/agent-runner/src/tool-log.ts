@@ -39,7 +39,7 @@ export function toolStarted(id: string): void {
   running.set(id, Date.now());
 }
 
-/** MCP tools are named `mcp__<server>__<tool>`. A call that never started took no time. */
+/** A call that never started took no time. */
 export function toolEnded(id: string, tool: string, outcome: ToolOutcome): void {
   const now = Date.now();
   const startedAt = running.get(id) ?? now;

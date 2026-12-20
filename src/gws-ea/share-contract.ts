@@ -1,11 +1,11 @@
 /** What the sharing command and the assistant's host agree on. The table outlives releases, so both sides read it here. */
-import { isRecord } from './validation.js';
+import { canonicalTimestamp, isRecord } from './validation.js';
 
 export const SHARE_COMMAND = 'gws-ea-share-conversation';
 export const SHARES_TABLE = 'gws_ea_conversation_shares';
 
 const HOUR_MS = 60 * 60 * 1000;
-export const MAX_SHARE_WINDOW_MS = 48 * HOUR_MS;
+const MAX_SHARE_WINDOW_MS = 48 * HOUR_MS;
 
 export interface ShareWindow {
   /** ISO, UTC. Both ends are inside the window. */
@@ -19,9 +19,7 @@ export type ShareReply =
   | { readonly state: 'declined' }
   | { readonly state: 'unavailable'; readonly reason: 'no_session' | 'no_principal' | 'not_delivered' };
 
-function isTime(value: unknown): value is string {
-  return typeof value === 'string' && !Number.isNaN(Date.parse(value)) && new Date(value).toISOString() === value;
-}
+const isTime = (value: unknown): value is string => canonicalTimestamp(value) !== undefined;
 
 /** Undefined for a window no request may cover: malformed, empty, longer than the limit, or not over yet. */
 export function shareWindow(from: unknown, to: unknown, now: Date): ShareWindow | undefined {

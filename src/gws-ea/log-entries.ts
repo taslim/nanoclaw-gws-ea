@@ -90,9 +90,13 @@ function duration(milliseconds: number | undefined): string | undefined {
   return milliseconds === undefined ? undefined : `${(milliseconds / 1000).toFixed(1)}s`;
 }
 
+export function stampToSecond(date: Date, timezone: string): string {
+  return `${formatLocalStamp(date, timezone)}:${date.toISOString().slice(17, 19)}`;
+}
+
 /** `2026-12-18 09:30:05  1a2b3c4d  error    The inbox poll could not finish  GoogleApiError 503  src/…:41  sess-…` */
 export function entryLine(entry: LogEntry, timezone: string): string {
-  const time = `${formatLocalStamp(new Date(entry.time), timezone)}:${entry.time.slice(17, 19)}`;
+  const time = stampToSecond(new Date(entry.time), timezone);
   const line = (release: string | undefined, kind: string, ...facts: readonly (string | undefined)[]): string =>
     [
       time,

@@ -17,13 +17,14 @@ const UPSTREAM_ACTIONS: ReadonlySet<string> = new Set([
   'a2a_message_gate',
   'cli_command',
 ]);
-/** Actions whose module-owned settlement already tells the requesting job once. */
+/** Their module tells the requesting job once, or no job asked. */
 const TOLD_BY_THEIR_MODULE = [
   'browser_confirm_action',
   'browser_payment_status',
   'browser_purchase',
   'browser_watch_setup',
   'artifact_share_private_values',
+  'gws_ea_share_conversation',
 ];
 const WORDED = [
   'add_app',

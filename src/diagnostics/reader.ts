@@ -6,9 +6,7 @@ import { readCatalog, mergeCatalogs, type DiagnosticsCatalog } from './catalog.j
 import { parseRecord, type DiagnosticRecord } from './record.js';
 import { dayFile, recordedDays } from './writer.js';
 
-/** The next byte to read. */
 export interface RecordPosition {
-  /** `YYYY-MM-DD`, UTC. */
   readonly day: string;
   readonly offset: number;
 }

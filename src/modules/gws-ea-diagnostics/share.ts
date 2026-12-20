@@ -42,33 +42,40 @@ interface ShareRow {
   readonly access_ends_at: string | null;
 }
 
-registerApprovalHandler(SHARE_APPROVAL, {
-  async bind(approval) {
-    if (!(await reachesPrincipal(approval))) return false;
-    const payload: unknown = JSON.parse(approval.payload);
-    if (!isRecord(payload) || typeof payload.shareId !== 'string') return false;
-    const bound = await getDb().run(
-      `UPDATE ${SHARES_TABLE} SET approval_id = ? WHERE id = ? AND state = 'asked' AND approval_id IS NULL`,
-      approval.approval_id,
-      payload.shareId,
-    );
-    return bound.changes === 1;
-  },
-  async decide(approval, userId, choice) {
-    if (userId !== approval.approver_user_id || !(await reachesPrincipal(approval))) return 'refused';
-    const now = new Date();
-    const granted = choice === 'approve';
-    const decided = await getDb().run(
-      `UPDATE ${SHARES_TABLE} SET state = ?, access_ends_at = ?
+registerApprovalHandler(
+  SHARE_APPROVAL,
+  {
+    async bind(approval) {
+      if (!(await reachesPrincipal(approval))) return false;
+      const payload: unknown = JSON.parse(approval.payload);
+      if (!isRecord(payload) || typeof payload.shareId !== 'string') return false;
+      const bound = await getDb().run(
+        `UPDATE ${SHARES_TABLE} SET approval_id = ? WHERE id = ? AND state = 'asked' AND approval_id IS NULL`,
+        approval.approval_id,
+        payload.shareId,
+      );
+      return bound.changes === 1;
+    },
+    async decide(approval, userId, choice) {
+      if (userId !== approval.approver_user_id || !(await reachesPrincipal(approval))) return 'refused';
+      const now = new Date();
+      const granted = choice === 'approve';
+      const decided = await getDb().run(
+        `UPDATE ${SHARES_TABLE} SET state = ?, access_ends_at = ?
         WHERE approval_id = ? AND state = 'asked' AND answer_by > ?`,
-      granted ? 'granted' : 'declined',
-      granted ? new Date(now.getTime() + ACCESS_DAYS * DAY_MS).toISOString() : null,
-      approval.approval_id,
-      now.toISOString(),
-    );
-    return decided.changes === 1 ? 'accepted' : 'ignored';
+        granted ? 'granted' : 'declined',
+        granted ? new Date(now.getTime() + ACCESS_DAYS * DAY_MS).toISOString() : null,
+        approval.approval_id,
+        now.toISOString(),
+      );
+      return decided.changes === 1 ? 'accepted' : 'ignored';
+    },
   },
-});
+  {
+    // The operator asked, not main.
+    rejectionNote: () => null,
+  },
+);
 
 registerApprovalResolvedHandler(async ({ approval, outcome }) => {
   if (approval.action !== SHARE_APPROVAL || outcome === 'approve' || outcome === 'reject') return;

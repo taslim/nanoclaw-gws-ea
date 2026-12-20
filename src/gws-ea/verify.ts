@@ -421,7 +421,7 @@ export function centralDatabaseFile(stateRoot: string): string {
   return path.join(path.resolve(stateRoot), 'data', 'v2.db');
 }
 
-function hasTable(database: Database.Database, name: string): boolean {
+export function hasTable(database: Database.Database, name: string): boolean {
   return database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined;
 }
 

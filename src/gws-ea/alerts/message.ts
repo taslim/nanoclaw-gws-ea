@@ -106,7 +106,10 @@ const HEADINGS: readonly (readonly [Announcement['change'], string])[] = [
 
 function bullet({ change, problems }: Entry, nameOf: (instanceId: string) => string): string {
   const [first, ...others] = problems;
-  const names = problems.map(({ instance_id }) => `*${nameOf(instance_id)}*`).join(', ');
+  const names = problems
+    .map(({ instance_id }) => `*${nameOf(instance_id)}*`)
+    .sort()
+    .join(', ');
   const what = words(first.subject, others.length === 0 ? sightings(first) : undefined);
   if (change === 'cleared') return `• ${names}: ${what}`;
   const command = others.length === 0 ? problemCommand(first) : ['gws-ea', 'alerts'];

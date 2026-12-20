@@ -6,7 +6,7 @@ import { DIAGNOSTICS_DIRECTORY, dayFile } from '../../diagnostics/writer.js';
 import type { InstanceLayout } from '../release-layout.js';
 
 export const LISTED_TEXT = 'The inbox poll could not finish';
-export const LISTED_CODES = ['claimed_email_not_sent', 'handoff_unsettled', 'invalid_grant', 'not_actionable'] as const;
+const LISTED_CODES = ['claimed_email_not_sent', 'handoff_unsettled', 'invalid_grant', 'not_actionable'] as const;
 
 /** A release that keeps a record, as its build leaves it. */
 export async function writeReleaseCatalog(layout: InstanceLayout, release: string): Promise<void> {

@@ -354,20 +354,19 @@ describe('managed machine results', () => {
   });
 
   it('rejects outer JSON before delegating ncl', async () => {
-    const command = 'ncl';
     const paths = await testPaths();
     const io = lines();
-    const { exitCode, replacement } = await runReplacing([command, '--id', randomUUID(), '--json'], {
+    const { exitCode, replacement } = await runReplacing(['ncl', '--id', randomUUID(), '--json'], {
       paths,
       ...io.runtime,
     });
     expect(exitCode).toBe(2);
     expect(replacement).toBeUndefined();
     expect(JSON.parse(io.out.join('\n'))).toMatchObject({
-      command,
+      command: 'ncl',
       outcome: 'failed',
       changed: false,
-      error: { code: 'invalid_arguments', message: `${command} does not support --json.` },
+      error: { code: 'invalid_arguments', message: 'ncl does not support --json.' },
     });
   });
 });

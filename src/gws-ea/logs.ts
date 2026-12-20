@@ -30,7 +30,7 @@ import { hostLogFiles } from './service.js';
 import type { ShareWindow } from './share-contract.js';
 import { conversationLines, shareAnswer, type ShareAnswer } from './shared-conversation.js';
 import { GwsEaError } from './types.js';
-import { centralDatabaseFile, openWithoutSideFiles } from './verify.js';
+import { centralDatabaseFile, hasTable, openWithoutSideFiles } from './verify.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const UNIT_MS = { m: 60_000, h: 60 * 60_000, d: DAY_MS } as const;
@@ -87,10 +87,10 @@ function hasPrincipal(layout: InstanceLayout): boolean {
   try {
     const db = openWithoutSideFiles(file);
     try {
-      const table = db
-        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'gws_ea_principal_users'")
-        .get();
-      return table !== undefined && db.prepare('SELECT 1 FROM gws_ea_principal_users LIMIT 1').get() !== undefined;
+      return (
+        hasTable(db, 'gws_ea_principal_users') &&
+        db.prepare('SELECT 1 FROM gws_ea_principal_users LIMIT 1').get() !== undefined
+      );
     } finally {
       db.close();
     }

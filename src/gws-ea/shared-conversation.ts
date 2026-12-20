@@ -7,13 +7,13 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 
 import { readToolLog } from '../diagnostics/tool-log.js';
-import { formatLocalStamp, parseZonedToUtc } from '../timezone.js';
-import { catalogOf, entryLine, sessionDirectory } from './log-entries.js';
+import { parseZonedToUtc } from '../timezone.js';
+import { catalogOf, entryLine, sessionDirectory, stampToSecond } from './log-entries.js';
 import type { InstanceLayout } from './release-layout.js';
 import { SHARES_TABLE, type ShareWindow } from './share-contract.js';
 import { GwsEaError } from './types.js';
 import { isRecord } from './validation.js';
-import { centralDatabaseFile, openWithoutSideFiles } from './verify.js';
+import { centralDatabaseFile, hasTable, openWithoutSideFiles } from './verify.js';
 
 const MESSAGES_IN = `SELECT timestamp, kind, content FROM messages_in
   WHERE kind IN ('chat', 'chat-sdk', 'task')
@@ -52,8 +52,7 @@ export function shareAnswer(layout: InstanceLayout, session: string, now: Date):
   const db = openWithoutSideFiles(file);
   let shares: StoredShare[];
   try {
-    const table = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(SHARES_TABLE);
-    if (table === undefined) return { state: 'none' };
+    if (!hasTable(db, SHARES_TABLE)) return { state: 'none' };
     shares = db
       .prepare<[string], StoredShare>(
         `SELECT window_from, window_to, state, answer_by, access_ends_at FROM ${SHARES_TABLE}
@@ -114,9 +113,8 @@ function moment(direction: 'received' | 'sent', row: MessageRow, timezone: strin
   if (Number.isNaN(date.getTime())) return undefined;
   const content = contentOf(row.content);
   const request = row.kind === 'system' && typeof content.action === 'string';
-  const time = `${formatLocalStamp(date, timezone)}:${date.toISOString().slice(17, 19)}`;
   const heading = request ? `asked     ${visible(String(content.action))}` : `${direction.padEnd(8)}  ${row.kind}`;
-  return { at: date.getTime(), lines: [`${time}  ${heading}`, ...bodyLines(content)] };
+  return { at: date.getTime(), lines: [`${stampToSecond(date, timezone)}  ${heading}`, ...bodyLines(content)] };
 }
 
 function mailboxRows(file: string, query: string): MessageRow[] {

@@ -33,6 +33,7 @@ import path from 'node:path';
 
 import { formatLocalTime } from '../timezone.js';
 import { errorCode } from '../community-portal/errors.js';
+import { localTimezone } from './log-entries.js';
 import { requestShare, shareRequestLine } from './share-request.js';
 import { READ_ONLY_COMMANDS, targetInstance, type CommandEnd } from './cli-read-only.js';
 import { observeAssistantHealth } from './status.js';
@@ -123,7 +124,6 @@ import {
   type RemovalPreview,
 } from './remove.js';
 import {
-  localTimezone,
   rollBack,
   rollbackPreviewLines,
   type RollbackOutcome,
