@@ -951,7 +951,7 @@ describe('DB-visible sends gate the nudge', () => {
   });
 
   it('an account left for main then a closing note gets a nudge that asks for no re-send, and done sends nothing', async () => {
-    const pushes = await closingLineThenDone(tellMain, { account: 'Juno Hale confirmed Tuesday at 12:30.' });
+    const pushes = await closingLineThenDone(tellMain, { emailed: false, account: 'Juno Hale confirmed Tuesday at 12:30.' });
 
     expect(nudges(pushes)).toHaveLength(1);
     expect(pushes[0]).not.toContain('re-send');
@@ -967,7 +967,7 @@ describe('DB-visible sends gate the nudge', () => {
     seedDest();
     async function* events(): AsyncGenerator<ProviderEvent> {
       yield { type: 'init', continuation: 's1' };
-      await requestAnswered(tellMain, { account: 'Juno Hale confirmed Tuesday at 12:30.' }, true);
+      await requestAnswered(tellMain, { emailed: false, account: 'Juno Hale confirmed Tuesday at 12:30.' }, true);
       yield { type: 'result', text: '<internal>Account left for main.</internal>' };
     }
     const { query, pushes } = makeStubQuery(events());
