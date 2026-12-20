@@ -84,10 +84,12 @@ const exists = (file: string): Promise<boolean> =>
     () => false,
   );
 
-describe.each(['darwin', 'linux'] as const)('the alerts job on %s', (platform) => {
+// As root the Linux job belongs to the system, so these would write to the machine's own /etc/systemd.
+const PLATFORMS = process.getuid?.() === 0 ? (['darwin'] as const) : (['darwin', 'linux'] as const);
+
+describe.each(PLATFORMS)('the alerts job on %s', (platform) => {
   beforeEach(() => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue(platform);
-    vi.spyOn(process, 'getuid').mockReturnValue(501);
   });
 
   it('runs a check every five minutes from the operator’s checkout, with Node where this command found it', async () => {
