@@ -7,9 +7,9 @@ import {
   readServiceDefinition,
   removeMachineService,
   startMachineService,
-  writeServiceDefinition,
   type MachineService,
   type MachineServiceControl,
+  type ServiceDefinitionFile,
 } from '../machine-service.js';
 import { CONTROL_PLANE_ROOT, type ControlPlanePaths } from '../paths.js';
 import { buildToolEnvironment, runSanitizedCommandOutcome, type SanitizedCommandOutcomeRunner } from '../process.js';
@@ -26,18 +26,13 @@ export interface AlertsJobDependencies {
   readonly toolRoot?: string;
 }
 
-interface JobFile {
-  readonly file: string;
-  readonly definition: string;
-}
-
 /** Node may come first on PATH through a version manager's folder for one shell, so the job names its own. */
 function jobPath(): string {
   const operators = (buildToolEnvironment().PATH ?? '').split(path.delimiter).filter((entry) => path.isAbsolute(entry));
   return [...new Set([path.dirname(process.execPath), ...operators])].join(path.delimiter);
 }
 
-function jobFiles(paths: ControlPlanePaths, service: MachineService, toolRoot: string): JobFile[] {
+function jobFiles(paths: ControlPlanePaths, service: MachineService, toolRoot: string): ServiceDefinitionFile[] {
   const log = alertsFile(paths, 'job.log');
   const input = {
     programArguments: [path.join(toolRoot, 'bin', 'gws-ea'), 'alerts', 'run'],
@@ -86,11 +81,9 @@ export async function refreshAlertsJob(
       if ((await readServiceDefinition(service.definitionFile)) !== undefined) await removeMachineService(control);
       return;
     }
-    let changed = false;
-    for (const { file, definition } of jobFiles(paths, service, dependencies.toolRoot ?? CONTROL_PLANE_ROOT)) {
-      if ((await readServiceDefinition(file)) === definition) continue;
-      await writeServiceDefinition(file, definition);
-      changed = true;
+    const changed: ServiceDefinitionFile[] = [];
+    for (const wanted of jobFiles(paths, service, dependencies.toolRoot ?? CONTROL_PLANE_ROOT)) {
+      if ((await readServiceDefinition(wanted.file)) !== wanted.definition) changed.push(wanted);
     }
     await startMachineService(control, changed);
   });

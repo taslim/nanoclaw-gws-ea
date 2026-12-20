@@ -784,7 +784,7 @@ describe("external-email's reply by email_send", () => {
     // Gmail keeps the email, then answers nothing: the send stays pending.
     gmail.sendFailures.push({ accepted: true, status: 503, thenDown: true });
     await expect(inbox.adapter.deliver(INBOX_PLATFORM_ID, key, message)).rejects.toThrow(
-      'Gmail could not be asked whether it holds the email',
+      'Whether the email went could not be confirmed',
     );
     expect(gmail.sent).toHaveLength(1);
 
@@ -823,10 +823,25 @@ describe("external-email's reply by email_send", () => {
     const { key, session } = await arrives({ threadId: 'g-1', from: SAM, body: 'Next week?' });
     gmail.sendFailures.push({ accepted: true, status: 503, thenDown: true });
     expect(refusalOf(await emailSend(session, { text: 'Tuesday works.' }))).toBe(
-      'Gmail stopped answering before it confirmed your email, so it may have gone out. Do not send it again; report it as unconfirmed.',
+      'Your email could not be confirmed as sent, so it may have gone out. Do not send it again; report it as unconfirmed.',
     );
     expect(gmail.sent).toHaveLength(1);
     expect(await outsideSends(key)).toMatchObject({ last: { confirmed: false }, sentSinceHandoff: true });
+  });
+
+  it('keeps the send to be found again when Gmail took it and saving that failed', async () => {
+    const { key, session } = await arrives({ threadId: 'g-1', from: SAM, body: 'Next week?' });
+    await getDb().exec(
+      "CREATE TRIGGER full_disk BEFORE UPDATE ON gws_ea_thread_sends BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+    );
+    const request = 'act-unsaved';
+    expect(refusalOf(await emailSend(session, { text: 'Tuesday works.' }, {}, request))).toMatch(
+      /may have gone out\. Do not send it again/u,
+    );
+    await getDb().exec('DROP TRIGGER full_disk');
+    const message = { kind: 'chat', content: { text: 'Tuesday works.', request } };
+    expect(await inbox.adapter.deliver(INBOX_PLATFORM_ID, key, message)).toBe(gmail.sent[0].id);
+    expect(gmail.sent).toHaveLength(1);
   });
 
   it('says the email was not sent, and to report it, when Gmail took none of the tries', async () => {

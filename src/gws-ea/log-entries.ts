@@ -74,6 +74,9 @@ export async function readLog(layout: InstanceLayout, catalog: DiagnosticsCatalo
   const records = selected(read.records, query);
   const { session } = query;
   const directory = session === undefined ? undefined : await sessionDirectory(layout, session);
+  if (session !== undefined && directory === undefined && !read.records.some((record) => record.session === session)) {
+    throw new GwsEaError('unknown_session', `This assistant has no session ${session}.`);
+  }
   const tools = directory === undefined ? undefined : readToolLog(directory, catalog);
   const calls = (tools?.calls ?? [])
     .map((call): CallEntry => ({ kind: 'call', session: session ?? '', ...call }))

@@ -122,7 +122,12 @@ async function runLocked(
         message: 'The message could not be sent.',
       });
       const since = previous.posting.state === 'failing' ? previous.posting.since : at;
-      await writeAlertsState(paths, { ...previous, posting: { state: 'failing', code, since } });
+      await writeAlertsState(paths, {
+        ...previous,
+        posting: { state: 'failing', code, since },
+        // An assistant first seen now is read from here on; the others are read again from where they were.
+        assistants: { ...assistants, ...previous.assistants },
+      });
       return { state: 'unposted', code, message };
     }
   }

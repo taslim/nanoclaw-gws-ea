@@ -291,6 +291,32 @@ describe('CodexProvider active turns', () => {
     }
   });
 
+  it('logs a call its turn never saw finish as failed', async () => {
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-tool-log-'));
+    process.env.NANOCLAW_HEARTBEAT_PATH = path.join(workspace, '.heartbeat');
+    try {
+      const fake = createFakeCodexRuntime();
+      const query = createCodexProvider({}, fake.runtime).query({ prompt: 'prompt', cwd: workspace });
+      const collect = collectEvents(query.events, []);
+      await waitFor(() => fake.startCalls.length === 1);
+      const done = { id: 'call_1', type: 'imageView' };
+      fake.notify('item/started', { item: done });
+      fake.notify('item/completed', { item: done });
+      fake.notify('item/started', { item: { id: 'call_2', type: 'commandExecution' } });
+      fake.crashServer(new Error('Codex app-server exited: code=1 signal=null'));
+      await collect.catch(() => {});
+
+      const lines = fs.readFileSync(path.join(workspace, '.tool-log.jsonl'), 'utf8').trimEnd().split('\n');
+      expect(lines.map((line) => JSON.parse(line) as unknown)).toEqual([
+        expect.objectContaining({ tool: 'imageView', outcome: 'ok' }),
+        expect.objectContaining({ tool: 'commandExecution', outcome: 'failed' }),
+      ]);
+    } finally {
+      delete process.env.NANOCLAW_HEARTBEAT_PATH;
+      fs.rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
   it('ends the turn immediately with the real cause when the app-server dies mid-turn', async () => {
     const fake = createFakeCodexRuntime();
     const provider = createCodexProvider({}, fake.runtime);

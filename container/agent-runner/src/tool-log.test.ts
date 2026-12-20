@@ -162,6 +162,14 @@ it('starts a new file at the cap and keeps one previous file', async () => {
   ).toEqual(['.tool-log.jsonl', '.tool-log.previous.jsonl']);
 });
 
+it('never writes a negative duration when the clock is set back', async () => {
+  await start('a', 'Bash');
+  setSystemTime(START - 5_000);
+  await succeed('a', 'Bash');
+
+  expect(entries()).toEqual([{ time: '2026-11-02T09:00:00.000Z', tool: 'Bash', outcome: 'ok', durationMs: 0 }]);
+});
+
 it('lets the call through when the log cannot be written', async () => {
   fs.mkdirSync(logFile());
 

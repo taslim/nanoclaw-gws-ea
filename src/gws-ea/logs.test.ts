@@ -208,6 +208,14 @@ describe('gws-ea logs', () => {
     expect((await logs()).err.join('\n')).not.toContain('tool log');
   });
 
+  it('says when the assistant has no such session', async () => {
+    await writeReleaseCatalog(layout, RELEASE);
+    await writeRecords(layout, [answer(ago(1), 'email_send')]);
+    const { code, err } = await logs('--session', OTHER);
+    expect(code).toBe(1);
+    expect(err.join('\n')).toContain(`no session ${OTHER}`);
+  });
+
   it('shows nothing a line holds beyond the listed values', async () => {
     await writeReleaseCatalog(layout, RELEASE);
     await writeRecords(layout, [
@@ -383,9 +391,19 @@ describe('one conversation in words', () => {
 
   it("shows another person's text as text, whatever it tries on the terminal", async () => {
     await writeReleaseCatalog(layout, RELEASE);
-    await conversation(THREAD, { received: [{ content: { text: 'hi\u001b[2J\u202e\u009b', sender: 'R\u0007' } }] });
+    await conversation(THREAD, {
+      received: [{ content: { text: 'hi\u001b[2J\u202e\u009b', sender: 'R\u0007' } }],
+      sent: [{ kind: 'chat\u001b[2J', content: { text: 'hello' } }],
+    });
     const { out } = await read();
-    expect(out.slice(1)).toEqual(['    R\\u0007:', '    hi\\u001b[2J\\u202e\\u009b']);
+    expect(out.slice(1, 3)).toEqual(['    R\\u0007:', '    hi\\u001b[2J\\u202e\\u009b']);
+    expect(out.slice(3).join('\n')).toContain('chat\\u001b[2J');
+  });
+
+  it('shows the tools used when no release on disk lists them', async () => {
+    await conversation(THREAD, { calls: [{ time: LATER, tool: 'Read', outcome: 'ok', durationMs: 10 }] });
+    const { out } = await read();
+    expect(out).toEqual([expect.stringContaining('Read  ok')]);
   });
 
   it('shows the last day when no start is given', async () => {

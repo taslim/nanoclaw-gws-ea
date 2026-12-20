@@ -250,22 +250,18 @@ export async function main(argv: readonly string[], options: { readonly interact
   const hostStatus = await loadHostStatus();
   const providerSetup = toolProviderSetup(providers);
   const checkout = toolCheckout();
-  if (!interactive) {
-    return runCli(argv, {
-      collectCreateInputs,
-      upsertEnvVars,
-      hostStatus,
-      serviceHelpers,
-      toolProviderSetup: providerSetup,
-      toolCheckout: checkout,
-    });
-  }
-  return runCli(argv, {
+  const runtime: CliRuntime = {
+    collectCreateInputs,
     upsertEnvVars,
     hostStatus,
     serviceHelpers,
     toolProviderSetup: providerSetup,
     toolCheckout: checkout,
+    refreshAlertsJob,
+  };
+  if (!interactive) return runCli(argv, runtime);
+  return runCli(argv, {
+    ...runtime,
     presenter: createTerminalPresenter(),
     prompts: terminalPrompts(providers),
     readWebManagementToken: async () => {
@@ -277,11 +273,9 @@ export async function main(argv: readonly string[], options: { readonly interact
       if (p.isCancel(token)) throw new GwsEaError('cancelled', 'Web installation cancelled.');
       return token;
     },
-    collectCreateInputs,
     checkPrerequisites: (request, interaction) => ensurePrerequisites(request, interaction),
     confirmRemoval: async (preview) =>
       (await p.confirm({ message: removalQuestion(preview), initialValue: false, output: process.stderr })) === true,
-    refreshAlertsJob,
     confirmOperatorAssistant: async (principalAddress) =>
       (await p.confirm({
         message: `Is this your own assistant? ${operatorChoiceEffect(principalAddress)}`,

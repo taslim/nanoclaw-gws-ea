@@ -61,6 +61,11 @@ export function readServiceDefinition(file: string): Promise<string | undefined>
   });
 }
 
+export interface ServiceDefinitionFile {
+  readonly file: string;
+  readonly definition: string;
+}
+
 export async function writeServiceDefinition(file: string, definition: string): Promise<void> {
   await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
   await writePrivateTextFile(file, definition);
@@ -101,12 +106,13 @@ function systemctl(control: MachineServiceControl, args: readonly string[]): Ret
   return invoke(control, 'systemctl', [...(control.service.manager === 'systemd-user' ? ['--user'] : []), ...args]);
 }
 
-function unitOf({ service, timerFile }: MachineServiceControl): string {
-  return timerFile === undefined ? `${service.label}.service` : path.basename(timerFile);
-}
+const serviceUnit = ({ service }: MachineServiceControl): string => `${service.label}.service`;
 
-/** Starts it unless it already runs; `changed` makes the manager read its definition again. */
-export async function startMachineService(control: MachineServiceControl, changed: boolean): Promise<void> {
+/** Starts it unless it already runs. `replacing` takes effect now, whether or not it runs. */
+export async function startMachineService(
+  control: MachineServiceControl,
+  replacing: readonly ServiceDefinitionFile[] = [],
+): Promise<void> {
   const { name, service } = control;
   const failed = new GwsEaError(`${name.code}_failed`, `The ${name.title} could not start.`);
   if (service.manager === 'launchd') {
@@ -114,7 +120,7 @@ export async function startMachineService(control: MachineServiceControl, change
     const target = `${domain}/${service.label}`;
     const loaded = async (): Promise<boolean> => (await invoke(control, 'launchctl', ['print', target])).exitCode === 0;
     let running = await loaded();
-    if (running && changed) {
+    if (running && replacing.length > 0) {
       await invoke(control, 'launchctl', ['bootout', target]);
       for (let poll = 0; running && poll < UNLOAD_POLLS; poll += 1) {
         running = await loaded();
@@ -122,13 +128,17 @@ export async function startMachineService(control: MachineServiceControl, change
       }
       if (running) throw failed;
     }
+    // Only once the old one has gone: the file on disk is how the next run knows whether it did.
+    for (const { file, definition } of replacing) await writeServiceDefinition(file, definition);
     if (!running && (await invoke(control, 'launchctl', ['bootstrap', domain, service.definitionFile])).exitCode !== 0)
       throw failed;
     return;
   }
+  for (const { file, definition } of replacing) await writeServiceDefinition(file, definition);
+  const unit = control.timerFile === undefined ? serviceUnit(control) : path.basename(control.timerFile);
   if (
     (await systemctl(control, ['daemon-reload'])).exitCode !== 0 ||
-    (await systemctl(control, ['enable', '--now', unitOf(control)])).exitCode !== 0
+    (await systemctl(control, ['enable', '--now', unit])).exitCode !== 0
   )
     throw failed;
 }
@@ -153,15 +163,18 @@ async function stop(control: MachineServiceControl): Promise<void> {
       throw unproven;
     return;
   }
-  const unit = unitOf(control);
-  const stopped = await systemctl(control, ['disable', '--now', unit]);
-  const observed = await systemctl(control, ['show', unit, '--property=LoadState', '--property=ActiveState']);
-  if (
-    observed.exitCode !== 0 ||
-    !/^ActiveState=(?:inactive|failed)$/mu.test(observed.stdout) ||
-    (stopped.exitCode !== 0 && !/^LoadState=not-found$/mu.test(observed.stdout))
-  )
-    throw unproven;
+  // A timer first, so it cannot start again the run that is stopped next.
+  const units = [...(control.timerFile === undefined ? [] : [path.basename(control.timerFile)]), serviceUnit(control)];
+  for (const unit of units) {
+    const stopped = await systemctl(control, ['disable', '--now', unit]);
+    const observed = await systemctl(control, ['show', unit, '--property=LoadState', '--property=ActiveState']);
+    if (
+      observed.exitCode !== 0 ||
+      !/^ActiveState=(?:inactive|failed)$/mu.test(observed.stdout) ||
+      (stopped.exitCode !== 0 && !/^LoadState=not-found$/mu.test(observed.stdout))
+    )
+      throw unproven;
+  }
 }
 
 export async function removeMachineService(control: MachineServiceControl): Promise<void> {

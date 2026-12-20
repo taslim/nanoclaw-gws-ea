@@ -195,6 +195,21 @@ describe('an alerts pass', () => {
     });
   });
 
+  it('reads an assistant from when it was first seen, even when that pass could not post', async () => {
+    const juno = await assistant('Juno');
+    await alertThrough(juno);
+    await pass();
+    await failed(juno);
+    google.postRefusal = { status: 403, message: 'Private words from Google' };
+    const remy = await assistant('Remy');
+    await pass();
+    await failed(remy);
+    google.postRefusal = undefined;
+    await pass();
+    expect(texts()).toHaveLength(1);
+    expect(texts()[0]).toContain('*Juno*, *Remy*');
+  });
+
   it('posts nothing a record may not hold, nor what a health check said', async () => {
     const juno = await assistant('Juno');
     await alertThrough(juno);

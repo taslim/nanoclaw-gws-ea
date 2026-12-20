@@ -972,7 +972,6 @@ async function startConnector(
     if (stored === undefined) await writeServiceDefinition(connector.definitionFile, definition);
     await startMachineService(
       webConnectorControl(files, connector, dependencies.runCommand ?? runSanitizedCommandOutcome),
-      false,
     );
   });
 }

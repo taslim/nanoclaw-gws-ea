@@ -98,10 +98,13 @@ async function searchSent(
   return undefined;
 }
 
-/** Gmail stopped answering before it could say whether it holds the email, so the email may have gone. */
+/**
+ * The email may have gone: Gmail stopped answering before it could say, or took it and the record of that failed. The
+ * send stays pending, which is how a replay finds it.
+ */
 export class SendUnconfirmedError extends Error {
   constructor(cause: unknown) {
-    super('Gmail could not be asked whether it holds the email', { cause });
+    super('Whether the email went could not be confirmed', { cause });
     this.name = 'SendUnconfirmedError';
   }
 }
@@ -179,7 +182,9 @@ async function completeSend(
     send,
     { gmailMessageId: sent.id, gmailThreadId: sent.threadId, rfcMessageId: held ?? send.rfcMessageId },
     at,
-  );
+  ).catch((cause: unknown) => {
+    throw new SendUnconfirmedError(cause);
+  });
   log.info('Email sent', { threadKey: send.scope.threadKey, side: send.scope.side, gmailMessageId: sent.id });
   return sent.id;
 }

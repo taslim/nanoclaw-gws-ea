@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { runCli, type CliRuntime } from '../cli.js';
+import { parseInvocation } from '../command-parser.js';
 import { provisionInstalledConnectors } from '../connector-provisioning.js';
 import type { CreateSetupAnswers } from '../create-input.js';
 import { withInstanceOperation } from '../journal.js';
@@ -21,6 +22,8 @@ import { expectResultContract } from '../testing/result-contract.js';
 import { readAlertsChoice, type AlertsChoice } from './config.js';
 import { OPERATOR_SPACE_DESCRIPTION } from './marker.js';
 import { operatorSpaceCompatibility } from './space.js';
+import { PASS_DEADLINE_MS } from './thresholds.js';
+import { alertsNextActions } from './view.js';
 import { GwsEaError } from '../types.js';
 
 const roots: string[] = [];
@@ -40,6 +43,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
 });
 
@@ -265,6 +269,19 @@ describe('showing alerts and turning them off', () => {
   });
 });
 
+it('takes a common option on either side of an alerts subcommand', () => {
+  expect(parseInvocation(['alerts', '--json', 'run']).definition.path).toEqual(['alerts', 'run']);
+  expect(parseInvocation(['alerts', '--json']).definition.path).toEqual(['alerts']);
+  expect(() => parseInvocation(['alerts', '--json', 'walk'])).toThrow();
+});
+
+it('names the way to another space when Google leaves the operator out of the first', () => {
+  expect(alertsNextActions('11111111-1111-4111-8111-111111111111', 'operator_not_found')).toEqual([
+    { kind: 'command', argv: ['gws-ea', 'alerts', 'off'] },
+    { kind: 'command', argv: ['gws-ea', 'alerts', 'set', '--id', '11111111-1111-4111-8111-111111111111'] },
+  ]);
+});
+
 describe('the scheduled checks', () => {
   it('start once there is a space and stop when alerts are turned off', async () => {
     const id = await createdAssistant(paths);
@@ -297,6 +314,22 @@ describe('the scheduled checks', () => {
     expect(exitCode).toBe(0);
     expect(jobRefreshes).toEqual(['off']);
     expect(said.join('\n')).toContain('The alerts job could not start.');
+  });
+
+  it('end with a result a script can read when a check runs out of time', async () => {
+    const scheduled = globalThis.setTimeout;
+    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((run: () => void, after?: number) => {
+      if (after !== PASS_DEADLINE_MS) return scheduled(run, after);
+      run();
+      return undefined;
+    }) as typeof setTimeout);
+    const exit = vi.spyOn(process, 'exit').mockReturnValue(undefined as never);
+    const out: string[] = [];
+    await runCli(['alerts', 'run', '--json'], { paths, stdout: (line) => out.push(line), stderr: () => undefined });
+    expect(exit).toHaveBeenCalledWith(1);
+    const result: unknown = JSON.parse(out[0]);
+    expectResultContract('alerts run', result);
+    expect(result).toMatchObject({ outcome: 'failed', error: { code: 'check_timed_out' } });
   });
 
   it('say when nothing is there to check for', async () => {

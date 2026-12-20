@@ -6,6 +6,7 @@
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 
+import { mergeCatalogs } from '../diagnostics/catalog.js';
 import { readToolLog } from '../diagnostics/tool-log.js';
 import { parseZonedToUtc } from '../timezone.js';
 import { catalogOf, entryLine, sessionDirectory, stampToSecond } from './log-entries.js';
@@ -71,7 +72,9 @@ function moment(direction: 'received' | 'sent', row: MessageRow, timezone: strin
   if (Number.isNaN(date.getTime())) return undefined;
   const content = contentOf(row.content);
   const request = row.kind === 'system' && typeof content.action === 'string';
-  const heading = request ? `asked     ${visible(String(content.action))}` : `${direction.padEnd(8)}  ${row.kind}`;
+  const heading = request
+    ? `asked     ${visible(String(content.action))}`
+    : `${direction.padEnd(8)}  ${visible(row.kind)}`;
   return { at: date.getTime(), lines: [`${stampToSecond(date, timezone)}  ${heading}`, ...bodyLines(content)] };
 }
 
@@ -96,8 +99,9 @@ export async function conversationLines(
   if (directory === undefined) {
     throw new GwsEaError('unknown_session', `This assistant has no session ${session}.`);
   }
-  const catalog = await catalogOf(layout);
-  const calls = (catalog === undefined ? undefined : readToolLog(directory, catalog))?.calls ?? [];
+  // With no release that lists its tools, the calls still show, the host's own without their names.
+  const catalog = (await catalogOf(layout)) ?? mergeCatalogs([]);
+  const calls = readToolLog(directory, catalog)?.calls ?? [];
   return [
     ...mailboxRows(path.join(directory, 'inbound.db'), MESSAGES_IN).map((row) => moment('received', row, timezone)),
     ...mailboxRows(path.join(directory, 'outbound.db'), MESSAGES_OUT).map((row) => moment('sent', row, timezone)),

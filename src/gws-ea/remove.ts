@@ -754,6 +754,16 @@ export async function removeAssistant(
   }
 }
 
+/** Settings nobody can read must not leave an assistant half removed. Refreshing the alerts job then says so. */
+async function turnOffItsAlerts(paths: ControlPlanePaths, instanceId: string): Promise<boolean> {
+  try {
+    return (await turnAlertsOff(paths, instanceId)).changed;
+  } catch (error) {
+    if (error instanceof GwsEaError && error.code === 'invalid_alerts_config') return false;
+    throw error;
+  }
+}
+
 async function removeLocked(
   paths: ControlPlanePaths,
   instanceId: string,
@@ -1058,7 +1068,7 @@ async function removeLocked(
         : { ...current, completed: { ...current.completed, [resource]: new Date().toISOString() } },
     );
   }
-  const alertsOff = (await turnAlertsOff(paths, instanceId)).changed;
+  const alertsOff = await turnOffItsAlerts(paths, instanceId);
   await releaseInstanceReservation(paths, releaseReservation);
   const retained = receipt.abandoned.web !== undefined;
   if (!retained) await removePrivateFile(file);

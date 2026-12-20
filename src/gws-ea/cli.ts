@@ -2547,7 +2547,12 @@ export async function runCli(args: readonly string[], runtime: CliRuntime = {}):
           case 'run': {
             const { serviceHelpers, hostStatus } = runtime;
             const deadline = setTimeout(() => {
-              errorOutput('The check took too long and was stopped; the next one starts over.');
+              const error = new GwsEaError(
+                'check_timed_out',
+                'The check took too long and was stopped; the next one starts over.',
+              );
+              errorOutput(error.message);
+              emitResult(managedResult(commandPath, { outcome: 'failed', changed: null, error }));
               process.exit(EXIT_CODES.failed);
             }, PASS_DEADLINE_MS);
             try {

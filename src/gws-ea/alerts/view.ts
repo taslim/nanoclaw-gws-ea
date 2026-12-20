@@ -108,6 +108,9 @@ export function alertsNextActions(instanceId: string, reason: string): readonly 
       return [command('update')];
     case 'sign_in_needed':
       return [command('connect-google'), command('alerts', 'set')];
+    // Trying again returns the same space, so only a new choice gets another one.
+    case 'operator_not_found':
+      return [{ kind: 'command', argv: ['gws-ea', 'alerts', 'off'] }, command('alerts', 'set')];
     default:
       return [command('alerts', 'set')];
   }

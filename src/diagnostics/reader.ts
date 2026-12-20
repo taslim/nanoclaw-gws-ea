@@ -16,18 +16,26 @@ export interface RecordsRead {
   readonly next: RecordPosition;
 }
 
+const isMissing = (error: unknown): boolean => error instanceof Error && 'code' in error && error.code === 'ENOENT';
+
 function daysIn(directory: string): string[] {
   try {
     return recordedDays(fs.readdirSync(directory));
   } catch (error) {
-    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return [];
+    if (isMissing(error)) return [];
     throw error;
   }
 }
 
-/** Whole lines only: the host may be writing the last one. */
+/** Whole lines only: the host may be writing the last one. None from a day the host deleted since it was listed. */
 function linesFrom(file: string, offset: number): { readonly lines: readonly string[]; readonly end: number } {
-  const descriptor = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  let descriptor: number;
+  try {
+    descriptor = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  } catch (error) {
+    if (isMissing(error)) return { lines: [], end: offset };
+    throw error;
+  }
   try {
     const { size } = fs.fstatSync(descriptor);
     if (size <= offset) return { lines: [], end: offset };
@@ -45,7 +53,7 @@ export function recordEnd(directory: string, now: Date): RecordPosition {
   const day = daysIn(directory).at(-1);
   return day === undefined
     ? { day: now.toISOString().slice(0, 10), offset: 0 }
-    : { day, offset: fs.statSync(path.join(directory, dayFile(day))).size };
+    : { day, offset: fs.statSync(path.join(directory, dayFile(day)), { throwIfNoEntry: false })?.size ?? 0 };
 }
 
 export function readRecords(directory: string, catalog: DiagnosticsCatalog, from: RecordPosition): RecordsRead {

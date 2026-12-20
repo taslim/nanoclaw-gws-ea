@@ -45,5 +45,7 @@ export function toolEnded(id: string, tool: string, outcome: ToolOutcome): void 
   const startedAt = running.get(id) ?? now;
   running.delete(id);
   const time = new Date(startedAt).toISOString();
-  append(`${JSON.stringify({ time, tool: loggedName(tool), outcome, durationMs: now - startedAt })}\n`);
+  // The clock may be set back during a call, and the host takes no line with a negative duration.
+  const durationMs = Math.max(0, now - startedAt);
+  append(`${JSON.stringify({ time, tool: loggedName(tool), outcome, durationMs })}\n`);
 }

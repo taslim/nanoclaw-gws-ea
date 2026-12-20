@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { log, setLogSink } from '../log.js';
 import { CONTROL_PLANE_ROOT } from '../gws-ea/paths.js';
 import type { DiagnosticsCatalog } from './catalog.js';
+import { readRecords, recordEnd } from './reader.js';
 import { createDiagnosticsWriter, type DiagnosticsWriter } from './writer.js';
 
 const SESSION = 'sess-1751234567890-abc123';
@@ -161,6 +163,14 @@ describe('the diagnostics writer', () => {
       '2026-12-20.jsonl',
       'note.txt',
     ]);
+  });
+
+  it('lets a reader pass a day deleted after it was listed', () => {
+    vi.spyOn(fs, 'readdirSync').mockReturnValueOnce(['2026-11-01.jsonl'] as never);
+    const from = { day: '2026-11-01', offset: 12 };
+    expect(readRecords(directory, catalog, from)).toEqual({ records: [], next: from });
+    vi.spyOn(fs, 'readdirSync').mockReturnValueOnce(['2026-11-01.jsonl'] as never);
+    expect(recordEnd(directory, new Date())).toEqual({ day: '2026-11-01', offset: 0 });
   });
 
   it('never disturbs the caller or the host log when the directory cannot be written', async () => {

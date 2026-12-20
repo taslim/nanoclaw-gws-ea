@@ -117,8 +117,9 @@ export function parseInvocation(args: readonly string[]): ParsedInvocation {
         `Unknown command ${JSON.stringify(path.join(' '))}.${path[0] === 'connectors' ? ' Run gws-ea help connectors for supported actions.' : ''}`,
       );
     definition = candidates.find((command) => command.path.length === path.length);
-    // `alerts` is a command of its own and begins `alerts set`.
-    const continues = candidates.some((command) => command.path[path.length] === own[index]);
+    // `alerts` is a command of its own and begins `alerts set`, with common options allowed between the two.
+    const next = own.slice(index).find((later) => !later.startsWith('-'));
+    const continues = candidates.some((command) => next !== undefined && command.path[path.length] === next);
     if (definition && (index === own.length || !continues)) break;
   }
   const namespace = !definition ? findNamespace(path) : undefined;

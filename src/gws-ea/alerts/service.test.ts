@@ -9,6 +9,9 @@ import type { SanitizedCommand, SanitizedCommandOutcomeRunner } from '../process
 import { chooseOperatorAssistant, recordAlertsReady, turnAlertsOff } from './config.js';
 import { refreshAlertsJob } from './service.js';
 
+// A job that will not stop is asked again for seconds.
+vi.mock('node:timers/promises', () => ({ setTimeout: async () => undefined }));
+
 const ID = '11111111-1111-4111-8111-111111111111';
 const TOOL = '/opt/gws-ea checkout';
 
@@ -16,6 +19,9 @@ const TOOL = '/opt/gws-ea checkout';
 class Manager {
   loaded = false;
   refusesToStart = false;
+  refusesToStop = false;
+  /** Whether a systemd timer's check is under way. */
+  checking = false;
   readonly commands: string[][] = [];
 
   readonly run: SanitizedCommandOutcomeRunner = async ({ command, args }: SanitizedCommand) => {
@@ -24,7 +30,7 @@ class Manager {
     const [verb] = words;
     if (command === 'launchctl') {
       if (verb === 'print') return this.answer(this.loaded ? 0 : 113);
-      if (verb === 'bootout') this.loaded = false;
+      if (verb === 'bootout' && !this.refusesToStop) this.loaded = false;
       if (verb === 'bootstrap') {
         if (this.refusesToStart) return this.answer(5);
         this.loaded = true;
@@ -35,11 +41,13 @@ class Manager {
       if (this.refusesToStart) return this.answer(1);
       this.loaded = true;
     }
-    if (verb === 'disable') this.loaded = false;
-    return this.answer(
-      0,
-      verb === 'show' ? `LoadState=loaded\nActiveState=${this.loaded ? 'active' : 'inactive'}\n` : '',
-    );
+    const timer = words.some((word) => word.endsWith('.timer'));
+    if (verb === 'disable') {
+      if (timer) this.loaded = false;
+      else this.checking = false;
+    }
+    const active = timer ? this.loaded : this.checking;
+    return this.answer(0, verb === 'show' ? `LoadState=loaded\nActiveState=${active ? 'active' : 'inactive'}\n` : '');
   };
 
   private answer(exitCode: number, stdout = '') {
@@ -122,8 +130,10 @@ describe.each(PLATFORMS)('the alerts job on %s', (platform) => {
     await refresh();
     expect(manager.loaded).toBe(true);
     await turnAlertsOff(paths);
+    manager.checking = true;
     await refresh();
     expect(manager.loaded).toBe(false);
+    if (platform === 'linux') expect(manager.checking).toBe(false);
     expect(await exists(definition())).toBe(false);
     expect(await exists(definition().replace(/\.service$/u, '.timer'))).toBe(false);
   });
@@ -144,6 +154,18 @@ describe.each(PLATFORMS)('the alerts job on %s', (platform) => {
     manager.refusesToStart = true;
     await expect(refresh()).rejects.toMatchObject({ code: 'alerts_job_failed' });
   });
+});
+
+it('tries again to replace a launchd job that would not stop', async () => {
+  vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+  await turnOn();
+  await refresh();
+  manager.refusesToStop = true;
+  await expect(refresh('/opt/moved')).rejects.toMatchObject({ code: 'alerts_job_failed' });
+  manager.refusesToStop = false;
+  await refresh('/opt/moved');
+  expect(manager.starts()).toBe(2);
+  expect(await readFile(definition(), 'utf8')).toContain('/opt/moved/bin/gws-ea');
 });
 
 it('leaves a loaded launchd job alone when nothing about it changed', async () => {
