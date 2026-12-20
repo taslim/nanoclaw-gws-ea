@@ -56,8 +56,11 @@ async function look(
   const directory = recordDirectory(layout);
   const catalog = await catalogOf(layout);
   const position = before?.position ?? recordEnd(directory, now);
+  // At first sight only the place to read on from is taken, so a pass that cannot post loses nothing read.
   const { records, next } =
-    catalog === undefined ? { records: [], next: position } : readRecords(directory, catalog, position);
+    before === undefined || catalog === undefined
+      ? { records: [], next: position }
+      : readRecords(directory, catalog, position);
   const running =
     reading.state === 'observed' && health.service.running === true && health.phase.state === 'live'
       ? health.phase.release
