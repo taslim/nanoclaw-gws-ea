@@ -1,7 +1,5 @@
 /** Local discovery and bounded verification share one connector result contract. */
-import { existsSync } from 'node:fs';
-
-import { centralDatabaseFile, openWithoutSideFiles } from './verify.js';
+import { assistantFirstName } from './assistant-name.js';
 import {
   inspectWebCapability,
   assertWebHostnameAvailable,
@@ -25,7 +23,7 @@ import {
 import { runInstanceNclJson } from './ncl.js';
 import { buildToolEnvironment, runSanitizedCommandOutcome } from './process.js';
 import { readRegistry, getInstanceReservation } from './registry.js';
-import { loadInstanceRuntimeConfig, type HostStatusHelpers, type InstanceRuntimeConfig } from './service.js';
+import { loadInstanceRuntimeConfig, type HostStatusHelpers } from './service.js';
 import { createServiceControl, runtimeServiceTarget, type NanoclawServiceHelpers } from './service-control.js';
 import type { ControlPlanePaths } from './paths.js';
 import type { NextAction } from './result.js';
@@ -153,24 +151,6 @@ async function observeUninstall(paths: ControlPlanePaths, name: ConnectorName): 
       ],
       nextActions: [],
     };
-  }
-}
-
-function webFirstName(runtime: InstanceRuntimeConfig): string | undefined {
-  const file = centralDatabaseFile(runtime.state_root);
-  if (!existsSync(file)) return undefined;
-  const database = openWithoutSideFiles(file);
-  try {
-    if (!database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'gws_ea_profile'").get())
-      return undefined;
-    const profile: unknown = database
-      .prepare('SELECT assistant_first_name FROM gws_ea_profile WHERE singleton = 1')
-      .get();
-    return isRecord(profile) && typeof profile.assistant_first_name === 'string'
-      ? profile.assistant_first_name
-      : undefined;
-  } finally {
-    database.close();
   }
 }
 
@@ -365,7 +345,7 @@ export async function inspectConnector(
         const live = canCheck && compatibility === 'compatible' && !unavailable.has(id);
         let observation = await inspectWebCapability(paths, id, { ...options.web, check: live });
         if (config && !observation.hostname && compatibility === 'compatible') {
-          const firstName = webFirstName(runtime);
+          const firstName = assistantFirstName(runtime);
           if (firstName !== undefined) {
             let hostname: string | undefined;
             try {

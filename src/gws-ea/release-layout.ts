@@ -467,13 +467,18 @@ export interface PruneKeep {
   readonly staging?: string;
 }
 
-async function entries(directory: string): Promise<string[]> {
+export async function entries(directory: string): Promise<string[]> {
   try {
     return await readdir(directory);
   } catch (error) {
     if (isErrno(error, 'ENOENT')) return [];
     throw error;
   }
+}
+
+/** Every release folder on disk, live or not. */
+export async function releaseRoots(layout: InstanceLayout): Promise<string[]> {
+  return (await entries(layout.root)).filter((name) => RELEASE_NAME.test(name)).map((name) => layout.release(name));
 }
 
 /**

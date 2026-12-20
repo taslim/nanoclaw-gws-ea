@@ -48,6 +48,8 @@ import {
   loadInstanceRuntimeConfig,
   reloadInstanceService,
   restoreInstanceServiceDefinition,
+  hostErrorMessage,
+  problemsCommand,
   stampUpgradeState,
   updateInstanceRuntimeNodePath,
   type HostStatusHelpers,
@@ -721,11 +723,6 @@ const CHAT_POLL_MS = 1_000;
 /** As long as the host's own `ncl` may take to answer while it starts. */
 const SKILLS_TIMEOUT_MS = 60_000;
 
-function hostFailure(error: unknown, logs: string): string {
-  const message = error instanceof Error ? error.message : String(error);
-  return redact(message.replaceAll('logs/nanoclaw.error.log', path.join(logs, 'nanoclaw.error.log')));
-}
-
 /**
  * A host answering for the live checkout serves the release, since NanoClaw's upgrade tripwire lets it start only at
  * the commit it was stamped for.
@@ -737,7 +734,7 @@ async function awaitServingHost(host: CutoverHost, budgetMs: number, subject: st
     // Upstream waitForHost reports every failure as a plain Error naming why the host is not ready.
     throw new GwsEaError(
       'host_not_serving',
-      `${subject}'s host is not serving: ${hostFailure(error, host.layout.logs)}`,
+      `${subject}'s host is not serving: ${redact(hostErrorMessage(error, host.operation.instanceId))}`,
       { cause: error },
     );
   }
@@ -765,7 +762,7 @@ async function awaitChatReceiving(host: CutoverHost, budgetMs: number, subject: 
     case 'not_receiving':
       throw new GwsEaError(
         'chat_not_receiving',
-        `${subject}'s host is up, but ${seen.reason}. Check ${path.join(host.layout.logs, 'nanoclaw.error.log')}.`,
+        `${subject}'s host is up, but ${seen.reason}. Check ${problemsCommand(host.operation.instanceId)}.`,
       );
   }
 }

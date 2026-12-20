@@ -1,6 +1,6 @@
 import Database from 'better-sqlite3';
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync } from 'node:fs';
-import { chmod, open } from 'node:fs/promises';
+import { chmod } from 'node:fs/promises';
 import path from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 
@@ -11,15 +11,11 @@ import { resolveProviderName } from '../providers/provider-name.js';
 import type { SnapshotManifest } from './operation.js';
 import { principalWelcomeEventId, type PrincipalBinding } from './principal.js';
 import { redact } from './redact.js';
-import { hostLogFiles, type InstanceRuntimeConfig } from './service.js';
+import type { InstanceRuntimeConfig } from './service.js';
 import { GCHAT_CHANNEL_TYPE, GwsEaError } from './types.js';
 import { hasControlCharacters, requireCanonicalTimestamp } from './validation.js';
 
-const ERROR_LOG_TAIL_BYTES = 64 * 1024;
-const ERROR_LOG_TAIL_LINES = 20;
-const ERROR_LOG_LINE_CHARACTERS = 300;
-/** NanoClaw's log stamp: the host's local time of day, without a date. */
-const LOG_STAMP = /^\[(\d{2}):(\d{2}):(\d{2})\.(\d{3})\] /u;
+const ERROR_CHARACTERS = 300;
 
 export interface ConversationVerificationInput {
   /** The assistant's physical `state/`, which holds NanoClaw's `data`. */
@@ -610,7 +606,7 @@ export function readLatestDelivery(stateRoot: string): LatestDelivery | undefine
         )
         .get(sessionId, sessionId) as { retrying: number; last_error: string | null };
       retrying = attempts.retrying;
-      lastError = attempts.last_error === null ? undefined : printableLogLine(attempts.last_error);
+      lastError = attempts.last_error === null ? undefined : printableError(attempts.last_error);
     }
   } finally {
     central.close();
@@ -694,16 +690,6 @@ export function readLatestProviderTurn(stateRoot: string): LatestProviderTurn | 
   }
 }
 
-export interface InstanceErrorLog {
-  readonly file: string;
-  /** The last lines of the entries logged at or after the given instant, oldest first, redacted. */
-  readonly lines: readonly string[];
-}
-
-function millisecondOfDay(hours: number, minutes: number, seconds: number, milliseconds: number): number {
-  return ((hours * 60 + minutes) * 60 + seconds) * 1_000 + milliseconds;
-}
-
 /**
  * A name an agent can choose, made safe to print on the operator's terminal.
  * Every control and format character, which could move the cursor, erase or
@@ -733,76 +719,10 @@ export function printableName(name: string): string {
   });
 }
 
-function printableLogLine(line: string): string {
-  const text = [...stripVTControlCharacters(line)]
+function printableError(message: string): string {
+  const text = [...stripVTControlCharacters(message)]
     .map((character) => (hasControlCharacters(character) ? ' ' : character))
     .join('')
     .trimEnd();
-  return redact(text).slice(0, ERROR_LOG_LINE_CHARACTERS);
-}
-
-/**
- * What the host of the assistant at `instanceRoot` logged as warnings and
- * errors since `since`, from the end of its physical `logs/nanoclaw.error.log`,
- * which is there whether or not a release is live. NanoClaw stamps each entry with
- * its local time of day only, so each entry's date is recovered walking back
- * from the file's last write, one day earlier at each rollover; lines without
- * a stamp (stack traces) belong to the entry above them.
- */
-export async function instanceErrorsSince(instanceRoot: string, since: string): Promise<InstanceErrorLog> {
-  const file = hostLogFiles(path.resolve(instanceRoot)).errors;
-  const sinceMs = new Date(timestamp(since, 'error log start')).getTime();
-  let handle: Awaited<ReturnType<typeof open>>;
-  try {
-    handle = await open(file, 'r');
-  } catch (error) {
-    if (isErrno(error, 'ENOENT')) return { file, lines: [] };
-    throw error;
-  }
-  try {
-    const { size, mtime } = await handle.stat();
-    if (mtime.getTime() < sinceMs) return { file, lines: [] };
-    const length = Math.min(size, ERROR_LOG_TAIL_BYTES);
-    const { buffer } = await handle.read(Buffer.alloc(length), 0, length, size - length);
-    const lines = buffer.toString('utf8').split('\n');
-    // A window that starts inside the file starts inside a line.
-    if (length < size) lines.shift();
-
-    const kept: string[] = [];
-    let entry: string[] = [];
-    let daysBack = 0;
-    let laterOfDay = millisecondOfDay(
-      mtime.getHours(),
-      mtime.getMinutes(),
-      mtime.getSeconds(),
-      mtime.getMilliseconds(),
-    );
-    for (let index = lines.length - 1; index >= 0; index -= 1) {
-      const line = lines[index]!;
-      const stamp = LOG_STAMP.exec(line);
-      if (!stamp) {
-        if (line.trim()) entry.unshift(line);
-        continue;
-      }
-      const [hours, minutes, seconds, milliseconds] = stamp.slice(1).map(Number) as [number, number, number, number];
-      const ofDay = millisecondOfDay(hours, minutes, seconds, milliseconds);
-      if (ofDay > laterOfDay) daysBack += 1;
-      laterOfDay = ofDay;
-      const at = new Date(
-        mtime.getFullYear(),
-        mtime.getMonth(),
-        mtime.getDate() - daysBack,
-        hours,
-        minutes,
-        seconds,
-        milliseconds,
-      );
-      if (at.getTime() < sinceMs) break;
-      kept.unshift(line, ...entry);
-      entry = [];
-    }
-    return { file, lines: kept.slice(-ERROR_LOG_TAIL_LINES).map(printableLogLine) };
-  } finally {
-    await handle.close();
-  }
+  return redact(text).slice(0, ERROR_CHARACTERS);
 }

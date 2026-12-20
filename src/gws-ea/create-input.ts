@@ -4,7 +4,7 @@ import type { ProductionBootstrapManifest } from './provision.js';
 import { registerSecret } from './redact.js';
 import { readOperatorFile } from './secrets.js';
 import { GwsEaError } from './types.js';
-import { normalizePrincipalEmail } from './validation.js';
+import { normalizePrincipalEmail, resolvePrincipalAddress } from './validation.js';
 
 export const PRINCIPAL_EMAIL_FLAG = 'principal-email';
 
@@ -51,6 +51,20 @@ export function parsePrincipalChatEmail(value: string, principalEmails: readonly
   return email;
 }
 
+export const OPERATOR_EMAIL_FLAG = 'operator-email';
+
+/** Why `address` cannot be the principal of the assistant that serves `principalAddress`; undefined when it is. */
+export function operatorEmailProblem(address: string, principalAddress: string): string | undefined {
+  const email = normalizePrincipalEmail(address);
+  return email !== undefined && resolvePrincipalAddress(email, [principalAddress]) !== undefined
+    ? undefined
+    : `This assistant serves ${principalAddress}, not ${address.trim()}. Choose the assistant that serves you.`;
+}
+
+export function operatorChoiceEffect(principalAddress: string): string {
+  return `${principalAddress} will get alerts about every assistant on this machine, and this assistant's raw logs will open without asking.`;
+}
+
 /** One flag per create prompt, so `create` can run without a person. */
 export const CREATE_INPUT_FLAGS = [
   'assistant-first-name',
@@ -59,6 +73,7 @@ export const CREATE_INPUT_FLAGS = [
   'principal-last-name',
   'principal-timezone',
   PRINCIPAL_CHAT_EMAIL_FLAG,
+  OPERATOR_EMAIL_FLAG,
   'assistant-workspace-email',
   'provider',
 ] as const;
@@ -149,9 +164,13 @@ export interface CreatePromptContext {
   /** Empty when no `--principal-email` was passed, so create asks; they become the bootstrap `principal_emails`. */
   readonly providedPrincipalEmails: readonly string[];
   readonly secrets: SecretSource;
+  /** Whether to ask if this is the operator's own assistant: only while none has been chosen. */
+  readonly askOperatorAssistant: boolean;
 }
 
 export interface CreateSetupAnswers {
   readonly assistantWorkspaceEmail: string;
+  /** The operator said this is their own assistant, so alerts go through it. */
+  readonly operatorAssistant: boolean;
   readonly bootstrapManifest: ProductionBootstrapManifest;
 }

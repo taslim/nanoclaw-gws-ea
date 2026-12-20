@@ -1,6 +1,5 @@
 import path from 'node:path';
 
-import { isErrno } from '../community-portal/errors.js';
 import {
   webApi,
   webOperatorFiles,
@@ -9,11 +8,12 @@ import {
   writeWebOperatorConfig,
   type WebOperatorConfig,
 } from './web-cloudflare.js';
-import { renderWebConnectorService, setWebIngress } from './web-connector.js';
+import { readServiceDefinition, removeMachineService } from './machine-service.js';
+import { renderWebConnectorService, setWebIngress, webConnectorControl } from './web-connector.js';
 import type { ControlPlanePaths } from './paths.js';
-import { runSanitizedCommandOutcome, buildToolEnvironment, type SanitizedCommandOutcomeRunner } from './process.js';
+import { runSanitizedCommandOutcome, type SanitizedCommandOutcomeRunner } from './process.js';
 import { readRegistry, withMachineLock } from './registry.js';
-import { readOwnerOnlyFile, removePrivateFile } from './secrets.js';
+import { removePrivateFile } from './secrets.js';
 import { GwsEaError, type InstanceReservation } from './types.js';
 import { isRecord } from './validation.js';
 
@@ -134,82 +134,13 @@ async function stopConnector(
   if (!connector) return;
   const files = webOperatorFiles(paths);
   const expected = renderWebConnectorService(files, config.cloudflaredPath, connector);
-  const stored = await readOwnerOnlyFile(connector.definitionFile).catch((cause: unknown) => {
-    if (isErrno(cause, 'ENOENT')) return undefined;
-    throw cause;
-  });
+  const stored = await readServiceDefinition(connector.definitionFile);
   if (stored !== undefined && stored !== expected)
     throw new GwsEaError(
       'web_connector_conflict',
       'The recorded connector definition was changed; it was left untouched.',
     );
-  const invoke = (command: string, args: readonly string[]) =>
-    run({
-      command,
-      args,
-      cwd: files.root,
-      env: buildToolEnvironment(
-        { HOME: connector.homeDirectory, PATH: '/usr/local/bin:/usr/bin:/bin' },
-        {
-          ...(connector.manager === 'systemd-user' && process.getuid
-            ? {
-                XDG_RUNTIME_DIR: `/run/user/${process.getuid()}`,
-                DBUS_SESSION_BUS_ADDRESS: `unix:path=/run/user/${process.getuid()}/bus`,
-              }
-            : {}),
-        },
-      ),
-      timeoutMs: 10000,
-      outputLimitBytes: 4096,
-    });
-  if (connector.manager === 'launchd') {
-    const uid = process.getuid?.();
-    if (uid === undefined)
-      throw new GwsEaError('web_connector_unavailable', 'Cannot identify the connector service user.');
-    const service = `gui/${uid}/${connector.label}`;
-    const absent = (result: { readonly exitCode: number }) => result.exitCode === 113;
-    const observed = await invoke('launchctl', ['print', service]);
-    if (!absent(observed)) {
-      if (
-        observed.exitCode !== 0 ||
-        (await invoke('launchctl', ['bootout', service])).exitCode !== 0 ||
-        !absent(await invoke('launchctl', ['print', service]))
-      )
-        throw new GwsEaError(
-          'web_connector_unavailable',
-          'The recorded connector service could not be stopped and verified absent.',
-        );
-    }
-  } else {
-    const prefix = connector.manager === 'systemd-user' ? ['--user'] : [];
-    const unit = `${connector.label}.service`;
-    const stopped = await invoke('systemctl', [...prefix, 'disable', '--now', unit]);
-    const observed = await invoke('systemctl', [
-      ...prefix,
-      'show',
-      unit,
-      '--property=LoadState',
-      '--property=ActiveState',
-    ]);
-    if (
-      observed.exitCode !== 0 ||
-      !/^ActiveState=(?:inactive|failed)$/mu.test(observed.stdout) ||
-      (stopped.exitCode !== 0 && !/^LoadState=not-found$/mu.test(observed.stdout))
-    )
-      throw new GwsEaError(
-        'web_connector_unavailable',
-        'The recorded connector service could not be stopped and verified inactive.',
-      );
-  }
-  await removePrivateFile(connector.definitionFile);
-  if (connector.manager !== 'launchd') {
-    const prefix = connector.manager === 'systemd-user' ? ['--user'] : [];
-    if ((await invoke('systemctl', [...prefix, 'daemon-reload'])).exitCode !== 0)
-      throw new GwsEaError(
-        'web_connector_unavailable',
-        'The connector definition was removed but systemd could not reload.',
-      );
-  }
+  await removeMachineService(webConnectorControl(files, connector, run));
 }
 
 export async function settleWebCleanup(

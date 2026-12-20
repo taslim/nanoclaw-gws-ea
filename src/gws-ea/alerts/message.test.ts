@@ -1,0 +1,88 @@
+import { describe, expect, it } from 'vitest';
+
+import { UNLISTED } from '../../diagnostics/record.js';
+import { COMMAND_DEFINITIONS } from '../command-definitions.js';
+import { parseInvocation } from '../command-parser.js';
+import { alertMessage, problemCommand } from './message.js';
+import { HEALTH_CONDITIONS, type Announcement, type OpenProblem, type ProblemSubject } from './problems.js';
+
+const ONE = '11111111-1111-4111-8111-111111111111';
+const TWO = '22222222-2222-4222-8222-222222222222';
+const SESSION = 'sess-1797600000000-ab12cd';
+const OPERATOR = 'users/5001';
+const AT = '2026-11-02T09:00:00.000Z';
+const nameOf = (id: string): string => (id === ONE ? 'Juno' : 'Remy');
+
+function open(subject: ProblemSubject, instance = ONE, count = 4, session: string | null = SESSION): OpenProblem {
+  if (subject.signal === 'health')
+    return { instance_id: instance, state: 'open', subject, opened_at: AT, good_passes: 0 };
+  return {
+    instance_id: instance,
+    state: 'open',
+    subject,
+    seen: { count, last_at: AT, last_release: null, session, code: null, minutes: [] },
+    opened_at: AT,
+    announced_at: AT,
+    announced_rate: count,
+  };
+}
+
+const news = (problem: OpenProblem, change: Announcement['change'] = 'opened'): Announcement => ({ change, problem });
+const message = (...announcements: readonly Announcement[]): string => alertMessage(announcements, OPERATOR, nameOf);
+
+const signedOut: ProblemSubject = { signal: 'health', condition: 'whatsapp_signed_out' };
+const pollError: ProblemSubject = { signal: 'error', text: 'The inbox poll could not finish', at: null };
+
+describe('the alerts message', () => {
+  it('mentions the operator and gives each new problem the command that repairs or shows it', () => {
+    expect(message(news(open(pollError)), news(open(signedOut)))).toBe(
+      [
+        `<${OPERATOR}> New`,
+        '• *Juno*: WhatsApp is signed out.',
+        `  \`gws-ea whatsapp link --id ${ONE}\``,
+        '• *Juno*: Error: “The inbox poll could not finish” (4 times)',
+        `  \`gws-ea logs --id ${ONE} --session ${SESSION}\``,
+      ].join('\n'),
+    );
+  });
+
+  it('does not notify the operator of something that is only over', () => {
+    const text = message(news(open(signedOut), 'cleared'));
+    expect(text).toBe('Over\n• *Juno*: WhatsApp is signed out.');
+  });
+
+  it('puts assistants with the same problem on one line', () => {
+    const text = message(news(open(pollError)), news(open(pollError, TWO, 9)));
+    expect(text.match(/•/gu)).toHaveLength(1);
+    expect(text).toContain('*Juno*, *Remy*: Error: “The inbox poll could not finish”\n');
+  });
+
+  it('says where an error came from when its text may not be shown', () => {
+    const text = message(news(open({ signal: 'error', text: UNLISTED, at: 'src/delivery.ts:41' })));
+    expect(text).toContain('Error at src/delivery.ts:41, its text not shown here (4 times)');
+  });
+
+  it('keeps the most severe when it would be too long, and counts the rest', () => {
+    const warnings = Array.from({ length: 120 }, (_, index) =>
+      news(open({ signal: 'warning', text: `A background step was slow ${index}`, at: null })),
+    );
+    const text = message(...warnings, news(open(signedOut)));
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(4096);
+    expect(text).toContain('WhatsApp is signed out.');
+    const kept = text.match(/•/gu)?.length ?? 0;
+    expect(text).toContain(`${warnings.length + 1 - kept} more: \`gws-ea alerts\``);
+  });
+
+  it('only ever names commands gws-ea accepts', () => {
+    const problems = [
+      ...HEALTH_CONDITIONS.map((condition) => open({ signal: 'health', condition })),
+      open(pollError),
+      open(pollError, ONE, 1, null),
+    ];
+    for (const problem of problems) {
+      const { definition, options } = parseInvocation(problemCommand(problem).slice(1));
+      expect(COMMAND_DEFINITIONS).toContain(definition);
+      expect(options.id).toBe(ONE);
+    }
+  });
+});

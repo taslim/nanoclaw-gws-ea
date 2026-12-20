@@ -89,7 +89,7 @@ const BUILT_IN_ERRORS: ReadonlySet<string> = new Set([
 const TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
 const RELEASE = /^[0-9a-f]{8}$/u;
 /** The shape `generateId` in `src/session-manager.ts` gives. */
-const SESSION = /^sess-\d{10,16}-[a-z0-9]{1,12}$/u;
+export const SESSION_REFERENCE = /^sess-\d{10,16}-[a-z0-9]{1,12}$/u;
 const LOCATION = /^(?:src|dist)\/[A-Za-z0-9_./-]{1,200}\.[jt]s:\d{1,6}$/u;
 const ACTION = /^[a-z][a-z0-9]*(?:[._-][a-z0-9]+){0,12}$/u;
 
@@ -130,7 +130,7 @@ export function toRecord(value: unknown, catalog: DiagnosticsCatalog): Diagnosti
   const time = matching(TIME, input.time);
   if (time === undefined) return undefined;
   const release = matching(RELEASE, input.release);
-  const session = matching(SESSION, input.session);
+  const session = matching(SESSION_REFERENCE, input.session);
   const code = allowedCode(input.code, catalog);
   const base = { time, ...(release && { release }), ...(session && { session }) };
   switch (input.kind) {

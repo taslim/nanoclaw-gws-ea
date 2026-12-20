@@ -6,13 +6,15 @@ import type { StepReporter } from './events.js';
 import type { NextAction } from './result.js';
 import { safeErrorCode, safeErrorMessage } from './redact.js';
 import type { ConnectorName } from './connectors.js';
+import { finishAlertsSetup } from './alerts/space.js';
+import { alertsNextActions, pendingAlerts } from './alerts/view.js';
 
 export interface ConnectorProvisioningDependencies {
   readonly web?: WebCapabilityDependencies;
   readonly catalog?: CatalogConnectorDependencies;
 }
 export interface PendingConnector {
-  readonly name: ConnectorName;
+  readonly name: ConnectorName | 'alerts';
   readonly reason: string;
   readonly message: string;
 }
@@ -63,5 +65,26 @@ export async function provisionInstalledConnectors(
     pending.push({ name: entry.name, reason: entry.reason, message: entry.message });
     next_actions.push(...entry.next_actions);
   }
+  const alerts = await finishOperatorAlerts(operation, recordEffect);
+  if (alerts) {
+    pending.push({ name: 'alerts', ...alerts });
+    next_actions.push(...alertsNextActions(operation.instanceId, alerts.reason));
+  }
   return { pending, next_actions };
+}
+
+/** Why the operator's alerts still wait on this assistant; undefined when they do not. */
+async function finishOperatorAlerts(
+  operation: InstanceOperation,
+  recordEffect: (changed: true | null) => void,
+): Promise<{ readonly reason: string; readonly message: string } | undefined> {
+  try {
+    const choice = await finishAlertsSetup(operation.paths, operation.instanceId, recordEffect);
+    return choice.state === 'pending' && choice.instance_id === operation.instanceId
+      ? pendingAlerts(choice)
+      : undefined;
+    // eslint-disable-next-line no-catch-all/no-catch-all -- Alerts are optional and never fail the assistant's own lifecycle.
+  } catch (cause) {
+    return { reason: safeErrorCode(cause), message: safeErrorMessage(cause) };
+  }
 }

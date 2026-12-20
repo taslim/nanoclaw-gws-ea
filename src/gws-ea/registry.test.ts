@@ -88,6 +88,7 @@ function createSetupInput() {
   return {
     sourceRemote: 'https://example.test/nanoclaw.git',
     assistantWorkspaceEmail: 'assistant@example.test',
+    operatorAssistant: false,
     bootstrapManifest: {
       schema_version: 2,
       node_path: process.execPath,

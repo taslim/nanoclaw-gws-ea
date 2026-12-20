@@ -1,6 +1,9 @@
 import * as p from '@clack/prompts';
 
 import {
+  OPERATOR_EMAIL_FLAG,
+  operatorChoiceEffect,
+  operatorEmailProblem,
   parsePrincipalChatEmail,
   PRINCIPAL_CHAT_EMAIL_FLAG,
   PRINCIPAL_EMAIL_FLAG,
@@ -201,6 +204,35 @@ async function principalChatEmailInput(source: InputSource, principalEmails: rea
   return parsePrincipalChatEmail(answer, principalEmails);
 }
 
+/** Whether this is the operator's own assistant. Unattended, only the flag says so. */
+async function operatorAssistantInput(source: InputSource, principalChatEmail: string): Promise<boolean> {
+  const address = supplied(source, OPERATOR_EMAIL_FLAG);
+  if (address !== undefined) {
+    const problem = operatorEmailProblem(address, principalChatEmail);
+    if (problem) throw invalidFlag(OPERATOR_EMAIL_FLAG, problem);
+    return true;
+  }
+  if (!source.interactive || !source.context.askOperatorAssistant) return false;
+  note(
+    source,
+    [
+      'gws-ea can tell you in Google Chat when an assistant on this machine has a problem.',
+      `If you choose this assistant, ${operatorChoiceEffect(principalChatEmail)}`,
+    ].join('\n'),
+    'Alerts',
+  );
+  const { prompts } = source;
+  const selected = await prompts.select({
+    message: 'Is this your own assistant?',
+    options: [
+      { value: 'yes', label: 'Yes', hint: `send alerts to ${principalChatEmail}` },
+      { value: 'no', label: 'No', hint: 'choose later with gws-ea alerts set' },
+    ],
+  });
+  if (prompts.isCancel(selected)) return cancelled();
+  return selected === 'yes';
+}
+
 function systemTimezone(): string {
   return resolveTimezone(Intl.DateTimeFormat().resolvedOptions().timeZone);
 }
@@ -292,6 +324,7 @@ export async function collectGwsEaCreateInput(
   const principalName = await personNameInput(source, 'principal');
   const principalEmails = await principalEmailsInput(source, assistantWorkspaceEmail);
   const principalChatEmail = await principalChatEmailInput(source, principalEmails);
+  const operatorAssistant = await operatorAssistantInput(source, principalChatEmail);
   const givenTimezone = await textInput(source, 'principal-timezone', 'Principal timezone', {
     initialValue: detectedTimezone,
     validate: (value) => (ianaTimezone(value) === undefined ? 'Enter a valid IANA timezone' : undefined),
@@ -304,6 +337,7 @@ export async function collectGwsEaCreateInput(
 
   return {
     assistantWorkspaceEmail,
+    operatorAssistant,
     bootstrapManifest: {
       schema_version: 2,
       node_path: host.nodePath,

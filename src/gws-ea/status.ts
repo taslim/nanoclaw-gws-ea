@@ -27,6 +27,7 @@ import {
   type BrowserIsolationObservation,
   type BrowserIsolationInspection,
 } from './browser-isolation.js';
+import { alertsNextActions, alertsSummary, observeAlerts, type AlertsView } from './alerts/view.js';
 import { CONNECTOR_ACTIONS, CONNECTOR_NAMES, connectorDefinition } from './connectors.js';
 import { inspectConnector, type ConnectorObservation, type ConnectorInspection } from './connector-inspection.js';
 import type { ChatSubscriptionState } from '../modules/gws-ea-chat/health.js';
@@ -38,7 +39,7 @@ import { aliasHost } from './alias.js';
 import { CHAT_HEALTH_ARGS, chatReceiving, parseChatHealth } from './chat-health.js';
 import { locateAgainstToolRelease, observeLiveCheckout } from './checkout.js';
 import { MAIN_GROUP_NAME } from './identity.js';
-import { readProvisionJournal } from './journal.js';
+import { journalCreated, readProvisionJournal } from './journal.js';
 import { observeLocalVoice, type VoiceObservation } from './local-voice.js';
 import { runInstanceNclJson } from './ncl.js';
 import { observeOnecliRuntime } from './onecli.js';
@@ -68,7 +69,7 @@ import { assertInstanceId, readRegistry } from './registry.js';
 import { readCurrent } from './release-layout.js';
 import { sameSchema } from './rollback.js';
 import {
-  hostLogFiles,
+  hostErrorMessage,
   instanceOnecliAdmin,
   loadInstanceRuntimeConfig,
   type HostStatusHelpers,
@@ -348,6 +349,23 @@ export interface AssistantProbes {
   readonly web_alias: ProbeResult & WebAliasFacts;
 }
 
+/** What tells an operator from outside that a running assistant stopped working. */
+type WatchedProbes = Pick<
+  AssistantProbes,
+  'host' | 'chat' | 'onecli' | 'whatsapp' | 'inbox' | 'workspace' | 'delivery'
+>;
+
+export interface AssistantHealth {
+  /** False while its first setup is unfinished. */
+  readonly created: boolean;
+  readonly phase: PhaseView;
+  readonly operation: OperationView;
+  readonly removal_in_progress: boolean;
+  readonly service: ProbeResult & ServiceFacts;
+  /** Null while its service does not run, which explains whatever else would be wrong. */
+  readonly watched: WatchedProbes | null;
+}
+
 export const PROBE_NAMES = [
   'checkout',
   'image',
@@ -470,6 +488,8 @@ export interface AssistantStatus {
   readonly connections: ConnectionsView;
   readonly probes: AssistantProbes;
   readonly connectors: readonly ConnectorObservation[];
+  /** Machine-wide: where alerts about every assistant go. */
+  readonly alerts: AlertsView;
 }
 
 export interface StatusObservers {
@@ -795,12 +815,6 @@ async function imageProbe({ runtime: record, observers, current }: Subject): Pro
   return { ...OK, tag };
 }
 
-/** Upstream's messages name the checkout-relative error log; point at this assistant's physical one. */
-function hostFailure(error: unknown, instanceRoot: string): string {
-  const message = error instanceof Error ? error.message : String(error);
-  return redact(message.replaceAll('logs/nanoclaw.error.log', hostLogFiles(instanceRoot).errors));
-}
-
 async function hostProbe({ context, reservation }: Subject): Promise<ProbeResult> {
   if (!context.hostStatus) throw new Unobservable(`${LAUNCHER_REQUIRED}'s host status helpers.`);
   try {
@@ -809,7 +823,7 @@ async function hostProbe({ context, reservation }: Subject): Promise<ProbeResult
   } catch (error) {
     return {
       status: 'degraded',
-      reason: `The host is unreachable: ${hostFailure(error, context.paths.instanceRoot(reservation.instance_id))}`,
+      reason: `The host is unreachable: ${redact(hostErrorMessage(error, reservation.instance_id))}`,
     };
   }
   return OK;
@@ -1366,6 +1380,61 @@ async function findReservation(paths: ControlPlanePaths, instanceId: string): Pr
   return reservation;
 }
 
+async function observeWatched(subject: Subject, service: ServiceFacts): Promise<WatchedProbes> {
+  const [host, chat, onecli, whatsapp, inbox, workspace, delivery] = await Promise.all([
+    probe(() => hostProbe(subject), {}),
+    probe<ChatFacts>(() => chatProbe(subject), {
+      consumer_connected: null,
+      last_pull_at: null,
+      subscription_state: null,
+      subscription_expire_time: null,
+      sign_in_needed: null,
+    }),
+    service.state === 'off'
+      ? Promise.resolve({ status: 'unknown' as const, reason: 'Assistant is off; OneCLI was not checked.' })
+      : probe(() => onecliProbe(subject), {}),
+    probe<WhatsAppFacts>(() => whatsAppProbe(subject), { state: null, number: null }),
+    probe<InboxFacts>(() => inboxProbe(subject), {
+      state: null,
+      since: null,
+      last_success_at: null,
+      calendar_notifications: null,
+      calendar_access: null,
+    }),
+    probe<WorkspaceFacts>(() => workspaceProbe(subject), { account: null }),
+    probe<DeliveryFacts>(() => deliveryProbe(subject), { last: null, retrying: null }),
+  ]);
+  return { host, chat, onecli, whatsapp, inbox, workspace, delivery };
+}
+
+/** The little an unattended look needs; throws only when the assistant cannot be found in the registry. */
+export async function observeAssistantHealth(
+  context: ObservationContext,
+  instanceId: string,
+): Promise<AssistantHealth> {
+  const reservation = await findReservation(context.paths, instanceId);
+  const inspection = await inspect(context.paths, reservation);
+  const current = liveRelease(context.paths, instanceId);
+  const runtime = await readRuntimeRecord(context.paths, reservation);
+  const subject: Subject = {
+    context,
+    observers: resolveObservers(context.observers),
+    reservation,
+    inspection,
+    runtime,
+    current,
+  };
+  const service = await observeService(context, runtime);
+  return {
+    created: journalCreated(await readProvisionJournal(context.paths, instanceId)),
+    phase: await observePhase(current),
+    operation: operationView(inspection),
+    removal_in_progress: await removalInProgress(context.paths, instanceId),
+    service,
+    watched: service.running === true && service.state !== 'off' ? await observeWatched(subject, service) : null,
+  };
+}
+
 /** Throws only when the assistant cannot be found in the registry. */
 export async function observeAssistantStatus(
   context: ObservationContext,
@@ -1453,54 +1522,27 @@ export async function observeAssistantStatus(
   const [
     checkout,
     image,
-    service,
-    host,
-    chat,
-    onecli,
+    watched,
     mainIdentity,
     externalEmail,
-    whatsapp,
     externalChat,
     jobAgents,
-    inbox,
-    workspace,
     principal,
-    delivery,
     webAlias,
     browser,
     voice,
     rollback,
     connections,
+    alerts,
   ] = await Promise.all([
     probe<CheckoutFacts>(() => checkoutProbe(subject), { commit: null }),
     probe<ImageFacts>(() => imageProbe(subject), { tag: null }),
-    Promise.resolve(serviceObservation),
-    probe(() => hostProbe(subject), {}),
-    probe<ChatFacts>(() => chatProbe(subject), {
-      consumer_connected: null,
-      last_pull_at: null,
-      subscription_state: null,
-      subscription_expire_time: null,
-      sign_in_needed: null,
-    }),
-    serviceObservation.state === 'off'
-      ? Promise.resolve({ status: 'unknown' as const, reason: 'Assistant is off; OneCLI was not checked.' })
-      : probe(() => onecliProbe(subject), {}),
+    observeWatched(subject, serviceObservation),
     probe<MainIdentityFacts>(() => mainIdentityProbe(subject, main, agents), { agent_group_id: null }),
     probe<ExternalEmailFacts>(() => externalEmailProbe(subject), { agent_group_id: null }),
-    probe<WhatsAppFacts>(() => whatsAppProbe(subject), { state: null, number: null }),
     probe<MainIdentityFacts>(() => externalChatProbe(chatAgents), { agent_group_id: null }),
     probe<JobAgentFacts>(() => jobAgentsProbe(chatAgents), { count: null, jobs: null }),
-    probe<InboxFacts>(() => inboxProbe(subject), {
-      state: null,
-      since: null,
-      last_success_at: null,
-      calendar_notifications: null,
-      calendar_access: null,
-    }),
-    probe<WorkspaceFacts>(() => workspaceProbe(subject), { account: null }),
     probe(() => principalProbe(subject), {}),
-    probe<DeliveryFacts>(() => deliveryProbe(subject), { last: null, retrying: null }),
     active
       ? probe<WebAliasFacts>(() => webAliasProbe(subject), { state: null, address: null })
       : Promise.resolve({
@@ -1546,10 +1588,12 @@ export async function observeAssistantStatus(
     ),
     observeRollback(subject, live),
     observeConnections(subject, active),
+    observeAlerts(context.paths, context.now?.()),
   ]);
   return {
     ...record,
     connectors,
+    alerts,
     rollback,
     schema: schemaView(live),
     main_turn: observeMainTurn(subject),
@@ -1557,19 +1601,19 @@ export async function observeAssistantStatus(
     probes: {
       checkout,
       image,
-      service,
-      host,
-      chat,
-      onecli,
+      service: serviceObservation,
+      host: watched.host,
+      chat: watched.chat,
+      onecli: watched.onecli,
       main_identity: mainIdentity,
       external_email: externalEmail,
-      whatsapp,
+      whatsapp: watched.whatsapp,
       external_chat: externalChat,
       job_agents: jobAgents,
-      inbox,
-      workspace,
+      inbox: watched.inbox,
+      workspace: watched.workspace,
       principal,
-      delivery,
+      delivery: watched.delivery,
       web_alias: webAlias,
       browser,
       voice,
@@ -1906,6 +1950,7 @@ function renderStatusDetails(status: AssistantStatus, timezone: string): string[
       (entry) =>
         `  ${entry.name}: ${entry.setup.replaceAll('_', ' ')}; ${entry.readiness.status.replaceAll('_', ' ')}${entry.reasons.length ? `; ${entry.reasons.join(' ')}` : ''}${webStatusDetail(entry, status.instance_id)}`,
     ),
+    `  Alerts: ${alertsSummary(status.alerts, timezone)}`,
     ...statusActions(status).flatMap((action) =>
       action.kind === 'command' ? [`  Next: ${recoveryCommandLine(action.argv)}`] : [`  Next: ${action.instruction}`],
     ),
@@ -1981,6 +2026,7 @@ function renderStatus(status: AssistantStatus, timezone: string, details: boolea
     `  Job agents: ${probeDetail('job_agents', status.probes, timezone)}; ${status.probes.job_agents.status}`,
     ...(status.probes.job_agents.jobs ?? []).map(jobAgentLine),
     `  Web alias: ${webAliasSummary(status.probes.web_alias)}`,
+    `  Alerts: ${alertsSummary(status.alerts, timezone)}`,
     `  Phase: ${phaseDetail(status.phase)}`,
     `  Release: ${status.registry.track} ${shortCommit(status.release.deployed_commit)}; ${status.release.behind_tool_release === null ? 'tool comparison unknown (see --details)' : status.release.behind_tool_release ? 'tool release is newer' : 'not behind tool release'}`,
     `  Operation: ${operation.length === 0 ? 'none' : operation[0]!}`,
@@ -2069,6 +2115,8 @@ function statusActions(status: AssistantStatus): NextAction[] {
     )
   )
     actions.push({ kind: 'command', argv: ['gws-ea', 'logs', '--id', status.instance_id, '--errors'] });
+  if (status.alerts.state === 'pending' && status.alerts.instance_id === status.instance_id)
+    actions.push(...alertsNextActions(status.instance_id, status.alerts.reason));
   return actions;
 }
 

@@ -1,4 +1,4 @@
-import { lstat, mkdir, mkdtemp, readdir, readFile, readlink, rm, utimes, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readdir, readFile, readlink, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
@@ -64,6 +64,7 @@ import {
   type UpsertEnvVars,
   type WaitForHostOptions,
 } from './service.js';
+import { LISTED_TEXT, writeRecords, writeReleaseCatalog } from './testing/diagnostics-fixture.js';
 import { KILLED_INSTALL_LEFTOVER, releaseRepository, stagingWorld } from './testing/release-fixture.js';
 import {
   GwsEaError,
@@ -1886,7 +1887,7 @@ describe('production provision step composition', () => {
 
       await expect(host.apply(context)).rejects.toMatchObject({
         code: 'nanoclaw_not_ready',
-        message: `Channel gchat is not connected in the running host. Check ${path.join(paths.instanceRoot(reserved.instance_id), 'logs', 'nanoclaw.error.log')}.`,
+        message: `Channel gchat is not connected in the running host. Check gws-ea logs --id ${reserved.instance_id} --errors.`,
       });
     });
   });
@@ -1995,9 +1996,7 @@ describe('production provision step composition', () => {
       await expect(host.observe(context)).resolves.toMatchObject({
         status: 'unknown',
         reason: 'Channel gchat is not connected in the running host',
-        evidence: expect.stringContaining(
-          path.join(paths.instanceRoot(reserved.instance_id), 'logs', 'nanoclaw.error.log'),
-        ),
+        evidence: expect.stringContaining(`gws-ea logs --id ${reserved.instance_id} --errors`),
       });
     });
   });
@@ -2562,95 +2561,50 @@ describe('production step order and pause outcomes', () => {
     expect(harness.effects.filter((effect) => effect === 'bindPrincipal:bound')).toHaveLength(1);
   });
 
-  /** A NanoClaw log line as the host writes it: local time of day, colored level and message. */
-  function logLine(at: Date, level: string, message: string, data = ''): string {
-    const two = (value: number) => String(value).padStart(2, '0');
-    const stamp = `${two(at.getHours())}:${two(at.getMinutes())}:${two(at.getSeconds())}.${String(at.getMilliseconds()).padStart(3, '0')}`;
-    return `[${stamp}] \x1b[33m${level}\x1b[39m \x1b[36m${message}\x1b[39m${data}`;
-  }
-
-  async function writeErrorLog(harness: ProductionHarness, lines: readonly string[], writtenAt: Date): Promise<string> {
-    const errorLog = path.join(harness.lastContext!.input.runtime.instance_root, 'logs', 'nanoclaw.error.log');
-    await mkdir(path.dirname(errorLog), { recursive: true });
-    await writeFile(errorLog, `${lines.join('\n')}\n`);
-    await utimes(errorLog, writtenAt, writtenAt);
-    return errorLog;
-  }
-
-  it('shows a DM pause the errors logged since it began, redacted, and none from before', async () => {
+  it('shows a DM pause the problems recorded since it began, without what they quote, and none from before', async () => {
     const harness = await productionHarness();
+    const layout = harness.paths.instanceLayout(harness.instanceId);
     const first = await harness.run();
     const began = (await readProvisionJournal(harness.paths, harness.instanceId)).steps.bind_principal!.started_at;
-    const errorLog = path.join(harness.lastContext!.input.runtime.instance_root, 'logs', 'nanoclaw.error.log');
     expect(first).toMatchObject({
       status: 'paused',
       pause: {
         phase: 'bind_principal',
         code: 'google_chat_unavailable',
-        details: ['Principal: Principal (principal@example.test)', `No errors logged since ${began} in ${errorLog}`],
+        details: [
+          'Principal: Principal (principal@example.test)',
+          `No problems recorded since ${began}; look again with gws-ea logs --id ${harness.instanceId} --errors`,
+        ],
       },
     });
 
-    const start = new Date(began).getTime();
-    const after = new Date(start + 1_000);
-    await writeErrorLog(
-      harness,
-      [
-        logLine(new Date(start - 60_000), 'ERROR', 'Logged before the pause'),
-        logLine(after, 'WARN', 'Google Chat request rejected', ' authorization="Bearer abcdefghijklmnop"'),
-        '    at verifyRequest (gchat.js:1:1)',
-      ],
-      new Date(start + 2_000),
-    );
+    const after = (milliseconds: number) => new Date(new Date(began).getTime() + milliseconds).toISOString();
+    await writeReleaseCatalog(layout, 'a'.repeat(8));
+    await writeRecords(layout, [
+      { kind: 'log', time: after(-60_000), level: 'error', text: LISTED_TEXT, code: 'not_actionable' },
+      { kind: 'log', time: after(1_000), level: 'error', text: LISTED_TEXT, code: 'invalid_grant' },
+      { kind: 'log', time: after(2_000), level: 'warn', text: 'Rejected hello@example.test' },
+    ]);
 
-    const details = (await harness.run()) as Extract<ProvisionResult, { status: 'paused' }>;
-    const stamp = logLine(after, 'WARN', '').slice(0, 14);
-    expect(details.pause.details).toEqual([
+    const again = (await harness.run()) as Extract<ProvisionResult, { status: 'paused' }>;
+    expect(again.pause.details).toEqual([
       'Principal: Principal (principal@example.test)',
-      `Errors logged since ${began} in ${errorLog}:`,
-      `  ${stamp} WARN Google Chat request rejected authorization="Bearer [REDACTED]"`,
-      '      at verifyRequest (gchat.js:1:1)',
+      `Problems recorded since ${began}:`,
+      expect.stringMatching(new RegExp(`^ {2}\\d{4}-.* error +${LISTED_TEXT} +invalid_grant$`, 'u')),
+      expect.stringMatching(/^ {2}\d{4}-.* warn +unlisted$/u),
     ]);
   });
 
-  it('shows nothing from an error log last written before the pause began', async () => {
-    const harness = await productionHarness();
-    await harness.run();
-    const began = (await readProvisionJournal(harness.paths, harness.instanceId)).steps.bind_principal!.started_at;
-    const start = new Date(began).getTime();
-    // Written a day earlier at a later time of day: the file's last write dates it.
-    const errorLog = await writeErrorLog(
-      harness,
-      [logLine(new Date(start + 1_000), 'ERROR', 'Logged the day before')],
-      new Date(start - 86_400_000 + 2_000),
-    );
-
-    await expect(harness.run()).resolves.toMatchObject({
-      pause: {
-        details: ['Principal: Principal (principal@example.test)', `No errors logged since ${began} in ${errorLog}`],
-      },
-    });
-  });
-
-  it('names the bound principal and its errors when the conversation is not answered yet', async () => {
+  it('names the bound principal when the conversation is not answered yet', async () => {
     const harness = await productionHarness();
     harness.principal = 'bound';
     harness.conversationReady = false;
-    await harness.run();
-    const began = (await readProvisionJournal(harness.paths, harness.instanceId)).steps.verify_conversation!.started_at;
-    const start = new Date(began).getTime();
-    const errorLog = await writeErrorLog(
-      harness,
-      [logLine(new Date(start + 1_000), 'ERROR', 'Delivery failed')],
-      new Date(start + 2_000),
-    );
 
     const paused = (await harness.run()) as Extract<ProvisionResult, { status: 'paused' }>;
     expect(paused.pause).toMatchObject({ phase: 'verify_conversation', code: 'later_principal_message_missing' });
     expect(paused.pause.details).toEqual([
       'Bound principal: Principal (gchat:users/2001)',
-      `Errors logged since ${began} in ${errorLog}:`,
-      `  ${logLine(new Date(start + 1_000), 'ERROR', '').slice(0, 14)} ERROR Delivery failed`,
+      expect.stringContaining('No problems recorded since'),
     ]);
   });
 
@@ -2690,7 +2644,7 @@ describe('production step order and pause outcomes', () => {
       phase: 'verify_conversation',
       code: 'reply_not_delivered',
       message:
-        'The principal has replied; setup finishes once the assistant answers them. If it does not, check the errors below.',
+        'The principal has replied; setup finishes once the assistant answers them. If it does not, check the problems below.',
     });
     expect(harness.sleeps.filter((milliseconds) => milliseconds === 2_000)).toEqual([]);
     await expect(paused.pause.settled?.()).resolves.toBe(false);
@@ -2710,7 +2664,7 @@ describe('production step order and pause outcomes', () => {
     const paused = (await harness.run()) as Extract<ProvisionResult, { status: 'paused' }>;
     expect(paused.pause).toMatchObject({
       code: 'welcome_not_delivered',
-      message: 'The assistant has not delivered its welcome; check the errors below, then resume.',
+      message: 'The assistant has not delivered its welcome; check the problems below, then resume.',
     });
     expect(paused.pause.settled).toBeUndefined();
     expect(harness.sleeps.filter((milliseconds) => milliseconds === 2_000)).toHaveLength(30);

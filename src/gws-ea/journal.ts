@@ -266,7 +266,7 @@ export async function assertInstanceCreated(paths: ControlPlanePaths, instanceId
   }
 }
 
-function journalCreated(journal: ProvisionJournal): boolean {
+export function journalCreated(journal: ProvisionJournal): boolean {
   return PROVISION_STEPS.every((step) => journal.steps[step]?.completed_at !== undefined);
 }
 

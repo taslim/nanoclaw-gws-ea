@@ -1,0 +1,153 @@
+import { mkdir, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import path from 'node:path';
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { machineService } from '../machine-service.js';
+import { resolveControlPlanePaths, type ControlPlanePaths } from '../paths.js';
+import type { SanitizedCommand, SanitizedCommandOutcomeRunner } from '../process.js';
+import { chooseOperatorAssistant, recordAlertsReady, turnAlertsOff } from './config.js';
+import { refreshAlertsJob } from './service.js';
+
+const ID = '11111111-1111-4111-8111-111111111111';
+const TOOL = '/opt/gws-ea checkout';
+
+/** A service manager that holds at most the alerts job, as launchd or systemd would. */
+class Manager {
+  loaded = false;
+  refusesToStart = false;
+  readonly commands: string[][] = [];
+
+  readonly run: SanitizedCommandOutcomeRunner = async ({ command, args }: SanitizedCommand) => {
+    const words = args.filter((argument) => argument !== '--user');
+    this.commands.push([command, ...words]);
+    const [verb] = words;
+    if (command === 'launchctl') {
+      if (verb === 'print') return this.answer(this.loaded ? 0 : 113);
+      if (verb === 'bootout') this.loaded = false;
+      if (verb === 'bootstrap') {
+        if (this.refusesToStart) return this.answer(5);
+        this.loaded = true;
+      }
+      return this.answer(0);
+    }
+    if (verb === 'enable') {
+      if (this.refusesToStart) return this.answer(1);
+      this.loaded = true;
+    }
+    if (verb === 'disable') this.loaded = false;
+    return this.answer(
+      0,
+      verb === 'show' ? `LoadState=loaded\nActiveState=${this.loaded ? 'active' : 'inactive'}\n` : '',
+    );
+  };
+
+  private answer(exitCode: number, stdout = '') {
+    return { exitCode, stdout, stderr: '' };
+  }
+
+  starts(): number {
+    return this.commands.filter(([, verb]) => verb === 'bootstrap' || verb === 'enable').length;
+  }
+}
+
+let root: string;
+let paths: ControlPlanePaths;
+let manager: Manager;
+
+beforeEach(async () => {
+  root = await mkdtemp(path.join('/tmp', 'gws-ea-job-'));
+  paths = resolveControlPlanePaths({ configRoot: path.join(root, 'config'), stateRoot: path.join(root, 'state') });
+  await mkdir(paths.configRoot, { recursive: true, mode: 0o700 });
+  manager = new Manager();
+});
+
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+  await rm(root, { recursive: true, force: true });
+});
+
+const refresh = (toolRoot = TOOL): Promise<void> =>
+  refreshAlertsJob(paths, { run: manager.run, homeDirectory: root, toolRoot });
+
+async function turnOn(): Promise<void> {
+  const { choice } = await chooseOperatorAssistant(paths, ID);
+  if (choice.state !== 'pending') throw new Error('Choosing an assistant starts its setup');
+  await recordAlertsReady(paths, choice, { space: 'spaces/ALERTS1', operatorUserId: 'users/5001' });
+}
+
+const definition = (): string => machineService(paths, 'alerts', root).definitionFile;
+const exists = (file: string): Promise<boolean> =>
+  stat(file).then(
+    () => true,
+    () => false,
+  );
+
+describe.each(['darwin', 'linux'] as const)('the alerts job on %s', (platform) => {
+  beforeEach(() => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue(platform);
+    vi.spyOn(process, 'getuid').mockReturnValue(501);
+  });
+
+  it('runs a check every five minutes from the operator’s checkout, with Node where this command found it', async () => {
+    vi.stubEnv('PATH', `relative/bin:/opt/homebrew/bin:${path.dirname(process.execPath)}`);
+    await turnOn();
+    await refresh();
+    const unit = await readFile(definition(), 'utf8');
+    expect(unit).toContain(`${path.dirname(process.execPath)}:/opt/homebrew/bin`);
+    expect(unit).not.toContain('relative/bin');
+    if (platform === 'darwin') {
+      expect(unit).toContain(`<string>${TOOL}/bin/gws-ea</string>`);
+      expect(unit).toContain('<key>StartInterval</key>\n    <integer>300</integer>');
+      expect(unit).not.toContain('KeepAlive');
+    } else {
+      expect(unit).toContain(`ExecStart="${TOOL}/bin/gws-ea" alerts run`);
+      expect(unit).toContain('Type=oneshot');
+      const timer = definition().replace(/\.service$/u, '.timer');
+      expect(await readFile(timer, 'utf8')).toContain('OnUnitInactiveSec=300');
+      expect(manager.commands).toContainEqual(['systemctl', 'enable', '--now', path.basename(timer)]);
+    }
+    expect(manager.loaded).toBe(true);
+  });
+
+  it('is set up only while alerts have a space to go to', async () => {
+    await refresh();
+    await chooseOperatorAssistant(paths, ID);
+    await refresh();
+    expect(manager.commands).toEqual([]);
+    await turnOn();
+    await refresh();
+    expect(manager.loaded).toBe(true);
+    await turnAlertsOff(paths);
+    await refresh();
+    expect(manager.loaded).toBe(false);
+    expect(await exists(definition())).toBe(false);
+    expect(await exists(definition().replace(/\.service$/u, '.timer'))).toBe(false);
+  });
+
+  it('follows the checkout when it moves, and starts again a job that was not loaded', async () => {
+    await turnOn();
+    await refresh();
+    await refresh('/opt/moved');
+    expect(await readFile(definition(), 'utf8')).toContain('/opt/moved/bin/gws-ea');
+    expect(manager.loaded).toBe(true);
+    manager.loaded = false;
+    await refresh('/opt/moved');
+    expect(manager.loaded).toBe(true);
+  });
+
+  it('says so when the job cannot start', async () => {
+    await turnOn();
+    manager.refusesToStart = true;
+    await expect(refresh()).rejects.toMatchObject({ code: 'alerts_job_failed' });
+  });
+});
+
+it('leaves a loaded launchd job alone when nothing about it changed', async () => {
+  vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+  await turnOn();
+  await refresh();
+  await refresh();
+  expect(manager.starts()).toBe(1);
+});

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -32,6 +32,13 @@ import {
   type WebOperatorConfig,
   type WebRemoteAssistant,
 } from './web-cloudflare.js';
+import {
+  machineService,
+  readServiceDefinition,
+  startMachineService,
+  writeServiceDefinition,
+  type MachineServiceControl,
+} from './machine-service.js';
 import { runInstanceNclJson } from './ncl.js';
 import { preparePrivateDirectory, type ControlPlanePaths } from './paths.js';
 import {
@@ -48,8 +55,8 @@ import {
   releaseInstanceWeb,
   withMachineLock,
 } from './registry.js';
-import { readOperatorFile, readOwnerOnlyFile, writePrivateTextFile } from './secrets.js';
-import { loadInstanceRuntimeConfig, serviceManagerEnvironment, type InstanceRuntimeConfig } from './service.js';
+import { readOperatorFile, writePrivateTextFile } from './secrets.js';
+import { loadInstanceRuntimeConfig, type InstanceRuntimeConfig } from './service.js';
 import { renderLaunchdService, renderSystemdService } from './service-definition.js';
 import { GwsEaError, type InstanceRegistry, type WebNamespaceClaim } from './types.js';
 import { isRecord } from './validation.js';
@@ -920,6 +927,19 @@ export function renderWebConnectorService(
       });
 }
 
+export function webConnectorControl(
+  files: ReturnType<typeof webOperatorFiles>,
+  service: NonNullable<WebOperatorConfig['connector']>,
+  run: SanitizedCommandOutcomeRunner,
+): MachineServiceControl {
+  return {
+    name: { title: 'shared connector service', code: 'web_connector' },
+    service,
+    workingDirectory: files.root,
+    run,
+  };
+}
+
 async function startConnector(
   paths: ControlPlanePaths,
   runtime: InstanceRuntimeConfig,
@@ -930,31 +950,11 @@ async function startConnector(
     const loaded = await readWebOperatorConfig(files.configFile);
     if (!loaded?.tunnelId) throw new GwsEaError('web_tunnel_invalid', 'The tunnel has not been provisioned.');
     let config: WebOperatorConfig = loaded;
-    const uid = process.getuid?.();
-    if (uid === undefined || !['darwin', 'linux'].includes(process.platform))
-      throw new GwsEaError('unsupported_platform', 'Web connector service needs macOS or Linux.');
-    const label = `com.gws-ea.web.${createHash('sha256').update(paths.configRoot).digest('hex').slice(0, 16)}`;
-    const manager = process.platform === 'darwin' ? 'launchd' : uid === 0 ? 'systemd-system' : 'systemd-user';
-    const definitionFile =
-      manager === 'launchd'
-        ? path.join(runtime.home_directory, 'Library', 'LaunchAgents', `${label}.plist`)
-        : manager === 'systemd-system'
-          ? `/etc/systemd/system/${label}.service`
-          : path.join(runtime.home_directory, '.config', 'systemd', 'user', `${label}.service`);
-    const connector = { manager, definitionFile, label, homeDirectory: runtime.home_directory } as const;
-    if (
-      config.connector &&
-      (config.connector.manager !== connector.manager ||
-        config.connector.definitionFile !== connector.definitionFile ||
-        config.connector.label !== connector.label ||
-        config.connector.homeDirectory !== connector.homeDirectory)
-    )
+    const connector = machineService(paths, 'web', runtime.home_directory);
+    if (config.connector && !isDeepStrictEqual(config.connector, connector))
       throw new GwsEaError('web_connector_conflict', 'The shared connector service coordinates changed.');
     const definition = renderWebConnectorService(files, config.cloudflaredPath, connector);
-    const stored = await readOwnerOnlyFile(definitionFile).catch((cause: unknown) => {
-      if (isErrno(cause, 'ENOENT')) return undefined;
-      throw cause;
-    });
+    const stored = await readServiceDefinition(connector.definitionFile);
     if (!config.connector && stored !== undefined)
       throw new GwsEaError(
         'web_connector_conflict',
@@ -969,33 +969,11 @@ async function startConnector(
       config = { ...config, connector };
       await writeWebOperatorConfig(files.configFile, config);
     }
-    if (stored === undefined) {
-      await mkdir(path.dirname(definitionFile), { recursive: true, mode: 0o700 });
-      await writePrivateTextFile(definitionFile, definition);
-    }
-    const run = dependencies.runCommand ?? runSanitizedCommandOutcome;
-    const invoke = (command: string, args: readonly string[]) =>
-      run({
-        command,
-        args,
-        cwd: files.root,
-        env: serviceManagerEnvironment(runtime, manager, {}),
-        timeoutMs: 10000,
-        outputLimitBytes: 4096,
-      });
-    if (manager === 'launchd') {
-      const domain = `gui/${uid}`;
-      const current = await invoke('launchctl', ['print', `${domain}/${label}`]);
-      if (current.exitCode !== 0 && (await invoke('launchctl', ['bootstrap', domain, definitionFile])).exitCode !== 0)
-        throw new GwsEaError('web_connector_failed', 'The owned cloudflared launchd service could not start.');
-    } else {
-      const args = manager === 'systemd-user' ? ['--user'] : [];
-      if (
-        (await invoke('systemctl', [...args, 'daemon-reload'])).exitCode !== 0 ||
-        (await invoke('systemctl', [...args, 'enable', '--now', `${label}.service`])).exitCode !== 0
-      )
-        throw new GwsEaError('web_connector_failed', 'The owned cloudflared systemd service could not start.');
-    }
+    if (stored === undefined) await writeServiceDefinition(connector.definitionFile, definition);
+    await startMachineService(
+      webConnectorControl(files, connector, dependencies.runCommand ?? runSanitizedCommandOutcome),
+      false,
+    );
   });
 }
 

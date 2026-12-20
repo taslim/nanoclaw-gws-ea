@@ -66,6 +66,7 @@ describe('GWS-EA interactive create input', () => {
         sourceRemote: 'https://example.test/nanoclaw.git',
         providedPrincipalEmails: [],
         secrets: NO_SECRETS,
+        askOperatorAssistant: false,
         track: 'dogfood',
         provided: { 'assistant-workspace-email': 'ada@example.test' },
       },
@@ -112,6 +113,7 @@ describe('GWS-EA interactive create input', () => {
     expect(validate('T@other.test')).toBeUndefined();
     expect(result).toEqual({
       assistantWorkspaceEmail: 'ada@example.test',
+      operatorAssistant: false,
       bootstrapManifest: {
         schema_version: 2,
         node_path: '/opt/homebrew/bin/node',
@@ -160,6 +162,7 @@ describe('GWS-EA interactive create input', () => {
         sourceRemote: 'https://example.test/nanoclaw.git',
         providedPrincipalEmails: [],
         secrets: NO_SECRETS,
+        askOperatorAssistant: false,
         track: 'dogfood',
         provided: { 'assistant-workspace-email': 'ada@example.test' },
       },
@@ -205,6 +208,7 @@ describe('GWS-EA interactive create input', () => {
         sourceRemote: 'https://example.test/nanoclaw.git',
         providedPrincipalEmails: ['morgan@example.test'],
         secrets: NO_SECRETS,
+        askOperatorAssistant: false,
         track: 'prod',
         provided: { 'assistant-workspace-email': 'aya@example.test' },
       },
@@ -258,6 +262,7 @@ describe('GWS-EA interactive create input', () => {
         sourceRemote: 'https://example.test/nanoclaw.git',
         providedPrincipalEmails: ['morgan@example.test'],
         secrets: NO_SECRETS,
+        askOperatorAssistant: false,
         track: 'prod',
         provided: {},
       },
@@ -280,6 +285,72 @@ describe('GWS-EA interactive create input', () => {
     // Main's container runs in it, and a container's TZ reads an offset with its sign flipped.
     expect(validators.get('Principal timezone')?.('+05:30')).toMatch(/valid IANA timezone/u);
     expect(validators.get('Assistant Google Workspace email')?.('not-an-email')).toMatch(/valid email/u);
+  });
+
+  describe('whether this is the operator’s own assistant', () => {
+    const CANCELLED = Symbol('cancelled');
+
+    async function answering(
+      answer: unknown,
+      options: { readonly ask: boolean; readonly provided?: Record<string, string> },
+    ) {
+      const answers = ['Aya', '', 'Morgan', '', 'UTC'];
+      const select = vi.fn(async (_options: { readonly message: string }) => answer);
+      const note = vi.fn();
+      const result = await collectGwsEaCreateInput(
+        {
+          instanceId: '11111111-1111-4111-8111-111111111111',
+          prerequisites,
+          sourceRemote: 'https://example.test/nanoclaw.git',
+          providedPrincipalEmails: ['morgan@example.test'],
+          secrets: NO_SECRETS,
+          askOperatorAssistant: options.ask,
+          track: 'dogfood',
+          provided: { 'assistant-workspace-email': 'aya@example.test', ...options.provided },
+        },
+        {
+          providers: [provider('claude', 'Claude')],
+          detectedTimezone: 'UTC',
+          prompts: {
+            note,
+            text: vi.fn(async () => answers.shift()),
+            select,
+            isCancel: (value) => value === CANCELLED,
+            logInfo: vi.fn(),
+          },
+        },
+      );
+      return {
+        operatorAssistant: result.operatorAssistant,
+        questions: select.mock.calls.map(([question]) => question.message),
+        notes: note.mock.calls.map(([message]) => String(message)).join('\n'),
+      };
+    }
+
+    it.each([
+      ['yes', true],
+      ['no', false],
+    ])('is asked while none is chosen, saying who gets what, and takes %s', async (answer, operatorAssistant) => {
+      const asked = await answering(answer, { ask: true });
+
+      expect(asked).toMatchObject({ operatorAssistant, questions: ['Is this your own assistant?'] });
+      expect(asked.notes).toContain('morgan@example.test will get alerts about every assistant on this machine');
+      expect(asked.notes).toContain('raw logs will open without asking');
+    });
+
+    it('is not asked once one is chosen', async () => {
+      expect(await answering('yes', { ask: false })).toMatchObject({ operatorAssistant: false, questions: [] });
+    });
+
+    it('is not asked when the flag already says so', async () => {
+      expect(await answering('no', { ask: true, provided: { 'operator-email': 'Morgan@example.test' } })).toMatchObject(
+        { operatorAssistant: true, questions: [] },
+      );
+    });
+
+    it('stops the create when the question is cancelled', async () => {
+      await expect(answering(CANCELLED, { ask: true })).rejects.toMatchObject({ code: 'cancelled' });
+    });
   });
 });
 
@@ -340,6 +411,7 @@ describe('GWS-EA unattended create input', () => {
         sourceRemote: 'https://example.test/nanoclaw.git',
         providedPrincipalEmails,
         secrets: NO_SECRETS,
+        askOperatorAssistant: true,
         track: 'dogfood',
         provided,
       },
@@ -367,6 +439,20 @@ describe('GWS-EA unattended create input', () => {
       principal_chat_email: 'morgan@example.test',
     });
     expect(unattendedPrompts.text).not.toHaveBeenCalled();
+  });
+
+  it('leaves alerts alone without the flag, even when none is chosen', async () => {
+    await expect(unattended(FLAGS)).resolves.toMatchObject({ operatorAssistant: false });
+  });
+
+  it('chooses this assistant for alerts only when the flag names its own principal', async () => {
+    await expect(unattended({ ...FLAGS, 'operator-email': 'morgan@example.test' })).resolves.toMatchObject({
+      operatorAssistant: true,
+    });
+    await expect(unattended({ ...FLAGS, 'operator-email': 'remy.vance@example.test' })).rejects.toMatchObject({
+      code: 'invalid_arguments',
+      message: expect.stringMatching(/^--operator-email: This assistant serves morgan@example\.test/u),
+    });
   });
 
   it.each(['assistant-first-name', 'principal-first-name'] as const)(
@@ -481,6 +567,7 @@ describe('GWS-EA unattended create input', () => {
       sourceRemote: 'https://example.test/nanoclaw.git',
       providedPrincipalEmails: ['morgan@example.test'],
       secrets: NO_SECRETS,
+      askOperatorAssistant: false,
       track: 'dogfood',
     };
     await expect(collectGwsEaCreateInput({ ...base, provided: FLAGS }, dependencies)).rejects.toMatchObject({

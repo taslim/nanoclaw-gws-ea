@@ -462,11 +462,21 @@ export interface HostLogFiles {
 /**
  * In the physical `logs/` every release links its own to, so they are there
  * while no release is live. The service definition sends the host's standard
- * output and error here, so `gws-ea logs` reads what the host writes.
+ * output and error here, so `gws-ea logs --raw` reads what the host writes.
  */
 export function hostLogFiles(instanceRoot: string): HostLogFiles {
   const logs = instanceLayout(instanceRoot).logs;
   return { output: path.join(logs, 'nanoclaw.log'), errors: path.join(logs, 'nanoclaw.error.log') };
+}
+
+export function problemsCommand(instanceId: string): string {
+  return `gws-ea logs --id ${instanceId} --errors`;
+}
+
+/** Upstream's messages name the raw error log, which can hold what people wrote; name the view that never does. */
+export function hostErrorMessage(error: unknown, instanceId: string): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.replaceAll('logs/nanoclaw.error.log', problemsCommand(instanceId));
 }
 
 function createInstanceServiceLayout(
