@@ -688,12 +688,15 @@ describe('removal from any partial state', () => {
     expect(await readAlertsChoice(paths)).toMatchObject({ state: 'pending', instance_id: chosen.instance_id });
   });
 
-  it('finishes while the alerts settings cannot be read, leaving them for the operator', async () => {
+  it.each([
+    ['are not valid', 0o600],
+    ['are open to other users', 0o644],
+  ])('finishes while the alerts settings %s, leaving them for the operator', async (_problem, mode) => {
     const paths = await testPaths();
     const input = await reserve(paths, reservationInput());
     const file = path.join(paths.configRoot, 'alerts', 'config.json');
     await mkdir(path.dirname(file), { mode: 0o700 });
-    await writeFile(file, '{"schema_version":1,"state":"ready"}', { mode: 0o600 });
+    await writeFile(file, '{"schema_version":1,"state":"ready"}', { mode });
     const { run } = removeCommand(paths, input, world(input));
 
     expect(await run([])).toBe(0);

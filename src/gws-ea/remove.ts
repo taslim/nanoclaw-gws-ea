@@ -29,7 +29,7 @@ import { access, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
-import { turnAlertsOff } from './alerts/config.js';
+import { readAlertsChoice, turnAlertsOff } from './alerts/config.js';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { writePrivate } from '../community-portal/private-file.js';
@@ -757,11 +757,12 @@ export async function removeAssistant(
 /** Settings nobody can read must not leave an assistant half removed. Refreshing the alerts job then says so. */
 async function turnOffItsAlerts(paths: ControlPlanePaths, instanceId: string): Promise<boolean> {
   try {
-    return (await turnAlertsOff(paths, instanceId)).changed;
+    await readAlertsChoice(paths);
   } catch (error) {
-    if (error instanceof GwsEaError && error.code === 'invalid_alerts_config') return false;
+    if (error instanceof GwsEaError) return false;
     throw error;
   }
+  return (await turnAlertsOff(paths, instanceId)).changed;
 }
 
 async function removeLocked(
