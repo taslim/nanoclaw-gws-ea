@@ -20,6 +20,9 @@ class Manager {
   loaded = false;
   refusesToStart = false;
   refusesToStop = false;
+  /** How often launchd still lists the job after it was told to unload it. */
+  unloading = 0;
+  private stopping = false;
   /** Whether a systemd timer's check is under way. */
   checking = false;
   readonly commands: string[][] = [];
@@ -29,8 +32,15 @@ class Manager {
     this.commands.push([command, ...words]);
     const [verb] = words;
     if (command === 'launchctl') {
-      if (verb === 'print') return this.answer(this.loaded ? 0 : 113);
-      if (verb === 'bootout' && !this.refusesToStop) this.loaded = false;
+      if (verb === 'print') {
+        if (this.stopping && this.unloading-- <= 0) this.loaded = this.stopping = false;
+        return this.answer(this.loaded ? 0 : 113);
+      }
+      if (verb === 'bootout') {
+        this.stopping = !this.refusesToStop;
+        // Its answer when a run under way has not ended yet.
+        return this.answer(this.unloading > 0 ? 36 : 0);
+      }
       if (verb === 'bootstrap') {
         if (this.refusesToStart) return this.answer(5);
         this.loaded = true;
@@ -166,6 +176,17 @@ it('tries again to replace a launchd job that would not stop', async () => {
   await refresh('/opt/moved');
   expect(manager.starts()).toBe(2);
   expect(await readFile(definition(), 'utf8')).toContain('/opt/moved/bin/gws-ea');
+});
+
+it('waits for a check under way to end before removing the launchd job', async () => {
+  vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+  await turnOn();
+  await refresh();
+  await turnAlertsOff(paths);
+  manager.unloading = 3;
+  await refresh();
+  expect(manager.loaded).toBe(false);
+  expect(await exists(definition())).toBe(false);
 });
 
 it('leaves a loaded launchd job alone when nothing about it changed', async () => {

@@ -36,6 +36,7 @@ import * as browserAvailability from '../modules/gws-ea-browser/availability.js'
 import * as connectorInspection from './connector-inspection.js';
 import { useAvailableBrowser } from '../modules/gws-ea-browser/testing/browser-runtime.js';
 import { chooseOperatorAssistant, recordAlertsFailure, recordAlertsReady } from './alerts/config.js';
+import { alertsSummary, observeAlerts } from './alerts/view.js';
 import { deriveGcpClaims } from './gcp-identity.js';
 import { acquireInstanceOperation, reserveInstance } from './journal.js';
 import { createOnecliRuntimeLayout, renderOnecliCompose } from './onecli-compose.js';
@@ -2463,6 +2464,11 @@ describe('human observation presentation', () => {
     // Its profile holds no name yet, so its Workspace address stands for it.
     expect(await alertsLine(false)).toBe(
       '  Alerts: on, through alpha@example.test; the first check has not finished yet',
+    );
+
+    const later = new Date(Date.now() + 16 * 60 * 1000);
+    expect(alertsSummary(await observeAlerts(host.paths, later), 'UTC')).toBe(
+      `on, through alpha@example.test, but no check has finished; ${finish} starts them again`,
     );
   });
 

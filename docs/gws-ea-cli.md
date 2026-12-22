@@ -361,6 +361,11 @@ the checks themselves have stopped.
 Alerts cannot reach you while the machine is offline or asleep, or while the
 chosen assistant's own Google sign-in is broken. `gws-ea status` shows both.
 
+If you roll the chosen assistant back to a release from before alerts, it takes the
+alerts space for an ordinary chat and may answer there, even after you update it
+again. Once it is updated, run `alerts off`, then `alerts set`, to move alerts to a
+new space, and delete the old one.
+
 The job runs from the checkout that last ran a `gws-ea` command which changed an
 assistant or the alerts. It starts by itself at login and stops with `alerts off`,
 or when the chosen assistant is removed.

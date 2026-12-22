@@ -74,7 +74,7 @@ export async function observeAlerts(paths: ControlPlanePaths, now: Date = new Da
           assistant: nameOf(choice.instance_id),
           space: choice.space,
           checked_at: checkedAt,
-          overdue: checkedAt !== null && now.getTime() - new Date(checkedAt).getTime() > OVERDUE_MS,
+          overdue: now.getTime() - new Date(checkedAt ?? choice.ready_at).getTime() > OVERDUE_MS,
           posting_failure: posting.state === 'failing' ? { code: posting.code, since: posting.since } : null,
           problems: problems
             .filter((problem) => problem.state === 'open')
@@ -121,9 +121,11 @@ function readySummary(view: Extract<AlertsView, { readonly state: 'ready' }>, ti
   const through = `on, through ${view.assistant}`;
   if (view.posting_failure)
     return `${through}, but nothing has reached you since ${at(view.posting_failure.since)} (${view.posting_failure.code})`;
+  if (view.overdue) {
+    const last = view.checked_at === null ? 'no check has finished' : `the last check was ${at(view.checked_at)}`;
+    return `${through}, but ${last}; gws-ea alerts set --id ${view.instance_id} starts them again`;
+  }
   if (view.checked_at === null) return `${through}; the first check has not finished yet`;
-  if (view.overdue)
-    return `${through}, but the last check was ${at(view.checked_at)}; gws-ea alerts set --id ${view.instance_id} starts them again`;
   const count = view.problems.length;
   return `${through}; checked ${at(view.checked_at)}, ${count === 0 ? 'nothing open' : `${count} open`}`;
 }

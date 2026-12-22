@@ -7,7 +7,7 @@ import { preparePrivateDirectory, type ControlPlanePaths } from '../paths.js';
 import { withMachineLock } from '../registry.js';
 import { readOwnerOnlyJson, writePrivateTextFile } from '../secrets.js';
 import { GwsEaError } from '../types.js';
-import { INSTANCE_ID_PATTERN, isRecord } from '../validation.js';
+import { canonicalTimestamp, INSTANCE_ID_PATTERN, isRecord } from '../validation.js';
 
 export interface AlertsSetupFailure {
   readonly code: string;
@@ -31,6 +31,8 @@ export type AlertsChoice =
       readonly space: string;
       /** `users/{id}`: how Google Chat names the operator. */
       readonly operator_user_id: string;
+      /** Checks are due from here on. */
+      readonly ready_at: string;
     };
 export type PendingAlerts = Extract<AlertsChoice, { readonly state: 'pending' }>;
 
@@ -49,6 +51,7 @@ function parseChoice(value: unknown): AlertsChoice | undefined {
   if (!isRecord(value) || value.schema_version !== SCHEMA_VERSION) return undefined;
   if (value.state === 'off') return { state: 'off' };
   const { instance_id, request_id, failure, space, operator_user_id } = value;
+  const readyAt = canonicalTimestamp(value.ready_at);
   if (typeof instance_id !== 'string' || !INSTANCE_ID_PATTERN.test(instance_id)) return undefined;
   if (value.state === 'pending') {
     if (typeof request_id !== 'string' || !request_id) return undefined;
@@ -61,10 +64,11 @@ function parseChoice(value: unknown): AlertsChoice | undefined {
     typeof space !== 'string' ||
     !/^spaces\/[^/]+$/u.test(space) ||
     typeof operator_user_id !== 'string' ||
-    !/^users\/\d+$/u.test(operator_user_id)
+    !/^users\/\d+$/u.test(operator_user_id) ||
+    readyAt === undefined
   )
     return undefined;
-  return { state: 'ready', instance_id, space, operator_user_id };
+  return { state: 'ready', instance_id, space, operator_user_id, ready_at: readyAt };
 }
 
 /** Throws a `GwsEaError` when the saved choice cannot be read. */
@@ -131,6 +135,7 @@ export function recordAlertsReady(
     instance_id: attempt.instance_id,
     space: created.space,
     operator_user_id: created.operatorUserId,
+    ready_at: new Date().toISOString(),
   });
 }
 

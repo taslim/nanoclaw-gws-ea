@@ -108,6 +108,16 @@ function systemctl(control: MachineServiceControl, args: readonly string[]): Ret
 
 const serviceUnit = ({ service }: MachineServiceControl): string => `${service.label}.service`;
 
+/** Unloads a launchd job. A run under way takes a moment to end, so its absence is what counts, not bootout's answer. */
+async function unload(control: MachineServiceControl, target: string): Promise<boolean> {
+  await invoke(control, 'launchctl', ['bootout', target]);
+  for (let poll = 0; poll < UNLOAD_POLLS; poll += 1) {
+    if ((await invoke(control, 'launchctl', ['print', target])).exitCode === LAUNCHD_ABSENT) return true;
+    await delay(UNLOAD_POLL_MS);
+  }
+  return false;
+}
+
 /** Starts it unless it already runs. `replacing` takes effect now, whether or not it runs. */
 export async function startMachineService(
   control: MachineServiceControl,
@@ -118,15 +128,10 @@ export async function startMachineService(
   if (service.manager === 'launchd') {
     const domain = `gui/${uidOf(control)}`;
     const target = `${domain}/${service.label}`;
-    const loaded = async (): Promise<boolean> => (await invoke(control, 'launchctl', ['print', target])).exitCode === 0;
-    let running = await loaded();
+    let running = (await invoke(control, 'launchctl', ['print', target])).exitCode === 0;
     if (running && replacing.length > 0) {
-      await invoke(control, 'launchctl', ['bootout', target]);
-      for (let poll = 0; running && poll < UNLOAD_POLLS; poll += 1) {
-        running = await loaded();
-        if (running) await delay(UNLOAD_POLL_MS);
-      }
-      if (running) throw failed;
+      if (!(await unload(control, target))) throw failed;
+      running = false;
     }
     // Only once the old one has gone: the file on disk is how the next run knows whether it did.
     for (const { file, definition } of replacing) await writeServiceDefinition(file, definition);
@@ -152,15 +157,9 @@ async function stop(control: MachineServiceControl): Promise<void> {
   );
   if (service.manager === 'launchd') {
     const target = `gui/${uidOf(control)}/${service.label}`;
-    const observe = async (): Promise<number> => (await invoke(control, 'launchctl', ['print', target])).exitCode;
-    const observed = await observe();
-    if (observed === LAUNCHD_ABSENT) return;
-    if (
-      observed !== 0 ||
-      (await invoke(control, 'launchctl', ['bootout', target])).exitCode !== 0 ||
-      (await observe()) !== LAUNCHD_ABSENT
-    )
-      throw unproven;
+    const { exitCode } = await invoke(control, 'launchctl', ['print', target]);
+    if (exitCode === LAUNCHD_ABSENT) return;
+    if (exitCode !== 0 || !(await unload(control, target))) throw unproven;
     return;
   }
   // A timer first, so it cannot start again the run that is stopped next.

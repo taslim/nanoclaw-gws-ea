@@ -112,6 +112,7 @@ describe('creating the alerts space', () => {
       instance_id: id,
       space: 'spaces/ALERTS1',
       operator_user_id: OPERATOR_USER,
+      ready_at: expect.any(String),
     });
   });
 
