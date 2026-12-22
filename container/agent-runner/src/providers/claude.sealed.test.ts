@@ -2,7 +2,8 @@
  * Sealed sessions on the Claude provider (memory/sealed.ts): a group without
  * `conversation-context` archives no transcript into its conversations/,
  * neither when the SDK compacts nor when a long transcript is rotated. A
- * group holding the key archives as it always has.
+ * group holding the key archives as it always has. A sealed session's own
+ * transcript is all it remembers, so age never takes it away.
  */
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test';
 import fs from 'fs';
@@ -13,6 +14,7 @@ import { closeSessionDb, initTestSessionDb } from '../mailbox/sqlite/connection.
 
 interface CapturedOptions {
   hooks?: Record<string, unknown>;
+  settings?: Record<string, unknown>;
   [key: string]: unknown;
 }
 let captured: CapturedOptions | undefined;
@@ -48,11 +50,18 @@ const saved: Record<string, string | undefined> = {};
 beforeEach(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sealed-'));
   captured = undefined;
-  for (const key of ['HOME', 'CLAUDE_CONFIG_DIR', 'NANOCLAW_CONVERSATIONS_DIR', 'CLAUDE_TRANSCRIPT_ROTATE_BYTES']) {
+  for (const key of [
+    'HOME',
+    'CLAUDE_CONFIG_DIR',
+    'NANOCLAW_CONVERSATIONS_DIR',
+    'CLAUDE_TRANSCRIPT_ROTATE_BYTES',
+    'CLAUDE_TRANSCRIPT_ROTATE_AGE_DAYS',
+  ]) {
     saved[key] = process.env[key];
   }
   process.env.HOME = tmp;
   delete process.env.CLAUDE_CONFIG_DIR;
+  delete process.env.CLAUDE_TRANSCRIPT_ROTATE_AGE_DAYS;
   process.env.NANOCLAW_CONVERSATIONS_DIR = path.join(tmp, 'conversations');
   initTestSessionDb();
 });
@@ -111,6 +120,33 @@ describe('the Claude provider for a sealed session', () => {
     expect(sealed.PreToolUse).toBeDefined();
 
     expect(await hooksFor(ALL)).toHaveProperty('PreCompact');
+  });
+
+  it('keeps a small transcript however old it is, and a group holding the key still rotates it', () => {
+    const agedTranscript = (sessionId: string): string => {
+      const file = oversizedTranscript(sessionId);
+      const timestamp = new Date(Date.now() - 60 * 86_400_000).toISOString();
+      fs.writeFileSync(
+        file,
+        `${JSON.stringify({ type: 'user', timestamp, message: { role: 'user', content: 'Hi' } })}\n`,
+      );
+      return file;
+    };
+    grants = new Set(SEALED);
+    const kept = agedTranscript('sess-sealed-old');
+    expect(createProvider('claude').maybeRotateContinuation!('sess-sealed-old', '/workspace/agent')).toBeNull();
+    expect(fs.existsSync(kept)).toBe(true);
+
+    grants = new Set(ALL);
+    agedTranscript('sess-shared-old');
+    expect(createProvider('claude').maybeRotateContinuation!('sess-shared-old', '/workspace/agent')).toContain('d old');
+  });
+
+  it('keeps Claude Code from deleting its transcript after a month', async () => {
+    await hooksFor(SEALED);
+    expect(captured?.settings?.cleanupPeriodDays).toBeGreaterThanOrEqual(3650);
+    await hooksFor(ALL);
+    expect(captured?.settings).not.toHaveProperty('cleanupPeriodDays');
   });
 
   it('rotates a long transcript without archiving it, and archives it for a group holding the key', () => {

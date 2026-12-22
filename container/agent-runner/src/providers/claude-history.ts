@@ -30,8 +30,11 @@ export interface ClaudeArchiveInput {
 export interface ClaudeContinuationRotationInput {
   continuation: string;
   assistantName?: string;
-  /** Defaults to true; a sealed session's rotated transcript is never archived. */
-  archive?: boolean;
+  /**
+   * A sealed session's transcript is its only memory (memory/sealed.ts), so age
+   * alone never rotates it, and one rotated for size is not archived.
+   */
+  sealed: boolean;
   log(message: string): void;
 }
 
@@ -237,10 +240,10 @@ export function rotateClaudeContinuation(
     } catch {
       // Size-only rotation must survive an unreadable first entry.
     }
-    const decision = decideContinuationRotation({ size, firstDatedLine }, fx);
+    const decision = decideContinuationRotation({ size, firstDatedLine, sealed: input.sealed }, fx);
     if (!decision?.reason) return null;
 
-    if (input.archive !== false) {
+    if (!input.sealed) {
       archiveClaudeTranscript(
         {
           transcriptPath,
@@ -263,13 +266,15 @@ export function rotateClaudeContinuation(
 }
 
 function decideContinuationRotation(
-  input: { size: number; firstDatedLine: string },
+  input: { size: number; firstDatedLine: string; sealed: boolean },
   fx: ClaudeHistoryClock,
 ): ClaudeContinuationRotationDecision | null {
   const maxBytes = Number(process.env.CLAUDE_TRANSCRIPT_ROTATE_BYTES) || 12 * 1024 * 1024;
   const rawDays = process.env.CLAUDE_TRANSCRIPT_ROTATE_AGE_DAYS;
-  const days = rawDays === undefined || rawDays.trim() === '' ? 14 : Number(rawDays);
-  const maxAgeMs = !Number.isFinite(days) ? 14 * 86_400_000 : days > 0 ? days * 86_400_000 : Infinity;
+  const defaultDays = input.sealed ? 0 : 14;
+  const configuredDays = rawDays === undefined || rawDays.trim() === '' ? defaultDays : Number(rawDays);
+  const days = Number.isFinite(configuredDays) ? configuredDays : defaultDays;
+  const maxAgeMs = days > 0 ? days * 86_400_000 : Infinity;
   let startMs: number | null = null;
   try {
     const timestamp = JSON.parse(input.firstDatedLine)?.timestamp;

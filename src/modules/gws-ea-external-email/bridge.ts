@@ -50,6 +50,7 @@ import { hostGoogleAccessToken } from '../gws-ea-google/index.js';
 import { isBookableCalendar } from '../gws-ea-inbox/calendar-notifications.js';
 import { calendarAccessOf, emailMessagingGroupIds } from '../gws-ea-inbox/db.js';
 import { MAX_ATTACHMENT_BYTES, normalizeAddress } from '../gws-ea-inbox/mime.js';
+import { elapsedWords } from '../gws-ea-dates/elapsed.js';
 import { handoffDeadline } from '../gws-ea-inbox/pace.js';
 import { listed, loadRoutingContext, releaseHeldMail, type RoutingContext } from '../gws-ea-inbox/route-mail.js';
 import { assistantAddresses, EMAIL_CHANNEL_TYPE, INBOX_PLATFORM_ID } from '../gws-ea-inbox/runtime.js';
@@ -276,15 +277,6 @@ function sha256(data: Buffer): string {
 interface HandoffHints {
   readonly metBefore: readonly string[];
   readonly unansweredAge?: string;
-}
-
-function elapsedWords(sinceIso: string, now: Date): string {
-  const minutes = Math.max(0, Math.round((now.getTime() - Date.parse(sinceIso)) / 60_000));
-  if (minutes < 1) return 'under a minute ago';
-  if (minutes === 1) return '1 minute ago';
-  if (minutes < 60) return `${minutes} minutes ago`;
-  const hours = Math.round(minutes / 60);
-  return hours === 1 ? 'about an hour ago' : `about ${hours} hours ago`;
 }
 
 /** No thread key: `external-email` works only in this one conversation. */

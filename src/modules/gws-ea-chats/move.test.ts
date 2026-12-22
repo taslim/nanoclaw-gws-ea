@@ -318,6 +318,7 @@ it('moves the actual chat wiring, recent member and delivered assistant conversa
     );
   for (const [id, days, text] of [
     ['ancient', 15, 'Too old'],
+    ['old-handoff', 16, 'Find a cabin for the group.'],
     ['recent', 13, 'The cabin is by the west shore.'],
   ] as const) {
     await host.session.writeSessionMessage(old.agent_group_id, old.id, {
@@ -367,6 +368,16 @@ it('moves the actual chat wiring, recent member and delivered assistant conversa
   await host.session.withMailboxSession(old.agent_group_id, old.id, (mailbox) =>
     mailbox.markDeliveryFailed('assistant-failed'),
   );
+  await host.db
+    .getDb()
+    .run(
+      'INSERT INTO gws_ea_chat_handoffs(id,messaging_group_id,message,created_at,delivered_session_id) VALUES(?,?,?,?,?)',
+      'old-handoff',
+      chatId,
+      'Find a cabin for the group.',
+      new Date(now - 16 * 86400_000).toISOString(),
+      old.id,
+    );
   await promote();
   await inbound('during', 'Avery, can we meet Friday?');
   chatData(
@@ -394,8 +405,9 @@ it('moves the actual chat wiring, recent member and delivered assistant conversa
     await host.db.getDb().all('SELECT agent_group_id FROM messaging_group_agents WHERE messaging_group_id=?', chatId),
   ).toEqual([{ agent_group_id: target.agent_group_id }]);
   const rows = await read(target);
-  expect(rows.filter((row) => row.channelType === 'chat-seed')).toHaveLength(2);
+  expect(rows.filter((row) => row.channelType === 'chat-seed')).toHaveLength(3);
   expect(rows.map((row) => row.content).join('\n')).toContain('The cabin is by the west shore.');
+  expect(rows.filter((row) => row.content.includes('Find a cabin for the group.'))).toHaveLength(1);
   const recent = JSON.parse(
     rows.find((row) => row.content.includes('The cabin is by the west shore.'))?.content ?? '{}',
   ) as { attachments: { localPath: string }[] };
@@ -416,7 +428,7 @@ it('moves the actual chat wiring, recent member and delivered assistant conversa
   expect((await read(old)).find((row) => row.id === 'during:external')?.status).toBe('completed');
   expect(rows.some((row) => row.content.includes('The principal prefers Friday.'))).toBe(true);
   await host.session.withMailboxSession(target.agent_group_id, target.id, (mailbox) => pruneEchoBacklog(mailbox));
-  expect((await read(target)).filter((row) => row.channelType === 'chat-seed')).toHaveLength(2);
+  expect((await read(target)).filter((row) => row.channelType === 'chat-seed')).toHaveLength(3);
   await inbound('during', 'Avery, can we meet Friday?');
   await inbound('next', 'Avery, what about Saturday?');
   expect((await read(target)).filter((row) => row.id === `during:${target.agent_group_id}`)).toHaveLength(1);

@@ -15,7 +15,7 @@ afterEach(async () => {
   await closeDb();
   fs.rmSync(ROOT, { recursive: true, force: true });
 });
-it('gives the chat only verified levels, framed source names, principal presence, calendar and main’s handoff', async () => {
+it('gives the chat only verified levels, framed source names, principal presence and calendar, and repeats no handoff', async () => {
   const { chat, session, matter } = await seedContext();
   const text = await renderChatContext(chat.messaging_group_id);
   expect(text).toContain('Member whatsapp:22; verified principal: false; level: close.');
@@ -26,7 +26,7 @@ it('gives the chat only verified levels, framed source names, principal presence
   expect(text).toContain('Booking calendar: set.');
   expect(text).not.toContain('team@group.calendar.google.com');
   expect(text).toContain(matter.id);
-  expect(text).toContain('Find a venue for Friday.');
+  expect(text).not.toContain('Find a venue for Friday.');
   expect(text).toMatch(/<<<EXTERNAL_UNTRUSTED_CONTENT[\s\S]*Trip/);
   await writeChatContext(session);
   await writeChatContext(session);

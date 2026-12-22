@@ -26,6 +26,7 @@ import {
 } from '../../session-manager.js';
 import type { MessagingGroup, Session } from '../../types.js';
 import type { AssistantChatChannel } from '../gws-ea-chat/membership.js';
+import { elapsedWords } from '../gws-ea-dates/elapsed.js';
 import { artifactAudienceForMembers, hasArtifactLinks } from '../gws-ea-artifacts/links.js';
 import { getJobAgent } from '../gws-ea-chat-agents/jobs.js';
 import { hostGoogleAccessToken } from '../gws-ea-google/index.js';
@@ -240,14 +241,6 @@ async function checkHandoffLinks(
 function handoffId(session: Session, requestId: string): string {
   return `chat-handoff-${createHash('sha256').update(`${session.id}\0${requestId}`).digest('hex')}`;
 }
-function elapsedWords(sinceIso: string, now: Date): string {
-  const minutes = Math.max(0, Math.round((now.getTime() - Date.parse(sinceIso)) / 60_000));
-  if (minutes < 1) return 'under a minute ago';
-  if (minutes === 1) return '1 minute ago';
-  if (minutes < 60) return `${minutes} minutes ago`;
-  const hours = Math.round(minutes / 60);
-  return hours === 1 ? 'about an hour ago' : `about ${hours} hours ago`;
-}
 
 function isOutsiderInbound(content: string): boolean {
   try {
@@ -338,10 +331,9 @@ export async function flushChatHandoffs(chatId: string, options: { readonly wake
   const processAfter = options.wake === false ? null : await chatCoalesceDeadline(session, group);
   await releaseChatMessages(chatId, { wake: false, ...(processAfter === null ? {} : { processAfter }) });
   const unansweredAt = options.wake === false ? undefined : await chatUnansweredOutboundAt(session, group);
-  const excludeHandoffIds = processAfter === null ? undefined : new Set(pending.map((entry) => entry.id));
+  await writeChatContext(session);
   for (const handoff of pending) {
     const files = await filesForHandoff(handoff.id);
-    await writeChatContext(session, excludeHandoffIds ? { excludeHandoffIds } : undefined);
     const unansweredNote =
       unansweredAt !== undefined && unansweredAt <= handoff.created_at
         ? `Note: your last message in this chat (${elapsedWords(unansweredAt, new Date())}) has no reply yet — only send another if this changes something they need to know now.\n`
