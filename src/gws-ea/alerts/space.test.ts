@@ -101,7 +101,7 @@ describe('creating the alerts space', () => {
         requestId: expect.any(String),
         space: {
           spaceType: 'SPACE',
-          displayName: 'Assistant alerts',
+          displayName: 'gws-ea alerts',
           spaceDetails: { description: OPERATOR_SPACE_DESCRIPTION },
         },
         memberships: [{ member: { name: `users/${OPERATOR}`, type: 'HUMAN' } }],
@@ -125,12 +125,12 @@ describe('creating the alerts space', () => {
   });
 
   it('takes a numbered name when the plain one is in use', async () => {
-    google.takenNames.add('Assistant alerts').add('Assistant alerts 2');
+    google.takenNames.add('gws-ea alerts').add('gws-ea alerts 2');
     const id = await createdAssistant(paths);
 
     expect((await choose(id)).data).toMatchObject({ state: 'ready', space: 'spaces/ALERTS1' });
 
-    expect(google.setups.at(-1)?.space.displayName).toBe('Assistant alerts 3');
+    expect(google.setups.at(-1)?.space.displayName).toBe('gws-ea alerts 3');
   });
 
   it('gets the same space back when setup stopped after Google created it', async () => {

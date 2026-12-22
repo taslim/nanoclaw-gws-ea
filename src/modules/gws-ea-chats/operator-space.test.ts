@@ -67,7 +67,7 @@ const chatFetch: typeof globalThis.fetch = async (input, init) => {
       ? Response.json({
           name: SPACE,
           spaceType: 'SPACE',
-          displayName: 'Assistant alerts',
+          displayName: 'gws-ea alerts',
           ...(description === undefined ? {} : { spaceDetails: { description } }),
         })
       : Response.json({ error: { code: spaceFailure, message: 'Not now' } }, { status: spaceFailure });

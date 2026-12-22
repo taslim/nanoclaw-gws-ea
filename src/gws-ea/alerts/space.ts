@@ -23,7 +23,7 @@ import {
 } from './config.js';
 import { OPERATOR_SPACE_DESCRIPTION } from './marker.js';
 
-const DISPLAY_NAME = 'Assistant alerts';
+const DISPLAY_NAME = 'gws-ea alerts';
 const MAX_NAMES = 20;
 const OPERATOR_SPACE_CONTRACT = 'gws-ea-operator-space-1';
 
