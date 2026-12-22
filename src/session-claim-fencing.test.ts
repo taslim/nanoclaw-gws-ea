@@ -39,7 +39,7 @@ import {
   updateSession,
 } from './db/index.js';
 import { resetGatewayProvider } from './gateway-providers/index.js';
-import { log } from './log.js';
+import { failingWork, type FailingWork } from './retried-work.js';
 import type { Session } from './types.js';
 
 function now(): string {
@@ -560,10 +560,11 @@ it('keeps when the gateway closed through repeated reports, until it opens', asy
   }
 });
 
-it('reports a session it cannot stop as an error only while the gateway is up', async () => {
+it('reports a session it keeps failing to stop only while the gateway is up', async () => {
   const runner = await import('./container-runner.js');
   _setFinishFenceScheduleForTesting([], 10);
-  const error = vi.spyOn(log, 'error').mockImplementation(() => {});
+  const failure = (): FailingWork | undefined =>
+    failingWork().find(({ text }) => text === 'Session teardown incomplete');
   const controls = fakeHandle('sess-1', 'unstoppable');
   const stop = vi.spyOn(controls.handle, 'stop').mockRejectedValue(new Error('daemon unavailable'));
   snapshots.push({ handle: controls.handle, phase: 'running' } as SupervisedSnapshot);
@@ -572,19 +573,14 @@ it('reports a session it cannot stop as an error only while the gateway is up', 
     runner.stopGatewaySessionsForUnavailability('bridge lost');
     // The first stop, the finish it starts, and a retry of that finish.
     await vi.waitFor(() => expect(stop.mock.calls.length).toBeGreaterThanOrEqual(3));
-    expect(error).not.toHaveBeenCalled();
+    expect(failure()).toBeUndefined();
 
     runner.resumeGatewaySessionAdmission();
-    await vi.waitFor(() =>
-      expect(error).toHaveBeenCalledWith(
-        'Session teardown incomplete; retaining its claim and gateway lease',
-        expect.anything(),
-      ),
-    );
+    await vi.waitFor(() => expect(failure()?.attempts).toBeGreaterThanOrEqual(2));
   } finally {
     stop.mockResolvedValue(undefined);
     await vi.waitFor(() => expect(isContainerRunning('sess-1')).toBe(false));
-    error.mockRestore();
+    expect(failure()).toBeUndefined();
     runner.resumeGatewaySessionAdmission();
   }
 });

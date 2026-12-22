@@ -47,7 +47,7 @@ const TEST_DIR = '/tmp/nanoclaw-test-delivery-poll';
 import { closeDb, createAgentGroup, createMessagingGroup, initTestDb, runMigrations } from './db/index.js';
 import { getRunningSessions } from './db/sessions.js';
 import { deliverToSessions, setDeliveryAdapter, startActiveDeliveryPoll, stopDeliveryPolls } from './delivery.js';
-import { log } from './log.js';
+import { failingWork } from './retried-work.js';
 import { outboundDbPath } from './mailbox/sqlite/paths.js';
 import { resolveSession } from './session-manager.js';
 import type { Session } from './types.js';
@@ -135,7 +135,7 @@ describe('deliverToSessions', () => {
     expect(new Set(delivered).size).toBe(CONCURRENCY + 1);
   });
 
-  it('a session whose drain throws is logged and skipped; the rest still deliver this tick', async () => {
+  it('a session whose drain throws is reported and skipped; the rest still deliver this tick', async () => {
     const good = await seedSessions(3);
     const [broken] = await seedSessions(1, 'ag-broken');
     const delivered: string[] = [];
@@ -145,15 +145,14 @@ describe('deliverToSessions', () => {
         return 'pm';
       },
     });
-    const errors = vi.spyOn(log, 'error').mockImplementation(() => {});
+    const failure = (): unknown => failingWork().find(({ text }) => text === 'Session delivery failed');
 
     await deliverToSessions([good[0], broken, good[1], good[2]]);
 
     expect(delivered.sort()).toEqual(good.map((s) => `hello from ${s.id}`).sort());
-    expect(errors).toHaveBeenCalledWith(
-      'Session delivery failed',
-      expect.objectContaining({ sessionId: broken.id, err: expect.any(Error) }),
-    );
+    expect(failure()).toMatchObject({ session: broken.id, attempts: 1 });
+    await deliverToSessions([broken]);
+    expect(failure()).toMatchObject({ session: broken.id, attempts: 2 });
   });
 });
 

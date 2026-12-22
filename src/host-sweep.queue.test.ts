@@ -31,7 +31,7 @@ import { getGatewayAdmission, retryPendingAdoptions, stopOrphanedSessions } from
 import { getActiveSessions } from './db/sessions.js';
 import { ensureEgressNetwork } from './egress-lockdown.js';
 import { RECONCILE_CONCURRENCY, startHostSweep, stopHostSweep } from './host-sweep.js';
-import { log } from './log.js';
+import { failingWork } from './retried-work.js';
 import { sweepAwaitingReasonRejects, sweepExpiredApprovals } from './modules/approvals/index.js';
 import { reconcileSession } from './reconcile-session.js';
 
@@ -121,18 +121,22 @@ describe('sweep over the workqueue', () => {
     expect(reconcileSession).toHaveBeenCalledTimes(4);
   });
 
-  it('reports a failed egress repair as an error, unless the gateway it reaches through is down', async () => {
-    const error = vi.spyOn(log, 'error').mockImplementation(() => {});
+  it('reports an egress repair that keeps failing, unless the gateway it reaches through is down', async () => {
+    const failure = (): unknown => failingWork().find(({ text }) => text === 'Egress lockdown re-heal failed');
     vi.mocked(ensureEgressNetwork).mockImplementation(() => {
       throw new Error('no container runtime');
     });
     vi.mocked(getGatewayAdmission).mockReturnValueOnce({ state: 'closed', since: '', reason: 'bridge lost' });
     await runSweepTick();
-    expect(error).not.toHaveBeenCalled();
+    expect(failure()).toBeUndefined();
 
     await runSweepTick();
-    expect(error).toHaveBeenCalledWith('Egress lockdown re-heal failed', expect.anything());
-    error.mockRestore();
+    await runSweepTick();
+    expect(failure()).toMatchObject({ attempts: 2 });
+
+    vi.mocked(ensureEgressNetwork).mockImplementation(() => true);
+    await runSweepTick();
+    expect(failure()).toBeUndefined();
   });
 
   it('a session listing failure still runs the singleton duties and re-arms', async () => {

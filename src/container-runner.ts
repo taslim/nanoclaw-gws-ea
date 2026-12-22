@@ -68,6 +68,7 @@ import { startSessionWakeWatcher, stopSessionWakeWatcher } from './delivery.js';
 import { consumeNextWakeRequiresDue, currentWakeAbortVersion, isWakeVetoed, trackInflightWake } from './wake-guard.js';
 import { stopTypingRefresh } from './modules/typing/index.js';
 import { log } from './log.js';
+import { retriedWork, type RetriedWork } from './retried-work.js';
 import { notifyContainerStopped } from './host-lifecycle.js';
 import { validateAdditionalMounts } from './modules/mount-security/index.js';
 // Provider contracts use a separate barrel so update-skills identity detection
@@ -279,7 +280,7 @@ export async function abortGatewaySessionObservers(reason = 'host-shutdown'): Pr
       try {
         await releaseGatewaySession(runtime.gateway, { kind: 'host-detached', reason });
       } catch (err) {
-        log.error('Gateway session detachment failed', { containerName: runtime.containerName, err });
+        log.warn('Gateway session detachment failed', { containerName: runtime.containerName, err });
       }
     }),
   );
@@ -487,6 +488,20 @@ async function retryPendingAdoption(sessionId: string): Promise<boolean> {
   return true;
 }
 
+const containerStart = retriedWork('Container did not start');
+const sessionTeardown = retriedWork('Session teardown incomplete');
+const sessionAdoption = retriedWork('Running session not adopted');
+
+/** While the gateway is closed, that alone is why session work fails, and the admission state already says so. */
+function sessionWorkFailed(work: RetriedWork, sessionId: string, err: unknown): void {
+  if (gatewayAdmission.state === 'closed') {
+    work.over(sessionId);
+    log.info('Session work waits for the gateway', { sessionId, err });
+  } else {
+    work.failed({ sessionId, err }, sessionId);
+  }
+}
+
 class WakeSuppressedError extends Error {
   constructor(message: string) {
     super(message);
@@ -517,7 +532,7 @@ export function wakeContainer(session: Session): Promise<boolean> {
         return current?.status === 'active' ? wakeContainer(current) : false;
       })
       .catch((err: unknown) => {
-        log.warn('wakeContainer failed — host-sweep will retry', { sessionId: session.id, err });
+        sessionWorkFailed(containerStart, session.id, err);
         return false;
       });
   }
@@ -531,14 +546,18 @@ export function wakeContainer(session: Session): Promise<boolean> {
     return existing;
   }
   const promise = spawnContainer(session)
-    .then(() => true)
+    .then(() => {
+      containerStart.over(session.id);
+      sessionAdoption.over(session.id);
+      return true;
+    })
     .catch((err) => {
       if (err instanceof WakeSuppressedError) {
+        containerStart.over(session.id);
         log.debug('Container wake suppressed', { sessionId: session.id, reason: err.message });
         return false;
       }
-      log.warn('wakeContainer failed — host-sweep will retry', { sessionId: session.id, err });
-      logPolicyRefusal(session.id, err);
+      if (!logPolicyRefusal(session.id, err)) sessionWorkFailed(containerStart, session.id, err);
       return false;
     })
     .finally(() => {
@@ -551,14 +570,15 @@ export function wakeContainer(session: Session): Promise<boolean> {
 }
 
 /** A start the driver refuses on policy fails the same way on every retry; say so at error level. */
-function logPolicyRefusal(sessionId: string, err: unknown): void {
+function logPolicyRefusal(sessionId: string, err: unknown): boolean {
   const failure = err as { kind?: unknown; detail?: unknown } | null;
-  if (failure?.kind !== 'denied-by-policy' && failure?.kind !== 'spec-invalid') return;
+  if (failure?.kind !== 'denied-by-policy' && failure?.kind !== 'spec-invalid') return false;
   log.error('Container start refused — every retry fails the same way until the cause is fixed', {
     sessionId,
     kind: failure.kind,
     detail: failure.detail,
   });
+  return true;
 }
 
 async function spawnContainer(session: Session): Promise<void> {
@@ -749,7 +769,7 @@ async function spawnContainer(session: Session): Promise<void> {
           await handle.stop('start-failed');
         } catch (err) {
           runtime.teardownIncomplete = true;
-          log.error('Failed to clean up session after start failure', { sessionId: session.id, err });
+          log.warn('Failed to clean up session after start failure', { sessionId: session.id, err });
         }
       }
       if (!runtime.finished) await finishAndResolve(session.id, runtime);
@@ -834,7 +854,7 @@ async function stopIfOffNetworkPolicy(sessionId: string, runtime: ActiveSessionR
     });
   } catch (err) {
     reason = 'network-reconcile-failed';
-    log.error('Network could not be reconciled for adopted session; stopping it', { sessionId, err });
+    log.warn('Network could not be reconciled for adopted session; stopping it', { sessionId, err });
   }
   /* eslint-enable no-catch-all/no-catch-all */
   killContainer(sessionId, reason);
@@ -848,7 +868,7 @@ function armGatewayAvailability(sessionId: string, gateway: GatewaySessionContro
     if (gatewayAdmission.state === 'closed') {
       log.info('Gateway session ended with the gateway; stopping agent runtime', { sessionId, reason });
     } else {
-      log.error('Gateway session became unavailable; stopping agent runtime', { sessionId, reason });
+      log.warn('Gateway session became unavailable; stopping agent runtime', { sessionId, reason });
     }
     killContainer(sessionId, 'gateway-unavailable');
   });
@@ -1024,13 +1044,11 @@ async function finish(sessionId: string, runtime: ActiveSessionRuntime, failure?
   try {
     await runtime.handle.stop(runtime.stopReason ?? 'runtime-ended');
     runtime.teardownIncomplete = false;
+    sessionTeardown.over(sessionId);
   } catch (err) {
+    // The claim and the gateway lease stay held until the container is gone.
     runtime.teardownIncomplete = true;
-    if (gatewayAdmission.state === 'closed') {
-      log.info('Session teardown waits for the gateway; retaining its claim and gateway lease', { sessionId, err });
-    } else {
-      log.error('Session teardown incomplete; retaining its claim and gateway lease', { sessionId, err });
-    }
+    sessionWorkFailed(sessionTeardown, sessionId, err);
     scheduleDeferredFinish(sessionId, runtime, failure);
     return;
   }
@@ -1060,7 +1078,10 @@ async function finish(sessionId: string, runtime: ActiveSessionRuntime, failure?
   }
 
   if (failure && failure.kind !== 'started-then-died') {
-    log.error('Session failed', { sessionId, containerName, kind: failure.kind, retryable: failure.retryable });
+    const details = { sessionId, containerName, kind: failure.kind };
+    // What waits in the session starts it again; a start that keeps failing is reported there.
+    if (failure.retryable) log.warn('Session failed; it can be started again', details);
+    else log.error('Session failed', details);
   } else {
     log.info('Session ended', {
       sessionId,
@@ -1113,11 +1134,7 @@ export function killContainer(sessionId: string, reason: string, onExit?: () => 
     },
     (err: unknown) => {
       entry.teardownIncomplete = true;
-      if (gatewayAdmission.state === 'closed') {
-        log.info('Session could not be stopped while the gateway is unavailable', { sessionId, reason, err });
-      } else {
-        log.error('Failed to stop session', { sessionId, reason, err });
-      }
+      log.warn('Failed to stop session; its teardown tries again', { sessionId, reason, err });
       if (!entry.finished) void finishAndResolve(sessionId, entry, undefined);
     },
   );
@@ -1168,10 +1185,7 @@ export async function adoptRunningSessions(): Promise<{ adopted: number; stopped
     try {
       claimIncarnation = await claimSessionRun(session.id, handle.name);
     } catch (err) {
-      log.error('Session claim write failed during adoption — leaving the container unadopted for retry', {
-        sessionId: session.id,
-        err,
-      });
+      sessionWorkFailed(sessionAdoption, session.id, err);
       pendingAdoptions.add(session.id);
       continue;
     }
@@ -1192,7 +1206,7 @@ export async function adoptRunningSessions(): Promise<{ adopted: number; stopped
         capabilities: driver.capabilities(),
       });
     } catch (err) {
-      log.error('Gateway could not adopt running session; stopping it', { sessionId: session.id, err });
+      log.warn('Gateway could not adopt running session; stopping it', { sessionId: session.id, err });
       await handle.stop('gateway-adoption-failed').catch(() => {});
       await releaseClaimQuietly(session.id, claimIncarnation);
       stopped += 1;
@@ -1272,9 +1286,12 @@ export async function retryPendingAdoptions(): Promise<void> {
     if (activeContainers.has(sessionId) || wakePromises.has(sessionId)) continue;
     const retry = retryPendingAdoption(sessionId)
       .then(
-        () => true,
+        () => {
+          sessionAdoption.over(sessionId);
+          return true;
+        },
         (err: unknown) => {
-          log.warn('Deferred adoption retry failed — the next sweep retries', { sessionId, err });
+          sessionWorkFailed(sessionAdoption, sessionId, err);
           return false;
         },
       )

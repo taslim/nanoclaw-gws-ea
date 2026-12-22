@@ -97,7 +97,7 @@ describe('host module lifecycle registry', () => {
       }),
     ).rejects.toBe(failure);
     expect(later).not.toHaveBeenCalled();
-    expect(log.error).toHaveBeenCalledWith('Host module startup callback threw', { err: failure });
+    expect(log.warn).toHaveBeenCalledWith('Host module startup callback threw', { err: failure });
   });
 
   it('stops callbacks LIFO, logs the error, and continues', async () => {

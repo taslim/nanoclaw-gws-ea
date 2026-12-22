@@ -285,10 +285,16 @@ describe('inbound-failed hooks', () => {
   it('sends nothing on its own: giving up is upstream behavior until a hook acts on it', async () => {
     const session = await seedChatSession();
     seedClaimedMessage(session, 'in-1', 2, MAX_TRIES);
+    const errors = vi.spyOn(log, 'error');
 
     await reconcileSession(session.id);
 
     expect(inboundStatus(session, 'in-1').status).toBe('failed');
     expect(sent).toEqual([]);
+    expect(errors).toHaveBeenCalledWith(
+      'Message marked as failed after max retries',
+      expect.objectContaining({ messageId: 'in-1' }),
+    );
+    errors.mockRestore();
   });
 });
