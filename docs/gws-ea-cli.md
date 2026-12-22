@@ -361,7 +361,9 @@ the checks themselves have stopped.
 
 A gateway that is down is announced by the first check that finds it so; the other
 health checks wait for a second. One that drops and recovers between two checks,
-as when Docker restarts, is not announced unless it keeps happening.
+as when Docker restarts, is not announced unless it keeps happening. The exception is
+a drop that a running conversation runs into before the host has noticed the gateway
+is down: that is logged as an error, so it is announced even if the gateway recovers.
 
 Alerts cannot reach you while the machine is offline, asleep or logging out, which
 a macOS update can draw out, or while the chosen assistant's own Google sign-in is
