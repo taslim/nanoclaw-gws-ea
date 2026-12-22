@@ -16,6 +16,7 @@ import { logoutWhatsAppAccount } from '../modules/gws-ea-whatsapp/logout.js';
 import { getInstallScopedNames } from '../install-slug.js';
 import { ASSISTANT_TOKEN, FakeGoogleEvents } from '../modules/gws-ea-chat/testing/fake-google-events.js';
 import { GOOGLE_GRANT_FILE_NAME, GOOGLE_SIGN_IN_SCOPES } from '../modules/gws-ea-google/grant.js';
+import { chooseOperatorAssistant, readAlertsChoice } from './alerts/config.js';
 import { runCli, type CliRuntime } from './cli.js';
 import { PauseRequired } from './events.js';
 import type { GcloudCommandRunner } from './gcloud.js';
@@ -650,6 +651,59 @@ function removeCommand(paths: ControlPlanePaths, input: InstanceReservationInput
 }
 
 describe('removal from any partial state', () => {
+  it('turns alerts off with the assistant they went through, and says so', async () => {
+    const paths = await testPaths();
+    const input = await reserve(paths, reservationInput());
+    await chooseOperatorAssistant(paths, input.instance_id);
+    const { run, io } = removeCommand(paths, input, world(input));
+
+    expect(await run(['--json'])).toBe(0);
+
+    const result: unknown = JSON.parse(io.out.join('\n'));
+    expectResultContract('remove', result);
+    expect(result).toMatchObject({ data: { removal: { alerts_turned_off: true } } });
+    expect(await readAlertsChoice(paths)).toEqual({ state: 'off' });
+  });
+
+  it('tells a person that alerts went with the assistant', async () => {
+    const paths = await testPaths();
+    const input = await reserve(paths, reservationInput());
+    await chooseOperatorAssistant(paths, input.instance_id);
+    const { run, io } = removeCommand(paths, input, world(input));
+
+    expect(await run([])).toBe(0);
+    expect(io.out.join('\n')).toContain('Alerts are now off');
+    expect(io.out.join('\n')).toContain('gws-ea alerts set --id <instance_id>');
+  });
+
+  it('leaves alerts alone when another assistant is removed', async () => {
+    const paths = await testPaths();
+    const chosen = await reserve(paths, reservationInput());
+    const input = await reserve(paths, reservationInput({ label: 'other', port: 39_001 }));
+    await chooseOperatorAssistant(paths, chosen.instance_id);
+    const { run, io } = removeCommand(paths, input, world(input));
+
+    expect(await run([])).toBe(0);
+    expect(io.out.join('\n')).not.toContain('Alerts');
+    expect(await readAlertsChoice(paths)).toMatchObject({ state: 'pending', instance_id: chosen.instance_id });
+  });
+
+  it.each([
+    ['are not valid', 0o600],
+    ['are open to other users', 0o644],
+  ])('finishes while the alerts settings %s, leaving them for the operator', async (_problem, mode) => {
+    const paths = await testPaths();
+    const input = await reserve(paths, reservationInput());
+    const file = path.join(paths.configRoot, 'alerts', 'config.json');
+    await mkdir(path.dirname(file), { mode: 0o700 });
+    await writeFile(file, '{"schema_version":1,"state":"ready"}', { mode });
+    const { run } = removeCommand(paths, input, world(input));
+
+    expect(await run([])).toBe(0);
+    expect((await readRegistry(paths)).instances).toEqual({});
+    expect(await readFile(file, 'utf8')).toContain('"ready"');
+  });
+
   it('removes a reservation with no journal locally, without gcloud or Docker', async () => {
     const paths = await testPaths();
     const input = await reserve(paths, reservationInput(), { checkout: false });

@@ -41,6 +41,7 @@ export interface ChatEventPart {
 export interface ChatSpace {
   readonly name: string;
   readonly type: string;
+  readonly description?: string;
 }
 
 export interface QuotedMessageMetadata {
@@ -211,7 +212,9 @@ const LEGACY_SPACE_TYPES: Readonly<Record<string, string>> = { DM: DIRECT_MESSAG
 function toSpace(value: unknown): ChatSpace | undefined {
   if (!isRecord(value) || typeof value.name !== 'string') return undefined;
   const type = text(value.spaceType) ?? LEGACY_SPACE_TYPES[text(value.type) ?? ''];
-  return type === undefined ? undefined : { name: value.name, type };
+  if (type === undefined) return undefined;
+  const description = isRecord(value.spaceDetails) ? text(value.spaceDetails.description) : undefined;
+  return { name: value.name, type, ...(description === undefined ? {} : { description }) };
 }
 
 function toReaction(value: Record<string, unknown>): ChatReaction | undefined {

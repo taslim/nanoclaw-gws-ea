@@ -47,6 +47,7 @@ import { runStep } from './events.js';
 import { refuseTurnedOff } from './assistant-power.js';
 import { createServiceControl, runtimeServiceTarget } from './service-control.js';
 import { assertInstanceCreated, loadCreatedRuntime, type InstanceOperation } from './journal.js';
+import { localTimezone } from './log-entries.js';
 import {
   advanceOperation,
   assertNotCommitted,
@@ -1044,10 +1045,6 @@ const AUTOMATIC: RollbackRequest = {
   present: (preview) => activeStep()?.write(`${rollbackPreviewLines(preview, localTimezone()).join('\n')}\n`),
   confirm: async () => true,
 };
-
-export function localTimezone(): string {
-  return Intl.DateTimeFormat().resolvedOptions().timeZone;
-}
 
 /**
  * For an update that failed once its release started; its own confirmation

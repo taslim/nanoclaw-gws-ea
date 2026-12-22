@@ -1,6 +1,7 @@
 // This module never imports the runtime contract (provider-contracts/codex.ts):
 // registration is two-step, so it compiles and runs on a core that predates the
 // contract seam. The contract attaches itself through registerProviderContract.
+import { toolEnded, toolStarted, type ToolOutcome } from '../tool-log.js';
 import { registerProvider } from './provider-registry.js';
 import type {
   AgentProvider,
@@ -263,6 +264,46 @@ export class CodexProvider implements AgentProvider {
   }
 }
 
+interface CodexItem {
+  id?: string;
+  type?: string;
+  status?: string;
+  text?: string;
+  savedPath?: string;
+  server?: string;
+  tool?: string;
+}
+
+/** The thread items that are tool calls. The rest are messages and bookkeeping. */
+const TOOL_ITEMS: ReadonlySet<string> = new Set([
+  'collabAgentToolCall',
+  'commandExecution',
+  'dynamicToolCall',
+  'fileChange',
+  'imageGeneration',
+  'imageView',
+  'mcpToolCall',
+  'sleep',
+  'webSearch',
+]);
+
+const ITEM_OUTCOMES: ReadonlyMap<string, ToolOutcome> = new Map([
+  ['declined', 'denied'],
+  ['failed', 'failed'],
+  ['interrupted', 'failed'],
+]);
+
+type ToolItem = CodexItem & { id: string; type: string };
+
+function isToolItem(item: CodexItem | undefined): item is ToolItem {
+  return item?.id !== undefined && item.type !== undefined && TOOL_ITEMS.has(item.type);
+}
+
+function logToolItem(item: ToolItem, outcome: ToolOutcome): void {
+  const tool = item.type === 'mcpToolCall' ? `mcp__${item.server}__${item.tool}` : item.type;
+  toolEnded(item.id, tool, outcome);
+}
+
 async function* runOneTurn(
   server: AppServer,
   threadId: string,
@@ -283,6 +324,7 @@ async function* runOneTurn(
   let resultText = '';
   let turnDone = false;
   let turnId: string | null = null;
+  const unfinishedTools = new Map<string, ToolItem>();
 
   // A finished turn can no longer absorb steered input: codex's turn/steer
   // against a completed turn resolves as a no-op, so a follow-up routed there
@@ -329,8 +371,20 @@ async function* runOneTurn(
         if (delta) resultText += delta;
         break;
       }
+      case 'item/started': {
+        const item = params.item as CodexItem | undefined;
+        if (isToolItem(item)) {
+          toolStarted(item.id);
+          unfinishedTools.set(item.id, item);
+        }
+        break;
+      }
       case 'item/completed': {
-        const item = params.item as { type?: string; text?: string; savedPath?: string } | undefined;
+        const item = params.item as CodexItem | undefined;
+        if (isToolItem(item)) {
+          unfinishedTools.delete(item.id);
+          logToolItem(item, ITEM_OUTCOMES.get(item.status ?? '') ?? 'ok');
+        }
         if (item?.type === 'agentMessage' && item.text) resultText = item.text;
         const { threadId: itemThread, turnId: itemTurn } = params as { threadId?: string; turnId?: string };
         if (item?.type === 'imageGeneration' && item.savedPath && itemThread && itemTurn) {
@@ -352,8 +406,7 @@ async function* runOneTurn(
       }
       case 'turn/completed': {
         const turn = params.turn as
-          | { error?: { message?: string; additionalDetails?: string | null } | null; items?: unknown[] }
-          | undefined;
+          { error?: { message?: string; additionalDetails?: string | null } | null; items?: unknown[] } | undefined;
         const agentMessage = turn?.items
           ?.filter((item): item is { type: string; text?: string } => typeof item === 'object' && item !== null)
           .find((item) => item.type === 'agentMessage' && item.text);
@@ -441,6 +494,8 @@ async function* runOneTurn(
     if (idx >= 0) server.notificationHandlers.splice(idx, 1);
     const exitIdx = server.exitHandlers.indexOf(onServerExit);
     if (exitIdx >= 0) server.exitHandlers.splice(exitIdx, 1);
+    // A timeout, an abort or a dead app-server ends the turn without completing the call it was on.
+    for (const item of unfinishedTools.values()) logToolItem(item, 'failed');
   }
 }
 

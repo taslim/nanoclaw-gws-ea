@@ -64,6 +64,7 @@ import type { WorkspaceEvent } from './pubsub-pull.js';
 import { CHAT_MESSAGE_CREATED } from './subscription.js';
 import { createChatMembershipReader, type AssistantChatChannel } from './membership.js';
 import { chatAcceptsInbound } from '../gws-ea-chats/db.js';
+import { chatSpaceStanding } from '../gws-ea-chats/operator-space.js';
 
 /**
  * The SDK's own reaction dispatch is fire-and-forget and swallows errors, so
@@ -636,9 +637,17 @@ export class AssistantChatAdapter
     return message && space ? { message: await this.withSenderName(message), space } : undefined;
   }
 
+  /** Asked before a message or reaction is fetched: what is said where the assistant does not listen is never read. */
+  private async acceptsFrom(space: string): Promise<boolean> {
+    return (
+      (await chatAcceptsInbound('gchat', `gchat:${space}`)) &&
+      (await chatSpaceStanding(this.hydrator, space)) === 'ordinary'
+    );
+  }
+
   private async readMessage(name: string): Promise<ReadPart | undefined> {
     const space = spaceOfMessage(name);
-    if (space !== undefined && !(await chatAcceptsInbound('gchat', `gchat:${space}`))) return undefined;
+    if (space !== undefined && !(await this.acceptsFrom(space))) return undefined;
     const read = await this.readMessageIn(name);
     if (read === undefined) {
       log.info('Acknowledged a Chat message the assistant can no longer read', { name });
@@ -653,6 +662,8 @@ export class AssistantChatAdapter
 
   private async readReaction(name: string, at: number): Promise<ReadPart | undefined> {
     const messageName = messageOfReaction(name);
+    const space = messageName === undefined ? undefined : spaceOfMessage(messageName);
+    if (space !== undefined && !(await this.acceptsFrom(space))) return undefined;
     const reaction = messageName === undefined ? undefined : await this.hydrator.reaction(name);
     if (messageName === undefined || reaction === undefined) {
       log.info('Acknowledged a Chat reaction that is gone', { name });

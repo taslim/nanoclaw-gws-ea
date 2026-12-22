@@ -382,6 +382,45 @@ export const CONNECTOR_OBSERVATION_SCHEMA = object({
   next_actions: array(nextAction),
   details: { oneOf: [VOICE_CAPABILITY_SCHEMA, array(WEB_CAPABILITY_SCHEMA), LINK_DETAILS_SCHEMA, SHOP_DETAILS_SCHEMA] },
 });
+export const ALERTS_DATA_SCHEMA = {
+  oneOf: [
+    object({ state: { const: 'off' } }),
+    object({
+      state: { const: 'pending' },
+      instance_id: text,
+      assistant: text,
+      reason: ERROR_CODE_SCHEMA,
+      message: text,
+    }),
+    object({
+      state: { const: 'ready' },
+      instance_id: text,
+      assistant: text,
+      space: text,
+      checked_at: nullable(time),
+      overdue: bool,
+      posting_failure: nullable(object({ code: ERROR_CODE_SCHEMA, since: time })),
+      problems: array(
+        object({
+          instance_id: text,
+          assistant: text,
+          signal: choices('health', 'error', 'warning', 'claim', 'refusal'),
+          summary: text,
+          opened_at: time,
+          command: array(text),
+        }),
+      ),
+    }),
+    object({ state: { const: 'unknown' }, message: text }),
+  ],
+};
+export const ALERTS_PASS_SCHEMA = {
+  oneOf: [
+    object({ state: choices('idle', 'busy') }),
+    object({ state: { const: 'completed' }, announced: count, unread: array(text) }),
+    object({ state: { const: 'unposted' }, code: ERROR_CODE_SCHEMA, message: text }),
+  ],
+};
 export const STATUS_DATA_SCHEMA = object({
   instance_id: text,
   observed_at: time,
@@ -423,6 +462,7 @@ export const STATUS_DATA_SCHEMA = object({
   }),
   probes,
   connectors: array(CONNECTOR_OBSERVATION_SCHEMA),
+  alerts: ALERTS_DATA_SCHEMA,
 });
 export const CONNECTOR_LIST_SCHEMA = object({ connectors: array(CONNECTOR_OBSERVATION_SCHEMA) });
 export const ALIAS_OPERATION_SCHEMA = object({ instance_id: text, pause }, ['instance_id']);
@@ -517,6 +557,7 @@ const removal = object(
     memberPolicyUnrestored: text,
     login_key: choices('removed', 'left_behind'),
     connections_key: choices('removed', 'left_behind'),
+    alerts_turned_off: { const: true },
   },
   ['removed', 'abandoned'],
 );
@@ -592,7 +633,7 @@ const identity = { instance_id: text };
 const common = {
   ...identity,
   connector_next_actions: array(nextAction),
-  connector_pending: array(object({ name: connectorName, reason: text, message: text })),
+  connector_pending: array(object({ name: choices(...CONNECTOR_NAMES, 'alerts'), reason: text, message: text })),
   cleanup,
   preparation: object({ bootstrap_manifest: choices('retained', 'unknown'), reservation: { const: 'unknown' } }),
 };
@@ -660,6 +701,54 @@ export function managedResultSchema(data: ResultSchema): ResultSchema {
   });
 }
 
+const logFacts = { time, kind: text, release: text, session: text };
+export const LOGS_DATA_SCHEMA = object(
+  {
+    instance_id: text,
+    since: time,
+    unreadable_calls: count,
+    tool_log: { type: 'boolean' },
+    entries: array({
+      oneOf: [
+        object(
+          {
+            ...logFacts,
+            kind: { const: 'log' },
+            level: choices('warn', 'error', 'fatal'),
+            text,
+            at: text,
+            error_class: text,
+            code: text,
+          },
+          ['time', 'kind', 'level', 'text'],
+        ),
+        object(
+          {
+            ...logFacts,
+            kind: { const: 'answer' },
+            role: text,
+            action: text,
+            ok: bool,
+            code: text,
+            status: text,
+            duration_ms: count,
+          },
+          ['time', 'kind', 'role', 'action', 'ok'],
+        ),
+        object({ ...logFacts, kind: { const: 'outcome' }, area: text, code: text }, ['time', 'kind', 'area', 'code']),
+        object({
+          time,
+          kind: { const: 'call' },
+          session: text,
+          tool: text,
+          outcome: choices('ok', 'failed', 'denied'),
+          duration_ms: count,
+        }),
+      ],
+    }),
+  },
+  ['instance_id', 'since', 'unreadable_calls', 'entries'],
+);
 export const LESSONS_DATA_SCHEMA = object({
   instance_id: text,
   lessons: array(

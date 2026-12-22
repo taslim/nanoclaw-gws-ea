@@ -3,21 +3,18 @@
  * This module sits below `cli.ts` and imports nothing from it; their grammar
  * lives in `command-definitions.ts`.
  */
-import { lstat } from 'node:fs/promises';
-import path from 'node:path';
-
-import { isErrno } from '../community-portal/errors.js';
 import { failedOutcome, inspectOperation, revertClause, type OperationInspection } from './operation.js';
 import type { ControlPlanePaths } from './paths.js';
-import { buildToolEnvironment, type SanitizedCommand } from './process.js';
+import type { SanitizedCommand } from './process.js';
 import { assertInstanceId, getInstanceReservation } from './registry.js';
 import type { HostStatusHelpers } from './service.js';
-import { hostLogFiles, type NanoclawServiceHelpers } from './service-control.js';
+import type { NanoclawServiceHelpers } from './service-control.js';
 import { runListCommand, runStatusCommand, type ReadOnlyCommandRuntime } from './status.js';
 import type { CommandOptions } from './command-parser.js';
 import { detectStrayInstall, strayNote, type ToolCheckout } from './stray-install.js';
 import { GwsEaError } from './types.js';
 import { inspectLessons } from './lessons-inspection.js';
+import { runLogsCommand } from './logs.js';
 import { managedResult, resultJson } from './result.js';
 
 type LineWriter = (line: string) => void;
@@ -141,7 +138,7 @@ export const READ_ONLY_COMMANDS: ReadonlyMap<string, ReadOnlyCommand> = new Map(
   [
     'logs',
     {
-      run: showHostLog,
+      run: showLogs,
     },
   ],
 ]);
@@ -167,32 +164,15 @@ function operationNote(inspection: OperationInspection): string | undefined {
   }
 }
 
-async function assertLogFile(file: string, name: string): Promise<void> {
-  let isFile: boolean;
+async function showLogs(context: ReadOnlyContext, options: CommandOptions): Promise<CommandEnd> {
   try {
-    isFile = (await lstat(file)).isFile();
+    const instanceId = targetInstance(options);
+    const reservation = await getInstanceReservation(context.paths, instanceId);
+    const note = operationNote(await inspectOperation(context.paths, reservation));
+    if (note) context.errorOutput(note);
+    return await runLogsCommand(context, instanceId, options);
   } catch (error) {
-    if (!isErrno(error, 'ENOENT') && !isErrno(error, 'ENOTDIR')) throw error;
-    throw new GwsEaError('log_missing', `The ${name} ${file} does not exist yet.`);
+    if (options.json === 'true') context.output(resultJson(managedResult('logs', { outcome: 'failed', error })));
+    throw error;
   }
-  if (!isFile) throw new GwsEaError('unsafe_log', `The ${name} ${file} is not a regular file.`);
-}
-
-/** Hands the process to `cat` or `tail -f`, so the log streams exactly as the file holds it. */
-async function showHostLog(context: ReadOnlyContext, options: CommandOptions): Promise<CommandEnd> {
-  const instanceId = targetInstance(options);
-  const reservation = await getInstanceReservation(context.paths, instanceId);
-  const note = operationNote(await inspectOperation(context.paths, reservation));
-  if (note) context.errorOutput(note);
-  const logs = hostLogFiles(context.paths.instanceRoot(instanceId));
-  const file = options.errors ? logs.errors : logs.output;
-  await assertLogFile(file, options.errors ? 'host error log' : 'host log');
-  return {
-    replaceWith: {
-      command: options.follow ? 'tail' : 'cat',
-      args: options.follow ? ['-f', file] : [file],
-      cwd: path.dirname(file),
-      env: buildToolEnvironment(context.environment),
-    },
-  };
 }

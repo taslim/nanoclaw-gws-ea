@@ -2,6 +2,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { isErrno } from '../community-portal/errors.js';
+import type { MachineService } from './machine-service.js';
 import { resolveControlPlanePaths, type ControlPlanePaths } from './paths.js';
 import { registerSecret } from './redact.js';
 import { withMachineLock } from './registry.js';
@@ -164,12 +165,7 @@ export interface WebOperatorConfig {
   readonly zoneApex: string;
   readonly credentialFile: string;
   readonly cloudflaredPath: string;
-  readonly connector?: {
-    readonly manager: 'launchd' | 'systemd-user' | 'systemd-system';
-    readonly definitionFile: string;
-    readonly label: string;
-    readonly homeDirectory: string;
-  };
+  readonly connector?: MachineService;
   readonly tunnelId?: string;
   readonly pin?: { readonly id: string; readonly owned: boolean };
   readonly dns: Readonly<Record<string, { readonly id: string; readonly zoneId: string }>>;

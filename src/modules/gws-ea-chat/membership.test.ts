@@ -1,4 +1,5 @@
-import { beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import { closeDb, initTestDb } from '../../db/connection.js';
 import { AssistantChatAdapter, hostChatAuth } from './adapter.js';
 import { createChatHydrator } from './hydrate.js';
 import { registerChatMembershipObserver, type ChatMembershipEvent } from './membership.js';
@@ -63,12 +64,14 @@ async function event(type: string, member = '200') {
     data: { membership: { name: `spaces/room/members/${member}` } },
   });
 }
-beforeEach(() => {
+beforeEach(async () => {
+  await initTestDb();
   members = [assistant, 'users/200'];
   removed = false;
   reads = [];
   seen = [];
 });
+afterEach(closeDb);
 it('reads every page through the authenticated native adapter and emits human roster facts without the assistant', async () => {
   await event(CHAT_MEMBERSHIP_CREATED);
   expect(seen).toEqual([

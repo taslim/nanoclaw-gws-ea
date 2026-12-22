@@ -113,7 +113,7 @@ const SENT = 'Your email is sent. Now give main your account of it with tell_mai
 
 /** to: main, external-email */
 const UNCONFIRMED =
-  'Gmail stopped answering before it confirmed your email, so it may have gone out. Do not send it again; report it as unconfirmed.';
+  'Your email could not be confirmed as sent, so it may have gone out. Do not send it again; report it as unconfirmed.';
 
 /** to: main, external-email */
 const GMAIL_UNREACHED =

@@ -3099,3 +3099,29 @@ describe('recorded divergence: no workflow runs on pull_request_target', () => {
     }
   });
 });
+
+describe('recorded divergence: the host keeps a content-free record of its warnings and errors', () => {
+  it('hands every log line to the installed sink, before any other host module loads', async () => {
+    const { log, setLogSink } = await import('../log.js');
+    const sink = vi.fn();
+    const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    setLogSink(sink);
+    try {
+      log.error('The poll failed', { sessionId: 'sess-1' });
+    } finally {
+      setLogSink(undefined);
+      stderr.mockRestore();
+    }
+    expect(sink).toHaveBeenCalledExactlyOnceWith('error', 'The poll failed', { sessionId: 'sess-1' });
+
+    const entry = await readFile(path.join(originalCwd, 'src/index.ts'), 'utf8');
+    expect(/^import .*$/mu.exec(entry)?.[0]).toBe("import './diagnostics/index.js';");
+  });
+
+  it('builds the list of values a record may show', async () => {
+    const { scripts } = JSON.parse(await readFile(path.join(originalCwd, 'package.json'), 'utf8')) as {
+      scripts: Record<string, string>;
+    };
+    expect(scripts.build).toContain('scripts/diagnostics-catalog.ts');
+  });
+});

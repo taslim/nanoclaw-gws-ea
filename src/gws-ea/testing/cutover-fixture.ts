@@ -319,6 +319,7 @@ async function setupCommand(command: SetupCommand): Promise<void> {
   }
   await write(command.cwd, 'dist/index.js', 'host\n');
   await write(command.cwd, 'dist/gws-ea/process.js', 'launcher\n');
+  await write(command.cwd, 'dist/diagnostics-catalog.json', '{}\n');
 }
 
 /** How a test wants an assistant made: what an older release than this tool kept with its own. */

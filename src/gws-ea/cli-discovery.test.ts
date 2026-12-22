@@ -130,7 +130,6 @@ describe('local CLI discovery and grammar', () => {
     ['create', '-track', 'dogfood'],
     ['list', '--json=true'],
     ['list', '--json', '--json'],
-    ['--json', 'logs', '--id=00000000-0000-4000-8000-000000000001'],
     ['ncl', '--id=00000000-0000-4000-8000-000000000001', '--json', '--', 'groups', 'list'],
   ])('rejects invalid outer syntax %j before any operation', async (...args) => {
     const io = capture();

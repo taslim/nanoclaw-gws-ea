@@ -1,4 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it, setSystemTime } from 'bun:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 import { CodexProvider, codexImageSavedNote, type CodexRuntimeDeps } from './codex.js';
 import type { AppServer, JsonRpcNotification, TurnParams } from './codex-app-server.js';
@@ -242,6 +245,76 @@ describe('CodexProvider active turns', () => {
 
     expect(fake.startCalls).toHaveLength(1);
     expect(events.filter((event) => event.type === 'result')).toEqual([{ type: 'result', text: 'Done.' }]);
+  });
+
+  it('logs the order, outcome and duration of tool calls and nothing they carried', async () => {
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-tool-log-'));
+    process.env.NANOCLAW_HEARTBEAT_PATH = path.join(workspace, '.heartbeat');
+    try {
+      const fake = createFakeCodexRuntime();
+      const query = createCodexProvider({}, fake.runtime).query({ prompt: 'prompt', cwd: workspace });
+      const collect = collectEvents(query.events, []);
+      await waitFor(() => fake.startCalls.length === 1);
+
+      const at = (offset: number, method: string, item: Record<string, unknown>): void => {
+        setSystemTime(Date.parse('2026-11-02T09:00:00.000Z') + offset);
+        fake.notify(method, { threadId: 'thread-1', turnId: 'turn-1', item });
+      };
+      const command = { id: 'call_1', type: 'commandExecution', command: 'cat remy-vance.txt' };
+      const own = { id: 'call_2', type: 'mcpToolCall', server: 'nanoclaw', tool: 'send_message' };
+      const app = { id: 'call_3', type: 'mcpToolCall', server: 'app_clinic', tool: 'book_visit' };
+      const patch = { id: 'call_4', type: 'fileChange', changes: [] };
+      at(0, 'item/started', command);
+      at(10, 'item/started', own);
+      at(60, 'item/completed', { ...own, status: 'completed', result: { content: 'Lunch with Juno Hale' } });
+      at(300, 'item/completed', { ...command, status: 'failed', aggregatedOutput: 'No such file', exitCode: 1 });
+      at(400, 'item/started', app);
+      at(450, 'item/completed', { ...app, status: 'completed' });
+      at(500, 'item/completed', { ...patch, status: 'declined' });
+      at(600, 'item/completed', { id: 'msg_1', type: 'agentMessage', text: 'Morgan Ellery is booked.' });
+      setSystemTime();
+      query.end();
+      fake.completeTurn('Done.');
+      await collect;
+
+      const lines = fs.readFileSync(path.join(workspace, '.tool-log.jsonl'), 'utf8').trimEnd().split('\n');
+      expect(lines.map((line) => JSON.parse(line) as unknown)).toEqual([
+        { time: '2026-11-02T09:00:00.010Z', tool: 'send_message', outcome: 'ok', durationMs: 50 },
+        { time: '2026-11-02T09:00:00.000Z', tool: 'commandExecution', outcome: 'failed', durationMs: 300 },
+        { time: '2026-11-02T09:00:00.400Z', tool: 'connected-app', outcome: 'ok', durationMs: 50 },
+        { time: '2026-11-02T09:00:00.500Z', tool: 'fileChange', outcome: 'denied', durationMs: 0 },
+      ]);
+    } finally {
+      setSystemTime();
+      delete process.env.NANOCLAW_HEARTBEAT_PATH;
+      fs.rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it('logs a call its turn never saw finish as failed', async () => {
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-tool-log-'));
+    process.env.NANOCLAW_HEARTBEAT_PATH = path.join(workspace, '.heartbeat');
+    try {
+      const fake = createFakeCodexRuntime();
+      const query = createCodexProvider({}, fake.runtime).query({ prompt: 'prompt', cwd: workspace });
+      const collect = collectEvents(query.events, []);
+      await waitFor(() => fake.startCalls.length === 1);
+      const done = { id: 'call_1', type: 'imageView' };
+      fake.notify('item/started', { item: done });
+      fake.notify('item/completed', { item: done });
+      fake.notify('item/started', { item: { id: 'call_2', type: 'commandExecution' } });
+      fake.crashServer(new Error('Codex app-server exited: code=1 signal=null'));
+      await collect.catch(() => {});
+
+      const lines = fs.readFileSync(path.join(workspace, '.tool-log.jsonl'), 'utf8').trimEnd().split('\n');
+      expect(lines.map((line) => JSON.parse(line) as unknown)).toEqual([
+        expect.objectContaining({ tool: 'imageView', outcome: 'ok' }),
+        expect.objectContaining({ tool: 'commandExecution', outcome: 'failed' }),
+      ]);
+    } finally {
+      delete process.env.NANOCLAW_HEARTBEAT_PATH;
+      fs.rmSync(workspace, { recursive: true, force: true });
+    }
   });
 
   it('ends the turn immediately with the real cause when the app-server dies mid-turn', async () => {

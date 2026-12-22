@@ -16,12 +16,15 @@ vi.mock('../config.js', async () => {
 
 import { closeDb, createAgentGroup, initTestDb, runMigrations } from '../db/index.js';
 import { getDeliveryAction } from '../delivery.js';
-import { inboundDbPath } from '../mailbox/sqlite/paths.js';
+import { setDiagnostics } from '../diagnostics/recorder.js';
+import { createDiagnosticsWriter } from '../diagnostics/writer.js';
+import { inboundDbPath, outboundDbPath } from '../mailbox/sqlite/paths.js';
 import { resolveSession, sessionDir } from '../session-manager.js';
 import type { Session } from '../types.js';
 import { runGuarded } from '../delivery-guard.js';
 import { ALLOW, DENY, defineGuardedAction, HOLD } from '../guard/index.js';
 import { ANSWER_LATER, ActionRefusal, answeredGuard, answeringAction, writeActionResponse } from './delivery-action.js';
+import { register } from './registry.js';
 
 let session: Session;
 
@@ -59,7 +62,7 @@ afterEach(async () => {
 
 describe('action_response', () => {
   it('answers a request in the caller’s session without waking it', async () => {
-    await writeActionResponse(session, 'req-1', { id: 'req-1', ok: true, data: { done: true } });
+    await writeActionResponse(session, 'req-1', 'tasks-list', { id: 'req-1', ok: true, data: { done: true } });
     expect(answers('req-1')).toEqual([
       {
         kind: 'system',
@@ -74,8 +77,8 @@ describe('action_response', () => {
   });
 
   it('keeps the first answer when a replay answers again', async () => {
-    await writeActionResponse(session, 'req-2', { id: 'req-2', ok: true, data: 1 });
-    await writeActionResponse(session, 'req-2', { id: 'req-2', ok: true, data: 2 });
+    await writeActionResponse(session, 'req-2', 'tasks-list', { id: 'req-2', ok: true, data: 1 });
+    await writeActionResponse(session, 'req-2', 'tasks-list', { id: 'req-2', ok: true, data: 2 });
     expect(answers('req-2').map((row) => (row.content.frame as { data: unknown }).data)).toEqual([1]);
   });
 
@@ -94,6 +97,102 @@ describe('action_response', () => {
   });
 });
 
+describe('the record of an answer', () => {
+  const directory = path.join(TEST_DIR, 'diagnostics');
+
+  beforeEach(() => {
+    setDiagnostics(
+      createDiagnosticsWriter({
+        root: TEST_DIR,
+        directory,
+        catalog: {
+          texts: new Set(),
+          codes: new Set(['invalid-args', 'unknown-command', 'not_actionable']),
+          errorClasses: new Set(),
+          tools: new Set(),
+        },
+      }),
+    );
+  });
+  afterEach(() => setDiagnostics(undefined));
+
+  function recorded(): Array<Record<string, unknown>> {
+    const [file] = fs.existsSync(directory) ? fs.readdirSync(directory) : [];
+    if (file === undefined) return [];
+    const lines = fs.readFileSync(path.join(directory, file), 'utf8').trimEnd().split('\n');
+    return lines.map((line) => JSON.parse(line) as Record<string, unknown>);
+  }
+
+  it('names the tool, the caller’s role and the refusal’s code, never its words', async () => {
+    const handler = answeringAction('watch_page', async () => {
+      throw new ActionRefusal('invalid-args', 'Dinner with Juno Hale has no time');
+    });
+    await handler({ requestId: 'r-1' }, session);
+    await handler({ requestId: 'r-1' }, session);
+
+    expect(recorded()).toEqual([
+      {
+        kind: 'answer',
+        time: expect.any(String),
+        role: 'other',
+        session: session.id,
+        action: 'watch_page',
+        ok: false,
+        code: 'invalid-args',
+      },
+    ]);
+  });
+
+  it('times an answer from when the agent asked', async () => {
+    const outbound = new Database(outboundDbPath(session.agent_group_id, session.id));
+    outbound
+      .prepare("INSERT INTO messages_out (id, seq, timestamp, kind, content) VALUES ('r-2', 1, ?, 'system', '{}')")
+      .run(new Date(Date.now() - 5_000).toISOString());
+    outbound.close();
+    await writeActionResponse(session, 'r-2', 'book', { id: 'r-2', ok: true, data: {} });
+
+    const [answer] = recorded();
+    expect(answer!.durationMs).toBeGreaterThanOrEqual(5_000);
+    expect(answer!.durationMs).toBeLessThan(15_000);
+  });
+
+  it.each([
+    [
+      { status: 'stopped', reason: 'not_actionable' },
+      { status: 'stopped', code: 'not_actionable' },
+    ],
+    [{ reason: 'Juno would rather meet on Friday' }, { code: 'unlisted' }],
+    [{ status: 'waiting on Juno', title: 'Dinner' }, {}],
+  ])('keeps only the codes of %j', async (data, codes) => {
+    await writeActionResponse(session, 'r-3', 'browser', { id: 'r-3', ok: true, data });
+    expect(recorded()).toEqual([
+      {
+        kind: 'answer',
+        time: expect.any(String),
+        role: 'other',
+        session: session.id,
+        action: 'browser',
+        ok: true,
+        ...codes,
+      },
+    ]);
+  });
+
+  it('records a command by its registered name, without the ID or text an agent joined to it', async () => {
+    register({
+      name: 'fixtures-get',
+      description: 'A fixture',
+      access: 'open',
+      parseArgs: (args) => args,
+      handler: async () => ({}),
+    });
+    const handler = getDeliveryAction('cli_request');
+    await handler?.({ requestId: 'r-4', command: 'fixtures-get-juno-hale', args: {} }, session);
+    await handler?.({ requestId: 'r-5', command: 'email-juno-hale', args: {} }, session);
+    expect(recorded().map(({ action }) => action)).toEqual(['fixtures-get', 'unknown-command']);
+  });
+});
+
 describe('an answering action', () => {
   const frameOf = (requestId: string): unknown => answers(requestId).map((row) => row.content.frame);
 
@@ -101,7 +200,7 @@ describe('an answering action', () => {
     const handler = answeringAction('fixture', async () => ANSWER_LATER);
     await handler({ requestId: 'later-1' }, session);
     expect(frameOf('later-1')).toEqual([]);
-    await writeActionResponse(session, 'later-1', { id: 'later-1', ok: true, data: { finished: true } });
+    await writeActionResponse(session, 'later-1', 'tasks-list', { id: 'later-1', ok: true, data: { finished: true } });
     await handler({ requestId: 'later-1' }, session);
     expect(frameOf('later-1')).toEqual([{ id: 'later-1', ok: true, data: { finished: true } }]);
   });
@@ -190,7 +289,11 @@ describe('an answering action', () => {
   it('skips replaying cli_request when action-resp-<requestId> was already written before a restart', async () => {
     const cliHandler = getDeliveryAction('cli_request');
     expect(cliHandler).toBeDefined();
-    await writeActionResponse(session, 'cli-replay-1', { id: 'cli-replay-1', ok: true, data: { cached: true } });
+    await writeActionResponse(session, 'cli-replay-1', 'tasks-list', {
+      id: 'cli-replay-1',
+      ok: true,
+      data: { cached: true },
+    });
     const dispatchSpy = vi.spyOn(await import('./dispatch.js'), 'dispatch');
     try {
       await cliHandler!({ action: 'cli_request', requestId: 'cli-replay-1', command: 'help', args: {} }, session);

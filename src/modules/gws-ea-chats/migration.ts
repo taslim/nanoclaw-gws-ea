@@ -32,3 +32,17 @@ export const chatsMigration: ModuleMigration = {
     `);
   },
 };
+
+/** Spaces gws-ea alerts the operator in, recognized once and ignored from then on. */
+export const operatorSpacesMigration: ModuleMigration = {
+  version: 1,
+  name: 'module:gws-ea-chats:operator-spaces',
+  async up(db) {
+    await db.exec(`
+      CREATE TABLE gws_ea_operator_spaces (
+        space TEXT PRIMARY KEY,
+        recorded_at TEXT NOT NULL
+      );
+    `);
+  },
+};

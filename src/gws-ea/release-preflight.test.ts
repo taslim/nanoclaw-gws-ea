@@ -94,6 +94,7 @@ function recorder(commands: SetupCommand[]): (command: SetupCommand) => Promise<
     if (command.args[0] === 'run' && command.args[1] === 'build') {
       await write(command.cwd, 'dist/gws-ea/process.js', 'export {};\n');
       await write(command.cwd, 'dist/index.js', 'export {};\n');
+      await write(command.cwd, 'dist/diagnostics-catalog.json', '{}\n');
     }
   };
 }
@@ -175,6 +176,20 @@ describe('release preflight', () => {
       }),
     ).rejects.toThrow(/dist\/gws-ea\/process\.js/u);
     expect(commands).toHaveLength(2);
+  });
+
+  it('rejects a build without the diagnostics allow-list', async () => {
+    const root = await releaseFixture();
+    const build = recorder([]);
+
+    await expect(
+      runReleasePreflight(preflightInput(root), {
+        runSetupCommand: async (command) => {
+          await build(command);
+          await rm(path.join(command.cwd, 'dist/diagnostics-catalog.json'), { force: true });
+        },
+      }),
+    ).rejects.toThrow(/dist\/diagnostics-catalog\.json/u);
   });
 
   it.each([

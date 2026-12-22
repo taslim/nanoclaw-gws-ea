@@ -8,7 +8,10 @@ import {
   CONNECTOR_LIST_SCHEMA,
   CONNECTOR_OPERATION_SCHEMA,
   ALIAS_OPERATION_SCHEMA,
+  ALERTS_DATA_SCHEMA,
+  ALERTS_PASS_SCHEMA,
   LESSONS_DATA_SCHEMA,
+  LOGS_DATA_SCHEMA,
 } from './result-schema.js';
 export type AttemptCommand =
   'create' | 'resume' | 'connect-google' | 'start' | 'stop' | 'restart' | 'update' | 'rollback' | 'remove' | 'cleanup';
@@ -21,6 +24,7 @@ export type CommandHandler =
   | { readonly kind: 'connector'; readonly command: 'list' }
   | { readonly kind: 'connector'; readonly command: ConnectorAction; readonly name: ConnectorName }
   | { readonly kind: 'alias' }
+  | { readonly kind: 'alerts'; readonly command: 'show' | 'set' | 'off' | 'run' }
   | { readonly kind: 'discovery'; readonly command: 'help' | 'schema' | 'completion' | 'version' };
 
 export type OutputMode = 'human' | 'json' | 'native' | 'shell';
@@ -96,6 +100,11 @@ const aliasOptions: readonly OptionDefinition[] = [
   flag('alias-taken', 'The Admin console refused the offered web alias as already in use; offer the next name.'),
   value('alias', 'name', "Use this name, or whole address, for the assistant's web alias instead of the offered one."),
 ];
+const operatorEmail = value(
+  'operator-email',
+  'email',
+  "Your own address, saying this is your assistant: alerts about every assistant here then go to you. Must be its principal's Google Chat address.",
+);
 const managedModes = ['human', 'json'] as const;
 const nativeResult: ResultSchema = {
   type: 'string',
@@ -193,6 +202,7 @@ export const COMMAND_DEFINITIONS: readonly CommandDefinition[] = [
       { ...value('principal-email', 'email', 'One address the principal uses, in input order.'), repeatable: true },
       value('principal-chat-email', 'email', 'Principal address used for Google Chat; needed with several addresses.'),
       value('principal-timezone', 'iana', 'Principal IANA timezone.'),
+      operatorEmail,
       value('provider', 'id', 'Installed agent provider.'),
       secrets,
     ],
@@ -394,15 +404,32 @@ export const COMMAND_DEFINITIONS: readonly CommandDefinition[] = [
     path: ['logs'],
     group: 'Advanced',
     handler: { kind: 'observation', command: 'logs' },
-    summary: "Print or follow the assistant's raw host logs.",
+    summary: 'Show what the assistant did and what went wrong, without anything anyone wrote.',
     scope: 'assistant',
-    options: [id, flag('errors', 'Read the host error log.'), flag('follow', 'Keep following the log stream.')],
-    effects: ['Reads a recorded log file; follows it only when requested.'],
-    prerequisites: [...assistantPrerequisites, 'A regular host log file.'],
-    recovery: ['Inspect status if the selected log has not been created.'],
-    examples: ['gws-ea logs --id <instance_id> --errors --follow'],
-    outputModes: ['native'],
-    resultSchema: nativeResult,
+    options: [
+      id,
+      flag('errors', 'Show only warnings, errors, refusals and failed tool calls.'),
+      value(
+        'since',
+        'time',
+        'A span such as 6h or 2d, or a local time such as 2026-12-18T09:30; the last day by default.',
+      ),
+      value('session', 'reference', 'One session, with its tool calls in order, as an alert or entry names it.'),
+      flag('follow', 'Keep showing entries as the host records them.'),
+      flag(
+        'raw',
+        "Stream the host's own log, or with --session print one conversation. Both can hold what people wrote: ask the principal first when the assistant is not your own.",
+      ),
+    ],
+    effects: ['Reads local records; works while the host is stopped and never repairs state.'],
+    prerequisites: [...assistantPrerequisites, 'A release that keeps a content-free log.'],
+    recovery: ['Update the assistant if its release keeps no content-free log yet.'],
+    examples: [
+      'gws-ea logs --id <instance_id> --errors --since 2d',
+      'gws-ea logs --id <instance_id> --session <reference>',
+    ],
+    outputModes: ['human', 'json', 'native'],
+    resultSchema: managedResultSchema(LOGS_DATA_SCHEMA),
   },
   {
     path: ['ncl'],
@@ -504,6 +531,69 @@ export const COMMAND_DEFINITIONS: readonly CommandDefinition[] = [
     examples: ['gws-ea alias --id <instance_id>', 'gws-ea alias --id <instance_id> --alias-added'],
     outputModes: managedModes,
     resultSchema: managedResultSchema(ALIAS_OPERATION_SCHEMA),
+  },
+  {
+    path: ['alerts'],
+    group: 'Assistants',
+    handler: { kind: 'alerts', command: 'show' },
+    summary: 'Show which assistant sends you alerts, what is still wrong, and whether the checks run.',
+    scope: 'host',
+    options: [],
+    effects: ['Read-only local records; never asks Google.'],
+    prerequisites: [],
+    recovery: ['Follow the next action it names.'],
+    examples: ['gws-ea alerts', 'gws-ea alerts --json'],
+    outputModes: managedModes,
+    resultSchema: managedResultSchema(ALERTS_DATA_SCHEMA),
+  },
+  {
+    path: ['alerts', 'set'],
+    group: 'Assistants',
+    handler: { kind: 'alerts', command: 'set' },
+    summary: 'Choose your own assistant and create its Google Chat space for alerts.',
+    scope: 'assistant',
+    options: [id, operatorEmail],
+    effects: [
+      "Alerts about every assistant on this machine go to this assistant's principal.",
+      'Creates one Google Chat space as the assistant, with its principal in it; the assistant does not read or answer there.',
+      'Choosing another assistant creates a new space under it and leaves the earlier space as it is.',
+    ],
+    prerequisites: [...assistantPrerequisites, 'Without a terminal, --operator-email.'],
+    recovery: ['Rerun it to finish a setup that stopped; it never creates a second space for the same choice.'],
+    examples: [
+      'gws-ea alerts set --id <instance_id>',
+      'gws-ea alerts set --id <instance_id> --operator-email principal@example.com',
+    ],
+    outputModes: managedModes,
+    resultSchema: managedResultSchema(ALERTS_DATA_SCHEMA),
+  },
+  {
+    path: ['alerts', 'off'],
+    group: 'Assistants',
+    handler: { kind: 'alerts', command: 'off' },
+    summary: 'Stop sending alerts.',
+    scope: 'host',
+    options: [],
+    effects: ['Forgets the chosen assistant; its Google Chat space stays until someone deletes it.'],
+    prerequisites: [],
+    recovery: ['Turn alerts on again with gws-ea alerts set --id <instance_id>.'],
+    examples: ['gws-ea alerts off'],
+    outputModes: managedModes,
+    resultSchema: managedResultSchema(ALERTS_DATA_SCHEMA),
+  },
+  {
+    path: ['alerts', 'run'],
+    group: 'Advanced',
+    handler: { kind: 'alerts', command: 'run' },
+    summary: 'Check every assistant once and post what changed; a scheduled job runs this every five minutes.',
+    scope: 'host',
+    options: [],
+    effects: ['Reads health and content-free records, and posts at most one message in the alerts space.'],
+    prerequisites: ['Alerts are on.'],
+    recovery: ['Nothing is lost when it stops: the next check works out the same news again.'],
+    examples: ['gws-ea alerts run'],
+    outputModes: managedModes,
+    resultSchema: managedResultSchema(ALERTS_PASS_SCHEMA),
   },
   ...(['help', 'schema'] as const).map((command): CommandDefinition => ({
     path: [command],

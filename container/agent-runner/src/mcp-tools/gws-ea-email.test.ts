@@ -121,11 +121,11 @@ describe('the email tools', () => {
       [signInReply, 'sign_in_reply', { kind: 'unavailable' }],
       [emailSend, 'email_send', { text: 'Hi Remy, …', subject: 'Morgan and Remy — 30 minutes this week?' }],
       [emailSend, 'email_send', { text: 'Looping Jane in.', to: ['dana@acme.example'], cc: ['jane@acme.example'] }],
-      [tellMain, 'tell_main', { account: 'Asked Acme for its pilot quote. Waiting on their reply.' }],
+      [tellMain, 'tell_main', { emailed: true, account: 'Asked Acme for its pilot quote. Waiting on their reply.' }],
       [
         tellMain,
         'tell_main',
-        { account: 'Acme quoted $5,000 for the pilot and asks for a yes this week.', wake: true },
+        { emailed: false, account: 'Acme quoted $5,000 for the pilot and asks for a yes this week.', wake: true },
       ],
       [
         freeTime,
@@ -207,6 +207,7 @@ describe('the email tools', () => {
     const toMainResult = await tellMain.handler(
       {
         account: 'Looped in.',
+        emailed: true,
         thread_key: 'mail-other-thread',
         message: 'Looped in.',
         to: ['someone@else.example'],
@@ -219,7 +220,7 @@ describe('the email tools', () => {
     expect(text(toMainResult)).toContain('message');
     expect(text(toMainResult)).toContain('to');
     expect(text(toMainResult)).toContain('delivers');
-    for (const field of ['account', 'wake', 'files']) {
+    for (const field of ['account', 'emailed', 'wake', 'files']) {
       expect(text(toMainResult)).toContain(field);
     }
 
@@ -268,7 +269,7 @@ describe('the email tools', () => {
   });
 
   it("ask external-email for its whole account of the thread, within the host's limit, and a wake only by choice", () => {
-    expect(tellMain.tool.inputSchema.required).toEqual(['account']);
+    expect(tellMain.tool.inputSchema.required).toEqual(['account', 'emailed']);
     const { account, wake } = tellMain.tool.inputSchema.properties as Record<
       string,
       { readonly type: string; readonly description: string }
@@ -331,6 +332,7 @@ describe('the email tools', () => {
       [emailToPrincipal, { text: 'Booked.' }, /thread_key is required/],
       [emailSend, { subject: 'Hello' }, /text is required/],
       [tellMain, {}, /account is required/],
+      [tellMain, { account: 'Acme asks for a yes this week.' }, /emailed is required/],
       [tellMain, { message: 'Acme asks for a yes this week.', wake: true }, /account is required/],
       [freeTime, { from: '2026-10-12T09:00:00-07:00', to: '2026-10-16T17:00:00-07:00' }, /minutes is required/],
       [book, { start: '2026-10-13T12:30:00-07:00', minutes: 30 }, /title is required/],
@@ -553,6 +555,7 @@ describe('files that go with a request', () => {
 
     it("are files that came in this thread, staged from its inbox under the request's own id by their file names", async () => {
       const { request } = await call(tellMain, {
+        emailed: false,
         account: 'Acme sent its invoice for the pilot, with its terms.',
         wake: true,
         files: ['/workspace/inbox/mail-1/invoice.pdf', '/workspace/inbox/handoff-act-1/terms.txt'],
@@ -579,7 +582,7 @@ describe('files that go with a request', () => {
         ['/workspace/inbox/mail-1/invoice.pdf', '/workspace/agent/notes.txt'],
       ]) {
         const result = await tellMain.handler(
-          { account: 'Acme sent its invoice.', wake: true, files },
+          { emailed: false, account: 'Acme sent its invoice.', wake: true, files },
           { signal: AbortSignal.timeout(100) },
         );
         const label = JSON.stringify(files);
@@ -595,7 +598,12 @@ describe('files that go with a request', () => {
 
     it('refuse a file missing from the inbox as any tool does', async () => {
       const result = await tellMain.handler(
-        { account: 'Acme sent its invoice.', wake: true, files: ['/workspace/inbox/mail-1/missing.pdf'] },
+        {
+          emailed: false,
+          account: 'Acme sent its invoice.',
+          wake: true,
+          files: ['/workspace/inbox/mail-1/missing.pdf'],
+        },
         { signal: AbortSignal.timeout(100) },
       );
       expect(text(result)).toMatch(/No file at \/workspace\/inbox\/mail-1\/missing\.pdf/);
@@ -638,7 +646,7 @@ describe('a request the host is slow to answer', () => {
       [emailHandoff, { thread_key: 'mail-inbound-1', message: 'Avoid Friday.' }],
       [emailToPrincipal, { thread_key: 'mail-inbound-1', text: 'Done.' }],
       [emailSend, { text: 'Hello' }],
-      [tellMain, { account: 'Looped in.', wake: true }],
+      [tellMain, { emailed: false, account: 'Looped in.', wake: true }],
     ] as const) {
       const result = await timedOut(tool, args);
       expect(result.isError, tool.tool.name).toBe(true);

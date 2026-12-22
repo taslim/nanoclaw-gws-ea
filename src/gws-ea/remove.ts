@@ -28,6 +28,8 @@ import { ConnectionsKey } from '../modules/gws-ea-connections/key.js';
 import { access, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+
+import { readAlertsChoice, turnAlertsOff } from './alerts/config.js';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { writePrivate } from '../community-portal/private-file.js';
@@ -212,6 +214,8 @@ export interface RemovalOutcome {
   readonly memberPolicyUnrestored?: string;
   readonly login_key?: 'removed' | 'left_behind';
   readonly connections_key?: 'removed' | 'left_behind';
+  /** This was the assistant the operator's alerts went through. */
+  readonly alerts_turned_off?: true;
 }
 
 /**
@@ -750,6 +754,17 @@ export async function removeAssistant(
   }
 }
 
+/** Settings nobody can read must not leave an assistant half removed. Refreshing the alerts job then says so. */
+async function turnOffItsAlerts(paths: ControlPlanePaths, instanceId: string): Promise<boolean> {
+  try {
+    await readAlertsChoice(paths);
+  } catch (error) {
+    if (error instanceof GwsEaError) return false;
+    throw error;
+  }
+  return (await turnAlertsOff(paths, instanceId)).changed;
+}
+
 async function removeLocked(
   paths: ControlPlanePaths,
   instanceId: string,
@@ -1054,6 +1069,7 @@ async function removeLocked(
         : { ...current, completed: { ...current.completed, [resource]: new Date().toISOString() } },
     );
   }
+  const alertsOff = await turnOffItsAlerts(paths, instanceId);
   await releaseInstanceReservation(paths, releaseReservation);
   const retained = receipt.abandoned.web !== undefined;
   if (!retained) await removePrivateFile(file);
@@ -1073,5 +1089,6 @@ async function removeLocked(
     ...(receipt.member_policy_unrestored ? { memberPolicyUnrestored: receipt.member_policy_unrestored.evidence } : {}),
     ...(receipt.login_key ? { login_key: receipt.login_key } : {}),
     ...(receipt.connections_key ? { connections_key: receipt.connections_key } : {}),
+    ...(alertsOff ? { alerts_turned_off: true } : {}),
   };
 }

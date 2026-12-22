@@ -17,9 +17,11 @@ import {
   stopService,
   verifyServiceHealth,
 } from '../scripts/update/service.js';
+import { refreshAlertsJob } from '../src/gws-ea/alerts/service.js';
 import { parseInvocation } from '../src/gws-ea/command-parser.js';
 import { runCli, type CliRuntime, type FailureReport, type Presenter } from '../src/gws-ea/cli.js';
 import type { InteractivePrompts } from '../src/gws-ea/events.js';
+import { operatorChoiceEffect } from '../src/gws-ea/create-input.js';
 import { removalQuestion } from '../src/gws-ea/remove.js';
 import { CONTROL_PLANE_ROOT } from '../src/gws-ea/paths.js';
 import type { ToolProviderSetup } from '../src/gws-ea/release-target.js';
@@ -248,22 +250,18 @@ export async function main(argv: readonly string[], options: { readonly interact
   const hostStatus = await loadHostStatus();
   const providerSetup = toolProviderSetup(providers);
   const checkout = toolCheckout();
-  if (!interactive) {
-    return runCli(argv, {
-      collectCreateInputs,
-      upsertEnvVars,
-      hostStatus,
-      serviceHelpers,
-      toolProviderSetup: providerSetup,
-      toolCheckout: checkout,
-    });
-  }
-  return runCli(argv, {
+  const runtime: CliRuntime = {
+    collectCreateInputs,
     upsertEnvVars,
     hostStatus,
     serviceHelpers,
     toolProviderSetup: providerSetup,
     toolCheckout: checkout,
+    refreshAlertsJob,
+  };
+  if (!interactive) return runCli(argv, runtime);
+  return runCli(argv, {
+    ...runtime,
     presenter: createTerminalPresenter(),
     prompts: terminalPrompts(providers),
     readWebManagementToken: async () => {
@@ -275,10 +273,15 @@ export async function main(argv: readonly string[], options: { readonly interact
       if (p.isCancel(token)) throw new GwsEaError('cancelled', 'Web installation cancelled.');
       return token;
     },
-    collectCreateInputs,
     checkPrerequisites: (request, interaction) => ensurePrerequisites(request, interaction),
     confirmRemoval: async (preview) =>
       (await p.confirm({ message: removalQuestion(preview), initialValue: false, output: process.stderr })) === true,
+    confirmOperatorAssistant: async (principalAddress) =>
+      (await p.confirm({
+        message: `Is this your own assistant? ${operatorChoiceEffect(principalAddress)}`,
+        initialValue: false,
+        output: process.stderr,
+      })) === true,
     confirmUpdate: async (preview) =>
       (await p.confirm({
         message: `Update assistant ${preview.instanceId} to ${preview.to.release_track} ${preview.to.deployed_commit.slice(0, 12)}?`,

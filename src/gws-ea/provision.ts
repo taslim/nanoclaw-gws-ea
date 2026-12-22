@@ -42,13 +42,15 @@ import {
   type OnecliPins,
   type OnecliRuntimeLayout,
 } from './onecli-compose.js';
+import { recentProblems } from './log-entries.js';
 import {
   reconcileInstanceRuntime,
   instanceOnecliAdmin,
   createInstanceRuntimeConfig,
-  hostLogFiles,
+  hostErrorMessage,
   instanceServicePid,
   loadInstanceRuntimeConfig,
+  problemsCommand,
   type HostStatusHelpers,
   type InstanceRuntimeConfig,
   type InstanceRuntimeDependencies,
@@ -73,7 +75,6 @@ import {
 } from './principal.js';
 import {
   centralDatabaseFile,
-  instanceErrorsSince,
   openWithoutSideFiles,
   verifyPrincipalBinding,
   verifyTalkableConversation,
@@ -328,12 +329,6 @@ async function runNanoclawProbeNcl(context: ProductionProvisionContext, args: re
 /** How long a (re)started host may take to answer and connect Google Chat. */
 const HOST_READY_TIMEOUT_MS = 60_000;
 
-/** Upstream's messages name the checkout-relative error log; point at this instance's physical one. */
-function hostReason(error: unknown, runtime: InstanceRuntimeConfig): string {
-  const message = error instanceof Error ? error.message : String(error);
-  return message.replaceAll('logs/nanoclaw.error.log', hostLogFiles(runtime.instance_root).errors);
-}
-
 /**
  * The host as its own status reports it (upstream `queryHost`, which accepts
  * only a host identifying this checkout). A host that does not answer is
@@ -346,7 +341,7 @@ async function observeInstanceHost(
   dependencies: ProductionProvisionDependencies,
 ): Promise<Observation> {
   const { runtime, hostStatus, serviceDependencies } = context.input;
-  const errorLog = hostLogFiles(runtime.instance_root).errors;
+  const seeLog = `see ${problemsCommand(runtime.instance_id)}`;
   let status: unknown;
   try {
     status = await hostStatus.queryHost(runtime.checkout_root);
@@ -357,7 +352,7 @@ async function observeInstanceHost(
     return {
       status: 'unknown',
       reason: `The assistant is starting (pid ${pid})`,
-      evidence: `${hostReason(error, runtime)}; see ${errorLog}`,
+      evidence: `${hostErrorMessage(error, runtime.instance_id)}; ${seeLog}`,
     };
   }
   const channels = isRecord(status) && Array.isArray(status.channels) ? status.channels : [];
@@ -365,7 +360,7 @@ async function observeInstanceHost(
   const starting = (reason: string): Observation => ({
     status: 'unknown',
     reason,
-    evidence: `host pid ${String(pid)}; see ${errorLog}`,
+    evidence: `host pid ${String(pid)}; ${seeLog}`,
   });
   if (!channels.some((channel) => isRecord(channel) && channel.instance === 'gchat' && channel.connected === true)) {
     return starting('Channel gchat is not connected in the running host');
@@ -388,7 +383,7 @@ async function startInstanceHost(
       timeoutMs: HOST_READY_TIMEOUT_MS,
     });
   } catch (error) {
-    throw new GwsEaError('nanoclaw_not_ready', hostReason(error, runtime), { cause: error });
+    throw new GwsEaError('nanoclaw_not_ready', hostErrorMessage(error, runtime.instance_id), { cause: error });
   }
 }
 
@@ -528,22 +523,22 @@ const EXCHANGE_REASONS: ReadonlySet<ConversationNotReadyReason> = new Set([
 ]);
 
 const CONVERSATION_PAUSES: Readonly<Record<ConversationNotReadyReason, string>> = {
-  binding_not_ready: 'The principal conversation is not ready yet; check the errors below, then resume.',
+  binding_not_ready: 'The principal conversation is not ready yet; check the problems below, then resume.',
   session_not_ready:
-    "The assistant has not opened the principal's conversation yet; check the errors below, then resume.",
-  welcome_not_delivered: 'The assistant has not delivered its welcome; check the errors below, then resume.',
+    "The assistant has not opened the principal's conversation yet; check the problems below, then resume.",
+  welcome_not_delivered: 'The assistant has not delivered its welcome; check the problems below, then resume.',
   // A watch that stops reports this pause as it was given, so it stays true once the principal has replied.
   later_principal_message_missing:
     "Ask the principal to reply to the assistant's welcome in Google Chat, if they have not yet; setup finishes " +
     "once the assistant answers them. If they are outside the assistant's Google Workspace organization, the " +
     'welcome reaches them as a message request to accept first.',
   reply_not_delivered:
-    'The principal has replied; setup finishes once the assistant answers them. If it does not, check the errors below.',
+    'The principal has replied; setup finishes once the assistant answers them. If it does not, check the problems below.',
 };
 
 /**
  * A pause while the principal's conversation is awaited. It names the person
- * and shows what the host logged as errors since the step began, which is
+ * and shows the problems the host recorded since the step began, which is
  * usually why a message has not arrived or been answered.
  */
 async function principalPause(
@@ -555,14 +550,15 @@ async function principalPause(
 ): Promise<ProvisionHumanPause> {
   const journal = await readProvisionJournal(context.operation.paths, context.operation.instanceId);
   const since = journal.steps[phase]?.started_at ?? new Date().toISOString();
-  const errors = await instanceErrorsSince(context.input.runtime.instance_root, since);
+  const { instanceId } = context.operation;
+  const problems = await recentProblems(context.operation.paths.instanceLayout(instanceId), since);
   return {
     ...humanPause(phase, code, message),
     details: [
       person,
-      ...(errors.lines.length === 0
-        ? [`No errors logged since ${since} in ${errors.file}`]
-        : [`Errors logged since ${since} in ${errors.file}:`, ...errors.lines.map((line) => `  ${line}`)]),
+      ...(problems.length === 0
+        ? [`No problems recorded since ${since}; look again with ${problemsCommand(instanceId)}`]
+        : [`Problems recorded since ${since}:`, ...problems.map((line) => `  ${line}`)]),
     ],
   };
 }

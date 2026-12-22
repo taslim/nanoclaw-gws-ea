@@ -220,7 +220,7 @@ export function createRelayAction(dependencies: RelayActionDependencies): Guarde
             sessionId: session.id,
             reason: error.message,
           });
-          await writeActionResponse(session, requestId, errorFrame(requestId, error));
+          await writeActionResponse(session, requestId, APP_RELAY_ACTION, errorFrame(requestId, error));
           clearOutbox(session.agent_group_id, session.id, requestId);
           return;
         }
@@ -239,7 +239,7 @@ export function createRelayAction(dependencies: RelayActionDependencies): Guarde
       }
       frame = await task;
     }
-    await writeActionResponse(session, requestId, frame);
+    await writeActionResponse(session, requestId, APP_RELAY_ACTION, frame);
     clearOutbox(session.agent_group_id, session.id, requestId);
     settledFrames.delete(key);
   };

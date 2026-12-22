@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import * as nanoclawService from '../scripts/update/service.js';
+import { refreshAlertsJob } from '../src/gws-ea/alerts/service.js';
 import type { CliRuntime, FailureReport } from '../src/gws-ea/cli.js';
 import type { Interaction } from '../src/gws-ea/events.js';
 import type { PrerequisiteRequest } from '../src/gws-ea/prerequisites.js';
@@ -120,6 +121,8 @@ async function expectSharedWiring(runtime: CliRuntime): Promise<void> {
   expect(runtime.hostStatus?.queryHost).toBe(hostStatus.queryHost);
   expect(runtime.hostStatus?.waitForHost).toBe(hostStatus.waitForHost);
   expectUpstreamServiceHelpers(runtime);
+  // A scripted `alerts set` schedules the checks too.
+  expect(runtime.refreshAlertsJob).toBe(refreshAlertsJob);
   // Only the launcher names the checkout it runs from, by its real path, where a stray NanoClaw install is removed.
   expect(runtime.toolCheckout).toEqual({
     root: realpathSync(fileURLToPath(new URL('..', import.meta.url))),

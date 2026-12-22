@@ -272,7 +272,7 @@ export class ArtifactSharing {
     });
   }
   private async answer(session: Session, frame: ResponseFrame): Promise<void> {
-    await writeActionResponse(session, frame.id, frame);
+    await writeActionResponse(session, frame.id, 'artifact_share', frame);
     clearOutbox(session.agent_group_id, session.id, frame.id);
   }
   private async replay(session: Session, frame: ResponseFrame): Promise<void> {

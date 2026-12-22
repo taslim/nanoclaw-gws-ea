@@ -654,6 +654,11 @@ describe('a matter as main reads it', () => {
         threadKey === THREAD_REMY
           ? { text: "Acme's budget is frozen until Q1. Remy will confirm in January.", at: '2026-10-10T15:00:00.000Z' }
           : undefined,
+      outsideSends: async () => ({
+        last: { at: '2026-10-10T14:55:00.000Z', confirmed: true },
+        sentSinceHandoff: false,
+        handedOver: true,
+      }),
     };
 
     expect(await view(acme, accounts)).toContain(
@@ -662,6 +667,7 @@ describe('a matter as main reads it', () => {
         framed('gmail', `From: Remy Vance <${REMY}>`),
         '  handled by external-email; its account, Oct 10, 2026, 11:00 AM:',
         framed('external-email', "Acme's budget is frozen until Q1. Remy will confirm in January."),
+        '  The host has sent no outside email here since your latest handoff; the last went out Oct 10, 2026, 10:55 AM.',
       ].join('\n'),
     );
     const unaccounted = await view(acme, sources);

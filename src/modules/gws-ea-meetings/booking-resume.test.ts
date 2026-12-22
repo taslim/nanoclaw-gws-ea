@@ -424,7 +424,7 @@ it('cleans an answered row and staged files without turning an early answer into
   const row = await getBookingRequest(emailSession.id, 'answered');
   if (!row) throw new Error('Missing applied booking');
   expect(calendarNotifications.consumeOwnCalendarChange(TEAM, row.eventId, new Date())).toBe(true);
-  await writeActionResponse(emailSession, 'answered', { id: 'answered', ok: true, data: result });
+  await writeActionResponse(emailSession, 'answered', 'book', { id: 'answered', ok: true, data: result });
   const outbox = path.join(sessionDir(emailSession.agent_group_id, emailSession.id), 'outbox', 'answered');
   fs.mkdirSync(outbox, { recursive: true });
   fs.writeFileSync(path.join(outbox, 'staged.txt'), 'Invitation attachment');
@@ -441,7 +441,7 @@ it('cleans an answered row and staged files without turning an early answer into
 it('never replays an unanswered operation once its mailbox already contains an answer, but still reports main', async () => {
   const main = await mainSession();
   await pendingBook(emailSession, 'answered-before-recovery', false);
-  await writeActionResponse(emailSession, 'answered-before-recovery', {
+  await writeActionResponse(emailSession, 'answered-before-recovery', 'book', {
     id: 'answered-before-recovery',
     ok: false,
     error: { code: 'forbidden', message: 'The original request was refused.' },
@@ -500,7 +500,7 @@ it('puts the mailbox’s actual late answer in the wake even when read-back sett
   await mainSession();
   await pendingBook(emailSession, 'actual-answer', false);
   vi.setSystemTime(Date.now() + 120_001);
-  await writeActionResponse(emailSession, 'actual-answer', {
+  await writeActionResponse(emailSession, 'actual-answer', 'book', {
     id: 'actual-answer',
     ok: false,
     error: { code: 'forbidden', message: 'The original answer.' },
@@ -716,7 +716,7 @@ it('owns a live replay before awaiting its original mailbox timestamp so recover
 it('rechecks an already-published answer inside the write turn after its completed request row was cleaned', async () => {
   const main = await mainSession();
   enqueueBooking(emailSession, 'answered-before-turn', 'book', BOOK);
-  await writeActionResponse(emailSession, 'answered-before-turn', {
+  await writeActionResponse(emailSession, 'answered-before-turn', 'book', {
     id: 'answered-before-turn',
     ok: true,
     data: { booking: 'original-booking', message: 'The original completed booking.' },

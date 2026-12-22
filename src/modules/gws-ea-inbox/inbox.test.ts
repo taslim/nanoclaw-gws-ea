@@ -100,6 +100,8 @@ import {
   registerDeliveryAction,
   setDeliveryAdapter,
 } from '../../delivery.js';
+import { setDiagnostics } from '../../diagnostics/recorder.js';
+import type { DiagnosticsWriter } from '../../diagnostics/writer.js';
 import { log } from '../../log.js';
 import { parseIsoTimestamp } from '../../mailbox/model.js';
 import { inboundDbPath, outboundDbPath } from '../../mailbox/sqlite/paths.js';
@@ -3137,9 +3139,13 @@ describe("Google Calendar's mail in anyone's name", () => {
       body: calendarBody('evtplan', PRINCIPAL),
     });
     const warn = vi.spyOn(log, 'warn');
+    const outcome = vi.fn<DiagnosticsWriter['outcome']>();
+    setDiagnostics({ log: () => {}, answer: () => {}, outcome });
     await inbox.tick();
+    setDiagnostics(undefined);
     const unread = warn.mock.calls.filter(([message]) => message.startsWith("Gmail's own check"));
     warn.mockRestore();
+    expect(outcome.mock.calls).toEqual([[{ area: 'inbox', code: 'no-gmail-results' }]]);
 
     expect(notes(/^Google Calendar reports/u)).toEqual([]);
     expect(await outsideMail()).toHaveLength(3);

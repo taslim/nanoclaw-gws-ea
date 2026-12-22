@@ -353,20 +353,20 @@ describe('managed machine results', () => {
     expect(stopped.running[assistant.install_id]).toBe(true);
   });
 
-  it.each(['ncl', 'logs'])('rejects outer JSON before delegating %s', async (command) => {
+  it('rejects outer JSON before delegating ncl', async () => {
     const paths = await testPaths();
     const io = lines();
-    const { exitCode, replacement } = await runReplacing([command, '--id', randomUUID(), '--json'], {
+    const { exitCode, replacement } = await runReplacing(['ncl', '--id', randomUUID(), '--json'], {
       paths,
       ...io.runtime,
     });
     expect(exitCode).toBe(2);
     expect(replacement).toBeUndefined();
     expect(JSON.parse(io.out.join('\n'))).toMatchObject({
-      command,
+      command: 'ncl',
       outcome: 'failed',
       changed: false,
-      error: { code: 'invalid_arguments', message: `${command} does not support --json.` },
+      error: { code: 'invalid_arguments', message: 'ncl does not support --json.' },
     });
   });
 });
@@ -553,6 +553,7 @@ function reservation(instanceId = randomUUID()): InstanceReservationInput {
 function setupAnswers() {
   return {
     assistantWorkspaceEmail: 'assistant@example.test',
+    operatorAssistant: false,
     bootstrapManifest: {
       schema_version: 2,
       node_path: process.execPath,
@@ -2747,8 +2748,12 @@ describe('gws-ea logs', () => {
     const logs = await writeHostLogs(a.instance_root);
     const environment = { PATH: '/usr/bin:/bin', ANTHROPIC_API_KEY: 'provider-secret-canary' };
 
-    const shown = await runReplacing(['logs', '--id', a.instance_id], { paths, ...lines().runtime, environment });
-    const followed = await runReplacing(['logs', '--id', a.instance_id, '--errors', '--follow'], {
+    const shown = await runReplacing(['logs', '--raw', '--id', a.instance_id], {
+      paths,
+      ...lines().runtime,
+      environment,
+    });
+    const followed = await runReplacing(['logs', '--raw', '--id', a.instance_id, '--errors', '--follow'], {
       paths,
       ...lines().runtime,
       environment,
@@ -2769,7 +2774,7 @@ describe('gws-ea logs', () => {
     // A switch has removed the live link.
     await rm(a.checkout_root);
 
-    const { replacement } = await runReplacing(['logs', '--id', a.instance_id, '--errors'], {
+    const { replacement } = await runReplacing(['logs', '--raw', '--id', a.instance_id, '--errors'], {
       paths,
       ...lines().runtime,
     });
@@ -2783,7 +2788,7 @@ describe('gws-ea logs', () => {
     const a = await createdAssistant(paths, 35_001);
     await writeHostLogs(a.instance_root);
 
-    const { exitCode, stdout, stderr } = await runCliInChild(paths, ['logs', '--id', a.instance_id]);
+    const { exitCode, stdout, stderr } = await runCliInChild(paths, ['logs', '--raw', '--id', a.instance_id]);
 
     expect(exitCode).toBe(0);
     expect(stdout).toBe('host started\nhost ready\n');
@@ -2795,7 +2800,7 @@ describe('gws-ea logs', () => {
     const a = await createdAssistant(paths, 35_001);
     const io = lines();
 
-    const { exitCode, replacement } = await runReplacing(['logs', '--id', a.instance_id, '--errors'], {
+    const { exitCode, replacement } = await runReplacing(['logs', '--raw', '--id', a.instance_id, '--errors'], {
       paths,
       ...io.runtime,
     });
@@ -2827,7 +2832,10 @@ describe('gws-ea logs', () => {
     await place(log, path.join(path.dirname(paths.configRoot), 'elsewhere'));
     const io = lines();
 
-    const { exitCode, replacement } = await runReplacing(['logs', '--id', a.instance_id], { paths, ...io.runtime });
+    const { exitCode, replacement } = await runReplacing(['logs', '--raw', '--id', a.instance_id], {
+      paths,
+      ...io.runtime,
+    });
 
     expect(exitCode).toBe(1);
     expect(replacement).toBeUndefined();
@@ -2940,7 +2948,7 @@ describe('gws-ea on an assistant that is not ready to operate', () => {
     }
     expect(helpers.detectService).not.toHaveBeenCalled();
 
-    const { replacement } = await runReplacing(['logs', '--id', id], { paths, ...lines().runtime });
+    const { replacement } = await runReplacing(['logs', '--raw', '--id', id], { paths, ...lines().runtime });
     expect(replacement?.args).toEqual(['cat', logs.output]);
   });
 
@@ -2970,7 +2978,7 @@ describe('gws-ea on an assistant that is not ready to operate', () => {
     expect(helpers.detectService).not.toHaveBeenCalled();
 
     const io = lines();
-    const { replacement } = await runReplacing(['logs', '--id', a.instance_id], { paths, ...io.runtime });
+    const { replacement } = await runReplacing(['logs', '--raw', '--id', a.instance_id], { paths, ...io.runtime });
     expect(replacement?.args).toEqual(['cat', logs.output]);
     expect(io.err.join('\n')).toContain('is unfinished (fenced)');
     expect(io.err.join('\n')).toContain(`gws-ea update --id ${a.instance_id}`);

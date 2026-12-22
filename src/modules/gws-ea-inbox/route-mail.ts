@@ -55,6 +55,7 @@ import { mapConcurrentOrThrow } from '../../gws-ea/concurrency.js';
 import { isUniqueViolation } from '../../db/errors.js';
 import { getDb } from '../../db/connection.js';
 import { findSession } from '../../db/sessions.js';
+import { recordOutcome } from '../../diagnostics/recorder.js';
 import { log } from '../../log.js';
 import { scheduleSessionReconcile } from '../../reconcile-feeds.js';
 import { requestWake } from '../../request-wake.js';
@@ -1011,6 +1012,7 @@ export async function routeMail(
       gmailMessageId: mail.id,
       stoppedAt: unrecognizedTraceHeader(mail.headers),
     });
+    recordOutcome({ area: 'inbox', code: verdict.reason });
   }
 
   if (verdict.kind === 'calendar-notification') {

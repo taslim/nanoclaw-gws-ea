@@ -731,7 +731,7 @@ describe('the serving gate: a release serves once its Google Chat receives', { t
       code: 'chat_not_receiving',
       message:
         "The release's host is up, but Google Chat is not receiving: its consumer is not connected " +
-        `(Pub/Sub refused the subscriber (HTTP 403)). Check ${path.join(runtime.instance_root, 'logs', 'nanoclaw.error.log')}.`,
+        `(Pub/Sub refused the subscriber (HTTP 403)). Check gws-ea logs --id ${runtime.instance_id} --errors.`,
     });
   });
 

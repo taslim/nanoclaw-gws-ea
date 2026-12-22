@@ -111,6 +111,7 @@ export function stagingWorld(): { readonly world: StagingWorld; readonly seams: 
         }
         await write('dist/index.js', 'host\n');
         await write('dist/gws-ea/process.js', 'launcher\n');
+        await write('dist/diagnostics-catalog.json', '{}\n');
       },
     },
   };

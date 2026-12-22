@@ -35,6 +35,8 @@ import { LoginKey } from '../modules/gws-ea-browser/login-key.js';
 import * as browserAvailability from '../modules/gws-ea-browser/availability.js';
 import * as connectorInspection from './connector-inspection.js';
 import { useAvailableBrowser } from '../modules/gws-ea-browser/testing/browser-runtime.js';
+import { chooseOperatorAssistant, recordAlertsFailure, recordAlertsReady } from './alerts/config.js';
+import { alertsSummary, observeAlerts } from './alerts/view.js';
 import { deriveGcpClaims } from './gcp-identity.js';
 import { acquireInstanceOperation, reserveInstance } from './journal.js';
 import { createOnecliRuntimeLayout, renderOnecliCompose } from './onecli-compose.js';
@@ -121,6 +123,7 @@ const STATUS_FIELDS = [
   'removal_in_progress',
   'release',
   'connectors',
+  'alerts',
   'rollback',
   'schema',
   'main_turn',
@@ -874,7 +877,7 @@ describe('status', () => {
     });
     expect(status.probes.host).toEqual({
       status: 'degraded',
-      reason: `The host is unreachable: NanoClaw is not running; see ${host.paths.instanceRoot(reservation.instance_id)}/logs/nanoclaw.error.log`,
+      reason: `The host is unreachable: NanoClaw is not running; see gws-ea logs --id ${reservation.instance_id} --errors`,
     });
     expect(status.probes.main_identity).toMatchObject({ status: 'unknown', agent_group_id: null });
     // Whether Chat receives is the host's to say, so a host that does not answer leaves it unknown.
@@ -2430,6 +2433,43 @@ describe('human observation presentation', () => {
     expect(output.stdout.at(-1)).toBe('Observed: Sep 28, 2026, 10:30 AM');
     expect(output.stdout).toContain(`  Next: gws-ea status --id ${reservation.instance_id}`);
     expect(output.stdout.join('\n')).not.toContain('INSTANCE ID');
+  });
+
+  it('says where alerts go, with the command that turns them on or finishes their setup', async () => {
+    const host = await machine();
+    const reservation = await assistant(host, { label: 'alpha', port: 36_001 });
+    const id = reservation.instance_id;
+    const finish = `gws-ea alerts set --id ${id}`;
+    const alertsLine = async (details: boolean) => {
+      const { runtime, output } = command(host, world(reservation));
+      expect(await runStatusCommand(runtime, { instanceId: id, json: false, details })).toBe(0);
+      return output.stdout.find((line) => line.startsWith('  Alerts:'));
+    };
+
+    expect(await alertsLine(false)).toContain('off; turn them on with gws-ea alerts set --id <instance_id>');
+
+    const { choice } = await chooseOperatorAssistant(host.paths, id);
+    if (choice.state !== 'pending') throw new Error('Choosing an assistant starts its setup');
+    await recordAlertsFailure(host.paths, choice, { code: 'google_refused', message: 'Google said no.' });
+    for (const details of [false, true]) {
+      const line = await alertsLine(details);
+      expect(line).toContain('google_refused');
+      expect(line).toContain(finish);
+    }
+    const pending = await statusJson(host, world(reservation), id);
+    expect(pending.status.alerts).toMatchObject({ state: 'pending', instance_id: id, reason: 'google_refused' });
+    expect(pending.nextActions).toContainEqual({ kind: 'command', argv: finish.split(' ') });
+
+    await recordAlertsReady(host.paths, choice, { space: 'spaces/ALERTS1', operatorUserId: 'users/5001' });
+    // Its profile holds no name yet, so its Workspace address stands for it.
+    expect(await alertsLine(false)).toBe(
+      '  Alerts: on, through alpha@example.test; the first check has not finished yet',
+    );
+
+    const later = new Date(Date.now() + 16 * 60 * 1000);
+    expect(alertsSummary(await observeAlerts(host.paths, later), 'UTC')).toBe(
+      `on, through alpha@example.test, but no check has finished; ${finish} starts them again`,
+    );
   });
 
   it('pins the order of the fields status prints', async () => {

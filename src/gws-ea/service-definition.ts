@@ -8,6 +8,13 @@ interface ServiceRenderInput {
 
 export interface LaunchdServiceRenderInput extends ServiceRenderInput {
   readonly label: string;
+  /** Runs to its end once loaded and then at this interval, instead of being kept alive. */
+  readonly everySeconds?: number;
+}
+
+export interface SystemdScheduleRenderInput extends ServiceRenderInput {
+  readonly description: string;
+  readonly everySeconds: number;
 }
 
 export interface SystemdServiceRenderInput extends ServiceRenderInput {
@@ -37,6 +44,10 @@ export function renderLaunchdService(input: LaunchdServiceRenderInput): string {
   const environmentXml = Object.entries(input.environment)
     .map(([key, value]) => `        <key>${xml(key)}</key>\n        <string>${xml(value)}</string>`)
     .join('\n');
+  const runs =
+    input.everySeconds === undefined
+      ? '    <key>KeepAlive</key>\n    <true/>'
+      : `    <key>StartInterval</key>\n    <integer>${input.everySeconds}</integer>`;
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -51,8 +62,7 @@ ${argumentsXml}
     <string>${xml(input.workingDirectory)}</string>
     <key>RunAtLoad</key>
     <true/>
-    <key>KeepAlive</key>
-    <true/>
+${runs}
     <key>EnvironmentVariables</key>
     <dict>
 ${environmentXml}
@@ -65,10 +75,13 @@ ${environmentXml}
 </plist>`;
 }
 
-export function renderSystemdService(input: SystemdServiceRenderInput): string {
-  const environment = Object.entries(input.environment)
+function systemdEnvironment(environment: Readonly<Record<string, string>>): string {
+  return Object.entries(environment)
     .map(([key, value]) => `Environment=${systemdWord(`${key}=${value}`)}`)
     .join('\n');
+}
+
+export function renderSystemdService(input: SystemdServiceRenderInput): string {
   return `[Unit]
 Description=NanoClaw Personal Assistant
 After=network.target
@@ -80,10 +93,42 @@ WorkingDirectory=${systemdWord(input.workingDirectory)}
 Restart=always
 RestartSec=5
 KillMode=process
-${environment}
+${systemdEnvironment(input.environment)}
 StandardOutput=${systemdWord(`append:${input.standardOutputPath}`)}
 StandardError=${systemdWord(`append:${input.standardErrorPath}`)}
 
 [Install]
 WantedBy=${input.wantedBy}`;
+}
+
+/** A unit that runs to its end, and the timer that starts it again however it ended. */
+export function renderSystemdSchedule(input: SystemdScheduleRenderInput): {
+  readonly service: string;
+  readonly timer: string;
+} {
+  assertServiceValue(input.description);
+  return {
+    service: `[Unit]
+Description=${input.description}
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=${input.programArguments.map(systemdWord).join(' ')}
+WorkingDirectory=${systemdWord(input.workingDirectory)}
+${systemdEnvironment(input.environment)}
+StandardOutput=${systemdWord(`append:${input.standardOutputPath}`)}
+StandardError=${systemdWord(`append:${input.standardErrorPath}`)}
+`,
+    timer: `[Unit]
+Description=${input.description}
+
+[Timer]
+OnActiveSec=0
+OnUnitInactiveSec=${input.everySeconds}
+
+[Install]
+WantedBy=timers.target
+`,
+  };
 }

@@ -2,6 +2,17 @@ import { onecliVault, refuseTurnedOff, turnOff, turnOn, type AssistantVault } fr
 import { provisionInstalledConnectors } from './connector-provisioning.js';
 import { CONNECTOR_CATALOG, connectorDefinition, type ConnectorLifecycleContext } from './connectors.js';
 import { connectorLines } from './connector-inspection.js';
+import { chooseOperatorAssistant, turnAlertsOff } from './alerts/config.js';
+import { setOperatorAssistant } from './alerts/space.js';
+import { runAlertsPass, type AlertsPass } from './alerts/pass.js';
+import { PASS_DEADLINE_MS } from './alerts/thresholds.js';
+import {
+  alertsNextActions,
+  alertsSummary,
+  observeAlerts,
+  type AlertedProblem,
+  type AlertsView,
+} from './alerts/view.js';
 import { voiceCapabilityRecovery } from './voice-inspection.js';
 import { type WebCapabilityDependencies } from './web-connector.js';
 import { aliasDecision, runAliasStep, aliasNextActions, type AliasDecision } from './alias.js';
@@ -22,7 +33,9 @@ import path from 'node:path';
 
 import { formatLocalTime } from '../timezone.js';
 import { errorCode } from '../community-portal/errors.js';
+import { localTimezone } from './log-entries.js';
 import { READ_ONLY_COMMANDS, targetInstance, type CommandEnd } from './cli-read-only.js';
+import { observeAssistantHealth } from './status.js';
 import type { AttemptCommand as Command } from './command-definitions.js';
 import { completionScript, helpLines, schemaDocument, toolVersion } from './command-discovery.js';
 import {
@@ -36,6 +49,8 @@ import {
   CREATE_INPUT_FLAGS,
   SECRET_INPUTS,
   loadSecretSource,
+  OPERATOR_EMAIL_FLAG,
+  operatorChoiceEffect,
   parsePrincipalEmailFlags,
   PRINCIPAL_EMAIL_FLAG,
   type CreateInputFlag,
@@ -69,7 +84,7 @@ import {
   reserveInstance,
   type InstanceOperation,
 } from './journal.js';
-import { type OperationIntent, readOperationRecord } from './operation.js';
+import { type OperationIntent, readOperationRecord, recoveryCommandLine } from './operation.js';
 import { resolveControlPlanePaths, type ControlPlanePaths } from './paths.js';
 import { googleConnectionResources } from './google-connection.js';
 import {
@@ -108,7 +123,6 @@ import {
   type RemovalPreview,
 } from './remove.js';
 import {
-  localTimezone,
   rollBack,
   rollbackPreviewLines,
   type RollbackOutcome,
@@ -246,6 +260,10 @@ export interface CliRuntime {
   removeAssistant?: RemoveAssistantRunner;
   /** Absent means removal requires `--yes`. */
   confirmRemoval?: (preview: RemovalPreview) => Promise<boolean>;
+  /** Asks whether the assistant with this principal is the operator's own; absent means `alerts set` needs its flag. */
+  confirmOperatorAssistant?: (principalAddress: string) => Promise<boolean>;
+  /** Makes this machine's scheduled alerts job match the operator's choice; absent leaves the machine as it is. */
+  refreshAlertsJob?: (paths: ControlPlanePaths) => Promise<void>;
   upsertEnvVars?: UpsertEnvVars;
   hostStatus?: HostStatusHelpers;
   serviceHelpers?: NanoclawServiceHelpers;
@@ -819,7 +837,7 @@ class Cli {
       (async (): Promise<CreateSetupAnswers> => {
         throw new GwsEaError('interactive_setup_unavailable', 'Run this command through the gws-ea launcher');
       });
-    const setup = await runStep(reporter, { id: 'inputs' }, () =>
+    const setup = await runStep(reporter, { id: 'inputs' }, async () =>
       collect({
         instanceId,
         track,
@@ -828,6 +846,7 @@ class Cli {
         providedPrincipalEmails: principalEmails,
         secrets,
         prerequisites,
+        askOperatorAssistant: (await observeAlerts(paths)).state === 'off',
       }),
     );
     run.userInput('provider', setup.bootstrapManifest.provider.id);
@@ -842,6 +861,8 @@ class Cli {
       this.#presenter.line(`instance_id: ${instanceId}`);
       await run.assignInstance(instanceId);
     });
+    if (setup.operatorAssistant)
+      await this.#chooseForAlerts(instanceId, setup.bootstrapManifest.identity.principal_chat_email);
 
     const operation = await this.#acquire(reporter, instanceId, { command: 'create' });
     if (!operation) throw busy();
@@ -849,6 +870,19 @@ class Cli {
       return await this.#provision(reporter, operation, interaction, state);
     } finally {
       operation.release();
+    }
+  }
+
+  /** Saved before provisioning, which creates the space once the assistant can speak; losing the choice never stops a create. */
+  async #chooseForAlerts(instanceId: string, principalAddress: string): Promise<void> {
+    try {
+      await chooseOperatorAssistant(this.#paths, instanceId);
+      this.#presenter.line(`alerts: ${operatorChoiceEffect(principalAddress)}`);
+      // eslint-disable-next-line no-catch-all/no-catch-all -- Alerts are optional; the assistant is created without them.
+    } catch (error) {
+      this.#presenter.line(
+        `alerts: ${safeErrorMessage(error)} Once the assistant is ready, run gws-ea alerts set --id ${instanceId}.`,
+      );
     }
   }
 
@@ -2185,6 +2219,11 @@ function removalSummary(preview: RemovalPreview, outcome: RemovalOutcome | undef
         ? [leftBehind[resource], ...evidence.split('\n').map((line) => `  ${line}`)]
         : [leftBehind[resource]],
     ) ?? []),
+    ...(outcome?.alerts_turned_off
+      ? [
+          'Alerts are now off: they went through this assistant. Choose another of your own with gws-ea alerts set --id <instance_id>.',
+        ]
+      : []),
     ...(outcome?.keyPolicyUnrestored
       ? [
           `The service-account key-creation policy lifted on ${project} was not restored: ${outcome.keyPolicyUnrestored.split('\n')[0]}`,
@@ -2196,6 +2235,54 @@ function removalSummary(preview: RemovalPreview, outcome: RemovalOutcome | undef
         ]
       : []),
   ];
+}
+
+function alertsActions(view: AlertsView): readonly NextAction[] {
+  switch (view.state) {
+    case 'off':
+      return [
+        {
+          kind: 'external',
+          instruction: 'Run gws-ea alerts set --id <instance_id> with the ID of your own assistant.',
+        },
+      ];
+    case 'pending':
+      return alertsNextActions(view.instance_id, view.reason);
+    case 'ready':
+    case 'unknown':
+      return [];
+  }
+}
+
+function alertedProblemLines({ assistant, summary, command }: AlertedProblem): string[] {
+  return [`${assistant}: ${summary}`, `  ${recoveryCommandLine(command)}`];
+}
+
+/** A command that changes an assistant may have finished the alerts setup, or removed the assistant behind it. */
+async function refreshAlertsAfter(runtime: CliRuntime, presenter: Presenter): Promise<void> {
+  try {
+    await runtime.refreshAlertsJob?.(runtime.paths ?? resolveControlPlanePaths());
+    // eslint-disable-next-line no-catch-all/no-catch-all -- Alerts never change how the assistant's own command ended.
+  } catch (error) {
+    presenter.line(`alerts: ${safeErrorMessage(error)} gws-ea alerts shows whether checks still run.`);
+  }
+}
+
+/** The job runs every few minutes, so a pass with nothing to say prints nothing. */
+function passLines(pass: AlertsPass): string[] {
+  switch (pass.state) {
+    case 'busy':
+      return [];
+    case 'idle':
+      return ['Alerts are off, or their space is not set up yet; gws-ea alerts says which.'];
+    case 'unposted':
+      return [`Alerts could not be posted (${pass.code}): ${pass.message}`];
+    case 'completed':
+      return [
+        ...(pass.announced === 0 ? [] : [`Posted ${pass.announced} ${pass.announced === 1 ? 'change' : 'changes'}.`]),
+        ...pass.unread.map((instanceId) => `Could not read ${instanceId} this time.`),
+      ];
+  }
 }
 
 export async function runCli(args: readonly string[], runtime: CliRuntime = {}): Promise<number> {
@@ -2243,6 +2330,7 @@ export async function runCli(args: readonly string[], runtime: CliRuntime = {}):
       prompts: _prompts,
       onFailure: _failure,
       confirmRemoval: _remove,
+      confirmOperatorAssistant: _operator,
       confirmUpdate: _update,
       confirmUpdateAll: _all,
       confirmRollback: _rollback,
@@ -2442,6 +2530,99 @@ export async function runCli(args: readonly string[], runtime: CliRuntime = {}):
                 { cause },
               );
         emitResult(managedResult('alias', { outcome: isBusy(error) ? 'busy' : 'failed', changed, data, error }));
+        return reportStop(presenter, error);
+      } finally {
+        stop();
+      }
+    }
+    case 'alerts': {
+      const commandPath = invocation.definition.path.join(' ');
+      const paths = runtime.paths ?? resolveControlPlanePaths();
+      let changed: Changed = false;
+      const stop = observeInterruption(() => ({ changed, data: null }));
+      try {
+        switch (handler.command) {
+          case 'show':
+            break;
+          case 'run': {
+            const { serviceHelpers, hostStatus } = runtime;
+            const deadline = setTimeout(() => {
+              const error = new GwsEaError(
+                'check_timed_out',
+                'The check took too long and was stopped; the next one starts over.',
+              );
+              errorOutput(error.message);
+              emitResult(managedResult(commandPath, { outcome: 'failed', changed: null, error }));
+              process.exit(EXIT_CODES.failed);
+            }, PASS_DEADLINE_MS);
+            try {
+              const pass = await runAlertsPass(paths, {
+                observeHealth: (instanceId) =>
+                  observeAssistantHealth({ paths, serviceHelpers, hostStatus }, instanceId),
+                now: () => new Date(),
+              });
+              const unposted = pass.state === 'unposted';
+              const lines = passLines(pass);
+              if (!json && lines.length > 0) (unposted ? errorOutput : output)(lines.join('\n'));
+              emitResult(
+                managedResult(commandPath, {
+                  outcome: unposted ? 'failed' : 'succeeded',
+                  changed: pass.state === 'completed' && pass.announced > 0,
+                  data: pass,
+                }),
+              );
+              return unposted ? EXIT_CODES.failed : EXIT_CODES.ready;
+            } finally {
+              clearTimeout(deadline);
+            }
+          }
+          case 'off':
+            changed = (await turnAlertsOff(paths)).changed;
+            await runtime.refreshAlertsJob?.(paths);
+            break;
+          case 'set': {
+            const { confirmOperatorAssistant: confirm } = runtime;
+            const choice = await setOperatorAssistant(
+              paths,
+              targetInstance(options),
+              {
+                ...(options[OPERATOR_EMAIL_FLAG] === undefined ? {} : { email: options[OPERATOR_EMAIL_FLAG] }),
+                ...(confirm ? { confirm } : {}),
+              },
+              (effect) => {
+                changed = combineEffects(changed, effect);
+              },
+            );
+            if (choice === undefined) {
+              presenter.report({ outcome: 'ready', headline: 'Nothing was changed.', details: [] });
+              emitResult(managedResult(commandPath, { outcome: 'cancelled' }));
+              return EXIT_CODES.ready;
+            }
+            await runtime.refreshAlertsJob?.(paths);
+            break;
+          }
+        }
+        const view = await observeAlerts(paths);
+        const waiting = handler.command === 'set' && view.state === 'pending';
+        const actions = alertsActions(view);
+        // The summary already names the next command.
+        presenter.report({
+          outcome: waiting ? 'paused' : 'ready',
+          headline: `Alerts: ${alertsSummary(view, localTimezone())}`,
+          details: view.state === 'ready' ? view.problems.flatMap(alertedProblemLines) : [],
+        });
+        emitResult(
+          managedResult(commandPath, {
+            outcome: waiting ? 'paused' : 'succeeded',
+            changed,
+            data: view,
+            next_actions: actions,
+          }),
+        );
+        return waiting ? EXIT_CODES.paused : EXIT_CODES.ready;
+        // eslint-disable-next-line no-catch-all/no-catch-all -- The CLI boundary turns every failure into a redacted result and exit code.
+      } catch (error) {
+        emitResult(managedResult(commandPath, { outcome: isBusy(error) ? 'busy' : 'failed', changed, error }));
         return reportStop(presenter, error);
       } finally {
         stop();
@@ -2710,10 +2891,12 @@ export async function runCli(args: readonly string[], runtime: CliRuntime = {}):
       for (;;) {
         const attempt = await next();
         if (attempt.status === 'done') {
+          await refreshAlertsAfter(runtime, presenter);
           if (cli.result) emitResult(cli.result);
           return attempt.exitCode;
         }
         if (!runtime.onFailure || (await runtime.onFailure(attempt.report)) !== 'retry') {
+          await refreshAlertsAfter(runtime, presenter);
           if (cli.result) emitResult(cli.result);
           return EXIT_CODES.failed;
         }

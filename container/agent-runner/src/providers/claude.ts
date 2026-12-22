@@ -7,6 +7,7 @@ import { sessionsSealed } from '../memory/sealed.js';
 import type { MemorySessionHookRegistration } from '../memory/session-hook.js';
 import { createPlanningRuntime, PLANNING_AGENTS, type PlanningRuntime } from '../planning-agents.js';
 import type { ResolvedRuntimeConfiguration } from '../provider-contracts/registry.js';
+import { toolEnded, toolStarted, type ToolOutcome } from '../tool-log.js';
 // The execution-policy, inference, MCP, and memory derivations live in
 // claude-config.ts. The runtime contract (provider-contracts/claude.ts)
 // declares them; core calls them and hands the results to this provider's
@@ -137,6 +138,18 @@ const SUBAGENT_DENIED_TOOLS: ReadonlySet<string> = new Set(
   ),
 );
 
+function allowsTool(policy: ClaudeCapabilityPolicy, toolName: string): boolean {
+  return toolName.startsWith('mcp__') ? allowsMcpTool(policy, toolName) : allowsBuiltinTool(policy, toolName);
+}
+
+/** Calls already in the tool log, until the batch they belong to ends. */
+const loggedCalls = new Set<string>();
+
+function logCall(call: { tool_use_id: string; tool_name: string }, outcome: ToolOutcome): void {
+  toolEnded(call.tool_use_id, call.tool_name, outcome);
+  loggedCalls.add(call.tool_use_id);
+}
+
 /**
  * PreToolUse hook factory — the one place every tool deny is decided, built
  * per provider because the group's capabilities shape it:
@@ -156,20 +169,21 @@ export function createPreToolUseHook(policy: ClaudeCapabilityPolicy, planning?: 
     if (
       planningDecision?.hookSpecificOutput?.hookEventName === 'PreToolUse' &&
       planningDecision.hookSpecificOutput.permissionDecision === 'deny'
-    )
+    ) {
+      logCall(input, 'denied');
       return planningDecision;
+    }
     const i = input as { tool_name?: string; tool_input?: Record<string, unknown>; agent_id?: string };
     const toolName = i.tool_name ?? '';
     if (SDK_DISALLOWED_TOOLS.includes(toolName)) {
+      logCall(input, 'denied');
       return {
         decision: 'block',
         stopReason: `Tool '${toolName}' is not available in this environment — use the nanoclaw equivalent.`,
       } as unknown as ReturnType<HookCallback>;
     }
-    const granted = toolName.startsWith('mcp__')
-      ? allowsMcpTool(policy, toolName)
-      : allowsBuiltinTool(policy, toolName);
-    if (!granted) {
+    if (!allowsTool(policy, toolName)) {
+      logCall(input, 'denied');
       return {
         hookSpecificOutput: {
           hookEventName: 'PreToolUse',
@@ -182,6 +196,7 @@ export function createPreToolUseHook(policy: ClaudeCapabilityPolicy, planning?: 
     // works for the agent that started it and reports back through its result;
     // only the agent itself speaks in the conversation.
     if (i.agent_id !== undefined && SUBAGENT_DENIED_TOOLS.has(toolName)) {
+      logCall(input, 'denied');
       return {
         hookSpecificOutput: {
           hookEventName: 'PreToolUse',
@@ -200,19 +215,40 @@ export function createPreToolUseHook(policy: ClaudeCapabilityPolicy, planning?: 
     } catch (err) {
       log(`PreToolUse: failed to record container_state: ${err instanceof Error ? err.message : String(err)}`);
     }
+    toolStarted(input.tool_use_id);
     return planningDecision ?? { continue: true };
   };
 }
 
-/** Clear in-flight tool on PostToolUse / PostToolUseFailure. */
-const postToolUseHook: HookCallback = async () => {
+/** Clear in-flight tool on PostToolUse / PostToolUseFailure, and log how the call ended. */
+const postToolUseHook: HookCallback = async (input) => {
   try {
     clearContainerToolInFlight();
   } catch (err) {
     log(`PostToolUse: failed to clear container_state: ${err instanceof Error ? err.message : String(err)}`);
   }
+  if (input.hook_event_name === 'PostToolUse') logCall(input, 'ok');
+  if (input.hook_event_name === 'PostToolUseFailure') logCall(input, 'failed');
   return { continue: true };
 };
+
+/**
+ * Claude Code turns away a call to an unknown or withheld tool, or one with
+ * invalid input, before any other hook runs, so only its batch reports it.
+ */
+function createRejectedCallsHook(policy: ClaudeCapabilityPolicy): HookCallback {
+  return async (input) => {
+    if (input.hook_event_name !== 'PostToolBatch') return { continue: true };
+    for (const call of input.tool_calls) {
+      if (!loggedCalls.has(call.tool_use_id)) {
+        const offered = !SDK_DISALLOWED_TOOLS.includes(call.tool_name) && allowsTool(policy, call.tool_name);
+        logCall(call, offered ? 'failed' : 'denied');
+      }
+      loggedCalls.delete(call.tool_use_id);
+    }
+    return { continue: true };
+  };
+}
 
 /**
  * After each batch of tool calls, the reminder to acknowledge a person left
@@ -421,7 +457,7 @@ export class ClaudeProvider implements AgentProvider {
           ...(planning ? { SubagentStart: [{ hooks: [planning.start] }] } : {}),
           PostToolUse: [{ hooks: [postToolUseHook] }],
           PostToolUseFailure: [{ hooks: [postToolUseHook] }],
-          PostToolBatch: [{ hooks: [acknowledgeHook] }],
+          PostToolBatch: [{ hooks: [acknowledgeHook, createRejectedCallsHook(this.capabilities)] }],
           ...(this.sealed ? {} : { PreCompact: [{ hooks: [createPreCompactHook(this.assistantName)] }] }),
         },
       },

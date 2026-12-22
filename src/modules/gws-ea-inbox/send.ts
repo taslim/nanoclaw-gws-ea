@@ -7,8 +7,10 @@
  * message: under that Message-ID, or under X-Google-Original-Message-ID when
  * Gmail replaced it. It asks before the send is checked and built again, so
  * a check that would refuse it now never reports an email Gmail took as
- * unsent. Gmail errors back off a few seconds within one attempt; anything
- * longer goes back to the caller's own retries.
+ * unsent. The record goes only once Gmail is known not to have taken the
+ * email, so one still pending may have gone out. Gmail errors back off a few
+ * seconds within one attempt; anything longer goes back to the caller's own
+ * retries.
  */
 import { createHash, randomUUID } from 'node:crypto';
 
@@ -18,6 +20,7 @@ import { GoogleApiError, RECONCILIATION_HEADERS, type GmailApi, type GmailPost }
 import { domainOf, headerValues, messageIdsOf, newMessageId, type Mailbox } from './mime.js';
 import type { InboxRuntime } from './runtime.js';
 import {
+  deleteSends,
   findSend,
   getThread,
   insertPendingSend,
@@ -98,12 +101,20 @@ async function searchSent(
   return undefined;
 }
 
-/** Gmail stopped answering before it could say whether it holds the email, so the email may have gone. */
+/** The email may have gone, and nothing proves it did or did not. The send stays pending, which is how a replay finds it. */
 export class SendUnconfirmedError extends Error {
   constructor(cause: unknown) {
-    super('Gmail could not be asked whether it holds the email', { cause });
+    super('Whether the email went could not be confirmed', { cause });
     this.name = 'SendUnconfirmedError';
   }
+}
+
+const asUnconfirmed = (cause: unknown): SendUnconfirmedError =>
+  cause instanceof SendUnconfirmedError ? cause : new SendUnconfirmedError(cause);
+
+/** Gmail answered that it did not take the email. A timeout it reports itself says nothing either way. */
+function refusedByGmail(error: unknown): error is GoogleApiError {
+  return error instanceof GoogleApiError && error.status >= 400 && error.status < 500 && error.status !== 408;
 }
 
 /** The email as Gmail holds it, if it does; throws `SendUnconfirmedError` when Gmail cannot be asked. */
@@ -122,25 +133,24 @@ async function sendWithBackoff(
   runtime: InboxRuntime,
   prepared: PreparedSend,
   rfcMessageId: string,
-  delivery: 'new' | 'replay',
 ): Promise<{ readonly id: string; readonly threadId: string }> {
   const { gmailThreadId } = prepared;
   const raw = await prepared.raw(rfcMessageId);
+  // Sent can lag behind what Gmail took, so not finding the email there never clears this.
+  let mayHaveGone = false;
   for (let attempt = 0; ; attempt += 1) {
     let post: GmailPost;
     try {
       post = await runtime.gmail.prepareSend();
       await prepared.checkRecipients();
     } catch (error) {
-      // This attempt hasn't posted. An earlier one may have reached Gmail
-      // even if Sent hasn't indexed it yet.
-      if (delivery === 'replay' || attempt > 0) throw new SendUnconfirmedError(error);
-      throw error;
+      throw mayHaveGone ? asUnconfirmed(error) : error;
     }
     try {
       return await post({ raw, ...(gmailThreadId === null ? {} : { threadId: gmailThreadId }) });
     } catch (error) {
-      if (error instanceof GoogleApiError && !error.retryable) throw error;
+      if (!refusedByGmail(error)) mayHaveGone = true;
+      if (error instanceof GoogleApiError && !error.retryable) throw mayHaveGone ? asUnconfirmed(error) : error;
       const delay = SEND_BACKOFF_MS[attempt];
       log.warn('Gmail may not have taken an email; checking for it', {
         ...(error instanceof GoogleApiError ? { status: error.status } : {}),
@@ -149,7 +159,7 @@ async function sendWithBackoff(
       if (delay !== undefined) await runtime.sleep(delay);
       const found = await findSent(runtime.gmail, rfcMessageId, gmailThreadId);
       if (found) return found;
-      if (!(error instanceof GoogleApiError) || delay === undefined) throw error;
+      if (!(error instanceof GoogleApiError) || delay === undefined) throw mayHaveGone ? asUnconfirmed(error) : error;
     }
   }
 }
@@ -179,7 +189,9 @@ async function completeSend(
     send,
     { gmailMessageId: sent.id, gmailThreadId: sent.threadId, rfcMessageId: held ?? send.rfcMessageId },
     at,
-  );
+  ).catch((cause: unknown) => {
+    throw new SendUnconfirmedError(cause);
+  });
   log.info('Email sent', { threadKey: send.scope.threadKey, side: send.scope.side, gmailMessageId: sent.id });
   return sent.id;
 }
@@ -192,8 +204,8 @@ export interface PreparedSend {
 
 /**
  * Returns Gmail's id for the email. `prepare` checks and builds it, and runs
- * only when Gmail does not already hold this send; whatever it throws,
- * nothing is sent.
+ * only when Gmail does not already hold this send. Any error but
+ * `SendUnconfirmedError` means nothing was sent.
  */
 export async function sendExactlyOnce(
   runtime: InboxRuntime,
@@ -205,30 +217,38 @@ export async function sendExactlyOnce(
   // Gmail took this send, but its delivery was never recorded: answer from the record.
   if (existing?.state === 'sent') return existing.gmailMessageId;
   if (existing?.state === 'refused') throw new Error(FORWARD_REFUSED);
-  // A pending send Gmail may hold already, if a stop came between Gmail taking it and its record.
-  if (existing !== undefined) {
-    const gmailThreadId = (await getThread(scope.threadKey))?.gmailThreadId ?? null;
-    const found = await findSent(runtime.gmail, existing.rfcMessageId, gmailThreadId);
-    if (found) return completeSend(runtime, existing, found, runtime.now().toISOString());
-  }
+  if (existing !== undefined) return resumeSend(runtime, existing, prepare);
   const prepared = await prepare();
   const at = runtime.now().toISOString();
-  let send: NewSend;
-  if (existing === undefined) {
-    send = {
-      id: randomUUID(),
-      scope,
-      contentHash: key,
-      rfcMessageId: newMessageId(domainOf(await runtime.gmailAddress())),
-    };
-    await insertPendingSend(send, at);
-  } else send = existing;
-  return completeSend(
-    runtime,
-    send,
-    await sendWithBackoff(runtime, prepared, send.rfcMessageId, existing === undefined ? 'new' : 'replay'),
-    at,
-  );
+  const send: NewSend = {
+    id: randomUUID(),
+    scope,
+    contentHash: key,
+    rfcMessageId: newMessageId(domainOf(await runtime.gmailAddress())),
+  };
+  await insertPendingSend(send, at);
+  let sent: Awaited<ReturnType<typeof sendWithBackoff>>;
+  try {
+    sent = await sendWithBackoff(runtime, prepared, send.rfcMessageId);
+  } catch (error) {
+    if (!(error instanceof SendUnconfirmedError)) await deleteSends(scope, key, 'pending');
+    throw error;
+  }
+  return completeSend(runtime, send, sent, at);
+}
+
+/** A send an earlier attempt left pending may have gone, so whatever stops it now, it is never reported as unsent. */
+async function resumeSend(runtime: InboxRuntime, send: NewSend, prepare: () => Promise<PreparedSend>): Promise<string> {
+  const gmailThreadId = (await getThread(send.scope.threadKey))?.gmailThreadId ?? null;
+  const at = runtime.now().toISOString();
+  try {
+    const sent =
+      (await findSent(runtime.gmail, send.rfcMessageId, gmailThreadId)) ??
+      (await sendWithBackoff(runtime, await prepare(), send.rfcMessageId));
+    return await completeSend(runtime, send, sent, at);
+  } catch (error) {
+    throw asUnconfirmed(error);
+  }
 }
 
 /**
@@ -279,13 +299,7 @@ export async function sendForwardOnce(
   // Any failure after acceptance, including one saving the receipt, leaves a
   // recoverable pending send. Don't tell the caller to send a second copy.
   const sent = await post({ raw: prepared.raw }).catch(async (error: unknown) => {
-    if (
-      error instanceof GoogleApiError &&
-      error.status >= 400 &&
-      error.status < 500 &&
-      error.status !== 408 &&
-      !error.retryable
-    ) {
+    if (refusedByGmail(error) && !error.retryable) {
       await recordRefusal(send.id, runtime.now().toISOString());
       throw new Error(FORWARD_REFUSED, { cause: error });
     }

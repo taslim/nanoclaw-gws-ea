@@ -4,6 +4,7 @@ import { isRecord } from '../../gws-ea/validation.js';
 import { GoogleApiError, googleJson, type GoogleClientOptions } from '../gws-ea-inbox/gmail-api.js';
 import type { ChatHydrator } from './hydrate.js';
 import type { WorkspaceEvent } from './pubsub-pull.js';
+import { chatSpaceStanding } from '../gws-ea-chats/operator-space.js';
 import { CHAT_MEMBERSHIP_CREATED, CHAT_MEMBERSHIP_DELETED, CHAT_MEMBERSHIP_UPDATED } from './subscription.js';
 
 export interface ChatSpaceMember {
@@ -123,6 +124,12 @@ export function createChatMembershipReader(options: {
       for (const [space, detached] of spaces) {
         const platformId = `gchat:${space}`;
         if (detached) {
+          await observeChatMembership({ kind: 'detach', platformId });
+          continue;
+        }
+        const standing = await chatSpaceStanding(options.hydrator, space);
+        if (standing === 'operator') continue;
+        if (standing === 'gone') {
           await observeChatMembership({ kind: 'detach', platformId });
           continue;
         }
