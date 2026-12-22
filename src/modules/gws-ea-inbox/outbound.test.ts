@@ -252,6 +252,8 @@ class FakeGmail implements GmailApi {
   readonly sendFailures: Array<{ readonly accepted: boolean; readonly status?: number; readonly thenDown?: boolean }> =
     [];
   down = false;
+  /** Gmail's searches and threads do not show what it has just sent. */
+  sentLags = false;
   private next = 1;
 
   receive(mail: IncomingMail): string {
@@ -310,10 +312,15 @@ class FakeGmail implements GmailApi {
     return this.messages.get(id);
   }
 
+  private shown() {
+    const hidden = new Set(this.sentLags ? this.sent.map(({ id }) => id) : []);
+    return [...this.messages.values()].filter(({ id }) => !hidden.has(id));
+  }
+
   async listMessages(input: { q?: string; labelIds?: readonly string[]; maxResults: number }) {
     if (this.down) throw new GoogleApiError(503, 'unavailable');
     const byId = /^rfc822msgid:(.+)$/.exec(input.q ?? '');
-    return [...this.messages.values()]
+    return this.shown()
       .reverse()
       .filter((m) => !input.labelIds || input.labelIds.every((label) => m.labelIds?.includes(label)))
       .filter((m) => !byId || header(m.payload?.headers ?? [], 'Message-ID') === `<${byId[1]}>`)
@@ -323,7 +330,7 @@ class FakeGmail implements GmailApi {
 
   async getThread(id: string) {
     if (this.down) throw new GoogleApiError(503, 'unavailable');
-    const messages = [...this.messages.values()].filter((m) => m.threadId === id);
+    const messages = this.shown().filter((m) => m.threadId === id);
     return messages.length > 0 ? messages : undefined;
   }
 
@@ -844,9 +851,57 @@ describe("external-email's reply by email_send", () => {
     expect(gmail.sent).toHaveLength(1);
   });
 
-  it('says the email was not sent, and to report it, when Gmail took none of the tries', async () => {
+  it.each([
+    [
+      'its last try',
+      [
+        { status: 503, accepted: false },
+        { status: 503, accepted: false },
+        { status: 503, accepted: true },
+      ],
+    ],
+    [
+      'a try before the one it refuses',
+      [
+        { status: 503, accepted: true },
+        { status: 400, accepted: false },
+      ],
+    ],
+    ['a try it timed out on', [{ status: 408, accepted: true }]],
+  ])('never says an email was not sent when Gmail took %s and Sent does not show it yet', async (_which, failures) => {
     const { key, session } = await arrives({ threadId: 'g-1', from: SAM, body: 'Next week?' });
-    gmail.sendFailures.push(...Array.from({ length: 3 }, () => ({ accepted: false, status: 503 })));
+    gmail.sentLags = true;
+    gmail.sendFailures.push(...failures);
+    expect(refusalOf(await emailSend(session, { text: 'Tuesday works.' }))).toMatch(
+      /may have gone out\. Do not send it again/u,
+    );
+    expect(gmail.sent).toHaveLength(1);
+    expect(await outsideSends(key)).toMatchObject({ last: { confirmed: false }, sentSinceHandoff: true });
+  });
+
+  it('keeps a send that may have gone when a check refuses its replay before Sent shows it', async () => {
+    const { key, session } = await arrives({ threadId: 'g-1', from: SAM, body: 'Next week?' });
+    const text = 'Tuesday at the Bluebird office works.';
+    const request = 'act-lagging';
+    gmail.sentLags = true;
+    gmail.sendFailures.push({ accepted: true, status: 408 });
+    await emailSend(session, { text }, {}, request);
+    await addPrivateValue({ label: 'Office', kind: 'other', value: 'Bluebird office' });
+
+    const message = { kind: 'chat', content: { text, request } };
+    await expect(inbox.adapter.deliver(INBOX_PLATFORM_ID, key, message)).rejects.toThrow(
+      'Whether the email went could not be confirmed',
+    );
+    expect(await outsideSends(key)).toMatchObject({ last: { confirmed: false } });
+
+    gmail.sentLags = false;
+    expect(await inbox.adapter.deliver(INBOX_PLATFORM_ID, key, message)).toBe(gmail.sent[0].id);
+    expect(gmail.sent).toHaveLength(1);
+  });
+
+  it('says the email was not sent, and to report it, when Gmail turned every try away', async () => {
+    const { key, session } = await arrives({ threadId: 'g-1', from: SAM, body: 'Next week?' });
+    gmail.sendFailures.push(...Array.from({ length: 3 }, () => ({ accepted: false, status: 429 })));
     expect(refusalOf(await emailSend(session, { text: 'Tuesday works.' }))).toBe(
       'Your email was not sent: Gmail could not be reached. Try again shortly, and report it if it still does not go.',
     );
