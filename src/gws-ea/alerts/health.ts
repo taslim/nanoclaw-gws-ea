@@ -1,6 +1,6 @@
 /** Turns what status observes into what an alert can name. A probe's own words never leave this machine. */
-import type { DiagnosticsCatalog } from '../../diagnostics/catalog.js';
-import { UNLISTED } from '../../diagnostics/record.js';
+import { EMPTY_CATALOG, type DiagnosticsCatalog } from '../../diagnostics/catalog.js';
+import { allowedText } from '../../diagnostics/record.js';
 import type { AssistantHealth, HostFacts, ProbeResult, WhatsAppFacts } from '../status.js';
 import type { FailingRun, HealthCondition, HealthReading, Verdict } from './problems.js';
 
@@ -39,12 +39,10 @@ function isChanging({ created, phase, operation, removal_in_progress: removing }
 
 function failingRuns(
   failing: HostFacts['failing'],
-  catalog: DiagnosticsCatalog | undefined,
+  catalog: DiagnosticsCatalog,
 ): ReadonlyMap<string, FailingRun> | null {
   if (failing === null) return null;
-  return new Map(
-    failing.map(({ text, ...run }) => [catalog?.texts.has(text) ? text : UNLISTED, { ...run, confirmed: false }]),
-  );
+  return new Map(failing.map(({ text, ...run }) => [allowedText(text, catalog), { ...run, confirmed: false }]));
 }
 
 /** One look. What it finds wrong may be over in a moment, so nothing in it is confirmed. */
@@ -92,7 +90,7 @@ export function healthReading(health: AssistantHealth, catalog: DiagnosticsCatal
       ),
     ),
     gatewayClosedSince: gateway?.state === 'closed' ? gateway.since : null,
-    failing: failingRuns(watched?.host.failing ?? null, catalog),
+    failing: failingRuns(watched?.host.failing ?? null, catalog ?? EMPTY_CATALOG),
   };
 }
 

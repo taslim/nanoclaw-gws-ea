@@ -39,7 +39,7 @@ import { log } from './log.js';
 import { heartbeatPath, withExistingMailboxSession } from './session-manager.js';
 import { getContainerStartedAtMs, isContainerRunning, killContainer } from './container-runner.js';
 import { requestWake } from './request-wake.js';
-import { retriedWork } from './retried-work.js';
+import { mailboxWork, retriedWork } from './retried-work.js';
 import type { Session } from './types.js';
 import type { ContainerState, InboundMailbox, MailboxSession, MessageRetry, OutboundMailbox } from './mailbox/index.js';
 
@@ -183,8 +183,6 @@ async function reconcileActiveSession(session: Session): Promise<void> {
   }
 }
 
-/** Named as in delivery.ts: one unreadable mailbox stops both. */
-const mailboxWork = retriedWork('Session mailbox work failed');
 const echoPrune = retriedWork('Echo backlog prune failed');
 
 /** Returns the inbound messages this pass gave up on. */

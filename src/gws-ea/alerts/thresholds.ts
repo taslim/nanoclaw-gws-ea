@@ -1,4 +1,4 @@
-/** What makes something worth an operator's attention. The numbers come from replaying 69 days of four assistants' logs. */
+/** What makes something worth an operator's attention. The counts come from replaying 69 days of four assistants' logs. */
 
 export const PASS_SECONDS = 300;
 /** A pass that hangs would hold back every later one. */

@@ -1,4 +1,4 @@
-/** One look at every assistant on this machine, telling the operator only what changed. */
+/** One check of every assistant on this machine, telling the operator only what changed. */
 import path from 'node:path';
 
 import { processLock } from '../../community-portal/process-lock.js';

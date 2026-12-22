@@ -39,7 +39,7 @@ import { fanOutboundMessage } from './modules/cross-session-context/index.js';
 import { log } from './log.js';
 import { normalizeOptions } from './channels/ask-question.js';
 import { requestWake } from './request-wake.js';
-import { retriedWork } from './retried-work.js';
+import { mailboxWork, retriedWork } from './retried-work.js';
 import {
   clearOutbox,
   readOutboxFiles,
@@ -91,8 +91,6 @@ const activePoll = retriedWork('Active delivery poll failed');
 const sweepPoll = retriedWork('Sweep delivery poll failed');
 const sessionDelivery = retriedWork('Session delivery failed');
 const detachedAction = retriedWork('Detached delivery action failed unexpectedly');
-/** Named as in reconcile-session.ts: one unreadable mailbox stops both. */
-const mailboxWork = retriedWork('Session mailbox work failed');
 
 /**
  * Attempt counts live in the `delivery_attempts` table, so they survive a

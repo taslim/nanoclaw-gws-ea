@@ -339,14 +339,13 @@ function stepObserved(
   return opened({ ...begun, subject, session: session ?? null });
 }
 
-/** Everything a look found wrong. */
 function wrong(health: HealthReading): ObservedSubject[] {
   if (health.state !== 'observed') return [];
   return [
     ...[...health.conditions].flatMap(([condition, verdict]): ObservedSubject[] =>
       verdict === 'good' ? [] : [{ signal: 'health', condition }],
     ),
-    ...[...(health.failing ?? new Map<string, FailingRun>()).keys()].map((text): ObservedSubject => ({
+    ...[...(health.failing?.keys() ?? [])].map((text): ObservedSubject => ({
       signal: 'failing',
       text,
     })),

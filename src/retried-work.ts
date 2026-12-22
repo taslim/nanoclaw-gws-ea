@@ -69,7 +69,9 @@ export function retriedWork(text: string): RetriedWork {
   };
 }
 
-/** Whether a retry failed as well comes first, then how long the failure has lasted. */
+/** Delivery and the sweep both read a session's mailbox, and one that cannot be read stops both. */
+export const mailboxWork = retriedWork('Session mailbox work failed');
+
 function moreTelling(left: Run, right: Run): boolean {
   const retried = Number(left.attempts > 1) - Number(right.attempts > 1);
   return retried === 0 ? left.since < right.since : retried > 0;

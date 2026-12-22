@@ -111,7 +111,7 @@ export function allowedCode(value: unknown, catalog: DiagnosticsCatalog): string
   return SINGLE_WORD_CODES.has(code) || catalog.codes.has(code) ? code : UNLISTED;
 }
 
-function allowedText(value: unknown, catalog: DiagnosticsCatalog): string {
+export function allowedText(value: unknown, catalog: DiagnosticsCatalog): string {
   return typeof value === 'string' && catalog.texts.has(value) ? value : UNLISTED;
 }
 

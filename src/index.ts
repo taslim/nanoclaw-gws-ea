@@ -123,7 +123,7 @@ async function main(): Promise<void> {
             }),
           )
           .catch((err: unknown) => {
-            // The channel hands the message over again, and reports one that keeps failing.
+            // Only the channel knows whether it hands the message over again, so it reports one that is lost.
             log.warn('Failed to route inbound message', { channelType: adapter.channelType, err });
             throw err;
           });
