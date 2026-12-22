@@ -785,6 +785,7 @@ function launchDetachedAction(
         // send settles or is given up, so neither a same-key action nor a serial
         // barrier can overtake it while it is still running.
         await parkOverdueDelivery(msg, session, agentGroup, send, firstDelivery);
+        detachedAction.over(deliveryIdFor(session.id, msg.id));
         return;
       }
       try {
@@ -796,9 +797,9 @@ function launchDetachedAction(
       } finally {
         finishChannelDelivery(session.id, deliveryIdFor(session.id, msg.id));
       }
-      detachedAction.over(msg.id);
+      detachedAction.over(deliveryIdFor(session.id, msg.id));
     } catch (err) {
-      detachedAction.failed({ messageId: msg.id, sessionId: session.id, err }, msg.id);
+      detachedAction.failed({ messageId: msg.id, sessionId: session.id, err }, deliveryIdFor(session.id, msg.id));
     }
     /* eslint-enable no-catch-all/no-catch-all */
   })().finally(() => {

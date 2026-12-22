@@ -523,8 +523,11 @@ export function createWhatsAppAdapter(options: WhatsAppAdapterOptions): WhatsApp
             error: { message: 'WhatsApp was logged out; link the account again', at },
           }));
         } else {
-          if (error) await report(error);
-          scheduleReconnect();
+          try {
+            if (error) await report(error);
+          } finally {
+            scheduleReconnect();
+          }
         }
         await observeWhatsAppConnection(update, link);
       } else {
@@ -536,8 +539,7 @@ export function createWhatsAppAdapter(options: WhatsAppAdapterOptions): WhatsApp
     if (stopped) return Promise.resolve();
     if (connecting) return connecting;
     const run = connect().catch(async (error: unknown) => {
-      await report(error);
-      scheduleReconnect();
+      await report(error).finally(scheduleReconnect);
     });
     connecting = run;
     void run

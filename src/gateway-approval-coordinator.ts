@@ -690,6 +690,8 @@ async function expireApproval(
     }
   } catch (err) {
     if (state) settle(approvalId, state, unavailableDecision());
+    // The sweep takes up a durable approval again, but another only until it is marked expired.
+    if (expired && !approvalSource?.durable) log.error('Expired gateway approval not cleaned up', { approvalId, err });
     throw err;
   } finally {
     if (expired && state) settle(approvalId, state, unavailableDecision());

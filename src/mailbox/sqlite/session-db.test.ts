@@ -194,7 +194,7 @@ describe('syncProcessingAcks — script-skip counter', () => {
     seedTask(inDb, 't1', { prompt: 'p', script: 'x' });
     ack(outDb, 't1', 'script-skip:error');
 
-    syncProcessingAcks(inDb, outDb);
+    syncProcessingAcks(inDb, (query) => query(outDb));
 
     expect(status(inDb, 't1')).toBe('failed');
   });
@@ -203,10 +203,10 @@ describe('syncProcessingAcks — script-skip counter', () => {
     const { inDb, outDb } = freshPair();
     seedTask(inDb, 't1', { prompt: 'p', script: 'x' });
     ack(outDb, 't1', 'script-skip:error');
-    syncProcessingAcks(inDb, outDb);
+    syncProcessingAcks(inDb, (query) => query(outDb));
 
     ack(outDb, 't1', 'completed');
-    syncProcessingAcks(inDb, outDb);
+    syncProcessingAcks(inDb, (query) => query(outDb));
 
     expect(status(inDb, 't1')).toBe('failed');
   });
@@ -216,7 +216,7 @@ describe('syncProcessingAcks — script-skip counter', () => {
     seedTask(inDb, 't1', { prompt: 'p', script: 'x' });
     ack(outDb, 't1', 'completed');
 
-    syncProcessingAcks(inDb, outDb);
+    syncProcessingAcks(inDb, (query) => query(outDb));
 
     expect(status(inDb, 't1')).toBe('completed');
   });

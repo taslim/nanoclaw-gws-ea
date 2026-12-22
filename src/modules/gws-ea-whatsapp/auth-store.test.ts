@@ -89,6 +89,23 @@ describe('the private transactional Baileys auth state', () => {
     await vi.waitFor(() => expect(h.sockets).toHaveLength(2));
     expect(resolveVersion).toHaveBeenCalledTimes(2);
   });
+  it('reconnects even when it could not write down why the connection closed', async () => {
+    vi.useFakeTimers();
+    await h.start();
+    fs.chmodSync(h.directory, 0o500);
+    try {
+      await h.socket().emit('connection.update', {
+        connection: 'close',
+        lastDisconnect: { date: new Date(), error: new Error('stream errored') },
+      });
+    } catch {
+      // The link file cannot be written, which is the point.
+    } finally {
+      fs.chmodSync(h.directory, 0o700);
+    }
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.waitFor(() => expect(h.sockets).toHaveLength(2));
+  });
   it('never reconnects a pairing socket on its own', async () => {
     vi.useFakeTimers();
     await h.writeLink({ schema_version: 1, state: 'linking' });

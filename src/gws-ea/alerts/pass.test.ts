@@ -448,7 +448,17 @@ describe('an alerts pass', () => {
         good_passes: 0,
       },
     ]);
+    // The release before also remembered a health problem it had seen once.
+    const seenOnce = {
+      instance_id: juno,
+      state: 'watching',
+      subject: { signal: 'health', condition: 'inbox_failing' },
+      bad_passes: 1,
+    };
+    const stored = JSON.parse(await readFile(file, 'utf8')) as object;
+    await writeFile(file, JSON.stringify({ ...stored, problems: [...problems, seenOnce] }));
     expect(await pass()).toMatchObject({ announced: 0 });
+    expect(JSON.parse(await readFile(file, 'utf8'))).toMatchObject({ problems });
   });
 
   it('says when the checks have stopped', async () => {

@@ -33,6 +33,7 @@ import {
   settleHeldMessages,
   sqliteTimestamp,
   syncProcessingAcks,
+  type OutboundReader,
   type OutboundMessage as OutboundRow,
   upsertSessionRouting,
 } from './session-db.js';
@@ -513,9 +514,6 @@ export function wrapSqliteOutbound(
   };
 }
 
-/** Runs `query`, possibly more than once, and returns its result. */
-type OutboundReader = <T>(query: (db: Database.Database) => T) => T;
-
 // A VM file share such as Docker Desktop's does not carry the container's SQLite locks to the host, so a read can
 // land mid container write: its live journal then looks like one needing rollback, or a page reads torn. Both clear
 // once the container commits. Its own readInbound does the same for the host's writes.
@@ -661,7 +659,7 @@ export class SqliteAgentMailbox implements AgentMailbox {
       return await action({
         ...wrapSqliteInbound(inbound),
         ...wrapSqliteOutbound(readOutbound, writableOutbound, undefined, inbound),
-        syncProcessingAcks: () => readOutbound((db) => syncProcessingAcks(inbound, db)),
+        syncProcessingAcks: () => syncProcessingAcks(inbound, readOutbound),
         getPendingDeliveries: () => readOutbound((db) => this.pendingDeliveries(inbound, db)),
         getLatestDeliveredAgentReport: (targetAgentGroupId) => {
           const delivered = inbound.prepare(

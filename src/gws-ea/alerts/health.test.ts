@@ -185,7 +185,7 @@ describe('looking twice', () => {
     expect(confirmed(first, second)).toEqual(expected);
   });
 
-  it('lets no newer failure hide a lasting one when the release lists neither', () => {
+  it('lets no other failure hide a lasting one when the release lists neither', () => {
     const both: Partial<Watched> = {
       host: {
         ...answering,
@@ -196,6 +196,11 @@ describe('looking twice', () => {
       },
     };
     expect(confirmed(failing(BEFORE, 4, 'Morgan'), both)).toEqual([UNLISTED]);
+
+    const onceLongAgo = { text: 'Friday', since: '2026-11-02T08:50:00.000Z', attempts: 1, session: null };
+    const lasting = { text: 'Morgan', since: BEFORE, attempts: 5, session: null };
+    const older: Partial<Watched> = { host: { ...answering, failing: [lasting, onceLongAgo] } };
+    expect(confirmed(older, older)).toEqual([UNLISTED]);
   });
 
   it('concludes nothing from an assistant that began to change in between', () => {

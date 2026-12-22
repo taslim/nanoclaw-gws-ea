@@ -125,6 +125,13 @@ function isWatched(value: unknown): value is WatchedAssistant {
   );
 }
 
+/** A problem this release cannot read is dropped alone: the rest still has to be closed, and read on from. */
+function storedState(value: unknown): AlertsState | undefined {
+  if (!isRecord(value) || !Array.isArray(value.problems)) return undefined;
+  const state = { ...value, problems: value.problems.filter(isProblem) };
+  return isState(state) ? state : undefined;
+}
+
 function isState(value: Record<string, unknown>): value is Record<string, unknown> & AlertsState {
   const { assistants, problems } = value;
   return (
@@ -149,7 +156,8 @@ export async function readAlertsState(paths: ControlPlanePaths, space: string): 
     if (isErrno(error, 'ENOENT') || error instanceof SyntaxError) return initialState(space);
     throw error;
   }
-  return isRecord(stored) && isState(stored) && stored.space === space ? stored : initialState(space);
+  const state = storedState(stored);
+  return state?.space === space ? state : initialState(space);
 }
 
 export async function writeAlertsState(paths: ControlPlanePaths, state: AlertsState): Promise<void> {

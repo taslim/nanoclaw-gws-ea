@@ -42,10 +42,12 @@ function failingRuns(
   catalog: DiagnosticsCatalog,
 ): ReadonlyMap<string, FailingRun> | null {
   if (failing === null) return null;
-  // Texts the release does not list share one entry, which the longest failing of them fills.
-  const longestLast = [...failing].sort((left, right) => right.since.localeCompare(left.since));
+  // Texts the release does not list share one entry, which goes to the longest failing of those tried again.
+  const mostTellingLast = [...failing].sort(
+    (left, right) => Number(left.attempts > 1) - Number(right.attempts > 1) || right.since.localeCompare(left.since),
+  );
   return new Map(
-    longestLast.map(({ text, since, attempts, session }) => [
+    mostTellingLast.map(({ text, since, attempts, session }) => [
       allowedText(text, catalog),
       {
         since,

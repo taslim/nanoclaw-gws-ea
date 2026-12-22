@@ -91,6 +91,8 @@ describe('reading the container-owned outbound file', () => {
     const first = await timed(mailbox.session(key, pendingIds));
     expect(first.error).toMatchObject({ code: 'SQLITE_READONLY_ROLLBACK' });
     expect(first.ms).toBeGreaterThanOrEqual(1000);
+    // With nothing to acknowledge this reads no outbound file, so it says nothing of whether the write settled.
+    await mailbox.session(key, (session) => session.syncProcessingAcks());
     const again = await timed(mailbox.session(key, pendingIds));
     expect(again.error).toMatchObject({ code: 'SQLITE_READONLY_ROLLBACK' });
     expect(again.ms).toBeLessThan(500);
