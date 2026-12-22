@@ -1,6 +1,6 @@
 /** Turns what status observes into what an alert can name. A probe's own words never leave this machine. */
 import { EMPTY_CATALOG, type DiagnosticsCatalog } from '../../diagnostics/catalog.js';
-import { allowedText } from '../../diagnostics/record.js';
+import { allowedText, SESSION_REFERENCE } from '../../diagnostics/record.js';
 import type { AssistantHealth, HostFacts, ProbeResult, WhatsAppFacts } from '../status.js';
 import type { FailingRun, HealthCondition, HealthReading, Verdict } from './problems.js';
 
@@ -42,7 +42,19 @@ function failingRuns(
   catalog: DiagnosticsCatalog,
 ): ReadonlyMap<string, FailingRun> | null {
   if (failing === null) return null;
-  return new Map(failing.map(({ text, ...run }) => [allowedText(text, catalog), { ...run, confirmed: false }]));
+  // Texts the release does not list share one entry, which the longest failing of them fills.
+  const longestLast = [...failing].sort((left, right) => right.since.localeCompare(left.since));
+  return new Map(
+    longestLast.map(({ text, since, attempts, session }) => [
+      allowedText(text, catalog),
+      {
+        since,
+        attempts,
+        session: session !== null && SESSION_REFERENCE.test(session) ? session : null,
+        confirmed: false,
+      },
+    ]),
+  );
 }
 
 /** One look. What it finds wrong may be over in a moment, so nothing in it is confirmed. */
@@ -94,7 +106,7 @@ export function healthReading(health: AssistantHealth, catalog: DiagnosticsCatal
   };
 }
 
-/** What both looks found wrong, the second taken at least a minute after `firstAt`. */
+/** What both looks found wrong, the second taken a minute after the first was done at `firstAt`. */
 export function confirmedReading(first: HealthReading, second: HealthReading, firstAt: Date): HealthReading {
   if (first.state !== 'observed' || second.state !== 'observed') return second;
   /** Something that began after the first look is not what that look found. */

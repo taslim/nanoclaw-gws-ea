@@ -210,6 +210,24 @@ describe('an alerts pass', () => {
     expect(await observeAlerts(paths, new Date(now))).toMatchObject({ problems: [] });
   });
 
+  it('says a minute later what went wrong while it was still looking', async () => {
+    const juno = await assistant('Juno');
+    await alertThrough(juno);
+    await pass();
+    now += PASS;
+    const since = new Date(now + 3_000).toISOString();
+    vitals.set(juno, { failing: [{ text: LISTED_TEXT, since, attempts: 3, session: SESSION }] });
+    await runAlertsPass(paths, {
+      observeHealth: async (id) => {
+        now += 5_000;
+        return health(vitals.get(id));
+      },
+      now: () => new Date(now),
+      wait,
+    });
+    expect(texts().join()).toContain(LISTED_TEXT);
+  });
+
   it('names work the host keeps failing at once for all assistants, and says when it is over', async () => {
     const [juno, remy] = [await assistant('Juno'), await assistant('Remy')];
     await alertThrough(juno);
@@ -319,7 +337,8 @@ describe('an alerts pass', () => {
     await alertThrough(juno);
     await pass();
     const secret = 'Morgan is leaving on Friday';
-    vitals.set(juno, { whatsapp: 'needs-relink' });
+    const since = '2026-11-02T08:58:00.000Z';
+    vitals.set(juno, { whatsapp: 'needs-relink', failing: [{ text: secret, since, attempts: 3, session: secret }] });
     await writeRecords(paths.instanceLayout(juno), [
       { kind: 'log', time: at(), level: 'error', text: secret, code: secret, at: secret, session: secret },
       { kind: 'answer', time: at(), role: secret, action: secret, ok: false, code: secret },

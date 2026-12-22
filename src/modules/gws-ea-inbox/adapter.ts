@@ -420,6 +420,8 @@ export function createInbox(deps: InboxDeps): Inbox {
       } catch (error) {
         log.warn('The inbox poll failed', { reason: reasonOf(error) });
         await recordPollFailure(reasonOf(error), at.toISOString());
+        // The inbox's own health now says why the poll ends here.
+        wholePoll.over();
         return;
       }
       // A poll for sign-in mail alone skips steps that may be the ones failing.

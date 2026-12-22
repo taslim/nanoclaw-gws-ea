@@ -185,6 +185,19 @@ describe('looking twice', () => {
     expect(confirmed(first, second)).toEqual(expected);
   });
 
+  it('lets no newer failure hide a lasting one when the release lists neither', () => {
+    const both: Partial<Watched> = {
+      host: {
+        ...answering,
+        failing: [
+          { text: 'Morgan', since: BEFORE, attempts: 5, session: null },
+          { text: 'Friday', since: BETWEEN, attempts: 1, session: null },
+        ],
+      },
+    };
+    expect(confirmed(failing(BEFORE, 4, 'Morgan'), both)).toEqual([UNLISTED]);
+  });
+
   it('concludes nothing from an assistant that began to change in between', () => {
     const first = healthReading(health({ onecli: bad }), catalog);
     const updating = healthReading(health({}, { phase: { state: 'fenced' } }), catalog);

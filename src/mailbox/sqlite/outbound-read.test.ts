@@ -36,13 +36,21 @@ function settle(file: string): void {
   db.close();
 }
 
-/** Settles it shortly after this resolves, from another process: a read waits without yielding. */
+/**
+ * Settles it and commits one more message shortly after this resolves, from another process: a read waits without
+ * yielding. Exclusive locking leaves no moment between the two for a read to land in.
+ */
 async function settleSoon(file: string): Promise<void> {
   const container = spawn(process.execPath, [
     '-e',
     `const Database = require(${JSON.stringify(SQLITE)});
      process.stdout.write('ready');
-     setTimeout(() => new Database(${JSON.stringify(file)}).prepare('SELECT count(*) FROM messages_out').get(), 100);`,
+     setTimeout(() => {
+       const db = new Database(${JSON.stringify(file)});
+       db.pragma('locking_mode = EXCLUSIVE');
+       db.prepare(${JSON.stringify(INSERT)}).run('second', 3, '{}');
+       db.close();
+     }, 100);`,
   ]);
   await once(container.stdout, 'data');
 }
@@ -70,11 +78,11 @@ describe('reading the container-owned outbound file', () => {
   });
   afterEach(() => fs.rmSync(sessionMailboxDir(key), { recursive: true, force: true }));
 
-  it('waits out a write in progress and returns only settled messages', async () => {
+  it('waits out a write in progress and returns what it committed', async () => {
     leaveHotJournal(outbound);
     await settleSoon(outbound);
 
-    await expect(mailbox.session(key, pendingIds)).resolves.toEqual(['first']);
+    await expect(mailbox.session(key, pendingIds)).resolves.toEqual(['first', 'second']);
   });
 
   it('gives up on a write that never settles, then does not wait for that mailbox until it reads again', async () => {
@@ -91,7 +99,7 @@ describe('reading the container-owned outbound file', () => {
     await expect(mailbox.session(key, pendingIds)).resolves.toEqual(['first']);
     leaveHotJournal(outbound);
     await settleSoon(outbound);
-    await expect(mailbox.session(key, pendingIds)).resolves.toEqual(['first']);
+    await expect(mailbox.session(key, pendingIds)).resolves.toEqual(['first', 'second']);
   });
 
   it('throws any other error at once', async () => {

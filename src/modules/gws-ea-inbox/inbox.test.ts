@@ -3940,6 +3940,13 @@ describe('calendar access per address', () => {
     await inbox.tick();
     expect(failure()).toMatchObject({ attempts: 2 });
 
+    // With Gmail failing too, the poll ends before that step, and the inbox's health says why.
+    gmail.historyFailures = 1;
+    await inbox.tick();
+    expect(failure()).toBeUndefined();
+    await inbox.tick();
+    expect(failure()).toMatchObject({ attempts: 1 });
+
     pruning.mockRestore();
     await inbox.tick();
     expect(failure()).toBeUndefined();

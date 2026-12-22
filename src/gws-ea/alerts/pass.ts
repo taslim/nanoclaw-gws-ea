@@ -88,11 +88,11 @@ async function lookAgain(
   paths: ControlPlanePaths,
   previous: AlertsState,
   readings: Map<string, AssistantReading>,
-  firstAt: Date,
-  { observeHealth, wait }: AlertsPassDependencies,
+  { observeHealth, now, wait }: AlertsPassDependencies,
 ): Promise<readonly string[]> {
   const doubtful = [...readings].filter(([id, { health }]) => findsNews(previous.problems, id, health));
   if (doubtful.length === 0) return [];
+  const firstAt = now();
   await wait(SECOND_LOOK_MS);
   const unread: string[] = [];
   await Promise.all(
@@ -153,7 +153,7 @@ async function runLocked(
       }
     }),
   );
-  unread.push(...(await lookAgain(paths, previous, readings, now, dependencies)));
+  unread.push(...(await lookAgain(paths, previous, readings, dependencies)));
   const pass = previous.pass + 1;
   const { problems, announcements } = advanceProblems(previous.problems, { now, pass, assistants: readings });
   if (announcements.length > 0) {
