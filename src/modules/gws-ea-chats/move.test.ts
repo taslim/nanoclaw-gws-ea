@@ -318,6 +318,7 @@ it('moves the actual chat wiring, recent member and delivered assistant conversa
     );
   for (const [id, days, text] of [
     ['ancient', 15, 'Too old'],
+    ['old-handoff', 16, 'Release the cabin booking.'],
     ['recent', 13, 'The cabin is by the west shore.'],
   ] as const) {
     await host.session.writeSessionMessage(old.agent_group_id, old.id, {
@@ -367,6 +368,16 @@ it('moves the actual chat wiring, recent member and delivered assistant conversa
   await host.session.withMailboxSession(old.agent_group_id, old.id, (mailbox) =>
     mailbox.markDeliveryFailed('assistant-failed'),
   );
+  await host.db
+    .getDb()
+    .run(
+      'INSERT INTO gws_ea_chat_handoffs(id,messaging_group_id,message,created_at,delivered_session_id) VALUES(?,?,?,?,?)',
+      'old-handoff',
+      chatId,
+      'Release the cabin booking.',
+      new Date(now - 16 * 86400_000).toISOString(),
+      old.id,
+    );
   await promote();
   await inbound('during', 'Avery, can we meet Friday?');
   chatData(
@@ -396,6 +407,7 @@ it('moves the actual chat wiring, recent member and delivered assistant conversa
   const rows = await read(target);
   expect(rows.filter((row) => row.channelType === 'chat-seed')).toHaveLength(2);
   expect(rows.map((row) => row.content).join('\n')).toContain('The cabin is by the west shore.');
+  expect(rows.map((row) => row.content).join('\n')).not.toContain('Release the cabin booking.');
   const recent = JSON.parse(
     rows.find((row) => row.content.includes('The cabin is by the west shore.'))?.content ?? '{}',
   ) as { attachments: { localPath: string }[] };

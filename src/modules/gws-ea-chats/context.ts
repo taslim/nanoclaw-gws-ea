@@ -1,13 +1,15 @@
 import { createHash } from 'node:crypto';
+import { resolveGroupTimezone } from '../../container-config.js';
 import { getDb } from '../../db/connection.js';
 import { getMessagingGroup } from '../../db/messaging-groups.js';
 import { withExistingMailboxSession, writeSessionMessage } from '../../session-manager.js';
-import type { Session } from '../../types.js';
+import { formatLocalStamp } from '../../timezone.js';
+import type { MessagingGroup, Session } from '../../types.js';
 import { untrustedLine } from '../gws-ea-inbox/untrusted.js';
 import { previouslyContactedAddresses } from '../gws-ea-inbox/thread-map.js';
 import { isDuplicateNote } from '../gws-ea-profile/main-note.js';
 import { getChat } from './db.js';
-import { chatMatterIds, getChatCalendar, listChatHandoffs } from './handoffs.js';
+import { chatMatterIds, getChatCalendar } from './handoffs.js';
 import { listChatMembers, type ChatMember } from './roster.js';
 
 /** Non-principal members whose verified email or linked person email already exchanged mail with the assistant. */
@@ -55,18 +57,44 @@ async function membersMetByEmail(members: readonly ChatMember[]): Promise<Set<st
   return met;
 }
 
-export interface ChatContextOptions {
-  readonly excludeHandoffIds?: ReadonlySet<string>;
+/**
+ * When the assistant's first message reached this chat. The mailboxes outlive the agent's transcript, and the
+ * first date never changes, so a chat is told once.
+ */
+async function firstWroteAt(group: MessagingGroup): Promise<string | undefined> {
+  const sessions = await getDb().all<Session>('SELECT * FROM sessions WHERE messaging_group_id = ?', group.id);
+  let first: string | undefined;
+  for (const session of sessions) {
+    const written = await withExistingMailboxSession(session.agent_group_id, session.id, (mailbox) => {
+      const delivered = mailbox.getDeliveredIds('delivered');
+      return mailbox
+        .getOutboundRecords('1970-01-01T00:00:00.000Z')
+        .find(
+          (row) =>
+            delivered.has(row.id) &&
+            (row.kind === 'chat' || row.kind === 'chat-sdk') &&
+            row.channelType === group.channel_type &&
+            row.platformId === group.platform_id &&
+            (JSON.parse(row.content) as { operation?: unknown }).operation !== 'reaction',
+        )?.timestamp;
+    });
+    if (written !== undefined && (first === undefined || written < first)) first = written;
+  }
+  return first;
 }
 
-/** Current chat facts, with exactly one field from a resolved person: their level. */
-export async function renderChatContext(chatId: string, options: ChatContextOptions = {}): Promise<string> {
+/**
+ * Current chat facts, with exactly one field from a resolved person: their level. Main's handoffs stay out:
+ * each arrives once as its own dated message, and one repeated here would read as a new instruction.
+ */
+export async function renderChatContext(chatId: string): Promise<string> {
   const chat = await getChat(chatId);
   const group = await getMessagingGroup(chatId);
   if (!chat || !group) throw new Error('The chat does not exist.');
   const members = await listChatMembers(chatId);
   const metByEmail = await membersMetByEmail(members);
   const calendar = await getChatCalendar(chatId);
+  const wroteAt = await firstWroteAt(group);
   const personIds = [...new Set(members.flatMap((member) => (member.person_id === null ? [] : [member.person_id])))];
   const levels = new Map(
     personIds.length === 0
@@ -83,6 +111,12 @@ export async function renderChatContext(chatId: string, options: ChatContextOpti
     untrustedLine(group.name ?? 'Unnamed chat', 500, 'chat name'),
     `Booking calendar: ${calendar === null ? 'not set' : 'set'}.`,
   ];
+  if (wroteAt !== undefined) {
+    const timezone = await resolveGroupTimezone(chat.serving_agent_group_id);
+    lines.push(
+      `You have written in this chat before, first on ${formatLocalStamp(new Date(wroteAt), timezone).slice(0, 10)}.`,
+    );
+  }
   for (const member of members) {
     const level = member.person_id === null ? undefined : levels.get(member.person_id);
     const metNote = metByEmail.has(member.member_key) ? '; met before by email: true' : '';
@@ -96,11 +130,6 @@ export async function renderChatContext(chatId: string, options: ChatContextOpti
   lines.push(
     `Open matter keys: ${matters.length === 0 ? 'none' : matters.join(', ')}. Use a key with tell_main when more than one is open.`,
   );
-  const excluded = options.excludeHandoffIds;
-  for (const handoff of await listChatHandoffs(chatId)) {
-    if (excluded?.has(handoff.id)) continue;
-    lines.push(`From main${handoff.matter_id === null ? '' : ` for matter ${handoff.matter_id}`}:\n${handoff.message}`);
-  }
   return lines.join('\n');
 }
 function withoutUntrustedWrapperNonces(text: string): string {
@@ -115,9 +144,9 @@ const contextTails = new Map<string, Promise<void>>();
  * newest context row is always current. Writes for one session run in order,
  * and one repeated after a stop between the row and its record lands once.
  */
-export async function writeChatContext(session: Session, options: ChatContextOptions = {}): Promise<void> {
+export async function writeChatContext(session: Session): Promise<void> {
   const previous = contextTails.get(session.id) ?? Promise.resolve();
-  const result = previous.then(() => writeCurrentChatContext(session, options));
+  const result = previous.then(() => writeCurrentChatContext(session));
   const tail = result.then(
     () => undefined,
     () => undefined,
@@ -130,20 +159,12 @@ export async function writeChatContext(session: Session, options: ChatContextOpt
   }
 }
 
-async function writeCurrentChatContext(session: Session, options: ChatContextOptions = {}): Promise<void> {
+async function writeCurrentChatContext(session: Session): Promise<void> {
   const id = session.messaging_group_id;
   if (id === null) return;
   const chat = await getChat(id);
   if (!chat || chat.serving_agent_group_id !== session.agent_group_id) return;
-  const waitingIds =
-    (await withExistingMailboxSession(session.agent_group_id, session.id, (mailbox) =>
-      mailbox.getWaitingMessages().map((message) => message.id),
-    )) ?? [];
-  const excludeHandoffIds =
-    waitingIds.length === 0 && !options.excludeHandoffIds?.size
-      ? undefined
-      : new Set([...waitingIds, ...(options.excludeHandoffIds ?? [])]);
-  const text = await renderChatContext(id, excludeHandoffIds ? { excludeHandoffIds } : undefined);
+  const text = await renderChatContext(id);
   const fingerprint = createHash('sha256').update(withoutUntrustedWrapperNonces(text)).digest('hex');
   const told = await getDb().get<{ fingerprint: string; version: number }>(
     'SELECT fingerprint,version FROM gws_ea_chat_contexts WHERE session_id = ?',

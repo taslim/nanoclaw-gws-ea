@@ -26,6 +26,10 @@ mock.module('@anthropic-ai/claude-agent-sdk', () => ({
   },
 }));
 
+// An ordinary group: a sealed one also sends its transcript retention (claude.sealed.test.ts).
+const actualConfig = await import('../config.js');
+mock.module('../config.js', () => ({ ...actualConfig, runnerCapabilities: () => new Set(['conversation-context']) }));
+
 await import('./index.js');
 await import('../provider-contracts/index.js');
 const { createProvider } = await import('./factory.js');

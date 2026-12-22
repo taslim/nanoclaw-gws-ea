@@ -293,26 +293,20 @@ it('hands main’s words to the exact chat session, coalesces rapid follow-ups i
   const both = rows(session).filter((row) => row.id.startsWith('chat-handoff-'));
   expect(both).toHaveLength(2);
   expect(both[1].process_after).toBe(both[0].process_after);
-  // Not-yet-due handoff text stays out of immediate chat-context rows until its deadline passes.
-  await writeChatContext(session);
-  const contextsWhileWaiting = rows(session).filter((row) => row.id.startsWith('chat-context-'));
-  expect(contextsWhileWaiting.every((row) => !row.content.text?.includes('Plan the trip.'))).toBe(true);
-  expect(contextsWhileWaiting.every((row) => !row.content.text?.includes('Also ask for their email.'))).toBe(true);
+});
 
-  const db = new Database(inboundDbPath('external', session.id));
-  try {
-    db.prepare("UPDATE messages_in SET process_after = ? WHERE id LIKE 'chat-handoff-%'").run(
-      new Date(Date.now() - 1_000).toISOString(),
-    );
-  } finally {
-    db.close();
-  }
+it('gives each of main’s handoffs to the chat once, never again when the chat’s facts change later', async () => {
+  const id = await chat();
+  accepted(await request(main, 'chat_handoff', { chat: id, message: 'Release the booking.', matter: 'nowhere' }));
+  const session = await serving(id);
+  await getDb().run(
+    "UPDATE gws_ea_chat_members SET name='Mira Renamed' WHERE messaging_group_id=? AND member_key='whatsapp:22'",
+    id,
+  );
   await writeChatContext(session);
-  const latestContext = rows(session)
-    .filter((row) => row.id.startsWith('chat-context-'))
-    .at(-1);
-  expect(latestContext?.content.text).toContain('Plan the trip.');
-  expect(latestContext?.content.text).toContain('Also ask for their email.');
+  const delivered = rows(session);
+  expect(delivered.at(-1)?.content.text).toContain('Mira Renamed');
+  expect(delivered.filter((row) => row.content.text?.includes('Release the booking.'))).toHaveLength(1);
 });
 
 it('scopes the coalescing window to this chat’s handoffs and ignores unrelated scheduled rows in the mailbox', async () => {

@@ -8,14 +8,15 @@ vi.mock('../../config.js', async (original) => ({
 }));
 vi.mock('../../request-wake.js', () => ({ requestWake: vi.fn(async () => true) }));
 import { closeDb, getDb } from '../../db/connection.js';
-import { inboundDbPath } from '../../mailbox/sqlite/paths.js';
+import { inboundDbPath, outboundDbPath } from '../../mailbox/sqlite/paths.js';
+import { withMailboxSession } from '../../session-manager.js';
 import { renderChatContext, writeChatContext } from './context.js';
 import { seedContext } from './testing/context-fixture.js';
 afterEach(async () => {
   await closeDb();
   fs.rmSync(ROOT, { recursive: true, force: true });
 });
-it('gives the chat only verified levels, framed source names, principal presence, calendar and main’s handoff', async () => {
+it('gives the chat only verified levels, framed source names, principal presence and calendar, and repeats no handoff', async () => {
   const { chat, session, matter } = await seedContext();
   const text = await renderChatContext(chat.messaging_group_id);
   expect(text).toContain('Member whatsapp:22; verified principal: false; level: close.');
@@ -26,7 +27,7 @@ it('gives the chat only verified levels, framed source names, principal presence
   expect(text).toContain('Booking calendar: set.');
   expect(text).not.toContain('team@group.calendar.google.com');
   expect(text).toContain(matter.id);
-  expect(text).toContain('Find a venue for Friday.');
+  expect(text).not.toContain('Find a venue for Friday.');
   expect(text).toMatch(/<<<EXTERNAL_UNTRUSTED_CONTENT[\s\S]*Trip/);
   await writeChatContext(session);
   await writeChatContext(session);
@@ -104,4 +105,31 @@ it('notes when a non-principal chat member has previously exchanged email with t
     chat.messaging_group_id,
   );
   expect(await renderChatContext(chat.messaging_group_id)).not.toContain('met before by email: true');
+});
+
+it('says that the assistant has written in the chat, dated from its first delivered message', async () => {
+  const { chat, session } = await seedContext();
+  const send = async (id: string, timestamp: string, content: object, delivered: boolean) => {
+    const db = new Database(outboundDbPath('external', session.id));
+    try {
+      db.prepare(
+        "INSERT INTO messages_out (id,seq,timestamp,kind,platform_id,channel_type,content) VALUES (?,(SELECT COALESCE(MAX(seq),-1)+2 FROM messages_out),?,'chat','context@g.us','whatsapp',?)",
+      ).run(id, timestamp, JSON.stringify(content));
+    } finally {
+      db.close();
+    }
+    if (delivered)
+      await withMailboxSession('external', session.id, (mailbox) => {
+        mailbox.markDelivered(id, `sent-${id}`);
+      });
+  };
+  const facts = async () => (await renderChatContext(chat.messaging_group_id)).replace(/ id="[0-9a-f]+"/gu, '');
+  await send('failed', '2026-10-01T12:00:00.000Z', { text: 'Hi!' }, false);
+  await send('reaction', '2026-10-02T12:00:00.000Z', { operation: 'reaction', emoji: 'thumbs_up' }, true);
+  expect(await facts()).not.toContain('written in this chat before');
+  await send('first', '2026-11-03T12:00:00.000Z', { text: 'Hi, Juno here.' }, true);
+  const told = await facts();
+  expect(told).toContain('You have written in this chat before, first on 2026-11-03.');
+  await send('later', '2026-12-04T12:00:00.000Z', { text: 'All set.' }, true);
+  expect(await facts()).toBe(told);
 });

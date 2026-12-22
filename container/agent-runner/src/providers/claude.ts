@@ -253,6 +253,9 @@ const BILLING_ERROR_ENTRY = /^\d{3} billing_error:/u;
 const REVOKED_OAUTH_NOTICE =
   'Failed to authenticate: OAuth token revoked. Please log in again or contact your administrator.';
 
+/** Claude Code deletes transcripts after 30 days by default; a sealed session remembers nothing else. */
+const SEALED_TRANSCRIPT_DAYS = 3650;
+
 /** The real clock for archive names and rotation stamps; tests hand the history functions a fixed one. */
 const REAL_CLOCK = { now: () => Date.now() };
 
@@ -303,7 +306,7 @@ export class ClaudeProvider implements AgentProvider {
   private memorySessionHook?: MemorySessionHookRegistration;
   private capabilities: ClaudeCapabilityPolicy;
   private preToolUseHook: HookCallback;
-  /** A sealed session archives no transcript into the group's conversations/ (memory/sealed.ts). */
+  /** A sealed session keeps its own transcript and archives none into the group's conversations/ (memory/sealed.ts). */
   private sealed: boolean;
 
   /**
@@ -352,7 +355,7 @@ export class ClaudeProvider implements AgentProvider {
    */
   maybeRotateContinuation(continuation: string, _cwd: string): string | null {
     return rotateClaudeContinuation(
-      { continuation, assistantName: this.assistantName, archive: !this.sealed, log },
+      { continuation, assistantName: this.assistantName, sealed: this.sealed, log },
       REAL_CLOCK,
     );
   }
@@ -400,7 +403,11 @@ export class ClaudeProvider implements AgentProvider {
         // then the execution policy's fixed keys, spread last so per-group
         // input can never override them. Both are Settings members rather
         // than query options, which is why they ride `settings`.
-        settings: { ...this.inference.settings, ...this.executionPolicy.settings },
+        settings: {
+          ...this.inference.settings,
+          ...(this.sealed ? { cleanupPeriodDays: SEALED_TRANSCRIPT_DAYS } : {}),
+          ...this.executionPolicy.settings,
+        },
         mcpServers: toolOptions.mcpServers,
         ...(planning ? { agents: PLANNING_AGENTS } : {}),
         ...(toolOptions.strictMcpConfig ? { strictMcpConfig: true } : {}),

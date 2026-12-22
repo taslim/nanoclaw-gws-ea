@@ -54,6 +54,15 @@ function destinationList(): string {
   return all.map((d) => d.name).join(', ');
 }
 
+/** A `<message to>` block is for the turn's own text; inside a tool's text the reader sees it as written. */
+const MESSAGE_BLOCK_RE = /<message\s+to=/;
+
+function markupError(text: unknown): string | undefined {
+  return typeof text === 'string' && MESSAGE_BLOCK_RE.test(text)
+    ? 'Nothing was sent: the text contains a <message to> block, which the reader would see as written. Pass only the words meant for them, one message per call.'
+    : undefined;
+}
+
 /**
  * Resolve a destination name to routing fields.
  *
@@ -120,6 +129,8 @@ export const sendMessage: McpToolDefinition = {
     const text = args.text as string;
     if (!to) return err(`to is required. Options: ${destinationList()}`);
     if (!text) return err('text is required');
+    const markup = markupError(text);
+    if (markup) return err(markup);
 
     const routing = resolveRouting(to, args.thread);
     if ('error' in routing) return err(routing.error);
@@ -164,6 +175,8 @@ export const sendFile: McpToolDefinition = {
     const filePath = args.path as string;
     if (!to) return err(`to is required. Options: ${destinationList()}`);
     if (!filePath) return err('path is required');
+    const markup = markupError(args.text);
+    if (markup) return err(markup);
 
     const routing = resolveRouting(to, args.thread);
     if ('error' in routing) return err(routing.error);
@@ -212,6 +225,8 @@ export const editMessage: McpToolDefinition = {
     const seq = Number(args.messageId);
     const text = args.text as string;
     if (!seq || !text) return err('messageId and text are required');
+    const markup = markupError(text);
+    if (markup) return err(markup);
 
     const platformId = getMessageIdBySeq(seq);
     if (!platformId) return err(`Message #${seq} not found`);

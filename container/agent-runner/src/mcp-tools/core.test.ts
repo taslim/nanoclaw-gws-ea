@@ -15,7 +15,7 @@ import path from 'path';
 import { initTestSessionDb, closeSessionDb, getInboundDb, getOutboundDb } from '../mailbox/sqlite/connection.js';
 import { getUndeliveredMessages } from '../db/messages-out.js';
 import * as runnerConfig from '../config.js';
-import { addReaction, sendFile, sendMessage } from './core.js';
+import { addReaction, editMessage, sendFile, sendMessage } from './core.js';
 
 /**
  * Publish the reply stamp the way the poll loop does: a direct write to
@@ -237,6 +237,33 @@ describe('send_message / send_file — a channel destination', () => {
       expect(path.basename(dest)).toBe('report.txt');
       expect(path.dirname(path.dirname(dest))).toBe('/workspace/outbox');
     });
+  });
+});
+
+describe('a <message to> block inside a tool’s text', () => {
+  beforeEach(() => {
+    initTestSessionDb();
+    seedChannelDestination('team', 'whatsapp', '22@lid');
+  });
+  afterEach(closeSessionDb);
+
+  it('is refused by every tool that sends text, and nothing goes out', async () => {
+    const text = '<message to="team">Could you quote a sedan?</message>';
+    for (const result of [
+      await sendMessage.handler({ to: 'team', text }),
+      await sendMessage.handler({ to: 'team', text: `Earlier words.${text}` }),
+      await sendFile.handler({ to: 'team', path: import.meta.path, text }),
+      await editMessage.handler({ messageId: 1, text }),
+    ]) {
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result.content)).toContain('Nothing was sent');
+    }
+    expect(getUndeliveredMessages()).toHaveLength(0);
+  });
+
+  it('leaves other markup alone, so a reply may quote code', async () => {
+    await sendMessage.handler({ to: 'team', text: 'Wrap it in <message> and </message>.' });
+    expect(getUndeliveredMessages()).toHaveLength(1);
   });
 });
 
