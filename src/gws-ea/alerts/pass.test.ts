@@ -24,9 +24,15 @@ interface Vitals {
   readonly service?: ServiceState;
   readonly whatsapp?: 'connected' | 'needs-relink';
   readonly updating?: boolean;
+  readonly gateway?: 'open' | 'closed';
 }
 
-function health({ service = 'running', whatsapp = 'connected', updating = false }: Vitals = {}): AssistantHealth {
+function health({
+  service = 'running',
+  whatsapp = 'connected',
+  updating = false,
+  gateway = 'open',
+}: Vitals = {}): AssistantHealth {
   const running = service === 'running';
   return {
     created: true,
@@ -42,7 +48,14 @@ function health({ service = 'running', whatsapp = 'connected', updating = false 
     watched: !running
       ? null
       : {
-          host: ok,
+          host:
+            gateway === 'open'
+              ? { ...ok, gateway: { state: gateway } }
+              : {
+                  status: 'degraded',
+                  reason: 'Private words of a probe',
+                  gateway: { state: gateway, since: '2026-11-02T08:58:00.000Z' },
+                },
           chat: {
             ...ok,
             consumer_connected: true,
@@ -151,6 +164,25 @@ describe('an alerts pass', () => {
       'Over\n• *Ada*: WhatsApp is signed out.',
     ]);
   }, 30_000);
+
+  it('says at once that a gateway is down, and nothing of one that came back before the pass', async () => {
+    const juno = await assistant('Juno');
+    await alertThrough(juno);
+    await pass();
+    await failed(juno, { level: 'warn' });
+    await pass();
+    expect(texts()).toEqual([]);
+
+    vitals.set(juno, { gateway: 'closed' });
+    await pass();
+    expect(texts()).toEqual([
+      [
+        `<${OPERATOR_USER}> New`,
+        '• *Juno*: It cannot start work: its credential gateway is down.',
+        `  \`gws-ea status --details --id ${juno}\``,
+      ].join('\n'),
+    ]);
+  });
 
   it('still reports through an assistant that is turned off', async () => {
     const [juno, remy] = [await assistant('Juno'), await assistant('Remy')];

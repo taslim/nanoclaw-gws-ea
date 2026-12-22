@@ -12,6 +12,11 @@ export const WARNING_PASSES = { seen: 6, of: 12 } as const;
 export const REFUSALS = { count: 3, withinMs: DAY_MS } as const;
 /** Passes in a row that must agree before a health check's word is taken. */
 export const HEALTH_PASSES = 2;
+/**
+ * The host itself says these, so there is no failed look to doubt, and a brief one is usually over before a pass
+ * sees it. Waiting for a second pass would only tell the operator of a real outage later.
+ */
+export const OPENS_AT_ONCE: ReadonlySet<string> = new Set(['gateway_down']);
 /** How long a problem stays quiet before it counts as over: less once another release runs. */
 export const QUIET_MS = { sameRelease: 7 * DAY_MS, otherRelease: DAY_MS } as const;
 export const WORSE = { windowMs: HOUR_MS, entries: 20, times: 10 } as const;

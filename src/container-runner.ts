@@ -158,8 +158,17 @@ interface ActiveSessionRuntime {
 }
 
 const activeContainers = new Map<string, ActiveSessionRuntime>();
-let gatewayUnavailableReason: string | undefined;
+
+/** Whether sessions may start. While it is closed, whatever else fails with the gateway is not a fault of its own. */
+export type GatewayAdmission =
+  { readonly state: 'open' } | { readonly state: 'closed'; readonly since: string; readonly reason: string };
+
+let gatewayAdmission: GatewayAdmission = { state: 'open' };
 let gatewayAdmissionGeneration = 0;
+
+export function getGatewayAdmission(): GatewayAdmission {
+  return gatewayAdmission;
+}
 
 // Claimant identity for the session_claims rows: the host's durable lease
 // instance id when the lease is running, else a process-scoped fallback
@@ -278,9 +287,11 @@ export async function abortGatewaySessionObservers(reason = 'host-shutdown'): Pr
 
 /** Fail closed when the selected gateway can no longer authorize requests. */
 export function stopGatewaySessionsForUnavailability(reason: string): void {
-  gatewayUnavailableReason = reason;
+  const since = gatewayAdmission.state === 'closed' ? gatewayAdmission.since : new Date().toISOString();
+  gatewayAdmission = { state: 'closed', since, reason };
   gatewayAdmissionGeneration++;
-  log.error('Gateway unavailable; stopping active sessions', { reason, sessions: activeContainers.size });
+  // A lasting closure is reported from the admission state; the log only has to show one that keeps coming back.
+  log.warn('Gateway unavailable; stopping active sessions', { reason, sessions: activeContainers.size });
   for (const sessionId of activeContainers.keys()) killContainer(sessionId, 'gateway-unavailable');
 }
 
@@ -290,9 +301,9 @@ export function stopGatewaySessionsForUnavailability(reason: string): void {
  * silently refusing every session, and only a service restart clears it.
  */
 export function resumeGatewaySessionAdmission(): void {
-  if (!gatewayUnavailableReason) return;
-  log.info('Gateway available again; reopening session admission', { previousReason: gatewayUnavailableReason });
-  gatewayUnavailableReason = undefined;
+  if (gatewayAdmission.state === 'open') return;
+  log.info('Gateway available again; reopening session admission', { previousReason: gatewayAdmission.reason });
+  gatewayAdmission = { state: 'open' };
 }
 
 /**
@@ -706,7 +717,7 @@ async function spawnContainer(session: Session): Promise<void> {
     },
     beforeStart: async () => {
       if (
-        gatewayUnavailableReason ||
+        gatewayAdmission.state === 'closed' ||
         admissionGeneration !== gatewayAdmissionGeneration ||
         gatewaySession.controller.signal.aborted
       ) {
@@ -834,7 +845,11 @@ async function stopIfOffNetworkPolicy(sessionId: string, runtime: ActiveSessionR
 /** Returns true when registration reports an already-unavailable lease synchronously. */
 function armGatewayAvailability(sessionId: string, gateway: GatewaySessionControl): boolean {
   return watchGatewayAvailability(gateway.lease, gateway.controller.signal, (reason) => {
-    log.error('Gateway session became unavailable; stopping agent runtime', { sessionId, reason });
+    if (gatewayAdmission.state === 'closed') {
+      log.info('Gateway session ended with the gateway; stopping agent runtime', { sessionId, reason });
+    } else {
+      log.error('Gateway session became unavailable; stopping agent runtime', { sessionId, reason });
+    }
     killContainer(sessionId, 'gateway-unavailable');
   });
 }
@@ -878,8 +893,8 @@ export async function assertSessionAdmitted(input: SessionAdmissionInput): Promi
 }
 
 async function ensureGatewaySession(input: GatewaySessionInput): Promise<GatewaySessionControl> {
-  if (gatewayUnavailableReason) {
-    throw new Error(`Gateway session admission is closed: ${gatewayUnavailableReason}`);
+  if (gatewayAdmission.state === 'closed') {
+    throw new Error(`Gateway session admission is closed: ${gatewayAdmission.reason}`);
   }
   // Before the gateway is asked: no session starts that a registered
   // admission policy refuses.
@@ -889,7 +904,8 @@ async function ensureGatewaySession(input: GatewaySessionInput): Promise<Gateway
   const generation = gatewayAdmissionGeneration;
   try {
     const session = { lease: await gatewayProvider.sessions.ensure(input, controller.signal), controller };
-    if (gatewayUnavailableReason || generation !== gatewayAdmissionGeneration) {
+    // Asked afresh: it may have closed while the lease was being acquired.
+    if (getGatewayAdmission().state === 'closed' || generation !== gatewayAdmissionGeneration) {
       await releaseGatewaySession(session, { kind: 'host-detached', reason: 'admission-closed' });
       throw new Error('Gateway session admission closed while acquiring lease');
     }
@@ -1010,7 +1026,11 @@ async function finish(sessionId: string, runtime: ActiveSessionRuntime, failure?
     runtime.teardownIncomplete = false;
   } catch (err) {
     runtime.teardownIncomplete = true;
-    log.error('Session teardown incomplete; retaining its claim and gateway lease', { sessionId, err });
+    if (gatewayAdmission.state === 'closed') {
+      log.info('Session teardown waits for the gateway; retaining its claim and gateway lease', { sessionId, err });
+    } else {
+      log.error('Session teardown incomplete; retaining its claim and gateway lease', { sessionId, err });
+    }
     scheduleDeferredFinish(sessionId, runtime, failure);
     return;
   }
@@ -1093,7 +1113,11 @@ export function killContainer(sessionId: string, reason: string, onExit?: () => 
     },
     (err: unknown) => {
       entry.teardownIncomplete = true;
-      log.error('Failed to stop session', { sessionId, reason, err });
+      if (gatewayAdmission.state === 'closed') {
+        log.info('Session could not be stopped while the gateway is unavailable', { sessionId, reason, err });
+      } else {
+        log.error('Failed to stop session', { sessionId, reason, err });
+      }
       if (!entry.finished) void finishAndResolve(sessionId, entry, undefined);
     },
   );

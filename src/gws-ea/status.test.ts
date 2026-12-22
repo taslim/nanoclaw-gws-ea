@@ -450,7 +450,7 @@ function hostStatus(state: World): HostStatusHelpers {
   return {
     queryHost: async (root) => {
       if (!state.serving.has(root)) throw new Error('NanoClaw is not running; see logs/nanoclaw.error.log');
-      return { pid: 4242, channels: [{ instance: 'gchat', connected: true }] };
+      return { pid: 4242, gateway: { state: 'open' }, channels: [{ instance: 'gchat', connected: true }] };
     },
     waitForHost: async () => unused(),
   };
@@ -878,6 +878,7 @@ describe('status', () => {
     expect(status.probes.host).toEqual({
       status: 'degraded',
       reason: `The host is unreachable: NanoClaw is not running; see gws-ea logs --id ${reservation.instance_id} --errors`,
+      gateway: null,
     });
     expect(status.probes.main_identity).toMatchObject({ status: 'unknown', agent_group_id: null });
     // Whether Chat receives is the host's to say, so a host that does not answer leaves it unknown.
@@ -885,6 +886,51 @@ describe('status', () => {
     for (const name of ['checkout', 'onecli', 'principal', 'delivery']) {
       expect(status.probes[name], name).toMatchObject({ status: 'ok' });
     }
+  });
+
+  it('reports a host whose credential gateway is down, and since when', async () => {
+    const host = await machine();
+    const reservation = await assistant(host, { label: 'alpha', port: 36_001 });
+    const since = '2026-09-28T14:12:00.000Z';
+    const { runtime, output } = command(host, world(reservation));
+    const closed: ReadOnlyCommandRuntime = {
+      ...runtime,
+      hostStatus: {
+        queryHost: async () => ({ pid: 4242, gateway: { state: 'closed', since, reason: 'Why' }, channels: [] }),
+        waitForHost: async () => unused(),
+      },
+    };
+    const id = { instanceId: reservation.instance_id };
+
+    expect(await runStatusCommand(closed, { ...id, json: true })).toBe(0);
+    const result = JSON.parse(output.stdout.join('\n')) as { data: StatusShape };
+    expectResultContract('status', result);
+    expect(result.data.probes.host).toEqual({
+      status: 'degraded',
+      reason: 'It cannot start work: its credential gateway is down.',
+      gateway: { state: 'closed', since },
+    });
+
+    output.stdout.length = 0;
+    expect(await runStatusCommand(closed, { ...id, json: false, details: true })).toBe(0);
+    expect(output.stdout).toContain(
+      '  degraded  host            It cannot start work: its credential gateway is down. ' +
+        `Down since ${formatLocalTime(since, 'America/New_York')}.`,
+    );
+  });
+
+  it('takes a host from a release that does not report its gateway as answering', async () => {
+    const host = await machine();
+    const reservation = await assistant(host, { label: 'alpha', port: 36_001 });
+    const { runtime, output } = command(host, world(reservation));
+    const older = {
+      ...runtime,
+      hostStatus: { queryHost: async () => ({ pid: 4242, channels: [] }), waitForHost: async () => unused() },
+    };
+
+    expect(await runStatusCommand(older, { instanceId: reservation.instance_id, json: true })).toBe(0);
+    const result = JSON.parse(output.stdout.join('\n')) as { data: StatusShape };
+    expect(result.data.probes.host).toEqual({ status: 'ok', reason: null, gateway: null });
   });
 
   it('reports an assistant turned off as off, its vault and connectors not checked, with start as the next action', async () => {

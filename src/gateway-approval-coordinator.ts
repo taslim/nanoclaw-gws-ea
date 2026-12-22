@@ -198,7 +198,10 @@ async function superviseSubscription(
     const outcome = await attempt;
     if (activeController.signal.aborted) break;
     if (!outcome.ok) {
-      log.error('Gateway approval subscription failed', { gatewayProvider: provider.kind, err: outcome.err });
+      const detail = { gatewayProvider: provider.kind, err: outcome.err };
+      // One warning for each time it goes down, however many attempts it takes to come back.
+      if (unavailable) log.info('Gateway approval subscription still failing', detail);
+      else log.warn('Gateway approval subscription failed', detail);
     }
     await failSubscription(outcome.ok ? 'Gateway approval subscription ended' : 'Gateway approval subscription failed');
     initialReady?.();

@@ -1,6 +1,7 @@
 import { realpathSync } from 'node:fs';
 
 import { getActiveAdapters } from '../../channels/channel-registry.js';
+import { getGatewayAdmission } from '../../container-runner.js';
 import { getHostInstanceId } from '../../host-instance.js';
 import { getWebhookStatus } from '../../webhook-server.js';
 import { register } from '../registry.js';
@@ -19,6 +20,7 @@ register({
     started_at: new Date(performance.timeOrigin).toISOString(),
     instance_id: getHostInstanceId(),
     project_root: realpathSync(process.cwd()),
+    gateway: getGatewayAdmission(),
     webhook: getWebhookStatus(),
     channels: getActiveAdapters().map((adapter) => ({
       instance: adapter.instance ?? adapter.channelType,

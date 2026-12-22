@@ -237,6 +237,16 @@ describe('a failing health check', () => {
     expect(watch.run(good)).toEqual(['cleared whatsapp_signed_out']);
   });
 
+  it('opens on the first pass that finds the gateway down, and again when it goes down later', () => {
+    const watch = new Watch();
+    const down = { [ONE]: { health: health({ gateway_down: 'bad' }) } };
+    const up = { [ONE]: { health: health({ gateway_down: 'good' }) } };
+    expect(watch.run(down)).toEqual(['opened gateway_down']);
+    expect([...watch.run(down), ...watch.run(up)]).toEqual([]);
+    expect(watch.run(up)).toEqual(['cleared gateway_down']);
+    expect(watch.run(down)).toEqual(['opened gateway_down']);
+  });
+
   it('keeps what it knew while the check gives no answer or the assistant is being updated', () => {
     const watch = new Watch();
     const bad = { [ONE]: { health: health({ inbox_failing: 'bad' }) } };

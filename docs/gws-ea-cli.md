@@ -348,6 +348,7 @@ A scheduled job checks every assistant every five minutes, outside all of them, 
 it also reports an assistant that has stopped. It posts one message when:
 
 - an assistant's service, host, Google sign-in, inbox or replies stop working;
+- its credential gateway is down, so it cannot start work;
 - the host logs an error, or the same warning keeps coming back;
 - one tool keeps answering with the same refusal;
 - an agent says it emailed someone and the host has no record of the email.
@@ -358,8 +359,15 @@ more. An assistant turned off with `gws-ea stop` is not reported, nor is one bei
 updated; one that a failed update left stopped is. `gws-ea alerts` and `gws-ea status` list what is still open and warn when
 the checks themselves have stopped.
 
-Alerts cannot reach you while the machine is offline or asleep, or while the
-chosen assistant's own Google sign-in is broken. `gws-ea status` shows both.
+A gateway that is down is announced by the first check that finds it so; the other
+health checks wait for a second. One that drops and recovers between two checks,
+as when Docker restarts, is not announced unless it keeps happening. The exception is
+a drop that a running conversation runs into before the host has noticed the gateway
+is down: that is logged as an error, so it is announced even if the gateway recovers.
+
+Alerts cannot reach you while the machine is offline, asleep or logging out, which
+a macOS update can draw out, or while the chosen assistant's own Google sign-in is
+broken. `gws-ea status` shows whether the checks and the sign-in work.
 
 If you roll the chosen assistant back to a release from before alerts, it takes the
 alerts space for an ordinary chat and may answer there, even after you update it

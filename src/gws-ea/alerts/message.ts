@@ -10,6 +10,7 @@ const HEALTH: Readonly<
 > = {
   service_stopped: { words: 'Its service has stopped.', command: ['start'] },
   host_unreachable: { words: 'Its service runs, but its host does not answer.', command: ['restart'] },
+  gateway_down: { words: 'It cannot start work: its credential gateway is down.', command: ['status', '--details'] },
   google_signed_out: { words: 'Its Google connection needs repair.', command: ['connect-google'] },
   chat_not_receiving: { words: 'It is not receiving Google Chat messages.', command: ['status'] },
   whatsapp_signed_out: { words: 'WhatsApp is signed out.', command: ['whatsapp', 'link'] },

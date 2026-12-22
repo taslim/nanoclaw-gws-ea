@@ -7,6 +7,7 @@ import {
   CLAIM_CODES,
   FAILED_STATUSES,
   HEALTH_PASSES,
+  OPENS_AT_ONCE,
   ORDINARY_CODES,
   QUIET_MS,
   REFUSALS,
@@ -17,6 +18,7 @@ import {
 export const HEALTH_CONDITIONS = [
   'service_stopped',
   'host_unreachable',
+  'gateway_down',
   'google_signed_out',
   'chat_not_receiving',
   'whatsapp_signed_out',
@@ -294,7 +296,7 @@ function stepHealth(
   }
   if (reading === 'good') return { problem: undefined };
   const badPasses = (previous?.bad_passes ?? 0) + 1;
-  return badPasses >= HEALTH_PASSES
+  return badPasses >= (OPENS_AT_ONCE.has(subject.condition) ? 1 : HEALTH_PASSES)
     ? opened({ instance_id: instanceId, state: 'open', subject, opened_at: now.toISOString(), good_passes: 0 })
     : { problem: { instance_id: instanceId, state: 'watching', subject, bad_passes: badPasses } };
 }

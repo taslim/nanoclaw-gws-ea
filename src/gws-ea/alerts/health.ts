@@ -48,8 +48,11 @@ export function healthReading(health: AssistantHealth): HealthReading {
     // A chat that stopped only because the sign-in ended is the sign-in's problem.
     const signInEnded = receiving === 'bad' && chat.sign_in_needed === true;
     const google = verdict(workspace);
+    const closed = host.gateway?.state === 'closed';
     verdicts.push(
-      ['host_unreachable', verdict(host)],
+      // A host that says anything about its gateway answered.
+      ['host_unreachable', host.gateway === null ? verdict(host) : 'good'],
+      ['gateway_down', host.gateway === null ? undefined : closed ? 'bad' : 'good'],
       ['google_signed_out', signInEnded ? 'bad' : google],
       ['chat_not_receiving', signInEnded ? undefined : receiving],
       ['whatsapp_signed_out', whatsAppVerdict(whatsapp.state)],
@@ -62,7 +65,8 @@ export function healthReading(health: AssistantHealth): HealthReading {
             ? 'bad'
             : 'good',
       ],
-      ['credentials_unavailable', verdict(onecli)],
+      // A vault that is gone is why the gateway is down, and that is already said.
+      ['credentials_unavailable', closed ? undefined : verdict(onecli)],
       ['replies_failing', verdict(delivery)],
     );
   }
