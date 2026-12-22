@@ -789,7 +789,6 @@ function launchDetachedAction(
       }
       try {
         await completeDelivery(msg, session, agentGroup, await send, firstDelivery);
-        detachedAction.over(msg.id);
       } catch (err) {
         if ((await settleFailedSend(msg, session, agentGroup, err)) === 'given-up') {
           await reportGivenUp([msg], session, agentGroup);
@@ -797,6 +796,7 @@ function launchDetachedAction(
       } finally {
         finishChannelDelivery(session.id, deliveryIdFor(session.id, msg.id));
       }
+      detachedAction.over(msg.id);
     } catch (err) {
       detachedAction.failed({ messageId: msg.id, sessionId: session.id, err }, msg.id);
     }

@@ -103,7 +103,12 @@ describe('dispatchResponse', () => {
       throw new Error('database is locked');
     });
 
+    const { log } = await import('./log.js');
+    const errors = vi.spyOn(log, 'error');
     await expect(dispatchResponse(click, { rethrow: true })).rejects.toThrow('database is locked');
+    expect(errors).not.toHaveBeenCalled();
+    expect(await dispatchResponse(click)).toBe('ignored');
+    expect(errors).toHaveBeenCalledOnce();
   });
 
   it('keeps an accepted answer owned even when follow-up throws under rethrow', async () => {

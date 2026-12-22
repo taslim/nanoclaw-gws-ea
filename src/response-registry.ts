@@ -82,10 +82,13 @@ export function dispatchResponse(payload: ResponsePayload, options?: { rethrow?:
           // A handler that accepted the click owns it, whatever it returns.
           if (accepted) return;
         } catch (err) {
-          log.error('Response handler threw', { questionId: payload.questionId, err });
+          // An answer the channel hands over again is not lost yet.
+          const comesAgain = options?.rethrow === true && !accepted;
+          if (comesAgain) log.warn('Response handler threw', { questionId: payload.questionId, err });
+          else log.error('Response handler threw', { questionId: payload.questionId, err });
           // A handler that accepted the click owns it, even when its follow-up work throws.
           if (accepted) return;
-          if (options?.rethrow) return reject(err);
+          if (comesAgain) return reject(err);
         }
       }
       log.warn('Unclaimed response', { questionId: payload.questionId, value: payload.value });

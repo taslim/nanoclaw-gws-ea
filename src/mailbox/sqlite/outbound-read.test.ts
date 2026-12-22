@@ -1,4 +1,5 @@
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 
@@ -28,16 +29,22 @@ function leaveHotJournal(file: string): void {
   ]);
 }
 
-/** The container settles its write shortly after and commits one more message. */
-function settleSoon(file: string): ChildProcess {
-  return spawn(process.execPath, [
+/** The container's next access settles the write. */
+function settle(file: string): void {
+  const db = new Database(file);
+  db.prepare('SELECT count(*) FROM messages_out').get();
+  db.close();
+}
+
+/** Settles it shortly after this resolves, from another process: a read waits without yielding. */
+async function settleSoon(file: string): Promise<void> {
+  const container = spawn(process.execPath, [
     '-e',
-    `setTimeout(() => {
-       const db = new (require(${JSON.stringify(SQLITE)}))(${JSON.stringify(file)});
-       db.prepare(${JSON.stringify(INSERT)}).run('second', 3, '{}');
-       db.close();
-     }, 100);`,
+    `const Database = require(${JSON.stringify(SQLITE)});
+     process.stdout.write('ready');
+     setTimeout(() => new Database(${JSON.stringify(file)}).prepare('SELECT count(*) FROM messages_out').get(), 100);`,
   ]);
+  await once(container.stdout, 'data');
 }
 
 describe('reading the container-owned outbound file', () => {
@@ -63,11 +70,11 @@ describe('reading the container-owned outbound file', () => {
   });
   afterEach(() => fs.rmSync(sessionMailboxDir(key), { recursive: true, force: true }));
 
-  it('waits out a write in progress and returns what it committed', async () => {
+  it('waits out a write in progress and returns only settled messages', async () => {
     leaveHotJournal(outbound);
-    settleSoon(outbound);
+    await settleSoon(outbound);
 
-    await expect(mailbox.session(key, pendingIds)).resolves.toEqual(['first', 'second']);
+    await expect(mailbox.session(key, pendingIds)).resolves.toEqual(['first']);
   });
 
   it('gives up on a write that never settles, then does not wait for that mailbox until it reads again', async () => {
@@ -80,11 +87,11 @@ describe('reading the container-owned outbound file', () => {
     expect(again.error).toMatchObject({ code: 'SQLITE_READONLY_ROLLBACK' });
     expect(again.ms).toBeLessThan(500);
 
-    new Database(outbound).prepare('SELECT count(*) FROM messages_out').get();
+    settle(outbound);
     await expect(mailbox.session(key, pendingIds)).resolves.toEqual(['first']);
     leaveHotJournal(outbound);
-    settleSoon(outbound);
-    await expect(mailbox.session(key, pendingIds)).resolves.toEqual(['first', 'second']);
+    await settleSoon(outbound);
+    await expect(mailbox.session(key, pendingIds)).resolves.toEqual(['first']);
   });
 
   it('throws any other error at once', async () => {

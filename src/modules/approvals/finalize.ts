@@ -78,11 +78,11 @@ async function finishRejection(approvalId: string): Promise<void> {
       "SELECT * FROM pending_approvals WHERE approval_id = ? AND status = 'rejected'",
       approvalId,
     );
-    if (!approval) return;
+    if (!approval) return settlement.over(approvalId);
     const session = approval.session_id ? await getSession(approval.session_id) : undefined;
     if (!session) {
       await deletePendingApproval(approvalId);
-      return;
+      return settlement.over(approvalId);
     }
     const reason = approval.rejection_reason ?? undefined;
     const event: ApprovalRejectedEvent = {

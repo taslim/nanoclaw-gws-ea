@@ -492,13 +492,17 @@ const containerStart = retriedWork('Container did not start');
 const sessionTeardown = retriedWork('Session teardown incomplete');
 const sessionAdoption = retriedWork('Running session not adopted');
 
-/** While the gateway is closed, that alone is why session work fails, and the admission state already says so. */
-function sessionWorkFailed(work: RetriedWork, sessionId: string, err: unknown): void {
+/** While the gateway is closed, that alone is why work that needs it fails, and the admission state already says so. */
+export function failedUnlessGatewayClosed(
+  work: RetriedWork,
+  item: string,
+  data: Readonly<Record<string, unknown>>,
+): void {
   if (gatewayAdmission.state === 'closed') {
-    work.over(sessionId);
-    log.info('Session work waits for the gateway', { sessionId, err });
+    work.over(item);
+    log.info('Work waits for the gateway', data);
   } else {
-    work.failed({ sessionId, err }, sessionId);
+    work.failed(data, item);
   }
 }
 
@@ -532,7 +536,7 @@ export function wakeContainer(session: Session): Promise<boolean> {
         return current?.status === 'active' ? wakeContainer(current) : false;
       })
       .catch((err: unknown) => {
-        sessionWorkFailed(containerStart, session.id, err);
+        failedUnlessGatewayClosed(containerStart, session.id, { sessionId: session.id, err });
         return false;
       });
   }
@@ -557,7 +561,8 @@ export function wakeContainer(session: Session): Promise<boolean> {
         log.debug('Container wake suppressed', { sessionId: session.id, reason: err.message });
         return false;
       }
-      if (!logPolicyRefusal(session.id, err)) sessionWorkFailed(containerStart, session.id, err);
+      if (!logPolicyRefusal(session.id, err))
+        failedUnlessGatewayClosed(containerStart, session.id, { sessionId: session.id, err });
       return false;
     })
     .finally(() => {
@@ -1048,7 +1053,7 @@ async function finish(sessionId: string, runtime: ActiveSessionRuntime, failure?
   } catch (err) {
     // The claim and the gateway lease stay held until the container is gone.
     runtime.teardownIncomplete = true;
-    sessionWorkFailed(sessionTeardown, sessionId, err);
+    failedUnlessGatewayClosed(sessionTeardown, sessionId, { sessionId, err });
     scheduleDeferredFinish(sessionId, runtime, failure);
     return;
   }
@@ -1185,7 +1190,7 @@ export async function adoptRunningSessions(): Promise<{ adopted: number; stopped
     try {
       claimIncarnation = await claimSessionRun(session.id, handle.name);
     } catch (err) {
-      sessionWorkFailed(sessionAdoption, session.id, err);
+      failedUnlessGatewayClosed(sessionAdoption, session.id, { sessionId: session.id, err });
       pendingAdoptions.add(session.id);
       continue;
     }
@@ -1207,7 +1212,9 @@ export async function adoptRunningSessions(): Promise<{ adopted: number; stopped
       });
     } catch (err) {
       log.warn('Gateway could not adopt running session; stopping it', { sessionId: session.id, err });
-      await handle.stop('gateway-adoption-failed').catch(() => {});
+      await handle.stop('gateway-adoption-failed').catch((stopErr: unknown) => {
+        log.error('Surviving container could not be stopped', { sessionId: session.id, err: stopErr });
+      });
       await releaseClaimQuietly(session.id, claimIncarnation);
       stopped += 1;
       continue;
@@ -1288,10 +1295,11 @@ export async function retryPendingAdoptions(): Promise<void> {
       .then(
         () => {
           sessionAdoption.over(sessionId);
+          containerStart.over(sessionId);
           return true;
         },
         (err: unknown) => {
-          sessionWorkFailed(sessionAdoption, sessionId, err);
+          failedUnlessGatewayClosed(sessionAdoption, sessionId, { sessionId, err });
           return false;
         },
       )

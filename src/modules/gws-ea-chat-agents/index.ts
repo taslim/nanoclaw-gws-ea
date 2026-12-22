@@ -4,7 +4,7 @@ import path from 'node:path';
 import { registerProtectedGroupPolicy } from '../../cli/guard.js';
 import { register } from '../../cli/registry.js';
 import { TIMEZONE } from '../../config.js';
-import { registerSessionAdmissionPolicy } from '../../container-runner.js';
+import { failedUnlessGatewayClosed, registerSessionAdmissionPolicy } from '../../container-runner.js';
 import { registerDeliveryAction } from '../../delivery.js';
 import { getDb } from '../../db/connection.js';
 import { registerMigration } from '../../db/migrations/index.js';
@@ -90,7 +90,7 @@ export async function resumeRetiringJobAgents(): Promise<void> {
     } catch (error) {
       if (error instanceof GwsEaError && error.code === 'instance_busy')
         log.info('Job retirement waits for the current instance operation', { agentGroupId: job.agent_group_id });
-      else retirement.failed({ agentGroupId: job.agent_group_id, error }, job.agent_group_id);
+      else failedUnlessGatewayClosed(retirement, job.agent_group_id, { agentGroupId: job.agent_group_id, error });
     }
   }
 }

@@ -351,19 +351,22 @@ export function attachmentBytesToBase64(data: Buffer | ArrayBuffer | Uint8Array)
  * through its logger, so `logger: 'silent'` dropped such a message without a
  * trace. Warn and error reach our log; the SDK's debug and info lines go to
  * our debug level, except the info lines that report a lost inbound message.
+ * A message whose failure makes a redelivering channel hand it over again is
+ * not lost, and that channel reports one that keeps failing.
  */
-export function chatSdkLogger(prefix = 'chat-sdk'): Logger {
+export function chatSdkLogger(prefix = 'chat-sdk', redelivers = false): Logger {
   const to =
     (level: 'debug' | 'warn' | 'error') =>
     (message: string, ...args: unknown[]) =>
       log[level](`${prefix}: ${message}`, sdkLogData(args));
   return {
-    child: (name: string) => chatSdkLogger(`${prefix}:${name}`),
+    child: (name: string) => chatSdkLogger(`${prefix}:${name}`, redelivers),
     // SDK debug lines print each message's full text; drop them.
     debug: () => {},
     info: (message, ...args) => to(isLostMessage(message, args[0]) ? 'warn' : 'debug')(message, ...args),
     warn: to('warn'),
-    error: to('error'),
+    error: (message, ...args) =>
+      to(redelivers && message === 'Message processing error' ? 'warn' : 'error')(message, ...args),
   };
 }
 
@@ -1499,7 +1502,7 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
         userName: adapter.userName || 'NanoClaw',
         concurrency: config.concurrency ?? 'concurrent',
         state,
-        logger: chatSdkLogger(),
+        logger: chatSdkLogger('chat-sdk', config.redelivers),
       });
 
       // Four SDK dispatch paths — bridge just forwards. All per-wiring

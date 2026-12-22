@@ -965,6 +965,12 @@ it('resumes an interrupted undo after the retired row and connected state, retai
   await host.move.resumeChatMoves();
   await host.move.resumeChatMoves();
   expect(failure()).toMatchObject({ attempts: 2 });
+  host.container.stopGatewaySessionsForUnavailability('bridge lost');
+  await host.move.resumeChatMoves();
+  expect(failure()).toBeUndefined();
+  host.container.resumeGatewaySessionAdmission();
+  await host.move.resumeChatMoves();
+  expect(failure()).toMatchObject({ attempts: 1 });
   unavailable.mockRestore();
   await host.move.resumeChatMoves();
   expect(failure()).toBeUndefined();

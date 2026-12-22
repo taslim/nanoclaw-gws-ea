@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { isContainerRunning, killContainer } from '../../container-runner.js';
+import { failedUnlessGatewayClosed, isContainerRunning, killContainer } from '../../container-runner.js';
 import { cancelAndWaitForWake, registerWakeVeto } from '../../wake-guard.js';
 import { getDb } from '../../db/connection.js';
 import { getMessagingGroup } from '../../db/messaging-groups.js';
@@ -471,7 +471,8 @@ async function drive(chatId: string, signal: AbortSignal): Promise<void> {
       chatMove.over(chatId);
       if (!owed) return;
     } catch (error) {
-      if (!(error instanceof GwsEaError && error.code === 'instance_busy')) chatMove.failed({ chatId, error }, chatId);
+      if (!(error instanceof GwsEaError && error.code === 'instance_busy'))
+        failedUnlessGatewayClosed(chatMove, chatId, { chatId, error });
     }
     try {
       await sleep(DRIVE_RETRY_MS[Math.min(attempt, DRIVE_RETRY_MS.length - 1)], undefined, { signal, ref: false });
@@ -513,7 +514,7 @@ export async function resumeChatMoves(): Promise<void> {
         chatMove.over(chat.messaging_group_id);
       } catch (error) {
         if (error instanceof GwsEaError && error.code === 'instance_busy') continue;
-        chatMove.failed({ chatId: chat.messaging_group_id, error }, chat.messaging_group_id);
+        failedUnlessGatewayClosed(chatMove, chat.messaging_group_id, { chatId: chat.messaging_group_id, error });
       }
     }
   /* eslint-enable no-catch-all/no-catch-all */
