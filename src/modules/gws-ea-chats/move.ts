@@ -28,7 +28,6 @@ import { getGwsEaProfile } from '../gws-ea-profile/db.js';
 import { setLinkHandler } from '../gws-ea-matters/db.js';
 import { flushChatHandoffs, inChatConversation } from './bridge.js';
 import { getChat, listChats, type Chat } from './db.js';
-import { listChatHandoffs } from './handoffs.js';
 import { releaseChatMessages } from './hold.js';
 import { movedReminderId } from './remind.js';
 import { ensureChatWiring } from './wiring-policy.js';
@@ -192,20 +191,15 @@ async function seedConversation(chat: Chat, source: Session, target: Session): P
   const since = new Date(
     Math.max(Date.parse(chat.connected_at ?? chat.created_at), Date.now() - 14 * 24 * 60 * 60_000),
   ).toISOString();
-  // The new session knows only what is seeded, so main's words travel whatever their age.
-  const handoffs = await listChatHandoffs(chat.messaging_group_id);
-  const handoffIds = new Set(handoffs.map((handoff) => handoff.id));
-  const firstHandoffAt = handoffs[0]?.created_at ?? since;
   const sender = (await getGwsEaProfile()).assistant_display_name ?? 'Assistant';
   const history =
     (await withExistingMailboxSession(source.agent_group_id, source.id, (mailbox) => {
       const delivered = mailbox.getDeliveredIds('delivered');
       return [
         ...mailbox
-          .getInboundRecords({ since: firstHandoffAt < since ? firstHandoffAt : since })
+          .getInboundRecords({ since })
           .filter(
             (row) =>
-              (row.timestamp >= since || handoffIds.has(row.id)) &&
               row.status !== 'held' &&
               row.status !== 'pending' &&
               row.kind !== 'task' &&

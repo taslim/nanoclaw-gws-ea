@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
+import { resolveGroupTimezone } from '../../container-config.js';
 import { getDb } from '../../db/connection.js';
 import { getMessagingGroup } from '../../db/messaging-groups.js';
-import { writeSessionMessage } from '../../session-manager.js';
-import type { Session } from '../../types.js';
+import { withExistingMailboxSession, writeSessionMessage } from '../../session-manager.js';
+import { formatLocalStamp } from '../../timezone.js';
+import type { MessagingGroup, Session } from '../../types.js';
 import { untrustedLine } from '../gws-ea-inbox/untrusted.js';
 import { previouslyContactedAddresses } from '../gws-ea-inbox/thread-map.js';
 import { isDuplicateNote } from '../gws-ea-profile/main-note.js';
@@ -56,6 +58,32 @@ async function membersMetByEmail(members: readonly ChatMember[]): Promise<Set<st
 }
 
 /**
+ * When the assistant's first message reached this chat. The mailboxes outlive the agent's transcript, and the
+ * first date never changes, so a chat is told once.
+ */
+async function firstWroteAt(group: MessagingGroup): Promise<string | undefined> {
+  const sessions = await getDb().all<Session>('SELECT * FROM sessions WHERE messaging_group_id = ?', group.id);
+  let first: string | undefined;
+  for (const session of sessions) {
+    const written = await withExistingMailboxSession(session.agent_group_id, session.id, (mailbox) => {
+      const delivered = mailbox.getDeliveredIds('delivered');
+      return mailbox
+        .getOutboundRecords('1970-01-01T00:00:00.000Z')
+        .find(
+          (row) =>
+            delivered.has(row.id) &&
+            (row.kind === 'chat' || row.kind === 'chat-sdk') &&
+            row.channelType === group.channel_type &&
+            row.platformId === group.platform_id &&
+            (JSON.parse(row.content) as { operation?: unknown }).operation !== 'reaction',
+        )?.timestamp;
+    });
+    if (written !== undefined && (first === undefined || written < first)) first = written;
+  }
+  return first;
+}
+
+/**
  * Current chat facts, with exactly one field from a resolved person: their level. Main's handoffs stay out:
  * each arrives once as its own dated message, and one repeated here would read as a new instruction.
  */
@@ -66,6 +94,7 @@ export async function renderChatContext(chatId: string): Promise<string> {
   const members = await listChatMembers(chatId);
   const metByEmail = await membersMetByEmail(members);
   const calendar = await getChatCalendar(chatId);
+  const wroteAt = await firstWroteAt(group);
   const personIds = [...new Set(members.flatMap((member) => (member.person_id === null ? [] : [member.person_id])))];
   const levels = new Map(
     personIds.length === 0
@@ -82,6 +111,12 @@ export async function renderChatContext(chatId: string): Promise<string> {
     untrustedLine(group.name ?? 'Unnamed chat', 500, 'chat name'),
     `Booking calendar: ${calendar === null ? 'not set' : 'set'}.`,
   ];
+  if (wroteAt !== undefined) {
+    const timezone = await resolveGroupTimezone(chat.serving_agent_group_id);
+    lines.push(
+      `You have written in this chat before, first on ${formatLocalStamp(new Date(wroteAt), timezone).slice(0, 10)}.`,
+    );
+  }
   for (const member of members) {
     const level = member.person_id === null ? undefined : levels.get(member.person_id);
     const metNote = metByEmail.has(member.member_key) ? '; met before by email: true' : '';
