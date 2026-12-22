@@ -390,13 +390,16 @@ export function wrapSqliteInbound(db: Database.Database, nextSequence = () => ne
 }
 
 export function wrapSqliteOutbound(
-  source: Database.Database | (() => Database.Database),
-  writable: () => Database.Database = () => (typeof source === 'function' ? source() : source),
+  source: Database.Database | OutboundReader,
+  writable: () => Database.Database = () => {
+    if (typeof source === 'function') throw new Error('This outbound mailbox was opened for reading only');
+    return source;
+  },
   nextSequence = () => nextEvenAcross(undefined, writable()),
   /** The inbound DB: its delivered table holds the platform's id for each delivered post. */
   inbound?: Database.Database,
 ): OutboundMailbox {
-  const readable = () => (typeof source === 'function' ? source() : source);
+  const read: OutboundReader = typeof source === 'function' ? source : (query) => query(source);
   let deliveredLookup: Database.Statement | undefined;
   const platformMessageId = (outboundId: string): string | undefined => {
     deliveredLookup ??= inbound?.prepare('SELECT platform_message_id FROM delivered WHERE message_out_id = ?');
@@ -406,9 +409,9 @@ export function wrapSqliteOutbound(
   return {
     getOutboundRecords: (since) =>
       (
-        readable()
-          .prepare('SELECT * FROM messages_out WHERE julianday(timestamp) >= julianday(?) ORDER BY seq')
-          .all(since) as Record<string, unknown>[]
+        read((db) =>
+          db.prepare('SELECT * FROM messages_out WHERE julianday(timestamp) >= julianday(?) ORDER BY seq').all(since),
+        ) as Record<string, unknown>[]
       ).map((row) =>
         parseOutboundRecord({
           id: row.id,
@@ -425,12 +428,12 @@ export function wrapSqliteOutbound(
         }),
       ),
     getOutboundMessage: (id) => {
-      const row = readable().prepare('SELECT * FROM messages_out WHERE id = ?').get(id);
+      const row = read((db) => db.prepare('SELECT * FROM messages_out WHERE id = ?').get(id));
       return row === undefined ? undefined : outboundMessage(row);
     },
-    getTerminalProcessingAcks: () => getTerminalProcessingAcks(readable()),
+    getTerminalProcessingAcks: () => read((db) => getTerminalProcessingAcks(db)),
     getProcessingClaims: () =>
-      getProcessingClaims(readable()).map((row) => {
+      read(getProcessingClaims).map((row) => {
         const record = parseProcessingAckRecord({
           messageId: row.message_id,
           status: 'processing',
@@ -440,7 +443,7 @@ export function wrapSqliteOutbound(
       }),
     deleteOrphanProcessingClaims: () => deleteOrphanProcessingClaims(writable()),
     getContainerState: () => {
-      const row = getContainerState(readable());
+      const row = read(getContainerState);
       if (!row) return null;
       const record = parseContainerRecord({
         currentTool: row.current_tool,
@@ -455,7 +458,7 @@ export function wrapSqliteOutbound(
       };
     },
     getDueMessages: (excludeIds) =>
-      getDueOutboundMessages(readable())
+      read((db) => getDueOutboundMessages(db))
         .filter((row) => !excludeIds?.has(String(row.id)))
         .map(deliveryMessage),
     writeDirect: async (message) => {
@@ -476,9 +479,9 @@ export function wrapSqliteOutbound(
     },
     getOutboundHistory: (limit) =>
       (
-        readable()
-          .prepare('SELECT id, timestamp, kind, content FROM messages_out ORDER BY seq DESC LIMIT ?')
-          .all(limit) as Array<MailboxHistoryMessage & { id: string }>
+        read((db) =>
+          db.prepare('SELECT id, timestamp, kind, content FROM messages_out ORDER BY seq DESC LIMIT ?').all(limit),
+        ) as Array<MailboxHistoryMessage & { id: string }>
       ).map(({ id, ...row }) => ({
         ...row,
         timestamp: sqliteTimestamp(row.timestamp),
@@ -486,24 +489,43 @@ export function wrapSqliteOutbound(
       })),
     getTopLevelOutbound: (limit) =>
       (
-        readable()
-          .prepare(
-            "SELECT id, timestamp, content FROM messages_out WHERE kind NOT IN ('system','task_log') " +
-              "AND (channel_type IS NULL OR channel_type != 'agent') " +
-              "AND (thread_id IS NULL OR thread_id = '' OR thread_id LIKE '%:') " +
-              'ORDER BY seq DESC LIMIT ?',
-          )
-          .all(limit) as Array<MailboxTimelineMessage & { id: string }>
+        read((db) =>
+          db
+            .prepare(
+              "SELECT id, timestamp, content FROM messages_out WHERE kind NOT IN ('system','task_log') " +
+                "AND (channel_type IS NULL OR channel_type != 'agent') " +
+                "AND (thread_id IS NULL OR thread_id = '' OR thread_id LIKE '%:') " +
+                'ORDER BY seq DESC LIMIT ?',
+            )
+            .all(limit),
+        ) as Array<MailboxTimelineMessage & { id: string }>
       ).map(({ id, ...row }) => ({
         ...row,
         timestamp: sqliteTimestamp(row.timestamp),
         platformMessageId: platformMessageId(id),
       })),
     hasMessagesToOtherAgents: (selfAgentGroupId) =>
-      readable()
-        .prepare("SELECT 1 FROM messages_out WHERE channel_type = 'agent' AND platform_id != ? LIMIT 1")
-        .get(selfAgentGroupId) !== undefined,
+      read((db) =>
+        db
+          .prepare("SELECT 1 FROM messages_out WHERE channel_type = 'agent' AND platform_id != ? LIMIT 1")
+          .get(selfAgentGroupId),
+      ) !== undefined,
   };
+}
+
+/** Runs `query`, possibly more than once, and returns its result. */
+type OutboundReader = <T>(query: (db: Database.Database) => T) => T;
+
+// A VM file share such as Docker Desktop's does not carry the container's SQLite locks to the host, so a read can
+// land mid container write: its live journal then looks like one needing rollback, or a page reads torn. Both clear
+// once the container commits. Its own readInbound does the same for the host's writes.
+const MID_WRITE_ERRORS: ReadonlySet<unknown> = new Set(['SQLITE_READONLY_ROLLBACK', 'SQLITE_CORRUPT']);
+const MID_WRITE_RETRY_MS = 1000;
+const MID_WRITE_BACKOFF_MS = 10;
+const pause = new Int32Array(new SharedArrayBuffer(4));
+
+function isMidWrite(error: unknown): boolean {
+  return error instanceof Error && 'code' in error && MID_WRITE_ERRORS.has(error.code);
 }
 
 // Closed sessions can outlive their containers. Evicting a hint costs one full scan.
@@ -513,6 +535,8 @@ export class SqliteAgentMailbox implements AgentMailbox {
   /** Inbound DB paths whose legacy-shape migrations already ran this process. */
   private readonly migrated = new Set<string>();
   private readonly settledThrough = new Map<string, { seq: number; id: string }>();
+  /** Outbound files whose write did not settle in time. They are read without waiting, so a stuck one never holds up the host again. */
+  private readonly unsettled = new Set<string>();
 
   async exists(key: MailboxSessionKey): Promise<boolean> {
     return fs.existsSync(sessionMailboxPath(key, 'inbound')) && fs.existsSync(sessionMailboxPath(key, 'outbound'));
@@ -530,6 +554,7 @@ export class SqliteAgentMailbox implements AgentMailbox {
     const inbound = sessionMailboxPath(key, 'inbound');
     this.migrated.delete(inbound);
     this.settledThrough.delete(inbound);
+    this.unsettled.delete(sessionMailboxPath(key, 'outbound'));
     for (const side of ['inbound', 'outbound'] as const) {
       const db = sessionMailboxPath(key, side);
       for (const suffix of ['', '-journal', '-shm', '-wal']) fs.rmSync(`${db}${suffix}`, { force: true });
@@ -600,8 +625,28 @@ export class SqliteAgentMailbox implements AgentMailbox {
     const inbound = openInboundDb(inboundPath);
     let outbound: Database.Database | undefined;
     let outboundWriter: Database.Database | undefined;
-    const readableOutbound = () => (outbound ??= openOutboundDb(sessionMailboxPath(key, 'outbound')));
-    const writableOutbound = () => (outboundWriter ??= openOutboundDbRw(sessionMailboxPath(key, 'outbound')));
+    const outboundPath = sessionMailboxPath(key, 'outbound');
+    const readOutbound: OutboundReader = (query) => {
+      const deadline = Date.now() + (this.unsettled.has(outboundPath) ? 0 : MID_WRITE_RETRY_MS);
+      for (;;) {
+        try {
+          const result = query((outbound ??= openOutboundDb(outboundPath)));
+          this.unsettled.delete(outboundPath);
+          return result;
+        } catch (error) {
+          if (!isMidWrite(error)) throw error;
+          // Pages this connection already holds may be torn.
+          outbound?.close();
+          outbound = undefined;
+          if (Date.now() >= deadline) {
+            this.unsettled.add(outboundPath);
+            throw error;
+          }
+        }
+        Atomics.wait(pause, 0, 0, MID_WRITE_BACKOFF_MS);
+      }
+    };
+    const writableOutbound = () => (outboundWriter ??= openOutboundDbRw(outboundPath));
     try {
       if (!this.migrated.has(inboundPath)) {
         migrateMessagesInTable(inbound);
@@ -615,25 +660,27 @@ export class SqliteAgentMailbox implements AgentMailbox {
       // two-DB split exists to avoid exactly that cross-mount coupling.
       return await action({
         ...wrapSqliteInbound(inbound),
-        ...wrapSqliteOutbound(readableOutbound, writableOutbound, undefined, inbound),
-        syncProcessingAcks: () => syncProcessingAcks(inbound, readableOutbound()),
-        getPendingDeliveries: () => this.pendingDeliveries(inbound, readableOutbound()),
+        ...wrapSqliteOutbound(readOutbound, writableOutbound, undefined, inbound),
+        syncProcessingAcks: () => readOutbound((db) => syncProcessingAcks(inbound, db)),
+        getPendingDeliveries: () => readOutbound((db) => this.pendingDeliveries(inbound, db)),
         getLatestDeliveredAgentReport: (targetAgentGroupId) => {
           const delivered = inbound.prepare(
             "SELECT 1 FROM delivered WHERE message_out_id = ? AND status = 'delivered' AND platform_message_id IS NOT NULL",
           );
-          const rows = readableOutbound()
-            .prepare(
-              "SELECT id, timestamp, kind, content FROM messages_out WHERE channel_type = 'agent' AND platform_id = ? AND kind = 'chat' ORDER BY seq DESC",
-            )
-            .iterate(targetAgentGroupId);
-          // A for-of return closes the SQLite iterator before this session closes its DBs.
-          for (const value of rows) {
-            const row = value as { id: string; timestamp: string; kind: string; content: string };
-            if (delivered.get(row.id))
-              return { timestamp: sqliteTimestamp(row.timestamp), kind: row.kind, content: row.content };
-          }
-          return undefined;
+          return readOutbound((outbound) => {
+            const rows = outbound
+              .prepare(
+                "SELECT id, timestamp, kind, content FROM messages_out WHERE channel_type = 'agent' AND platform_id = ? AND kind = 'chat' ORDER BY seq DESC",
+              )
+              .iterate(targetAgentGroupId);
+            // A for-of return closes the SQLite iterator before this session closes its DBs.
+            for (const value of rows) {
+              const row = value as { id: string; timestamp: string; kind: string; content: string };
+              if (delivered.get(row.id))
+                return { timestamp: sqliteTimestamp(row.timestamp), kind: row.kind, content: row.content };
+            }
+            return undefined;
+          });
         },
       });
     } finally {

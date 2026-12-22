@@ -116,11 +116,7 @@ describe('SQLite mailbox canonical serialization', () => {
     let sequence = 0;
     const nextSequence = () => (sequence += 2);
     const inbound = wrapSqliteInbound(inboundDb, nextSequence);
-    const outbound = wrapSqliteOutbound(
-      () => outboundDb,
-      () => outboundDb,
-      nextSequence,
-    );
+    const outbound = wrapSqliteOutbound(outboundDb, () => outboundDb, nextSequence);
 
     await inbound.insertMessage({
       id: 'in-1',
