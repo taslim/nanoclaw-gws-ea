@@ -29,11 +29,12 @@ describe('the diagnostics catalog', () => {
           "log.error('The poll failed', { err });\n" +
           'log.warn(`Mail from ${sender} waits`);\n' +
           "options.log.warn(late ? 'It is late' : 'It is ' + 'early');\n" +
-          "log.info('Started');\n",
+          "log.info('Started');\n" +
+          "const sweep = retriedWork('The sweep failed');\n",
         'src/a.test.ts': "log.error('Only a test says this');\n",
       }),
     );
-    expect(catalog.texts).toEqual(['It is early', 'It is late', 'The poll failed']);
+    expect(catalog.texts).toEqual(['It is early', 'It is late', 'The poll failed', 'The sweep failed']);
   });
 
   it('lists codes of two or more words, never a single word', async () => {
