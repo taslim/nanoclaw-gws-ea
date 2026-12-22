@@ -345,11 +345,15 @@ shows it. The assistant neither reads nor answers there. Choosing another
 assistant creates a new space under it and leaves the old one for you to delete.
 
 A scheduled job checks every assistant every five minutes, outside all of them, so
-it also reports an assistant that has stopped. It posts one message when:
+it also reports an assistant that has stopped. It posts one message when something
+was lost, or is still broken a minute after the check found it:
 
 - an assistant's service, host, Google sign-in, inbox or replies stop working;
 - its credential gateway is down, so it cannot start work;
-- the host logs an error, or the same warning keeps coming back;
+- the host keeps failing at work it tries again by itself, such as starting a
+  session or reading its messages;
+- the host logs an error, which means it gave something up;
+- the same warning keeps coming back, or the host keeps crashing;
 - one tool keeps answering with the same refusal;
 - an agent says it emailed someone and the host has no record of the email.
 
@@ -359,11 +363,11 @@ more. An assistant turned off with `gws-ea stop` is not reported, nor is one bei
 updated; one that a failed update left stopped is. `gws-ea alerts` and `gws-ea status` list what is still open and warn when
 the checks themselves have stopped.
 
-A gateway that is down is announced by the first check that finds it so; the other
-health checks wait for a second. One that drops and recovers between two checks,
-as when Docker restarts, is not announced unless it keeps happening. The exception is
-a drop that a running conversation runs into before the host has noticed the gateway
-is down: that is logged as an error, so it is announced even if the gateway recovers.
+When a check finds something newly broken, it waits a minute and looks again, and
+announces only what is still broken. So a gateway that drops and recovers, as when
+Docker restarts, is not announced unless it keeps happening. An error is announced
+by the check that reads it: what the host gave up on does not come back.
+`gws-ea status --details` names the work a host is trying again right now.
 
 Alerts cannot reach you while the machine is offline, asleep or logging out, which
 a macOS update can draw out, or while the chosen assistant's own Google sign-in is

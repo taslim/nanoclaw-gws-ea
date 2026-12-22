@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { processLock } from '../../community-portal/process-lock.js';
 import { CATALOG_FILE } from '../../diagnostics/catalog.js';
 import { resolveControlPlanePaths, type ControlPlanePaths } from '../paths.js';
-import type { AssistantHealth, ServiceState } from '../status.js';
+import type { AssistantHealth, HostFacts, ServiceState } from '../status.js';
 import { createdAssistant, FakeGoogle, OPERATOR_USER } from '../testing/alerts-fixture.js';
 import { LISTED_TEXT, writeRecords, writeReleaseCatalog } from '../testing/diagnostics-fixture.js';
 import { chooseOperatorAssistant, recordAlertsReady, turnAlertsOff } from './config.js';
@@ -25,6 +25,7 @@ interface Vitals {
   readonly whatsapp?: 'connected' | 'needs-relink';
   readonly updating?: boolean;
   readonly gateway?: 'open' | 'closed';
+  readonly failing?: HostFacts['failing'];
 }
 
 function health({
@@ -32,6 +33,7 @@ function health({
   whatsapp = 'connected',
   updating = false,
   gateway = 'open',
+  failing = [],
 }: Vitals = {}): AssistantHealth {
   const running = service === 'running';
   return {
@@ -50,11 +52,12 @@ function health({
       : {
           host:
             gateway === 'open'
-              ? { ...ok, gateway: { state: gateway } }
+              ? { ...ok, gateway: { state: gateway }, failing }
               : {
                   status: 'degraded',
                   reason: 'Private words of a probe',
                   gateway: { state: gateway, since: '2026-11-02T08:58:00.000Z' },
+                  failing,
                 },
           chat: {
             ...ok,
@@ -90,6 +93,9 @@ let paths: ControlPlanePaths;
 let google: FakeGoogle;
 let now: number;
 let vitals: Map<string, Vitals>;
+let waits: number[];
+/** What happens in the minute between the two looks. */
+let meanwhile: () => void;
 
 beforeEach(async () => {
   root = await mkdtemp(path.join('/tmp', 'gws-ea-pass-'));
@@ -99,6 +105,8 @@ beforeEach(async () => {
   vi.stubGlobal('fetch', google.fetch);
   now = Date.parse('2026-11-02T09:00:00.000Z');
   vitals = new Map();
+  waits = [];
+  meanwhile = () => undefined;
 });
 
 afterEach(async () => {
@@ -125,7 +133,13 @@ async function pass(): Promise<AlertsPass> {
   return runAlertsPass(paths, {
     observeHealth: async (id) => health(vitals.get(id)),
     now: () => new Date(now),
+    wait,
   });
+}
+
+async function wait(ms: number): Promise<void> {
+  waits.push(ms);
+  meanwhile();
 }
 
 const at = (): string => new Date(now + 1000).toISOString();
@@ -165,16 +179,15 @@ describe('an alerts pass', () => {
     ]);
   }, 30_000);
 
-  it('says at once that a gateway is down, and nothing of one that came back before the pass', async () => {
+  it('says a minute later that a gateway is still down, and does not wait again while it stays down', async () => {
     const juno = await assistant('Juno');
     await alertThrough(juno);
     await pass();
-    await failed(juno, { level: 'warn' });
-    await pass();
-    expect(texts()).toEqual([]);
+    expect(waits).toEqual([]);
 
     vitals.set(juno, { gateway: 'closed' });
     await pass();
+    expect(waits).toEqual([60_000]);
     expect(texts()).toEqual([
       [
         `<${OPERATOR_USER}> New`,
@@ -182,6 +195,66 @@ describe('an alerts pass', () => {
         `  \`gws-ea status --details --id ${juno}\``,
       ].join('\n'),
     ]);
+
+    await pass();
+    expect(waits).toHaveLength(1);
+    expect(google.posted).toHaveLength(1);
+  });
+
+  it('says and remembers nothing of a gateway that came back within the minute', async () => {
+    const juno = await assistant('Juno');
+    await alertThrough(juno);
+    vitals.set(juno, { gateway: 'closed' });
+    meanwhile = () => vitals.set(juno, {});
+    expect(await pass()).toEqual({ state: 'completed', announced: 0, unread: [] });
+    expect(await observeAlerts(paths, new Date(now))).toMatchObject({ problems: [] });
+  });
+
+  it('names work the host keeps failing at once for all assistants, and says when it is over', async () => {
+    const [juno, remy] = [await assistant('Juno'), await assistant('Remy')];
+    await alertThrough(juno);
+    const failing = [{ text: LISTED_TEXT, since: '2026-11-02T08:58:00.000Z', attempts: 3, session: SESSION }];
+    vitals.set(juno, { failing });
+    vitals.set(remy, { failing });
+    await pass();
+    vitals.set(juno, {});
+    vitals.set(remy, {});
+    await pass();
+    await pass();
+    expect(texts()).toEqual([
+      [
+        `<${OPERATOR_USER}> New`,
+        `• *Juno*, *Remy*: It keeps trying again, and failing: “${LISTED_TEXT}”`,
+        '  `gws-ea alerts`',
+      ].join('\n'),
+      `Over\n• *Juno*, *Remy*: It keeps trying again, and failing: “${LISTED_TEXT}”`,
+    ]);
+  });
+
+  it.each([
+    [
+      'could not be read',
+      () => {
+        throw new Error('Private words of a failure');
+      },
+    ],
+    ['began to change', () => health({ updating: true })],
+  ])('still says what was lost when the assistant %s at the second look', async (_what, second) => {
+    const juno = await assistant('Juno');
+    await alertThrough(juno);
+    await pass();
+    await failed(juno);
+    now += PASS;
+    let looks = 0;
+    await runAlertsPass(paths, {
+      observeHealth: async () => (looks++ === 0 ? health({ whatsapp: 'needs-relink' }) : second()),
+      now: () => new Date(now),
+      wait,
+    });
+    expect(looks).toBe(2);
+    expect(texts()).toHaveLength(1);
+    expect(texts()[0]).toContain(LISTED_TEXT);
+    expect(texts()[0]).not.toContain('WhatsApp');
   });
 
   it('still reports through an assistant that is turned off', async () => {
@@ -214,10 +287,9 @@ describe('an alerts pass', () => {
 
     google.postRefusal = undefined;
     await pass();
-    await pass();
-    expect(google.posted).toHaveLength(2);
+    expect(google.posted).toHaveLength(1);
     expect(texts()[0]).toContain(LISTED_TEXT);
-    expect(texts()[1]).toContain('WhatsApp is signed out.');
+    expect(texts()[0]).toContain('WhatsApp is signed out.');
     expect(await observeAlerts(paths, new Date(now))).toMatchObject({
       posting_failure: null,
       problems: [
@@ -274,6 +346,7 @@ describe('an alerts pass', () => {
         return health();
       },
       now: () => new Date(now),
+      wait,
     });
     expect(outcome).toEqual({ state: 'completed', announced: 1, unread: [remy] });
   });
@@ -338,6 +411,25 @@ describe('an alerts pass', () => {
     expect(await pass()).toMatchObject({ state: 'completed', announced: 0 });
     await failed(juno);
     expect(await pass()).toMatchObject({ announced: 1 });
+  });
+
+  it('keeps what was open in a state file from before failing work was known', async () => {
+    const juno = await assistant('Juno');
+    await alertThrough(juno);
+    vitals.set(juno, { whatsapp: 'needs-relink' });
+    await pass();
+    const file = alertsFile(paths, 'state.json');
+    const { problems } = JSON.parse(await readFile(file, 'utf8')) as { problems: unknown[] };
+    expect(problems).toEqual([
+      {
+        instance_id: juno,
+        state: 'open',
+        subject: { signal: 'health', condition: 'whatsapp_signed_out' },
+        opened_at: new Date(now).toISOString(),
+        good_passes: 0,
+      },
+    ]);
+    expect(await pass()).toMatchObject({ announced: 0 });
   });
 
   it('says when the checks have stopped', async () => {

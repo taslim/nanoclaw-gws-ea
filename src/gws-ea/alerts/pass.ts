@@ -12,15 +12,24 @@ import { loadInstanceRuntimeConfig } from '../service.js';
 import type { AssistantHealth } from '../status.js';
 import { alertsChat, alertsFailure, CHAT } from './chat.js';
 import { readAlertsChoice, type AlertsChoice } from './config.js';
-import { healthReading } from './health.js';
+import { confirmedReading, healthReading } from './health.js';
 import { alertMessage } from './message.js';
 import { assistantNames } from './names.js';
-import { advanceProblems, steadyRun, type Announcement, type AssistantReading } from './problems.js';
+import {
+  advanceProblems,
+  findsNews,
+  steadyRun,
+  type Announcement,
+  type AssistantReading,
+  type HealthReading,
+} from './problems.js';
 import { alertsFile, readAlertsState, writeAlertsState, type AlertsState, type WatchedAssistant } from './state.js';
+import { SECOND_LOOK_MS } from './thresholds.js';
 
 export interface AlertsPassDependencies {
   readonly observeHealth: (instanceId: string) => Promise<AssistantHealth>;
   readonly now: () => Date;
+  readonly wait: (ms: number) => Promise<void>;
 }
 
 export type AlertsPass =
@@ -51,10 +60,10 @@ async function look(
   { observeHealth }: AlertsPassDependencies,
 ): Promise<Look> {
   const health = await observeHealth(instanceId);
-  const reading = healthReading(health);
   const layout = paths.instanceLayout(instanceId);
   const directory = recordDirectory(layout);
   const catalog = await catalogOf(layout);
+  const reading = healthReading(health, catalog);
   const position = before?.position ?? recordEnd(directory, now);
   // At first sight only the place to read on from is taken, so a pass that cannot post loses nothing read.
   const { records, next } =
@@ -73,6 +82,37 @@ async function look(
 
 /** An assistant that cannot be read keeps its problems as they are, and hides no other's. */
 const UNREAD: AssistantReading = { records: [], health: { state: 'changing' }, steady: null };
+
+/** Looks again at each assistant with something newly wrong, so only what is still wrong a minute later is announced. */
+async function lookAgain(
+  paths: ControlPlanePaths,
+  previous: AlertsState,
+  readings: Map<string, AssistantReading>,
+  firstAt: Date,
+  { observeHealth, wait }: AlertsPassDependencies,
+): Promise<readonly string[]> {
+  const doubtful = [...readings].filter(([id, { health }]) => findsNews(previous.problems, id, health));
+  if (doubtful.length === 0) return [];
+  await wait(SECOND_LOOK_MS);
+  const unread: string[] = [];
+  await Promise.all(
+    doubtful.map(async ([instanceId, first]) => {
+      let health: HealthReading = UNREAD.health;
+      try {
+        const second = healthReading(
+          await observeHealth(instanceId),
+          await catalogOf(paths.instanceLayout(instanceId)),
+        );
+        health = confirmedReading(first.health, second, firstAt);
+        // eslint-disable-next-line no-catch-all/no-catch-all -- What the first look read in the record is still announced.
+      } catch {
+        unread.push(instanceId);
+      }
+      readings.set(instanceId, { ...first, health });
+    }),
+  );
+  return unread;
+}
 
 async function post(
   paths: ControlPlanePaths,
@@ -113,6 +153,7 @@ async function runLocked(
       }
     }),
   );
+  unread.push(...(await lookAgain(paths, previous, readings, now, dependencies)));
   const pass = previous.pass + 1;
   const { problems, announcements } = advanceProblems(previous.problems, { now, pass, assistants: readings });
   if (announcements.length > 0) {

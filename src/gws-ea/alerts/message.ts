@@ -27,10 +27,11 @@ const CLAIMS: ReadonlyMap<string, string> = new Map([
 
 const SEVERITY: Readonly<Record<ProblemSubject['signal'], number>> = {
   health: 0,
-  error: 1,
-  claim: 2,
-  refusal: 3,
-  warning: 4,
+  failing: 1,
+  error: 2,
+  claim: 3,
+  refusal: 4,
+  warning: 5,
 };
 
 function times({ count, code }: Sightings): string {
@@ -43,6 +44,10 @@ function words(subject: ProblemSubject, seen?: Sightings): string {
   switch (subject.signal) {
     case 'health':
       return HEALTH[subject.condition].words;
+    case 'failing': {
+      const work = subject.text === UNLISTED ? 'its text not shown here' : `“${subject.text}”`;
+      return `It keeps trying again, and failing: ${work}`;
+    }
     case 'error':
     case 'warning': {
       const kind = subject.signal === 'error' ? 'Error' : 'Warning';
@@ -71,7 +76,11 @@ function dayBefore(time: string): string {
 /** The command that repairs it, or shows more. */
 export function problemCommand(problem: OpenProblem): readonly string[] {
   const id = ['--id', problem.instance_id];
-  if (!('seen' in problem)) return ['gws-ea', ...HEALTH[problem.subject.condition].command, ...id];
+  if (!('seen' in problem)) {
+    if (!('session' in problem)) return ['gws-ea', ...HEALTH[problem.subject.condition].command, ...id];
+    const { session } = problem;
+    return ['gws-ea', ...(session === null ? ['status', '--details'] : ['logs', '--session', session]), ...id];
+  }
   const { session, last_at: lastAt } = problem.seen;
   return [
     'gws-ea',

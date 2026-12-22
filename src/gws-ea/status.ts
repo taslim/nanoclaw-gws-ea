@@ -20,6 +20,7 @@ import { createHash } from 'node:crypto';
 import { errorCode, isErrno } from '../community-portal/errors.js';
 import { getInstallScopedNames } from '../install-slug.js';
 import type { ProviderTurnCause } from '../mailbox/model.js';
+import type { FailingWork } from '../retried-work.js';
 import { browserAvailability } from '../modules/gws-ea-browser/availability.js';
 import path from 'node:path';
 import {
@@ -323,6 +324,8 @@ export type HostGateway = { readonly state: 'open' } | { readonly state: 'closed
 export interface HostFacts {
   /** Null when the host does not answer, or is from a release that does not say. */
   readonly gateway: HostGateway | null;
+  /** The work the host tries again by itself and that is failing now. Null like `gateway`. */
+  readonly failing: readonly FailingWork[] | null;
 }
 
 export interface AssistantProbes {
@@ -831,22 +834,34 @@ function hostGateway(status: unknown): HostGateway | null {
   return state === 'closed' && closedSince !== undefined ? { state, since: closedSince } : null;
 }
 
+function hostFailing(status: unknown): readonly FailingWork[] | null {
+  if (!isRecord(status) || !Array.isArray(status.failing)) return null;
+  return status.failing.flatMap((entry: unknown): FailingWork[] => {
+    if (!isRecord(entry) || typeof entry.text !== 'string' || typeof entry.attempts !== 'number') return [];
+    const since = canonicalTimestamp(entry.since);
+    if (since === undefined) return [];
+    return [{ text: entry.text, since, attempts: entry.attempts, session: optionalString(entry.session) ?? null }];
+  });
+}
+
 async function hostProbe({ context, reservation }: Subject): Promise<ProbeResult & HostFacts> {
   if (!context.hostStatus) throw new Unobservable(`${LAUNCHER_REQUIRED}'s host status helpers.`);
-  let gateway: HostGateway | null;
+  let facts: HostFacts;
   try {
-    gateway = hostGateway(await context.hostStatus.queryHost(context.paths.checkoutRoot(reservation.instance_id)));
+    const status = await context.hostStatus.queryHost(context.paths.checkoutRoot(reservation.instance_id));
+    facts = { gateway: hostGateway(status), failing: hostFailing(status) };
     // eslint-disable-next-line no-catch-all/no-catch-all -- Upstream queryHost reports every failure as a plain Error meaning the host is not answering.
   } catch (error) {
     return {
       status: 'degraded',
       reason: `The host is unreachable: ${redact(hostErrorMessage(error, reservation.instance_id))}`,
       gateway: null,
+      failing: null,
     };
   }
-  return gateway?.state === 'closed'
-    ? { status: 'degraded', reason: 'It cannot start work: its credential gateway is down.', gateway }
-    : { ...OK, gateway };
+  return facts.gateway?.state === 'closed'
+    ? { status: 'degraded', reason: 'It cannot start work: its credential gateway is down.', ...facts }
+    : { ...OK, ...facts };
 }
 
 async function chatProbe({ reservation, runtime: record, observers }: Subject): Promise<ProbeResult & ChatFacts> {
@@ -1402,7 +1417,7 @@ async function findReservation(paths: ControlPlanePaths, instanceId: string): Pr
 
 async function observeWatched(subject: Subject, service: ServiceFacts): Promise<WatchedProbes> {
   const [host, chat, onecli, whatsapp, inbox, workspace, delivery] = await Promise.all([
-    probe<HostFacts>(() => hostProbe(subject), { gateway: null }),
+    probe<HostFacts>(() => hostProbe(subject), { gateway: null, failing: null }),
     probe<ChatFacts>(() => chatProbe(subject), {
       consumer_connected: null,
       last_pull_at: null,
@@ -1864,8 +1879,14 @@ function probeDetail(name: (typeof PROBE_NAMES)[number], probes: AssistantProbes
       ].join('; ');
     }
     case 'host': {
-      const { gateway } = probes.host;
-      return gateway?.state === 'closed' ? `Down since ${formatLocalTime(gateway.since, timezone)}.` : '';
+      const { gateway, failing } = probes.host;
+      return [
+        ...(gateway?.state === 'closed' ? [`Down since ${formatLocalTime(gateway.since, timezone)}.`] : []),
+        ...(failing ?? []).map(
+          ({ text, since, attempts }) =>
+            `Trying again since ${formatLocalTime(since, timezone)}: “${text}” (${attempts === 1 ? 'failed once' : `failed ${attempts} times`}).`,
+        ),
+      ].join(' ');
     }
     case 'onecli':
     case 'principal':

@@ -5,9 +5,8 @@
 import { UNLISTED, type DiagnosticRecord } from '../../diagnostics/record.js';
 import {
   CLAIM_CODES,
+  CLEARING_PASSES,
   FAILED_STATUSES,
-  HEALTH_PASSES,
-  OPENS_AT_ONCE,
   ORDINARY_CODES,
   QUIET_MS,
   REFUSALS,
@@ -32,6 +31,8 @@ export type HealthCondition = (typeof HEALTH_CONDITIONS)[number];
 /** What a problem is about. Two entries with the same facts are the same problem. */
 export type ProblemSubject =
   | { readonly signal: 'health'; readonly condition: HealthCondition }
+  /** Work the host tries again by itself, which keeps failing. */
+  | { readonly signal: 'failing'; readonly text: string }
   /** `at` tells apart texts that may not be shown. */
   | { readonly signal: 'error' | 'warning'; readonly text: string; readonly at: string | null }
   | { readonly signal: 'claim'; readonly code: string }
@@ -53,8 +54,10 @@ interface ProblemBase {
   readonly instance_id: string;
 }
 
-type RecordedSubject = Exclude<ProblemSubject, { readonly signal: 'health' }>;
 type HealthSubject = Extract<ProblemSubject, { readonly signal: 'health' }>;
+type FailingSubject = Extract<ProblemSubject, { readonly signal: 'failing' }>;
+type ObservedSubject = HealthSubject | FailingSubject;
+type RecordedSubject = Exclude<ProblemSubject, ObservedSubject>;
 
 export type Problem = ProblemBase &
   (
@@ -75,18 +78,25 @@ export type Problem = ProblemBase &
         /** Entries an hour when the operator was last told. */
         readonly announced_rate: number;
       }
-    | { readonly state: 'watching'; readonly subject: HealthSubject; readonly bad_passes: number }
     | {
         readonly state: 'open';
         readonly subject: HealthSubject;
         readonly opened_at: string;
         readonly good_passes: number;
       }
+    | {
+        readonly state: 'open';
+        readonly subject: FailingSubject;
+        readonly opened_at: string;
+        readonly good_passes: number;
+        /** A session it happened in, where the host names one. */
+        readonly session: string | null;
+      }
   );
 
 export type OpenProblem = Extract<Problem, { readonly state: 'open' }>;
 type RecordedProblem = Extract<Problem, { readonly seen: Sightings }>;
-type HealthProblem = Exclude<Problem, RecordedProblem>;
+type ObservedProblem = Exclude<Problem, RecordedProblem>;
 
 export interface Announcement {
   readonly change: 'opened' | 'worse' | 'cleared';
@@ -99,9 +109,25 @@ export interface SteadyRun {
   readonly since: string;
 }
 
+/** `unconfirmed` is wrong at one look only: it opens nothing, and keeps open what is. */
+export type Verdict = 'good' | 'unconfirmed' | 'bad';
+
+export interface FailingRun {
+  readonly since: string;
+  readonly attempts: number;
+  readonly session: string | null;
+  readonly confirmed: boolean;
+}
+
 export type HealthReading =
-  /** A condition that could not be checked is absent, and changes nothing. */
-  | { readonly state: 'observed'; readonly conditions: ReadonlyMap<HealthCondition, 'good' | 'bad'> }
+  | {
+      readonly state: 'observed';
+      /** A condition that could not be checked is absent, and changes nothing. */
+      readonly conditions: ReadonlyMap<HealthCondition, Verdict>;
+      readonly gatewayClosedSince: string | null;
+      /** By text. Null when the host does not say, which changes nothing; work it does not name is fine. */
+      readonly failing: ReadonlyMap<string, FailingRun> | null;
+    }
   /** Being updated, rolled back or removed. */
   | { readonly state: 'changing' }
   | { readonly state: 'off' };
@@ -131,7 +157,8 @@ function subjectOf(record: DiagnosticRecord): RecordedSubject | undefined {
   switch (record.kind) {
     case 'log':
       return {
-        signal: record.level === 'warn' ? 'warning' : 'error',
+        // A host that crashed is started again; one that stays down is a health condition.
+        signal: record.level === 'error' ? 'error' : 'warning',
         text: record.text,
         at: record.text === UNLISTED ? (record.at ?? null) : null,
       };
@@ -155,6 +182,8 @@ function keyOf(instanceId: string, subject: ProblemSubject): string {
   switch (subject.signal) {
     case 'health':
       return JSON.stringify([instanceId, 'health', subject.condition]);
+    case 'failing':
+      return JSON.stringify([instanceId, 'failing', subject.text]);
     case 'error':
     case 'warning':
       return JSON.stringify([instanceId, subject.signal, subject.text, subject.at]);
@@ -277,28 +306,59 @@ function stepRecorded(
   return { problem: remembered ? watching : undefined };
 }
 
-function stepHealth(
+/** What a look says of a subject; undefined when it says nothing. */
+function verdictOf(subject: ObservedSubject, health: HealthReading): Verdict | undefined {
+  if (health.state !== 'observed') return undefined;
+  if (subject.signal === 'health') return health.conditions.get(subject.condition);
+  const run = health.failing?.get(subject.text);
+  if (run) return run.confirmed ? 'bad' : 'unconfirmed';
+  return health.failing === null ? undefined : 'good';
+}
+
+function stepObserved(
   instanceId: string,
-  subject: HealthSubject,
-  previous: HealthProblem | undefined,
+  subject: ObservedSubject,
+  previous: ObservedProblem | undefined,
   health: HealthReading,
   now: Date,
 ): Step {
   if (health.state === 'off') return { problem: undefined };
-  const reading = health.state === 'observed' ? health.conditions.get(subject.condition) : undefined;
-  if (reading === undefined) return { problem: previous };
-  if (previous?.state === 'open') {
-    if (reading === 'bad') return { problem: { ...previous, good_passes: 0 } };
+  const verdict = verdictOf(subject, health);
+  if (previous) {
+    if (verdict === undefined) return { problem: previous };
+    if (verdict !== 'good') return { problem: { ...previous, good_passes: 0 } };
     const problem = { ...previous, good_passes: previous.good_passes + 1 };
-    return problem.good_passes >= HEALTH_PASSES
+    return problem.good_passes >= CLEARING_PASSES
       ? { problem: undefined, announcement: { change: 'cleared', problem } }
       : { problem };
   }
-  if (reading === 'good') return { problem: undefined };
-  const badPasses = (previous?.bad_passes ?? 0) + 1;
-  return badPasses >= (OPENS_AT_ONCE.has(subject.condition) ? 1 : HEALTH_PASSES)
-    ? opened({ instance_id: instanceId, state: 'open', subject, opened_at: now.toISOString(), good_passes: 0 })
-    : { problem: { instance_id: instanceId, state: 'watching', subject, bad_passes: badPasses } };
+  if (verdict !== 'bad') return { problem: undefined };
+  const begun = { instance_id: instanceId, state: 'open', opened_at: now.toISOString(), good_passes: 0 } as const;
+  if (subject.signal === 'health') return opened({ ...begun, subject });
+  const session = health.state === 'observed' ? health.failing?.get(subject.text)?.session : undefined;
+  return opened({ ...begun, subject, session: session ?? null });
+}
+
+/** Everything a look found wrong. */
+function wrong(health: HealthReading): ObservedSubject[] {
+  if (health.state !== 'observed') return [];
+  return [
+    ...[...health.conditions].flatMap(([condition, verdict]): ObservedSubject[] =>
+      verdict === 'good' ? [] : [{ signal: 'health', condition }],
+    ),
+    ...[...(health.failing ?? new Map<string, FailingRun>()).keys()].map((text): ObservedSubject => ({
+      signal: 'failing',
+      text,
+    })),
+  ];
+}
+
+/** Whether the look found anything wrong that is not an open problem already. */
+export function findsNews(previous: readonly Problem[], instanceId: string, health: HealthReading): boolean {
+  const open = new Set(
+    previous.flatMap((problem) => (problem.state === 'open' ? [keyOf(problem.instance_id, problem.subject)] : [])),
+  );
+  return wrong(health).some((subject) => !open.has(keyOf(instanceId, subject)));
 }
 
 /** Problems of an assistant that is gone from `assistants` are forgotten without a word. */
@@ -309,13 +369,15 @@ export function advanceProblems(previous: readonly Problem[], input: PassInput):
     const subjects = new Map<string, RecordedSubject>();
     const known = new Map<string, RecordedProblem>();
     const entries = new Map<string, DiagnosticRecord[]>();
-    const health = new Map<HealthCondition, HealthProblem>();
+    const observed = new Map<string, ObservedProblem>();
+    const looked = new Map(wrong(reading.health).map((subject) => [keyOf(instanceId, subject), subject]));
     for (const problem of own) {
+      const key = keyOf(instanceId, problem.subject);
       if (!('seen' in problem)) {
-        health.set(problem.subject.condition, problem);
+        observed.set(key, problem);
+        looked.set(key, problem.subject);
         continue;
       }
-      const key = keyOf(instanceId, problem.subject);
       subjects.set(key, problem.subject);
       known.set(key, problem);
     }
@@ -326,10 +388,8 @@ export function advanceProblems(previous: readonly Problem[], input: PassInput):
       subjects.set(key, subject);
       entries.set(key, [...(entries.get(key) ?? []), record]);
     }
-    for (const condition of HEALTH_CONDITIONS) {
-      steps.push(
-        stepHealth(instanceId, { signal: 'health', condition }, health.get(condition), reading.health, input.now),
-      );
+    for (const [key, subject] of looked) {
+      steps.push(stepObserved(instanceId, subject, observed.get(key), reading.health, input.now));
     }
     for (const [key, subject] of subjects) {
       steps.push(stepRecorded(instanceId, subject, known.get(key), entries.get(key) ?? [], reading, input));

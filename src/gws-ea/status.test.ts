@@ -879,6 +879,7 @@ describe('status', () => {
       status: 'degraded',
       reason: `The host is unreachable: NanoClaw is not running; see gws-ea logs --id ${reservation.instance_id} --errors`,
       gateway: null,
+      failing: null,
     });
     expect(status.probes.main_identity).toMatchObject({ status: 'unknown', agent_group_id: null });
     // Whether Chat receives is the host's to say, so a host that does not answer leaves it unknown.
@@ -888,15 +889,21 @@ describe('status', () => {
     }
   });
 
-  it('reports a host whose credential gateway is down, and since when', async () => {
+  it('reports a host whose credential gateway is down and whose retries fail, and since when', async () => {
     const host = await machine();
     const reservation = await assistant(host, { label: 'alpha', port: 36_001 });
     const since = '2026-09-28T14:12:00.000Z';
+    const failing = { text: 'Session mailbox work failed', since, attempts: 4, session: null };
     const { runtime, output } = command(host, world(reservation));
     const closed: ReadOnlyCommandRuntime = {
       ...runtime,
       hostStatus: {
-        queryHost: async () => ({ pid: 4242, gateway: { state: 'closed', since, reason: 'Why' }, channels: [] }),
+        queryHost: async () => ({
+          pid: 4242,
+          gateway: { state: 'closed', since, reason: 'Why' },
+          failing: [failing, { text: 'Malformed' }],
+          channels: [],
+        }),
         waitForHost: async () => unused(),
       },
     };
@@ -909,17 +916,19 @@ describe('status', () => {
       status: 'degraded',
       reason: 'It cannot start work: its credential gateway is down.',
       gateway: { state: 'closed', since },
+      failing: [failing],
     });
 
     output.stdout.length = 0;
     expect(await runStatusCommand(closed, { ...id, json: false, details: true })).toBe(0);
     expect(output.stdout).toContain(
       '  degraded  host            It cannot start work: its credential gateway is down. ' +
-        `Down since ${formatLocalTime(since, 'America/New_York')}.`,
+        `Down since ${formatLocalTime(since, 'America/New_York')}. ` +
+        `Trying again since ${formatLocalTime(since, 'America/New_York')}: “Session mailbox work failed” (failed 4 times).`,
     );
   });
 
-  it('takes a host from a release that does not report its gateway as answering', async () => {
+  it('takes a host from a release that reports neither its gateway nor its retries as answering', async () => {
     const host = await machine();
     const reservation = await assistant(host, { label: 'alpha', port: 36_001 });
     const { runtime, output } = command(host, world(reservation));
@@ -930,7 +939,7 @@ describe('status', () => {
 
     expect(await runStatusCommand(older, { instanceId: reservation.instance_id, json: true })).toBe(0);
     const result = JSON.parse(output.stdout.join('\n')) as { data: StatusShape };
-    expect(result.data.probes.host).toEqual({ status: 'ok', reason: null, gateway: null });
+    expect(result.data.probes.host).toEqual({ status: 'ok', reason: null, gateway: null, failing: null });
   });
 
   it('reports an assistant turned off as off, its vault and connectors not checked, with start as the next action', async () => {

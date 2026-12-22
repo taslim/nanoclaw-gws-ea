@@ -55,6 +55,8 @@ function isSubject(value: unknown): value is ProblemSubject {
   switch (value.signal) {
     case 'health':
       return HEALTH_CONDITIONS.includes(value.condition as HealthCondition);
+    case 'failing':
+      return typeof value.text === 'string';
     case 'error':
     case 'warning':
       return typeof value.text === 'string' && isTextOrNull(value.at);
@@ -82,20 +84,22 @@ function isSightings(value: unknown): value is Sightings {
 
 function isProblem(value: unknown): value is Problem {
   if (!isRecord(value) || typeof value.instance_id !== 'string' || !isSubject(value.subject)) return false;
-  const health = value.subject.signal === 'health';
-  if (!health && !isSightings(value.seen)) return false;
+  const observed = value.subject.signal === 'health' || value.subject.signal === 'failing';
+  if (!observed && !isSightings(value.seen)) return false;
   switch (value.state) {
     case 'watching':
-      return health
-        ? isCount(value.bad_passes)
-        : Array.isArray(value.times) &&
-            value.times.every(isTime) &&
-            Array.isArray(value.passes) &&
-            value.passes.every(isCount);
+      return (
+        !observed &&
+        Array.isArray(value.times) &&
+        value.times.every(isTime) &&
+        Array.isArray(value.passes) &&
+        value.passes.every(isCount)
+      );
     case 'open':
       return (
         isTime(value.opened_at) &&
-        (health ? isCount(value.good_passes) : isTime(value.announced_at) && isCount(value.announced_rate))
+        (observed ? isCount(value.good_passes) : isTime(value.announced_at) && isCount(value.announced_rate)) &&
+        (value.subject.signal !== 'failing' || isTextOrNull(value.session))
       );
     default:
       return false;
