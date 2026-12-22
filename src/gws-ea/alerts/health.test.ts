@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 
+import { EMPTY_CATALOG } from '../../diagnostics/catalog.js';
+import { UNLISTED } from '../../diagnostics/record.js';
 import type { AssistantHealth } from '../status.js';
-import { healthReading } from './health.js';
+import { confirmedReading, healthReading } from './health.js';
 
 type Watched = NonNullable<AssistantHealth['watched']>;
 
@@ -25,9 +27,13 @@ const ok = { status: 'ok', reason: null } as const;
 const bad = { status: 'degraded', reason: 'Why' } as const;
 const unseen = { status: 'unknown', reason: 'Why' } as const;
 
-const answering = { ...ok, gateway: { state: 'open' } } as const;
-const silent = { ...bad, gateway: null } as const;
-const gatewayDown = { ...bad, gateway: { state: 'closed', since: '2026-11-02T08:58:00.000Z' } } as const;
+const answering = { ...ok, gateway: { state: 'open' }, failing: [] } as const;
+const silent = { ...bad, gateway: null, failing: null } as const;
+const gatewayDown = {
+  ...bad,
+  gateway: { state: 'closed', since: '2026-11-02T08:58:00.000Z' },
+  failing: [],
+} as const;
 const chat = {
   consumer_connected: true,
   last_pull_at: null,
@@ -67,9 +73,9 @@ function health(watched: Partial<Watched> = {}, facts: Partial<AssistantHealth> 
 
 /** The conditions found bad, and those nothing could be said about. */
 function found(observed: AssistantHealth) {
-  const reading = healthReading(observed);
+  const reading = healthReading(observed, EMPTY_CATALOG);
   if (reading.state !== 'observed') return reading.state;
-  return [...reading.conditions].filter(([, verdict]) => verdict === 'bad').map(([condition]) => condition);
+  return [...reading.conditions].filter(([, verdict]) => verdict === 'unconfirmed').map(([condition]) => condition);
 }
 
 describe('reading health for alerts', () => {
@@ -100,7 +106,10 @@ describe('reading health for alerts', () => {
   });
 
   it('says nothing about a check that could not be made', () => {
-    const reading = healthReading(health({ onecli: unseen, host: { ...unseen, gateway: null } }));
+    const reading = healthReading(
+      health({ onecli: unseen, host: { ...unseen, gateway: null, failing: null } }),
+      EMPTY_CATALOG,
+    );
     if (reading.state !== 'observed') throw new Error('A running assistant is observed');
     expect(reading.conditions.has('credentials_unavailable')).toBe(false);
     expect(reading.conditions.has('host_unreachable')).toBe(false);
@@ -127,5 +136,76 @@ describe('reading health for alerts', () => {
     const operation = { state: 'failed', ...update } as const;
     expect(found(health({}, { ...left, operation }))).toEqual(['service_stopped']);
     expect(found(health({}, { ...left, operation, phase: { state: 'fenced' } }))).toEqual(['service_stopped']);
+  });
+});
+
+describe('looking twice', () => {
+  const FIRST = new Date('2026-11-02T09:00:00.000Z');
+  const BEFORE = '2026-11-02T08:58:00.000Z';
+  const BETWEEN = '2026-11-02T09:00:30.000Z';
+  const WORK = 'Session mailbox work failed';
+  const catalog = { ...EMPTY_CATALOG, texts: new Set([WORK]) };
+  const closed = (since: string): Partial<Watched> => ({
+    host: { ...gatewayDown, gateway: { state: 'closed', since } },
+  });
+  const failing = (since: string, attempts: number, text = WORK): Partial<Watched> => ({
+    host: { ...answering, failing: [{ text, since, attempts, session: null }] },
+  });
+
+  function confirmed(first: Partial<Watched>, second: Partial<Watched>): string[] {
+    const reading = confirmedReading(
+      healthReading(health(first), catalog),
+      healthReading(health(second), catalog),
+      FIRST,
+    );
+    if (reading.state !== 'observed') throw new Error('Both looks observed it');
+    return [
+      ...[...reading.conditions].flatMap(([condition, verdict]) => (verdict === 'bad' ? [condition] : [])),
+      ...[...(reading.failing ?? [])].flatMap(([text, run]) => (run.confirmed ? [text] : [])),
+    ];
+  }
+
+  it.each<[string, Partial<Watched>, Partial<Watched>, string[]]>([
+    ['confirms what both looks found', { onecli: bad }, { onecli: bad }, ['credentials_unavailable']],
+    ['drops what the second look found well', { onecli: bad }, {}, []],
+    ['leaves what only the second look found to the next pass', {}, { onecli: bad }, []],
+    ['leaves what the second look could not check to the next pass', { onecli: bad }, { onecli: unseen }, []],
+    ['confirms a gateway closed since before the first look', closed(BEFORE), closed(BEFORE), ['gateway_down']],
+    ['does not take a second drop for one long one', closed(BEFORE), closed(BETWEEN), []],
+    ['confirms work failing since before the first look', failing(BEFORE, 1), failing(BEFORE, 2), [WORK]],
+    ['does not take a second failure for one long one', failing(BEFORE, 9), failing(BETWEEN, 2), []],
+    ['leaves work that has not been tried again to the next pass', failing(BEFORE, 1), failing(BEFORE, 1), []],
+    [
+      'never shows a text the release does not list',
+      failing(BEFORE, 2, 'Morgan'),
+      failing(BEFORE, 3, 'Morgan'),
+      [UNLISTED],
+    ],
+  ])('%s', (_what, first, second, expected) => {
+    expect(confirmed(first, second)).toEqual(expected);
+  });
+
+  it('lets no other failure hide a lasting one when the release lists neither', () => {
+    const both: Partial<Watched> = {
+      host: {
+        ...answering,
+        failing: [
+          { text: 'Morgan', since: BEFORE, attempts: 5, session: null },
+          { text: 'Friday', since: BETWEEN, attempts: 1, session: null },
+        ],
+      },
+    };
+    expect(confirmed(failing(BEFORE, 4, 'Morgan'), both)).toEqual([UNLISTED]);
+
+    const onceLongAgo = { text: 'Friday', since: '2026-11-02T08:50:00.000Z', attempts: 1, session: null };
+    const lasting = { text: 'Morgan', since: BEFORE, attempts: 5, session: null };
+    const older: Partial<Watched> = { host: { ...answering, failing: [lasting, onceLongAgo] } };
+    expect(confirmed(older, older)).toEqual([UNLISTED]);
+  });
+
+  it('concludes nothing from an assistant that began to change in between', () => {
+    const first = healthReading(health({ onecli: bad }), catalog);
+    const updating = healthReading(health({}, { phase: { state: 'fenced' } }), catalog);
+    expect(confirmedReading(first, updating, FIRST)).toEqual({ state: 'changing' });
   });
 });

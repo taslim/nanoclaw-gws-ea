@@ -21,7 +21,7 @@
  * is immediately ready; delayed retries don't count. The sweep uses it to end
  * a tick only after the tick's work is done.
  */
-import { log } from './log.js';
+import { retriedWork } from './retried-work.js';
 import {
   sessionIdOf,
   type ReconcileFn,
@@ -29,6 +29,8 @@ import {
   type ReconcileQueue,
   type SingletonKey,
 } from './reconcile.js';
+
+const reconcile = retriedWork('Reconcile failed');
 
 const INITIAL_BACKOFF_MS = 5_000;
 // Bounded under the 60s resync floor: a longer backoff would always be beaten
@@ -137,11 +139,13 @@ class InProcessReconcileQueue implements ReconcileQueue {
     try {
       await this.dispatch(key);
       this.failures.delete(key);
+      reconcile.over(key);
     } catch (err) {
       const attempt = (this.failures.get(key) ?? 0) + 1;
       this.failures.set(key, attempt);
       retryInMs = Math.min(INITIAL_BACKOFF_MS * 2 ** (attempt - 1), MAX_BACKOFF_MS);
-      log.error('Reconcile failed — retrying with backoff', { key, attempt, retryInMs, err });
+      const sessionId = sessionIdOf(key);
+      reconcile.failed({ key, attempt, retryInMs, err, ...(sessionId === null ? {} : { sessionId }) }, key);
     } finally {
       this.runningKeys.delete(key);
       this.active--;

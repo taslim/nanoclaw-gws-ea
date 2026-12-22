@@ -55,6 +55,8 @@ function isSubject(value: unknown): value is ProblemSubject {
   switch (value.signal) {
     case 'health':
       return HEALTH_CONDITIONS.includes(value.condition as HealthCondition);
+    case 'failing':
+      return typeof value.text === 'string';
     case 'error':
     case 'warning':
       return typeof value.text === 'string' && isTextOrNull(value.at);
@@ -82,20 +84,22 @@ function isSightings(value: unknown): value is Sightings {
 
 function isProblem(value: unknown): value is Problem {
   if (!isRecord(value) || typeof value.instance_id !== 'string' || !isSubject(value.subject)) return false;
-  const health = value.subject.signal === 'health';
-  if (!health && !isSightings(value.seen)) return false;
+  const observed = value.subject.signal === 'health' || value.subject.signal === 'failing';
+  if (!observed && !isSightings(value.seen)) return false;
   switch (value.state) {
     case 'watching':
-      return health
-        ? isCount(value.bad_passes)
-        : Array.isArray(value.times) &&
-            value.times.every(isTime) &&
-            Array.isArray(value.passes) &&
-            value.passes.every(isCount);
+      return (
+        !observed &&
+        Array.isArray(value.times) &&
+        value.times.every(isTime) &&
+        Array.isArray(value.passes) &&
+        value.passes.every(isCount)
+      );
     case 'open':
       return (
         isTime(value.opened_at) &&
-        (health ? isCount(value.good_passes) : isTime(value.announced_at) && isCount(value.announced_rate))
+        (observed ? isCount(value.good_passes) : isTime(value.announced_at) && isCount(value.announced_rate)) &&
+        (value.subject.signal !== 'failing' || isTextOrNull(value.session))
       );
     default:
       return false;
@@ -119,6 +123,13 @@ function isWatched(value: unknown): value is WatchedAssistant {
     position.offset >= 0 &&
     (steady === null || (isRecord(steady) && typeof steady.release === 'string' && isTime(steady.since)))
   );
+}
+
+/** A problem this release cannot read is dropped alone: the rest still has to be closed, and read on from. */
+function storedState(value: unknown): AlertsState | undefined {
+  if (!isRecord(value) || !Array.isArray(value.problems)) return undefined;
+  const state = { ...value, problems: value.problems.filter(isProblem) };
+  return isState(state) ? state : undefined;
 }
 
 function isState(value: Record<string, unknown>): value is Record<string, unknown> & AlertsState {
@@ -145,7 +156,8 @@ export async function readAlertsState(paths: ControlPlanePaths, space: string): 
     if (isErrno(error, 'ENOENT') || error instanceof SyntaxError) return initialState(space);
     throw error;
   }
-  return isRecord(stored) && isState(stored) && stored.space === space ? stored : initialState(space);
+  const state = storedState(stored);
+  return state?.space === space ? state : initialState(space);
 }
 
 export async function writeAlertsState(paths: ControlPlanePaths, state: AlertsState): Promise<void> {

@@ -26,6 +26,7 @@
  */
 import type { ChannelAdapter, ChannelContextDefaults, ChannelDefaults, ChannelSetup } from '../../channels/adapter.js';
 import { log } from '../../log.js';
+import { retriedWork } from '../../retried-work.js';
 import type { DriveApi } from '../gws-ea-workspace/drive-api.js';
 import { writeWorkspaceNote, type WorkspaceNotice } from '../gws-ea-workspace/notices.js';
 import { syncCalendarList, type CalendarListApi, type CalendarNotice } from './calendar-notifications.js';
@@ -134,6 +135,8 @@ function inboxAdditions(records: readonly GmailHistoryRecord[]): string[] {
   }
   return [...new Set(ids)];
 }
+
+const wholePoll = retriedWork('The inbox poll could not finish');
 
 export function createInbox(deps: InboxDeps): Inbox {
   const now = deps.now ?? (() => new Date());
@@ -417,13 +420,17 @@ export function createInbox(deps: InboxDeps): Inbox {
       } catch (error) {
         log.warn('The inbox poll failed', { reason: reasonOf(error) });
         await recordPollFailure(reasonOf(error), at.toISOString());
+        // The inbox's own health now says why the poll ends here.
+        wholePoll.over();
         return;
       }
+      // A poll for sign-in mail alone skips steps that may be the ones failing.
       if (mailOnly) return;
       await pruneSettledMessages(new Date(at.getTime() - SETTLED_RETENTION_MS).toISOString());
       await pruneSenderCounts(new Date(at.getTime() - SENDER_COUNT_RETENTION_MS).toISOString());
+      wholePoll.over();
     } catch (error) {
-      log.error('The inbox poll could not finish', { reason: reasonOf(error) });
+      wholePoll.failed({ reason: reasonOf(error) });
     }
     /* eslint-enable no-catch-all/no-catch-all */
   }

@@ -33,6 +33,7 @@ import { combineDetails, recordRequestPosted, type RequestDetails } from './modu
 import { requestOrigin } from './modules/approvals/request-text.js';
 import { editApprovalCard } from './modules/approvals/terminal-card.js';
 import { isAuthorizedApprovalClick } from './modules/approvals/response-handler.js';
+import { retriedWork } from './retried-work.js';
 import { registerResponseHandler, type ResponseOutcome, type ResponsePayload } from './response-registry.js';
 import type { PendingApproval } from './types.js';
 
@@ -55,6 +56,7 @@ const CREDENTIAL_SCOPE_TIMEOUT_MS = 5_000;
 const SUBSCRIPTION_READY_MS = 2_000;
 const RECONNECT_BASE_MS = 1_000;
 const RECONNECT_MAX_MS = 60_000;
+const approvalExpiry = retriedWork('Gateway approval expiry sweep failed');
 
 interface PendingState {
   resolve: (decision: GatewayApprovalDecision) => void;
@@ -148,7 +150,10 @@ export async function startGatewayApprovalCoordinator(
 
   await sweepStaleGatewayApprovals(provider.approvals.legacyActions ?? []);
   expirySweep = setInterval(() => {
-    void sweepOverdueGatewayApprovals().catch((err) => log.error('Gateway approval expiry sweep failed', { err }));
+    void sweepOverdueGatewayApprovals().then(
+      () => approvalExpiry.over(),
+      (err: unknown) => approvalExpiry.failed({ err }),
+    );
   }, 60_000);
   expirySweep.unref();
 
@@ -591,7 +596,7 @@ function armPending(
   const timer = setTimeout(
     () => {
       void expireApproval(approvalId, 'no response').catch((err) =>
-        log.error('Gateway approval expiry failed', { approvalId, err }),
+        log.warn('Gateway approval expiry failed; the sweep tries again', { approvalId, err }),
       );
     },
     Math.max(1, deadline - Date.now()),
@@ -685,6 +690,8 @@ async function expireApproval(
     }
   } catch (err) {
     if (state) settle(approvalId, state, unavailableDecision());
+    // The sweep takes up a durable approval again, but another only until it is marked expired.
+    if (expired && !approvalSource?.durable) log.error('Expired gateway approval not cleaned up', { approvalId, err });
     throw err;
   } finally {
     if (expired && state) settle(approvalId, state, unavailableDecision());

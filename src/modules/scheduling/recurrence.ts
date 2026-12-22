@@ -17,6 +17,7 @@ import { CronExpressionParser } from 'cron-parser';
 
 import { resolveGroupTimezone } from '../../container-config.js';
 import { log } from '../../log.js';
+import { retriedWork } from '../../retried-work.js';
 import type { Session } from '../../types.js';
 import type { InboundMailbox } from '../../mailbox/index.js';
 import { appendRunLog } from './run-log.js';
@@ -29,6 +30,7 @@ import { appendRunLog } from './run-log.js';
 // doubling, MAX_TRIES → failed): fail loud, don't spin.
 const SCRIPT_FAIL_PAUSE_CAP = 8;
 const SCRIPT_BACKOFF_CAP_MIN = 60;
+const nextOccurrence = retriedWork('Failed to compute next recurrence');
 
 /** 2, 4, 8, 16, 32, 60, 60… minutes for fails = 1, 2, 3… */
 export function scriptBackoffMinutes(fails: number): number {
@@ -79,6 +81,7 @@ export async function handleRecurrence(inDb: InboundMailbox, session: Session): 
           content: msg.content,
           status: 'paused',
         });
+        nextOccurrence.over(msg.id);
         await appendHostTaskNote(
           session.agent_group_id,
           msg.seriesId,
@@ -103,6 +106,7 @@ export async function handleRecurrence(inDb: InboundMailbox, session: Session): 
         content: msg.content,
       });
 
+      nextOccurrence.over(msg.id);
       log.info('Inserted next recurrence', {
         originalId: msg.id,
         newId,
@@ -112,11 +116,7 @@ export async function handleRecurrence(inDb: InboundMailbox, session: Session): 
         sessionId: session.id,
       });
     } catch (err) {
-      log.error('Failed to compute next recurrence', {
-        messageId: msg.id,
-        recurrence: msg.recurrence,
-        err,
-      });
+      nextOccurrence.failed({ messageId: msg.id, recurrence: msg.recurrence, sessionId: session.id, err }, msg.id);
     }
   }
 }

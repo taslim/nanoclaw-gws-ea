@@ -303,7 +303,7 @@ export function createWhatsAppAdapter(options: WhatsAppAdapterOptions): WhatsApp
         .finally(() => {
           scheduleReplay();
         })
-        .catch((error: unknown) => log.error('Could not record WhatsApp replay error', { err: error }));
+        .catch((error: unknown) => log.warn('Could not record WhatsApp replay error', { err: error }));
     }, 1000);
     replayTimer.unref();
   }
@@ -318,7 +318,7 @@ export function createWhatsAppAdapter(options: WhatsAppAdapterOptions): WhatsApp
       events.add(work);
       void work
         .finally(() => events.delete(work))
-        .catch((error: unknown) => log.error('Could not record WhatsApp transport error', { err: error }));
+        .catch((error: unknown) => log.warn('Could not record WhatsApp transport error', { err: error }));
       return work;
     };
     // eslint-disable-next-line @typescript-eslint/no-misused-promises -- Baileys drops return values; caught work is tracked through teardown, and the fake awaits it.
@@ -523,8 +523,11 @@ export function createWhatsAppAdapter(options: WhatsAppAdapterOptions): WhatsApp
             error: { message: 'WhatsApp was logged out; link the account again', at },
           }));
         } else {
-          if (error) await report(error);
-          scheduleReconnect();
+          try {
+            if (error) await report(error);
+          } finally {
+            scheduleReconnect();
+          }
         }
         await observeWhatsAppConnection(update, link);
       } else {
@@ -536,15 +539,14 @@ export function createWhatsAppAdapter(options: WhatsAppAdapterOptions): WhatsApp
     if (stopped) return Promise.resolve();
     if (connecting) return connecting;
     const run = connect().catch(async (error: unknown) => {
-      await report(error);
-      scheduleReconnect();
+      await report(error).finally(scheduleReconnect);
     });
     connecting = run;
     void run
       .finally(() => {
         if (connecting === run) connecting = undefined;
       })
-      .catch((error: unknown) => log.error('Could not record a WhatsApp connection failure', { err: error }));
+      .catch((error: unknown) => log.warn('Could not record a WhatsApp connection failure', { err: error }));
     return run;
   }
   return {

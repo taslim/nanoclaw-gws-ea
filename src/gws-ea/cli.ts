@@ -30,6 +30,7 @@ import {
   type OperationData,
 } from './result.js';
 import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 import { formatLocalTime } from '../timezone.js';
 import { errorCode } from '../community-portal/errors.js';
@@ -2560,6 +2561,7 @@ export async function runCli(args: readonly string[], runtime: CliRuntime = {}):
                 observeHealth: (instanceId) =>
                   observeAssistantHealth({ paths, serviceHelpers, hostStatus }, instanceId),
                 now: () => new Date(),
+                wait: (ms) => sleep(ms),
               });
               const unposted = pass.state === 'unposted';
               const lines = passLines(pass);

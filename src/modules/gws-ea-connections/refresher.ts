@@ -2,6 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import type { GatewayHostCredential } from '../../gateway-providers/credential-connection.js';
 import { log as hostLog } from '../../log.js';
+import { retriedWork } from '../../retried-work.js';
 import { APP_CREDENTIAL_PREFIX, webHostname } from './admit.js';
 import { applyMainServers, MainServersUnreadableError } from './apply.js';
 import { withAppLock } from './locks.js';
@@ -29,10 +30,12 @@ export const SHUTDOWN_WAIT_MS = 15_000;
 
 export type AppGateway = OperatorCredentials;
 
+const appsReconciled = retriedWork("Could not reconcile main's apps");
+const refresh = retriedWork('Connected apps refresh failed');
+
 export interface RefresherLog {
   info(message: string, fields?: Record<string, unknown>): void;
   warn(message: string, fields?: Record<string, unknown>): void;
-  error(message: string, fields?: Record<string, unknown>): void;
 }
 
 /** A grant the server refused for good, after its token and main's entry were taken away. */
@@ -153,7 +156,6 @@ export function createConnectionsRefresher(dependencies: ConnectionsRefresherDep
   const now = dependencies.now ?? Date.now;
   const log = dependencies.log ?? hostLog;
   const unstored = new Map<string, Unstored>();
-  let applyFailing = false;
 
   async function readHost(): Promise<string | undefined> {
     try {
@@ -176,11 +178,10 @@ export function createConnectionsRefresher(dependencies: ConnectionsRefresherDep
   async function applyStore(): Promise<void> {
     try {
       await apply(store);
-      applyFailing = false;
-      /* eslint-disable-next-line no-catch-all/no-catch-all -- A background loop: the failure is logged once by code and every tick retries. */
+      appsReconciled.over();
+      /* eslint-disable-next-line no-catch-all/no-catch-all -- A background loop: the failure is reported by code and every tick retries. */
     } catch (error) {
-      if (!applyFailing) log.error("Could not reconcile main's apps; retrying", { code: failureCode(error, 'failed') });
-      applyFailing = true;
+      appsReconciled.failed({ code: failureCode(error, 'failed') });
     }
   }
 
@@ -462,9 +463,10 @@ export function startConnectionsRefresher(
   activeRefresher = refresher;
   void (async () => {
     while (!stopped.aborted) {
-      const tick = refresher.tick().catch((err: unknown) => {
-        hostLog.error('Connected apps refresh failed', { err });
-      });
+      const tick = refresher.tick().then(
+        () => refresh.over(),
+        (err: unknown) => refresh.failed({ err }),
+      );
       inFlight = tick;
       await tick;
       if (inFlight === tick) inFlight = undefined;

@@ -15,6 +15,7 @@ import type {
   GatewayCredentialTarget,
   GatewayRuntimeCredentialConnection,
 } from '../../gateway-providers/credential-connection.js';
+import { retriedWork } from '../../retried-work.js';
 import { AGENT_GOOGLE_CREDENTIALS, googleGrantIdentity as grantIdentity, type GoogleGrant } from './grant.js';
 import { GoogleGrantRevokedError, mintCredentialToken, RENEW_BEFORE_EXPIRY_MS, type TokenOptions } from './tokens.js';
 
@@ -30,7 +31,6 @@ function bearerTarget(name: string, host: string): GatewayCredentialTarget {
 export interface RefresherLog {
   info(message: string, fields?: Record<string, unknown>): void;
   warn(message: string, fields?: Record<string, unknown>): void;
-  error(message: string, fields?: Record<string, unknown>): void;
 }
 
 export interface RefresherOptions {
@@ -57,6 +57,8 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+const signInRead = retriedWork("Could not read the assistant's Google sign-in");
+
 export function createGoogleTokenRefresher(options: RefresherOptions): GoogleTokenRefresher {
   const now = options.now ?? Date.now;
   const tokenOptions: TokenOptions = { ...(options.fetch ? { fetch: options.fetch } : {}), now };
@@ -69,9 +71,10 @@ export function createGoogleTokenRefresher(options: RefresherOptions): GoogleTok
       let grant: GoogleGrant | undefined;
       try {
         grant = await options.readGrant();
+        signInRead.over();
         /* eslint-disable-next-line no-catch-all/no-catch-all -- A background loop: any failure is logged and the next tick retries. */
       } catch (error) {
-        options.log.error("Could not read the assistant's Google sign-in", { error: message(error) });
+        signInRead.failed({ error: message(error) });
         return;
       }
       if (!grant) return;
@@ -110,7 +113,7 @@ export function createGoogleTokenRefresher(options: RefresherOptions): GoogleTok
         } catch (error) {
           if (error instanceof GoogleGrantRevokedError) {
             revoked = identity;
-            options.log.error(error.message, { account: grant.account });
+            options.log.warn(error.message, { account: grant.account });
             return;
           }
           if (retrying) continue;

@@ -22,6 +22,7 @@ import { registerReconcileEnqueue } from './reconcile-feeds.js';
 import { createReconcileQueue, type InProcessReconcileQueue } from './reconcile-queue.js';
 import { reconcileSession } from './reconcile-session.js';
 import { sessionKey } from './reconcile.js';
+import { retriedWork } from './retried-work.js';
 
 export {
   ABSOLUTE_CEILING_MS,
@@ -88,6 +89,11 @@ function armRuntimeWatch(): void {
   /* eslint-enable no-catch-all/no-catch-all */
 }
 
+const egressReheal = retriedWork('Egress lockdown re-heal failed');
+const orphanSweep = retriedWork('Orphaned container sweep failed');
+const approvalSweep = retriedWork('Approval sweep failed');
+const sessionSweep = retriedWork('Session sweep failed');
+
 export function startHostSweep(): void {
   if (running) return;
   running = true;
@@ -103,11 +109,13 @@ export function startHostSweep(): void {
       'singleton:egress-reheal': async () => {
         try {
           ensureEgressNetwork();
+          egressReheal.over();
         } catch (err) {
           if (getGatewayAdmission().state === 'closed') {
+            egressReheal.over();
             log.info('Egress lockdown re-heal waits for the gateway', { err });
           } else {
-            log.error('Egress lockdown re-heal failed', { err });
+            egressReheal.failed({ err });
           }
         }
       },
@@ -117,8 +125,9 @@ export function startHostSweep(): void {
       'singleton:orphan-containers': async () => {
         try {
           await stopOrphanedSessions();
+          orphanSweep.over();
         } catch (err) {
-          log.error('Orphaned container sweep failed', { err });
+          orphanSweep.failed({ err });
         }
         await retryPendingAdoptions();
       },
@@ -131,8 +140,9 @@ export function startHostSweep(): void {
           const { sweepAwaitingReasonRejects, sweepExpiredApprovals } = await import('./modules/approvals/index.js');
           await sweepAwaitingReasonRejects();
           await sweepExpiredApprovals();
+          approvalSweep.over();
         } catch (err) {
-          log.error('Approval sweep failed', { err });
+          approvalSweep.failed({ err });
         }
       },
       // MODULE-HOOK:approvals-reason-sweep:end
@@ -188,8 +198,9 @@ async function sweep(): Promise<void> {
     for (const session of sessions) {
       tickQueue.add(sessionKey(session.id));
     }
+    sessionSweep.over();
   } catch (err) {
-    log.error('Host sweep error', { err });
+    sessionSweep.failed({ err });
   }
   tickQueue.add('singleton:approvals-scan');
   tickQueue.add('singleton:orphan-containers');

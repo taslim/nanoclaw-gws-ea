@@ -16,6 +16,8 @@ const nameOf = (id: string): string => (id === ONE ? 'Juno' : 'Remy');
 function open(subject: ProblemSubject, instance = ONE, count = 4, session: string | null = SESSION): OpenProblem {
   if (subject.signal === 'health')
     return { instance_id: instance, state: 'open', subject, opened_at: AT, good_passes: 0 };
+  if (subject.signal === 'failing')
+    return { instance_id: instance, state: 'open', subject, opened_at: AT, good_passes: 0, session };
   return {
     instance_id: instance,
     state: 'open',
@@ -31,6 +33,7 @@ const news = (problem: OpenProblem, change: Announcement['change'] = 'opened'): 
 const message = (...announcements: readonly Announcement[]): string => alertMessage(announcements, OPERATOR, nameOf);
 
 const signedOut: ProblemSubject = { signal: 'health', condition: 'whatsapp_signed_out' };
+const mailbox: ProblemSubject = { signal: 'failing', text: 'Session mailbox work failed' };
 const pollError: ProblemSubject = { signal: 'error', text: 'The inbox poll could not finish', at: null };
 
 describe('the alerts message', () => {
@@ -55,6 +58,19 @@ describe('the alerts message', () => {
     const text = message(news(open(pollError)), news(open(pollError, TWO, 9)));
     expect(text.match(/•/gu)).toHaveLength(1);
     expect(text).toContain('*Juno*, *Remy*: Error: “The inbox poll could not finish”\n');
+  });
+
+  it('says what keeps failing, once however many assistants it fails in', () => {
+    expect(message(news(open(mailbox)))).toBe(
+      [
+        `<${OPERATOR}> New`,
+        '• *Juno*: It keeps trying again, and failing: “Session mailbox work failed”',
+        `  \`gws-ea logs --session ${SESSION} --id ${ONE}\``,
+      ].join('\n'),
+    );
+    const text = message(news(open(mailbox)), news(open(mailbox, TWO)));
+    expect(text.match(/•/gu)).toHaveLength(1);
+    expect(text).toContain('*Juno*, *Remy*');
   });
 
   it('says where an error came from when its text may not be shown', () => {
@@ -88,6 +104,8 @@ describe('the alerts message', () => {
   it('only ever names commands gws-ea accepts', () => {
     const problems = [
       ...HEALTH_CONDITIONS.map((condition) => open({ signal: 'health', condition })),
+      open(mailbox),
+      open(mailbox, ONE, 1, null),
       open(pollError),
       open(pollError, ONE, 1, null),
     ];

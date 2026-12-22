@@ -239,7 +239,7 @@ describe('the host-start hook', () => {
 
     vi.mocked(applyMainServers).mockRejectedValueOnce(new MainServersUnreadableError());
     await expect(start()).resolves.toBeUndefined();
-    expect(log.error).toHaveBeenCalledWith('Main apps not applied', {
+    expect(log.warn).toHaveBeenCalledWith('Main apps not applied', {
       reason: new MainServersUnreadableError().message,
     });
 

@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { log, setLogSink } from '../log.js';
 import { CONTROL_PLANE_ROOT } from '../gws-ea/paths.js';
+import { retriedWork } from '../retried-work.js';
 import type { DiagnosticsCatalog } from './catalog.js';
 import { readRecords, recordEnd } from './reader.js';
 import { createDiagnosticsWriter, type DiagnosticsWriter } from './writer.js';
@@ -78,6 +79,22 @@ describe('the diagnostics writer', () => {
     ]);
     expect((await stat(directory)).mode & 0o777).toBe(0o700);
     expect((await stat(path.join(directory, '2026-12-19.jsonl'))).mode & 0o777).toBe(0o600);
+  });
+
+  it('names the place that reported a failure the host tries again', async () => {
+    setLogSink(writerAt(directory).log);
+    retriedWork('The inbox poll could not finish').failed({ sessionId: SESSION });
+
+    expect(await entries()).toEqual([
+      {
+        kind: 'log',
+        time: '2026-12-19T10:00:00.000Z',
+        level: 'warn',
+        text: 'The inbox poll could not finish',
+        at: expect.stringMatching(/^src\/diagnostics\/writer\.test\.ts:\d+$/u),
+        session: SESSION,
+      },
+    ]);
   });
 
   it('keeps nothing anyone wrote, whichever field it arrives in', async () => {

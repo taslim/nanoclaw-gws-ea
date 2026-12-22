@@ -8,6 +8,7 @@ import '../gws-ea-preferences/index.js';
 import { answeredGuard, answeringAction, forbidden, type DeferredActionAnswer } from '../../cli/delivery-action.js';
 import { registerDeliveryAction } from '../../delivery.js';
 import { log } from '../../log.js';
+import { retriedWork } from '../../retried-work.js';
 import { onHostStart, onHostShutdown } from '../../host-lifecycle.js';
 import { createBookingTools } from './booking.js';
 import { GOOGLE_CONNECTION_DOWN, isGoogleConnectionDown } from '../gws-ea-google/agent-boundary.js';
@@ -39,6 +40,7 @@ onHostStart(() => {
 onHostShutdown(() => weekRefresher.stop());
 
 const booking = createBookingTools({ calendar: calendarApi });
+const bookingRecovery = retriedWork('Booking recovery sweep failed');
 let bookingTimer: NodeJS.Timeout | undefined;
 let bookingStopped = true;
 let bookingSweep: Promise<void> = Promise.resolve();
@@ -50,9 +52,10 @@ function scheduleBookingSweep(): void {
 function runBookingSweep(): void {
   bookingSweep = booking
     .resumePending()
-    .catch((error: unknown) => {
-      log.error('Booking recovery sweep failed', { error });
-    })
+    .then(
+      () => bookingRecovery.over(),
+      (error: unknown) => bookingRecovery.failed({ error }),
+    )
     .finally(scheduleBookingSweep);
 }
 onHostStart(() => {
@@ -80,7 +83,7 @@ function withConnectionStep(
       return await answer(content, session, requestId);
     } catch (error) {
       if (!isGoogleConnectionDown(error)) throw error;
-      log.error('A calendar tool found the Google connection down', { action, sessionId: session.id, err: error });
+      log.warn('A calendar tool found the Google connection down', { action, sessionId: session.id, err: error });
       const step = typeof nextStep === 'string' ? nextStep : await nextStep(session);
       throw forbidden(`${GOOGLE_CONNECTION_DOWN} ${step}`);
     }

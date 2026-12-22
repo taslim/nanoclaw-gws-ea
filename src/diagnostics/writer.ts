@@ -94,7 +94,7 @@ function sourceLocator(root: string): (stack: string | undefined) => string | un
       const file = frame[1]!.startsWith('file:') ? fileURLToPath(frame[1]!) : frame[1]!;
       const relative = path.relative(root, file);
       if (!/^(?:src|dist)\//u.test(relative)) continue;
-      if (/^(?:src|dist)\/(?:log|diagnostics\/writer)\.[jt]s$/u.test(relative)) continue;
+      if (/^(?:src|dist)\/(?:log|retried-work|diagnostics\/writer)\.[jt]s$/u.test(relative)) continue;
       // An error's message sits in its stack and can imitate a frame.
       if (!fs.existsSync(file)) continue;
       const entry = mapFor(file)?.findEntry(Number(frame[2]) - 1, Number(frame[3]) - 1);

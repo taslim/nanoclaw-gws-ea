@@ -1262,7 +1262,6 @@ describe('ensureDockerRunning', () => {
   it('throws a fatal startup error when it does not', () => {
     cli.responses = [{ match: /^info$/, throws: new Error('Cannot connect to the Docker daemon') }];
     expect(() => ensureDockerRunning(cli)).toThrow('Container runtime is required but failed to start');
-    expect(log.error).toHaveBeenCalled();
   });
 });
 

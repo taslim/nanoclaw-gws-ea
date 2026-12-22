@@ -123,7 +123,8 @@ async function main(): Promise<void> {
             }),
           )
           .catch((err: unknown) => {
-            log.error('Failed to route inbound message', { channelType: adapter.channelType, err });
+            // Only the channel knows whether it hands the message over again, so it reports one that is lost.
+            log.warn('Failed to route inbound message', { channelType: adapter.channelType, err });
             throw err;
           });
       },
@@ -179,7 +180,9 @@ async function main(): Promise<void> {
             ),
           )
           .catch((err: unknown) => {
-            log.error('Failed to handle question response', { questionId, err });
+            // An answer the channel hands over again is not lost yet, and the channel reports one that keeps failing.
+            if (answer?.redeliverOnError) log.warn('Failed to handle question response', { questionId, err });
+            else log.error('Question response lost', { questionId, err });
             throw err;
           });
       },

@@ -1010,7 +1010,7 @@ export function ensureDockerRunning(cli: Cli = realCli('docker')): void {
     cli.run(['info'], { timeoutMs: 10_000 });
     log.debug('Container runtime already running');
   } catch (err) {
-    log.error('Failed to reach container runtime', { err });
+    log.warn('Failed to reach container runtime', { err });
     console.error('\n╔════════════════════════════════════════════════════════════════╗');
     console.error('║  FATAL: Container runtime failed to start                      ║');
     console.error('║                                                                ║');

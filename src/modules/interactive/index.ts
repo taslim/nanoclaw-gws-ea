@@ -68,7 +68,6 @@ async function handleInteractiveResponse(payload: ResponsePayload): Promise<Resp
         );
         return 'closed';
       }
-      log.error('Question answer could not be written to the agent', { questionId: payload.questionId, err });
       // Rethrow so at-least-once channels (redeliverOnError) retry; button clicks
       // without rethrow still resolve 'ignored' in dispatchResponse.
       throw err;

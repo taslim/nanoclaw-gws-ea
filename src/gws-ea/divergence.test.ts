@@ -643,8 +643,8 @@ describe('recorded divergence: an adapter learns whether its inbound message was
     const body = onInbound.slice(0, onInbound.indexOf('onInboundEvent('));
 
     expect(body).toContain('return inboundReady');
-    expect(body).toContain("log.error('Failed to route inbound message'");
-    expect(body).toMatch(/log\.error\('Failed to route inbound message'[^;]*;\s*throw err;/);
+    expect(body).toContain("log.warn('Failed to route inbound message'");
+    expect(body).toMatch(/log\.warn\('Failed to route inbound message'[^;]*;\s*throw err;/);
   });
 });
 

@@ -42,8 +42,11 @@ function fixedTexts(node: ts.Expression): string[] {
   return [];
 }
 
+/** A call whose first argument is a text the log will hold. */
 function isLogCall(node: ts.Node): node is ts.CallExpression {
-  if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression)) return false;
+  if (!ts.isCallExpression(node)) return false;
+  if (ts.isIdentifier(node.expression)) return node.expression.text === 'retriedWork';
+  if (!ts.isPropertyAccessExpression(node.expression)) return false;
   const { expression: target, name } = node.expression;
   if (!LOG_LEVELS.has(name.text)) return false;
   return ts.isIdentifier(target)

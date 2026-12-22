@@ -207,7 +207,10 @@ export function getTerminalProcessingAcks(outDb: Database.Database, ids?: readon
     );
 }
 
-export function syncProcessingAcks(inDb: Database.Database, outDb: Database.Database): void {
+/** Runs `query`, possibly more than once, and returns its result. */
+export type OutboundReader = <T>(query: (db: Database.Database) => T) => T;
+
+export function syncProcessingAcks(inDb: Database.Database, readOutbound: OutboundReader): void {
   const ids = inDb
     .prepare<[], string>("SELECT id FROM messages_in WHERE status NOT IN ('completed', 'failed')")
     .pluck()
@@ -215,11 +218,13 @@ export function syncProcessingAcks(inDb: Database.Database, outDb: Database.Data
   if (ids.length === 0) return;
   // Keep batches below SQLite's variable limit and on one runner snapshot.
   // Release that snapshot before taking a write lock on the other file.
-  const acks = outDb.transaction(() => {
-    const result: ProcessingAck[] = [];
-    for (let i = 0; i < ids.length; i += 500) result.push(...getTerminalProcessingAcks(outDb, ids.slice(i, i + 500)));
-    return result;
-  })();
+  const acks = readOutbound((outDb) =>
+    outDb.transaction(() => {
+      const result: ProcessingAck[] = [];
+      for (let i = 0; i < ids.length; i += 500) result.push(...getTerminalProcessingAcks(outDb, ids.slice(i, i + 500)));
+      return result;
+    })(),
+  );
   applyProcessingAcks(inDb, acks);
 }
 

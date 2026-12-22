@@ -21,6 +21,7 @@ import {
 } from './onecli-provider-credentials.js';
 import { readEnvFile } from '../env.js';
 import { log } from '../log.js';
+import { retriedWork } from '../retried-work.js';
 
 import {
   registerGatewayProvider,
@@ -50,6 +51,7 @@ const healthUrl = new URL('/v1/health', onecliUrl || 'https://api.onecli.sh').to
 const liveLeases = new Set<{ unavailable?: string; notify?: (reason: string) => void }>();
 let healthTimer: NodeJS.Timeout | null = null;
 let probing = false;
+const approvalRequest = retriedWork('OneCLI approval request failed and remains pending');
 
 type OneCLIContribution = Omit<GatewayContribution, 'networkAccess'>;
 type GatewayMount = NonNullable<GatewayContribution['mounts']>[number];
@@ -400,9 +402,9 @@ async function subscribeApprovals(
             if (!submitted.ok && submitted.status !== 410) {
               throw new Error(`OneCLI approval decision failed (${submitted.status})`);
             }
+            approvalRequest.over(request.id);
           } catch (err) {
-            if (!signal.aborted)
-              log.error('OneCLI approval request failed and remains pending', { requestId: request.id, err });
+            if (!signal.aborted) approvalRequest.failed({ requestId: request.id, err }, request.id);
           } finally {
             inFlight.delete(request.id);
           }

@@ -12,6 +12,7 @@ import {
 import { setStopIntent, shadowWrite } from '../../db/coordination.js';
 import { getSession, getSessionsByAgentGroup } from '../../db/sessions.js';
 import { log } from '../../log.js';
+import { retriedWork } from '../../retried-work.js';
 import { requestWake } from '../../request-wake.js';
 import { withExistingMailboxSession } from '../../session-manager.js';
 import type { Session } from '../../types.js';
@@ -76,7 +77,7 @@ async function restart(session: Session, due: boolean): Promise<boolean> {
       if (current) await requestWake(current, 'container-restart');
       await intent(null);
     })().catch((err: unknown) => {
-      log.error('Main container did not come back after a connections change', { sessionId: session.id, err });
+      log.warn('Main container did not come back after a connections change', { sessionId: session.id, err });
     });
   });
   return true;
@@ -116,10 +117,14 @@ export async function servePendingRestart(store: ConnectionsStore): Promise<bool
   return true;
 }
 
+const restartCheck = retriedWork('Connections restart check failed');
+
 /** Whether to keep checking: an unreadable store or a failed check leaves the request for the next one. */
 async function check(store: ConnectionsStore): Promise<boolean> {
   try {
-    return await servePendingRestart(store);
+    const pending = await servePendingRestart(store);
+    restartCheck.over();
+    return pending;
   } catch (error) {
     if (!(error instanceof ConnectionsStoreError)) throw error;
     log.warn('Connections restart check unavailable', { reason: error.reason });
@@ -130,7 +135,7 @@ async function check(store: ConnectionsStore): Promise<boolean> {
 const checks = createPendingPoller<ConnectionsStore>({
   intervalMs: RESTART_CHECK_INTERVAL_MS,
   run: check,
-  onError: (err) => log.error('Connections restart check failed', { err }),
+  onError: (err) => restartCheck.failed({ err }),
 });
 
 /** Checks now and every few seconds while a request is pending; does nothing until the host has armed the checks. */

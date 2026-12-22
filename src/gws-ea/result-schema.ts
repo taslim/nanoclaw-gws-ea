@@ -83,6 +83,7 @@ const probes = object({
     gateway: nullable({
       oneOf: [object({ state: { const: 'open' } }), object({ state: { const: 'closed' }, since: time })],
     }),
+    failing: nullable(array(object({ text, since: time, attempts: count, session: nullable(text) }))),
   }),
   onecli: probe(),
   principal: probe(),
@@ -408,7 +409,7 @@ export const ALERTS_DATA_SCHEMA = {
         object({
           instance_id: text,
           assistant: text,
-          signal: choices('health', 'error', 'warning', 'claim', 'refusal'),
+          signal: choices('health', 'failing', 'error', 'warning', 'claim', 'refusal'),
           summary: text,
           opened_at: time,
           command: array(text),

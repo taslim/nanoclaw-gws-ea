@@ -4,7 +4,7 @@ import path from 'node:path';
 import { registerProtectedGroupPolicy } from '../../cli/guard.js';
 import { register } from '../../cli/registry.js';
 import { TIMEZONE } from '../../config.js';
-import { registerSessionAdmissionPolicy } from '../../container-runner.js';
+import { failedUnlessGatewayClosed, registerSessionAdmissionPolicy } from '../../container-runner.js';
 import { registerDeliveryAction } from '../../delivery.js';
 import { getDb } from '../../db/connection.js';
 import { registerMigration } from '../../db/migrations/index.js';
@@ -12,6 +12,7 @@ import { getSession } from '../../db/sessions.js';
 import { GwsEaError } from '../../gws-ea/types.js';
 import { onHostStart } from '../../host-lifecycle.js';
 import { log } from '../../log.js';
+import { retriedWork } from '../../retried-work.js';
 import { registerRequiredProjectDocSection } from '../../project-doc-sections.js';
 import { resolveTimezone } from '../../timezone.js';
 import { getExternalChatAgentGroupId, getGwsEaProfile } from '../gws-ea-profile/db.js';
@@ -67,6 +68,8 @@ export async function reconcileChatAgents(): Promise<void> {
   }
 }
 
+const retirement = retriedWork('Job agent not retired');
+
 /** Each chat lifecycle sweep re-runs this, so a retirement that failed or met a held instance lock resumes. */
 export async function resumeRetiringJobAgents(): Promise<void> {
   for (const job of await listJobAgents()) {
@@ -82,11 +85,12 @@ export async function resumeRetiringJobAgents(): Promise<void> {
     if (job.state !== 'retiring' && !unserved) continue;
     try {
       await retireJobAgent(job.agent_group_id);
+      retirement.over(job.agent_group_id);
       // eslint-disable-next-line no-catch-all/no-catch-all -- retiring jobs retain their pending state; one failed cleanup must not starve its peers.
     } catch (error) {
       if (error instanceof GwsEaError && error.code === 'instance_busy')
         log.info('Job retirement waits for the current instance operation', { agentGroupId: job.agent_group_id });
-      else log.error('Job retirement will resume', { agentGroupId: job.agent_group_id, error });
+      else failedUnlessGatewayClosed(retirement, job.agent_group_id, { agentGroupId: job.agent_group_id, error });
     }
   }
 }

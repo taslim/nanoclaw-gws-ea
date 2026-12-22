@@ -42,6 +42,7 @@ import { createSession } from './db/sessions.js';
 import { getContainerStartedAtMs, isContainerRunning, killContainer, wakeContainer } from './container-runner.js';
 import { startHostSweep, stopHostSweep } from './host-sweep.js';
 import { log } from './log.js';
+import { failingWork } from './retried-work.js';
 import { getAgentMailbox } from './mailbox/index.js';
 import { outboundDbPath } from './mailbox/sqlite/paths.js';
 import { initSessionFolder, writeSessionMessage } from './session-manager.js';
@@ -173,25 +174,21 @@ describe('host sweep incarnation-gated grace period', () => {
     }
   });
 
-  it('logs mailbox failures with session context and retries on a later tick', async () => {
+  it('reports a mailbox it cannot work through until a later tick does', async () => {
     const err = new Error('mailbox unavailable');
     const sessionSpy = vi.spyOn(getAgentMailbox(), 'session').mockRejectedValueOnce(err);
-    const logSpy = vi.spyOn(log, 'error').mockImplementation(() => {});
+    const failure = (): unknown => failingWork().find(({ text }) => text === 'Session mailbox work failed');
 
     try {
       await runSweepTick();
-      expect(logSpy).toHaveBeenCalledWith('Session mailbox sweep failed', {
-        agentGroupId: AG,
-        sessionId: SESS,
-        err,
-      });
+      expect(failure()).toMatchObject({ attempts: 1, session: SESS });
 
       await runSweepTick();
       // Failed preflight on tick 1, then preflight + maintenance on tick 2.
       expect(sessionSpy).toHaveBeenCalledTimes(3);
+      expect(failure()).toBeUndefined();
     } finally {
       sessionSpy.mockRestore();
-      logSpy.mockRestore();
     }
   });
 

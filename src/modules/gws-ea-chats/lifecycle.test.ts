@@ -37,6 +37,7 @@ vi.mock('./hold.js', () => ({
   settleChatMessages: fixture.settle,
 }));
 vi.mock('./join.js', () => ({ notifyAskingChat: fixture.notify }));
+import { log } from '../../log.js';
 import { registerChatLifecycleTask } from './lifecycle-tasks.js';
 import { sweepChatLifecycle } from './lifecycle.js';
 const failedTask = vi.fn(async () => undefined);
@@ -79,7 +80,12 @@ it('starts the recurring loop despite one failed notice and retries it next beat
   fixture.notify.mockRejectedValueOnce(new Error('Main unavailable'));
   await expect(fixture.start?.()).resolves.toBeUndefined();
   expect(fixture.notify).toHaveBeenCalledTimes(1);
+  expect(log.warn).toHaveBeenCalledWith('Chat upkeep failed', expect.objectContaining({ id: 'asking' }));
   await vi.advanceTimersByTimeAsync(60_000);
   expect(fixture.notify).toHaveBeenCalledTimes(2);
+  expect(log.info).toHaveBeenCalledWith(
+    'Work that was failing recovered',
+    expect.objectContaining({ work: 'Chat upkeep failed', item: 'asking' }),
+  );
   expect(laterTask).toHaveBeenCalledTimes(2);
 });

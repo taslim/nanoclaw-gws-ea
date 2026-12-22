@@ -9,6 +9,7 @@ import {
   type HealthReading,
   type Problem,
   type SteadyRun,
+  type Verdict,
 } from './problems.js';
 
 const ONE = '11111111-1111-4111-8111-111111111111';
@@ -47,7 +48,7 @@ class Watch {
             id,
             {
               records: fact.records ?? [],
-              health: fact.health ?? { state: 'observed', conditions: new Map() },
+              health: fact.health ?? health({}),
               steady: run,
             },
           ];
@@ -75,6 +76,8 @@ function said({ change, problem: { subject } }: Announcement): string {
   switch (subject.signal) {
     case 'health':
       return `${change} ${subject.condition}`;
+    case 'failing':
+      return `${change} ${subject.text}`;
     case 'error':
     case 'warning':
       return `${change} ${subject.text}${subject.at ? ` ${subject.at}` : ''}`;
@@ -97,9 +100,23 @@ function times(count: number, entry: (index: number) => DiagnosticRecord): Diagn
   return Array.from({ length: count }, (_, index) => entry(index));
 }
 
-const health = (conditions: Partial<Record<HealthCondition, 'good' | 'bad'>>): HealthReading => ({
+const health = (conditions: Partial<Record<HealthCondition, Verdict>>): HealthReading => ({
   state: 'observed',
-  conditions: new Map(Object.entries(conditions) as [HealthCondition, 'good' | 'bad'][]),
+  conditions: new Map(Object.entries(conditions) as [HealthCondition, Verdict][]),
+  gatewayClosedSince: null,
+  failing: null,
+});
+
+/** `undefined` when nothing is failing. */
+const failing = (confirmed: boolean | undefined): HealthReading => ({
+  state: 'observed',
+  conditions: new Map(),
+  gatewayClosedSince: null,
+  failing: new Map(
+    confirmed === undefined
+      ? []
+      : [['Session mailbox work failed', { since: '', attempts: 2, session: null, confirmed }]],
+  ),
 });
 
 describe('a logged problem', () => {
@@ -119,6 +136,13 @@ describe('a logged problem', () => {
       expect(watch.run(step)).toEqual([]);
     }
     expect(watch.run(warn())).toEqual(['opened The inbox poll failed']);
+  });
+
+  it('takes a crash the host was restarted from for a warning', () => {
+    const watch = new Watch();
+    const crash = () => ({ [ONE]: { records: [logged(watch.at(), { level: 'fatal' })] } });
+    expect(times(5, () => logged('')).flatMap(() => watch.run(crash()))).toEqual([]);
+    expect(watch.run(crash())).toEqual(['opened The inbox poll failed']);
   });
 
   it('forgets a warning too rare to matter', () => {
@@ -227,40 +251,47 @@ describe('a refused or failed call', () => {
 });
 
 describe('a failing health check', () => {
-  it('needs two passes to open and two to clear', () => {
+  it('opens on the pass that confirms it, and needs two to clear', () => {
     const watch = new Watch();
     const bad = { [ONE]: { health: health({ whatsapp_signed_out: 'bad' }) } };
     const good = { [ONE]: { health: health({ whatsapp_signed_out: 'good' }) } };
-    expect([...watch.run(bad), ...watch.run(good), ...watch.run(bad)]).toEqual([]);
     expect(watch.run(bad)).toEqual(['opened whatsapp_signed_out']);
     expect([...watch.run(good), ...watch.run(bad), ...watch.run(good)]).toEqual([]);
     expect(watch.run(good)).toEqual(['cleared whatsapp_signed_out']);
   });
 
-  it('opens on the first pass that finds the gateway down, and again when it goes down later', () => {
+  it('neither opens nor is remembered while only one look finds it, and that keeps it open', () => {
     const watch = new Watch();
-    const down = { [ONE]: { health: health({ gateway_down: 'bad' }) } };
-    const up = { [ONE]: { health: health({ gateway_down: 'good' }) } };
-    expect(watch.run(down)).toEqual(['opened gateway_down']);
-    expect([...watch.run(down), ...watch.run(up)]).toEqual([]);
-    expect(watch.run(up)).toEqual(['cleared gateway_down']);
-    expect(watch.run(down)).toEqual(['opened gateway_down']);
+    const seenOnce = { [ONE]: { health: health({ gateway_down: 'unconfirmed' }) } };
+    const good = { [ONE]: { health: health({ gateway_down: 'good' }) } };
+    watch.run(seenOnce);
+    expect(watch.remembered).toBe(0);
+    expect(watch.run({ [ONE]: { health: health({ gateway_down: 'bad' }) } })).toEqual(['opened gateway_down']);
+    expect([...watch.run(good), ...watch.run(seenOnce), ...watch.run(good)]).toEqual([]);
+    expect(watch.open).toBe(1);
   });
 
   it('keeps what it knew while the check gives no answer or the assistant is being updated', () => {
     const watch = new Watch();
-    const bad = { [ONE]: { health: health({ inbox_failing: 'bad' }) } };
-    watch.run(bad);
-    watch.run({ [ONE]: {} });
-    expect(watch.run(bad)).toEqual(['opened inbox_failing']);
-    for (let pass = 0; pass < 5; pass += 1) expect(watch.run({ [ONE]: { health: { state: 'changing' } } })).toEqual([]);
+    watch.run({ [ONE]: { health: health({ inbox_failing: 'bad' }) } });
+    for (let pass = 0; pass < 5; pass += 1) {
+      expect([...watch.run({ [ONE]: {} }), ...watch.run({ [ONE]: { health: { state: 'changing' } } })]).toEqual([]);
+    }
     expect(watch.open).toBe(1);
+  });
+
+  it('is over for retried work after two passes without it, and not while the host says nothing', () => {
+    const watch = new Watch();
+    expect(watch.run({ [ONE]: { health: failing(false) } })).toEqual([]);
+    expect(watch.run({ [ONE]: { health: failing(true) } })).toEqual(['opened Session mailbox work failed']);
+    const steps = [failing(undefined), failing(false), failing(undefined), health({}), health({})];
+    expect(steps.flatMap((step) => watch.run({ [ONE]: { health: step } }))).toEqual([]);
+    expect(watch.run({ [ONE]: { health: failing(undefined) } })).toEqual(['cleared Session mailbox work failed']);
   });
 
   it('ends without a word when its assistant is turned off or removed', () => {
     const watch = new Watch();
     const bad = { health: health({ inbox_failing: 'bad' }) };
-    watch.run({ [ONE]: bad, [TWO]: bad });
     expect(watch.run({ [ONE]: bad, [TWO]: bad })).toHaveLength(2);
     expect(watch.run({ [ONE]: { health: { state: 'off' } } })).toEqual([]);
     expect(watch.remembered).toBe(0);

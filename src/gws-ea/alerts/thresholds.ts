@@ -1,4 +1,4 @@
-/** What makes something worth an operator's attention. The numbers come from replaying 69 days of four assistants' logs. */
+/** What makes something worth an operator's attention. The counts come from replaying 69 days of four assistants' logs. */
 
 export const PASS_SECONDS = 300;
 /** A pass that hangs would hold back every later one. */
@@ -10,13 +10,10 @@ const DAY_MS = 24 * HOUR_MS;
 /** A warning opens once it was seen in this many of the last passes. */
 export const WARNING_PASSES = { seen: 6, of: 12 } as const;
 export const REFUSALS = { count: 3, withinMs: DAY_MS } as const;
-/** Passes in a row that must agree before a health check's word is taken. */
-export const HEALTH_PASSES = 2;
-/**
- * The host itself says these, so there is no failed look to doubt, and a brief one is usually over before a pass
- * sees it. Waiting for a second pass would only tell the operator of a real outage later.
- */
-export const OPENS_AT_ONCE: ReadonlySet<string> = new Set(['gateway_down']);
+/** What a pass finds failing must still be failing after this long, so what recovers by itself is not announced. */
+export const SECOND_LOOK_MS = 60_000;
+/** Passes in a row that must find a failure gone before it counts as over. */
+export const CLEARING_PASSES = 2;
 /** How long a problem stays quiet before it counts as over: less once another release runs. */
 export const QUIET_MS = { sameRelease: 7 * DAY_MS, otherRelease: DAY_MS } as const;
 export const WORSE = { windowMs: HOUR_MS, entries: 20, times: 10 } as const;

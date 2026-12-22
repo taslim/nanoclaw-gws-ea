@@ -39,6 +39,7 @@ import { log } from './log.js';
 import { heartbeatPath, withExistingMailboxSession } from './session-manager.js';
 import { getContainerStartedAtMs, isContainerRunning, killContainer } from './container-runner.js';
 import { requestWake } from './request-wake.js';
+import { mailboxWork, retriedWork } from './retried-work.js';
 import type { Session } from './types.js';
 import type { ContainerState, InboundMailbox, MailboxSession, MessageRetry, OutboundMailbox } from './mailbox/index.js';
 
@@ -182,6 +183,8 @@ async function reconcileActiveSession(session: Session): Promise<void> {
   }
 }
 
+const echoPrune = retriedWork('Echo backlog prune failed');
+
 /** Returns the inbound messages this pass gave up on. */
 async function reconcileSessionMailbox(session: Session, agentGroupId: string): Promise<MessageRetry[]> {
   const failedMessages: MessageRetry[] = [];
@@ -194,10 +197,16 @@ async function reconcileSessionMailbox(session: Session, agentGroupId: string): 
       shouldWake = dueCount > 0 && !isContainerRunning(session.id);
       return shouldWake ? [] : maintainSessionMailbox(mailbox, session, agentGroupId);
     });
-    if (failedBeforeWake === undefined) return [];
+    if (failedBeforeWake === undefined) {
+      mailboxWork.over(`${session.id}:sweep`);
+      return [];
+    }
     failedMessages.push(...failedBeforeWake);
 
-    if (!shouldWake) return failedMessages;
+    if (!shouldWake) {
+      mailboxWork.over(`${session.id}:sweep`);
+      return failedMessages;
+    }
 
     // Waking refreshes routing through the mailbox. Keep it outside the
     // session transaction so serialized implementations do not re-enter
@@ -210,12 +219,9 @@ async function reconcileSessionMailbox(session: Session, agentGroupId: string): 
         maintainSessionMailbox(mailbox, session, agentGroupId),
       )) ?? []),
     );
+    mailboxWork.over(`${session.id}:sweep`);
   } catch (err) {
-    log.error('Session mailbox sweep failed', {
-      agentGroupId,
-      sessionId: session.id,
-      err,
-    });
+    mailboxWork.failed({ during: 'sweep', agentGroupId, sessionId: session.id, err }, `${session.id}:sweep`);
   }
   return failedMessages;
 }
@@ -253,8 +259,9 @@ async function maintainSessionMailbox(
     const { pruneEchoBacklog } = await import('./modules/cross-session-context/index.js');
     const pruned = pruneEchoBacklog(mailbox);
     if (pruned > 0) log.info('Pruned session-echo backlog', { sessionId: session.id, pruned });
+    echoPrune.over(session.id);
   } catch (err) {
-    log.error('Echo backlog prune failed', { sessionId: session.id, err });
+    echoPrune.failed({ sessionId: session.id, err }, session.id);
   }
   // MODULE-HOOK:cross-session-echo-prune:end
 
@@ -372,7 +379,7 @@ function resetStuckProcessingRows(
     if (msg.tries >= MAX_TRIES) {
       inDb.markMessageFailed(msg.id);
       failedMessages.push(msg);
-      log.warn('Message marked as failed after max retries', {
+      log.error('Message marked as failed after max retries', {
         messageId: msg.id,
         sessionId: session.id,
         reason,

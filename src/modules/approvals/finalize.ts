@@ -2,6 +2,7 @@ import { getDb } from '../../db/index.js';
 import { deletePendingApproval, getSession } from '../../db/sessions.js';
 import { requestWake } from '../../request-wake.js';
 import { log } from '../../log.js';
+import { retriedWork } from '../../retried-work.js';
 import { withMailboxSession, writeSessionMessage } from '../../session-manager.js';
 import type { PendingApproval } from '../../types.js';
 import {
@@ -19,6 +20,7 @@ interface RejectedApproval extends PendingApproval {
 }
 
 const finalizing = new Set<string>();
+const settlement = retriedWork('Approval rejection settlement deferred');
 
 /**
  * Claims the rejection and its reason in one write; false when another answer
@@ -76,11 +78,11 @@ async function finishRejection(approvalId: string): Promise<void> {
       "SELECT * FROM pending_approvals WHERE approval_id = ? AND status = 'rejected'",
       approvalId,
     );
-    if (!approval) return;
+    if (!approval) return settlement.over(approvalId);
     const session = approval.session_id ? await getSession(approval.session_id) : undefined;
     if (!session) {
       await deletePendingApproval(approvalId);
-      return;
+      return settlement.over(approvalId);
     }
     const reason = approval.rejection_reason ?? undefined;
     const event: ApprovalRejectedEvent = {
@@ -118,9 +120,10 @@ async function finishRejection(approvalId: string): Promise<void> {
     await notifyApprovalResolved(event);
     await requestWake(session, 'approval-response');
     await deletePendingApproval(approvalId);
+    settlement.over(approvalId);
     // eslint-disable-next-line no-catch-all/no-catch-all -- a failed settlement remains durable and the next sweep retries it
   } catch (err) {
-    log.error('Approval rejection settlement deferred', { approvalId, err });
+    settlement.failed({ approvalId, err }, approvalId);
   } finally {
     finalizing.delete(approvalId);
   }

@@ -107,6 +107,7 @@ import { parseIsoTimestamp } from '../../mailbox/model.js';
 import { inboundDbPath, outboundDbPath } from '../../mailbox/sqlite/paths.js';
 import { reconcileSession } from '../../reconcile-session.js';
 import { requestWake } from '../../request-wake.js';
+import { failingWork } from '../../retried-work.js';
 import { registerInboundDelay, routeInbound } from '../../router.js';
 import {
   resolveSystemSession,
@@ -3925,6 +3926,30 @@ describe('calendar access per address', () => {
     later(60_000);
     await inbox.tick();
     expect(notes(ACCESS_DROPPED)).toHaveLength(1);
+  });
+
+  it('reports a poll that keeps ending before it is done, until one gets to the end', async () => {
+    const failure = (): unknown => failingWork().find(({ text }) => text === 'The inbox poll could not finish');
+    const db = getDb();
+    const run = db.run.bind(db);
+    const pruning = vi.spyOn(db, 'run').mockImplementation(async (sql, ...params) => {
+      if (sql.startsWith('DELETE FROM gws_ea_inbox_messages')) throw new Error('database is locked');
+      return run(sql, ...params);
+    });
+    await inbox.tick();
+    await inbox.tick();
+    expect(failure()).toMatchObject({ attempts: 2 });
+
+    // With Gmail failing too, the poll ends before that step, and the inbox's health says why.
+    gmail.historyFailures = 1;
+    await inbox.tick();
+    expect(failure()).toBeUndefined();
+    await inbox.tick();
+    expect(failure()).toMatchObject({ attempts: 1 });
+
+    pruning.mockRestore();
+    await inbox.tick();
+    expect(failure()).toBeUndefined();
   });
 
   it('fails the sync on a Google error adding or removing a calendar, and tries again next poll', async () => {

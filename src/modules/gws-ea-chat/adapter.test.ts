@@ -997,6 +997,7 @@ describe('when an event cannot be handled', () => {
   });
 
   it('brings a failed route back through Pub/Sub and routes it once, acknowledged once', async () => {
+    const errors = vi.spyOn(log, 'error');
     const events = new FakeGoogleEvents();
     const fetch: typeof globalThis.fetch = (input, init) => {
       const host = new URL(input instanceof Request ? input.url : String(input)).host;
@@ -1024,6 +1025,7 @@ describe('when an event cannot be handled', () => {
     events.redeliverNow(id);
     await vi.waitFor(() => expect(events.acks(id)).toBe(1));
     expect(routed).toHaveLength(1);
+    expect(errors).not.toHaveBeenCalled();
   });
 });
 

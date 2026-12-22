@@ -552,6 +552,20 @@ describe('gateway approval coordinator', () => {
     await expect(held).resolves.toBe('deny');
   });
 
+  it('logs an error for an expired approval no sweep will clean up', async () => {
+    vi.useFakeTimers();
+    const errors = vi.spyOn(log, 'error');
+    const coordinator = await import('./gateway-approval-coordinator.js');
+    await coordinator.startGatewayApprovalCoordinator(provider(), delivery, vi.fn(), { timeoutMs: 1_000 });
+    const held = decide(request({ id: 'left-behind' }));
+    await vi.waitFor(() => expect(delivered).toHaveLength(1));
+    vi.spyOn(approvalDb, 'deletePendingApproval').mockRejectedValueOnce(new Error('database is locked'));
+
+    await vi.advanceTimersByTimeAsync(1_001);
+    await expect(held).resolves.toBe('deny');
+    expect(errors).toHaveBeenCalledWith('Expired gateway approval not cleaned up', expect.anything());
+  });
+
   it('keeps a claimed approval when shutdown expiry finds its row already deleted', async () => {
     const coordinator = await import('./gateway-approval-coordinator.js');
     await coordinator.startGatewayApprovalCoordinator(provider(), delivery, vi.fn(), { timeoutMs: 5_000 });

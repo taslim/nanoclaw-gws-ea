@@ -1149,7 +1149,7 @@ export function createBookingTools(deps: BookingToolsDeps) {
   }
 
   async function connectionDown(row: BookingRequest, view: BookingView, error: unknown): Promise<never> {
-    log.error('A booking found the Google connection down', { requestId: row.requestId, owner: row.owner, err: error });
+    log.warn('A booking found the Google connection down', { requestId: row.requestId, owner: row.owner, err: error });
     return dropAndRefuse(row, forbidden(`${GOOGLE_CONNECTION_DOWN} ${view.surface.words.connectionStep}`), false);
   }
 

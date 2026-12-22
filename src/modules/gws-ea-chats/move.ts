@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { isContainerRunning, killContainer } from '../../container-runner.js';
+import { failedUnlessGatewayClosed, isContainerRunning, killContainer } from '../../container-runner.js';
 import { cancelAndWaitForWake, registerWakeVeto } from '../../wake-guard.js';
 import { getDb } from '../../db/connection.js';
 import { getMessagingGroup } from '../../db/messaging-groups.js';
@@ -11,6 +11,7 @@ import { GwsEaError } from '../../gws-ea/types.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import { onHostShutdown, onHostStart } from '../../host-lifecycle.js';
 import { log } from '../../log.js';
+import { retriedWork } from '../../retried-work.js';
 import type { InboundRecord } from '../../mailbox/types.js';
 import { requestWake } from '../../request-wake.js';
 import {
@@ -457,6 +458,7 @@ async function moveOwed(chatId: string): Promise<boolean> {
   return (await moveState(chatId)).move_source_session_id !== null;
 }
 
+const chatMove = retriedWork('Chat move failed');
 const DRIVE_RETRY_MS = [1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
 const drives = new Map<string, Promise<void>>();
 let driving: AbortController | undefined;
@@ -465,10 +467,12 @@ async function drive(chatId: string, signal: AbortSignal): Promise<void> {
   for (let attempt = 0; !signal.aborted; attempt++) {
     try {
       await serialMoveChat(chatId);
-      if (!(await moveOwed(chatId))) return;
+      const owed = await moveOwed(chatId);
+      chatMove.over(chatId);
+      if (!owed) return;
     } catch (error) {
       if (!(error instanceof GwsEaError && error.code === 'instance_busy'))
-        log.error('Chat move will resume', { chatId, error });
+        failedUnlessGatewayClosed(chatMove, chatId, { chatId, error });
     }
     try {
       await sleep(DRIVE_RETRY_MS[Math.min(attempt, DRIVE_RETRY_MS.length - 1)], undefined, { signal, ref: false });
@@ -507,9 +511,10 @@ export async function resumeChatMoves(): Promise<void> {
     ) {
       try {
         await serialMoveChat(chat.messaging_group_id);
+        chatMove.over(chat.messaging_group_id);
       } catch (error) {
         if (error instanceof GwsEaError && error.code === 'instance_busy') continue;
-        log.error('Chat move will resume', { chatId: chat.messaging_group_id, error });
+        failedUnlessGatewayClosed(chatMove, chat.messaging_group_id, { chatId: chat.messaging_group_id, error });
       }
     }
   /* eslint-enable no-catch-all/no-catch-all */

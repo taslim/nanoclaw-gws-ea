@@ -76,6 +76,7 @@ import { resolveQuestionRender } from './channels/question-render-registry.js';
 import type { PendingQuestion, Session } from './types.js';
 import { getAgentMailbox } from './mailbox/index.js';
 import { log } from './log.js';
+import { failingWork } from './retried-work.js';
 
 function openInboundDb(agentGroupId: string, sessionId: string): Database.Database {
   return new Database(inboundDbPath(agentGroupId, sessionId));
@@ -175,26 +176,23 @@ describe('deliverSessionMessages — concurrent invocations', () => {
     }
   });
 
-  it('logs mailbox failures with session context and retries on the next poll', async () => {
+  it('reports a mailbox it cannot read until a later poll reads it', async () => {
     await seedAgentAndChannel();
     const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');
     const err = new Error('mailbox unavailable');
-    const sessionSpy = vi.spyOn(getAgentMailbox(), 'session').mockRejectedValueOnce(err);
-    const logSpy = vi.spyOn(log, 'error').mockImplementation(() => {});
+    const sessionSpy = vi.spyOn(getAgentMailbox(), 'session').mockRejectedValueOnce(err).mockRejectedValueOnce(err);
+    const failure = (): unknown => failingWork().find(({ text }) => text === 'Session mailbox work failed');
 
     try {
       await deliverSessionMessages(session);
-      expect(logSpy).toHaveBeenCalledWith('Session mailbox delivery failed', {
-        agentGroupId: 'ag-1',
-        sessionId: session.id,
-        err,
-      });
+      expect(failure()).toMatchObject({ attempts: 1, session: session.id });
+      await deliverSessionMessages(session);
+      expect(failure()).toMatchObject({ attempts: 2 });
 
       await deliverSessionMessages(session);
-      expect(sessionSpy).toHaveBeenCalledTimes(2);
+      expect(failure()).toBeUndefined();
     } finally {
       sessionSpy.mockRestore();
-      logSpy.mockRestore();
     }
   });
 
@@ -1516,7 +1514,7 @@ describe('outbound guard at the adapter boundary', () => {
     expect(wakeContainer).toHaveBeenCalledWith(expect.objectContaining({ id: session.id }));
   });
 
-  it('a throwing guard fails closed: nothing is sent, the error is logged, and the row takes the retry path', async () => {
+  it('a throwing guard fails closed: nothing is sent, and the row takes the retry path until it is given up', async () => {
     await seedAgentAndChannel();
     const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');
     insertOutbound('ag-1', session.id, 'th-guard');
@@ -1535,8 +1533,8 @@ describe('outbound guard at the adapter boundary', () => {
       expect(sent).toEqual([]);
       expect(deliveryStatus('ag-1', session.id, 'th-guard')).toBe('failed');
       expect(errors).toHaveBeenCalledWith(
-        'Outbound guard threw — the send fails closed',
-        expect.objectContaining({ guardId: 'test:delivery' }),
+        'Message delivery failed permanently, giving up',
+        expect.objectContaining({ messageId: 'th-guard' }),
       );
       expect(agentNotes('ag-1', session.id)).toEqual([]);
     } finally {
@@ -2165,7 +2163,6 @@ describe('doorbell wakeups and deferred-delivery concurrent actions', () => {
     // Fail the first getSession lookup inside the first detached action; the second keyed action must still run.
     const sessionsMod = await import('./db/sessions.js');
     const getSessionSpy = vi.spyOn(sessionsMod, 'getSession');
-    const errorLog = vi.spyOn(log, 'error').mockImplementation(() => {});
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown): void => {
       unhandled.push(reason);
@@ -2200,14 +2197,12 @@ describe('doorbell wakeups and deferred-delivery concurrent actions', () => {
       await new Promise((resolve) => setTimeout(resolve, 25));
 
       expect(unhandled).toEqual([]);
-      expect(errorLog).toHaveBeenCalledWith(
-        'Detached delivery action failed unexpectedly',
-        expect.objectContaining({ messageId: 'rk-1', sessionId: session.id }),
+      expect(failingWork()).toContainEqual(
+        expect.objectContaining({ text: 'Detached delivery action failed unexpectedly', session: session.id }),
       );
     } finally {
       process.off('unhandledRejection', onUnhandled);
       getSessionSpy.mockRestore();
-      errorLog.mockRestore();
     }
   });
 });

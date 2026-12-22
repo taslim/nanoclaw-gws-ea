@@ -365,7 +365,7 @@ onHostStart(async ({ signal }) => {
     });
   } catch (error) {
     if (error instanceof ConnectionsStoreError) log.warn('Connections store unavailable', { reason: error.reason });
-    else if (error instanceof MainServersUnreadableError) log.error('Main apps not applied', { reason: error.message });
+    else if (error instanceof MainServersUnreadableError) log.warn('Main apps not applied', { reason: error.message });
     else throw error;
   }
 });

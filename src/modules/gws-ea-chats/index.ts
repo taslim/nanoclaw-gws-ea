@@ -1,4 +1,4 @@
-import { log } from '../../log.js';
+import { retriedWork } from '../../retried-work.js';
 import '../gws-ea-whereabouts/index.js';
 import { setMembershipHandler } from '../../channels/chat-sdk-bridge.js';
 import { getDb } from '../../db/connection.js';
@@ -84,13 +84,15 @@ registerSessionAdmissionPolicy('gws-ea-chats:context', async ({ key }) => {
     await writeChatContext(session);
   }
 });
+const handoffs = retriedWork('Chat handoffs not delivered');
 registerChatLifecycleTask('gws-ea-chats:handoffs', async () => {
   for (const chat of await listChats()) {
     try {
       await inChatConversation(chat.messaging_group_id, () => flushChatHandoffs(chat.messaging_group_id));
+      handoffs.over(chat.messaging_group_id);
       // eslint-disable-next-line no-catch-all/no-catch-all -- pending handoffs are durable; one unavailable mailbox must not starve other chats.
     } catch (error) {
-      log.error('Chat handoffs will resume', { chat: chat.messaging_group_id, error });
+      handoffs.failed({ chat: chat.messaging_group_id, error }, chat.messaging_group_id);
     }
   }
 });

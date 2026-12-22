@@ -60,7 +60,8 @@ export async function startHostModules(ctx: HostStartContext): Promise<void> {
     try {
       await cb(ctx);
     } catch (err) {
-      log.error('Host module startup callback threw', { err });
+      // The start fails for it, and says so.
+      log.warn('Host module startup callback threw', { err });
       throw err;
     }
   }

@@ -39,6 +39,7 @@ import { fanOutboundMessage } from './modules/cross-session-context/index.js';
 import { log } from './log.js';
 import { normalizeOptions } from './channels/ask-question.js';
 import { requestWake } from './request-wake.js';
+import { mailboxWork, retriedWork } from './retried-work.js';
 import {
   clearOutbox,
   readOutboxFiles,
@@ -86,6 +87,11 @@ const GIVEN_UP_RECORD_RETRY_MS = 60_000;
  */
 const MAX_PARKED_PER_SESSION = 3;
 
+const activePoll = retriedWork('Active delivery poll failed');
+const sweepPoll = retriedWork('Sweep delivery poll failed');
+const sessionDelivery = retriedWork('Session delivery failed');
+const detachedAction = retriedWork('Detached delivery action failed unexpectedly');
+
 /**
  * Attempt counts live in the `delivery_attempts` table, so they survive a
  * host restart: a poison message gets MAX_DELIVERY_ATTEMPTS total, not
@@ -107,7 +113,7 @@ async function recordAttemptRow(messageId: string, sessionId: string, err: unkno
       error: err instanceof Error ? err.message : String(err),
     });
   } catch (recordErr) {
-    log.error('Failed to record delivery attempt — retrying next poll without a count', {
+    log.warn('Failed to record delivery attempt — retrying next poll without a count', {
       messageId,
       sessionId,
       err: recordErr,
@@ -123,7 +129,7 @@ async function exhaustedAttempts(sessionId: string): Promise<Set<string>> {
   try {
     return await listExhaustedDeliveryAttempts(sessionId, MAX_DELIVERY_ATTEMPTS);
   } catch (err) {
-    log.error('Failed to read spent delivery attempts — retrying them as usual this poll', { sessionId, err });
+    log.warn('Failed to read spent delivery attempts — retrying them as usual this poll', { sessionId, err });
     return new Set();
   }
   /* eslint-enable no-catch-all/no-catch-all */
@@ -144,7 +150,7 @@ async function deferredAttempts(sessionId: string): Promise<Set<string>> {
     );
     return new Set(rows.map((row) => row.message_id));
   } catch (err) {
-    log.error('Failed to read deferred delivery attempts — retrying them as usual this pass', { sessionId, err });
+    log.warn('Failed to read deferred delivery attempts — retrying them as usual this pass', { sessionId, err });
     return new Set();
   }
   /* eslint-enable no-catch-all/no-catch-all */
@@ -479,7 +485,7 @@ export async function assertOutboundAllowed(send: OutboundSend): Promise<void> {
     try {
       decision = await guard(send);
     } catch (err) {
-      log.error('Outbound guard threw — the send fails closed', { guardId: id, channelType: send.channelType, err });
+      log.warn('Outbound guard threw — the send fails closed', { guardId: id, channelType: send.channelType, err });
       throw new Error(`Outbound guard ${id} failed; nothing was sent`, { cause: err });
     }
     if (decision.effect === 'allow') continue;
@@ -618,8 +624,9 @@ async function pollActive(): Promise<void> {
 
   try {
     await deliverToSessions(await getRunningSessions(), { respectRetryAfter: true });
+    activePoll.over();
   } catch (err) {
-    log.error('Active delivery poll error', { err });
+    activePoll.failed({ err });
   }
 
   if (!activePolling) return;
@@ -632,8 +639,9 @@ async function pollSweep(): Promise<void> {
 
   try {
     await deliverToSessions(await getActiveSessions(), { respectRetryAfter: true });
+    sweepPoll.over();
   } catch (err) {
-    log.error('Sweep delivery poll error', { err });
+    sweepPoll.failed({ err });
   }
 
   if (!sweepPolling) return;
@@ -663,7 +671,7 @@ export async function deliverToSessions(
   const results = await mapConcurrent(sessions, DELIVERY_CONCURRENCY, (session) => drainWithinTick(session, options));
   results.forEach((result, i) => {
     if (result.status === 'rejected') {
-      log.error('Session delivery failed', { sessionId: sessions[i].id, err: result.reason });
+      sessionDelivery.failed({ sessionId: sessions[i].id, err: result.reason }, sessions[i].id);
     }
   });
 }
@@ -677,7 +685,7 @@ async function drainWithinTick(
   if ((await settlesWithin(drain, TICK_DRAIN_WAIT_MS)) || backgroundDrains.size >= DELIVERY_CONCURRENCY) return drain;
   backgroundDrains.add(drain);
   void drain
-    .catch((err) => log.error('Session delivery failed', { sessionId: session.id, err }))
+    .catch((err) => sessionDelivery.failed({ sessionId: session.id, err }, session.id))
     .finally(() => backgroundDrains.delete(drain));
 }
 
@@ -718,6 +726,7 @@ export async function deliverSessionMessages(
       fromDoorbell = true;
       respectRetryAfter = true;
     }
+    sessionDelivery.over(session.id);
   } finally {
     inflightDeliveries.delete(session.id);
     finished();
@@ -776,6 +785,7 @@ function launchDetachedAction(
         // send settles or is given up, so neither a same-key action nor a serial
         // barrier can overtake it while it is still running.
         await parkOverdueDelivery(msg, session, agentGroup, send, firstDelivery);
+        detachedAction.over(deliveryIdFor(session.id, msg.id));
         return;
       }
       try {
@@ -787,12 +797,9 @@ function launchDetachedAction(
       } finally {
         finishChannelDelivery(session.id, deliveryIdFor(session.id, msg.id));
       }
+      detachedAction.over(deliveryIdFor(session.id, msg.id));
     } catch (err) {
-      log.error('Detached delivery action failed unexpectedly', {
-        messageId: msg.id,
-        sessionId: session.id,
-        err,
-      });
+      detachedAction.failed({ messageId: msg.id, sessionId: session.id, err }, deliveryIdFor(session.id, msg.id));
     }
     /* eslint-enable no-catch-all/no-catch-all */
   })().finally(() => {
@@ -847,15 +854,15 @@ async function drainSession(session: Session, respectRetryAfter = false): Promis
     const existing = await withExistingMailboxSession(agentGroup.id, session.id, (mailbox) =>
       mailbox.getPendingDeliveries(),
     );
+    mailboxWork.over(`${session.id}:delivery`);
     if (!existing) return 0;
     firstDelivery = existing.firstDelivery;
     pending = existing.pending.filter((candidate) => !parked.has(candidate.id) && !activeDetached.has(candidate.id));
   } catch (err) {
-    log.error('Session mailbox delivery failed', {
-      agentGroupId: agentGroup.id,
-      sessionId: session.id,
-      err,
-    });
+    mailboxWork.failed(
+      { during: 'delivery', agentGroupId: agentGroup.id, sessionId: session.id, err },
+      `${session.id}:delivery`,
+    );
     return 0;
   }
 
@@ -1070,7 +1077,7 @@ async function recordGivenUp(
       await clearAttemptRow(msg.id);
       recorded.add(msg.id);
     } catch (markErr) {
-      log.error('Failed to record permanent delivery failure', {
+      log.warn('Failed to record permanent delivery failure', {
         messageId: msg.id,
         sessionId: session.id,
         err: markErr,
@@ -1124,7 +1131,7 @@ async function closeRefused(
   try {
     await withExistingMailboxSession(agentGroupId, session.id, (mailbox) => mailbox.markDeliveryFailed(msg.id));
   } catch (err) {
-    log.error('Failed to record a refused delivery — it is judged again next poll', {
+    log.warn('Failed to record a refused delivery — it is judged again next poll', {
       messageId: msg.id,
       sessionId: session.id,
       err,
