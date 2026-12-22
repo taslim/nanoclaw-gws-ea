@@ -19,6 +19,7 @@ import {
   runMigrations,
 } from './db/index.js';
 import type { ChannelDeliveryAdapter } from './delivery.js';
+import { log } from './log.js';
 import { MAX_CARD_TITLE_CHARS } from './gateway-approval-presentation.js';
 import {
   gatewayRuntimeIdentity,
@@ -665,6 +666,40 @@ describe('gateway approval coordinator', () => {
     });
     await expect(decision).resolves.toBe('approve');
   }, 20_000);
+
+  it('warns once each time the bridge goes down, however many attempts it takes to come back', async () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
+    const error = vi.spyOn(log, 'error').mockImplementation(() => {});
+    const down = () => warn.mock.calls.filter(([text]) => text === 'Gateway approval subscription failed').length;
+    const coordinator = await import('./gateway-approval-coordinator.js');
+    const available = vi.fn();
+    let attempts = 0;
+    const bridge = provider();
+    await coordinator.startGatewayApprovalCoordinator(
+      {
+        ...bridge,
+        approvals: {
+          ...bridge.approvals,
+          subscribe: (...args) => {
+            attempts += 1;
+            return attempts <= 4 ? Promise.reject(new Error('refused')) : bridge.approvals.subscribe(...args);
+          },
+        },
+      },
+      delivery,
+      vi.fn(),
+      { onAvailable: available },
+    );
+
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(attempts).toBe(5);
+    expect(available).toHaveBeenCalledTimes(1);
+    expect(down()).toBe(1);
+    expect(error).not.toHaveBeenCalled();
+    warn.mockRestore();
+    error.mockRestore();
+  });
 
   it('expires stale approval rows before subscribing after a restart', async () => {
     await createPendingApproval({

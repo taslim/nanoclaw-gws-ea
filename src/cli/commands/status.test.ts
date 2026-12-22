@@ -24,6 +24,7 @@ describe('host status', () => {
         pid: process.pid,
         instance_id: 'running-instance',
         project_root: realpathSync(process.cwd()),
+        gateway: { state: 'open' },
         channels: [
           { instance: 'mattermost', type: 'mattermost', connected: true },
           { instance: 'team-two', type: 'slack', connected: false },

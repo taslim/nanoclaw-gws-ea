@@ -39,6 +39,7 @@ import {
   updateSession,
 } from './db/index.js';
 import { resetGatewayProvider } from './gateway-providers/index.js';
+import { log } from './log.js';
 import type { Session } from './types.js';
 
 function now(): string {
@@ -537,4 +538,53 @@ it('keeps the lease and claim when full session teardown fails, then retries', a
   stop.mockResolvedValue(undefined);
   await vi.waitFor(() => expect(release).toHaveBeenCalledWith({ kind: 'session-ended', reason: 'runtime-ended' }));
   expect(isContainerRunning('sess-1')).toBe(false);
+});
+
+it('keeps when the gateway closed through repeated reports, until it opens', async () => {
+  const runner = await import('./container-runner.js');
+  vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-11-02T09:00:00.000Z') });
+  try {
+    runner.stopGatewaySessionsForUnavailability('bridge lost');
+    vi.setSystemTime(new Date('2026-11-02T09:10:00.000Z'));
+    runner.stopGatewaySessionsForUnavailability('lease expired');
+    expect(runner.getGatewayAdmission()).toEqual({
+      state: 'closed',
+      since: '2026-11-02T09:00:00.000Z',
+      reason: 'lease expired',
+    });
+    runner.resumeGatewaySessionAdmission();
+    expect(runner.getGatewayAdmission()).toEqual({ state: 'open' });
+  } finally {
+    vi.useRealTimers();
+    runner.resumeGatewaySessionAdmission();
+  }
+});
+
+it('reports a session it cannot stop as an error only while the gateway is up', async () => {
+  const runner = await import('./container-runner.js');
+  _setFinishFenceScheduleForTesting([], 10);
+  const error = vi.spyOn(log, 'error').mockImplementation(() => {});
+  const controls = fakeHandle('sess-1', 'unstoppable');
+  const stop = vi.spyOn(controls.handle, 'stop').mockRejectedValue(new Error('daemon unavailable'));
+  snapshots.push({ handle: controls.handle, phase: 'running' } as SupervisedSnapshot);
+  await adoptRunningSessions();
+  try {
+    runner.stopGatewaySessionsForUnavailability('bridge lost');
+    // The first stop, the finish it starts, and a retry of that finish.
+    await vi.waitFor(() => expect(stop.mock.calls.length).toBeGreaterThanOrEqual(3));
+    expect(error).not.toHaveBeenCalled();
+
+    runner.resumeGatewaySessionAdmission();
+    await vi.waitFor(() =>
+      expect(error).toHaveBeenCalledWith(
+        'Session teardown incomplete; retaining its claim and gateway lease',
+        expect.anything(),
+      ),
+    );
+  } finally {
+    stop.mockResolvedValue(undefined);
+    await vi.waitFor(() => expect(isContainerRunning('sess-1')).toBe(false));
+    error.mockRestore();
+    runner.resumeGatewaySessionAdmission();
+  }
 });

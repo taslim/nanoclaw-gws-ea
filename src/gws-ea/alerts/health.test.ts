@@ -25,6 +25,9 @@ const ok = { status: 'ok', reason: null } as const;
 const bad = { status: 'degraded', reason: 'Why' } as const;
 const unseen = { status: 'unknown', reason: 'Why' } as const;
 
+const answering = { ...ok, gateway: { state: 'open' } } as const;
+const silent = { ...bad, gateway: null } as const;
+const gatewayDown = { ...bad, gateway: { state: 'closed', since: '2026-11-02T08:58:00.000Z' } } as const;
 const chat = {
   consumer_connected: true,
   last_pull_at: null,
@@ -49,7 +52,7 @@ function health(watched: Partial<Watched> = {}, facts: Partial<AssistantHealth> 
     removal_in_progress: false,
     service: { ...ok, state: 'running', running: true },
     watched: {
-      host: ok,
+      host: answering,
       chat: { ...ok, ...chat },
       onecli: ok,
       whatsapp: { ...ok, state: 'connected', number: null },
@@ -71,7 +74,9 @@ function found(observed: AssistantHealth) {
 
 describe('reading health for alerts', () => {
   it.each<[string, Partial<Watched>, string[]]>([
-    ['a host that does not answer', { host: bad }, ['host_unreachable']],
+    ['a host that does not answer', { host: silent }, ['host_unreachable']],
+    ['a host whose gateway is down', { host: gatewayDown }, ['gateway_down']],
+    ['a vault that took the gateway with it, once', { host: gatewayDown, onecli: bad }, ['gateway_down']],
     ['a chat that stopped', { chat: { ...bad, ...chat } }, ['chat_not_receiving']],
     ['a chat stopped by an ended sign-in', { chat: { ...bad, ...chat, sign_in_needed: true } }, ['google_signed_out']],
     ['a Google connection to repair', { workspace: { ...bad, account: null } }, ['google_signed_out']],
@@ -95,10 +100,11 @@ describe('reading health for alerts', () => {
   });
 
   it('says nothing about a check that could not be made', () => {
-    const reading = healthReading(health({ onecli: unseen, host: unseen }));
+    const reading = healthReading(health({ onecli: unseen, host: { ...unseen, gateway: null } }));
     if (reading.state !== 'observed') throw new Error('A running assistant is observed');
     expect(reading.conditions.has('credentials_unavailable')).toBe(false);
     expect(reading.conditions.has('host_unreachable')).toBe(false);
+    expect(reading.conditions.has('gateway_down')).toBe(false);
     expect(reading.conditions.get('service_stopped')).toBe('good');
   });
 

@@ -83,7 +83,7 @@ import {
   type NanoclawServiceHelpers,
 } from './service-control.js';
 import { GwsEaError, shortCommit, type InstanceReservation, type ReleaseCoordinates } from './types.js';
-import { hasControlCharacters, isRecord, optionalString, unwrapData } from './validation.js';
+import { canonicalTimestamp, hasControlCharacters, isRecord, optionalString, unwrapData } from './validation.js';
 import {
   readLatestDelivery,
   readLatestProviderTurn,
@@ -317,6 +317,14 @@ export interface BrowserStatus extends ProbeResult {
   readonly isolation: BrowserIsolationObservation | null;
 }
 
+/** Whether the host can start work: it cannot while its credential gateway is out of reach. */
+export type HostGateway = { readonly state: 'open' } | { readonly state: 'closed'; readonly since: string };
+
+export interface HostFacts {
+  /** Null when the host does not answer, or is from a release that does not say. */
+  readonly gateway: HostGateway | null;
+}
+
 export interface AssistantProbes {
   readonly browser: BrowserStatus;
   readonly voice: VoiceObservation;
@@ -325,7 +333,7 @@ export interface AssistantProbes {
   readonly image: ProbeResult & ImageFacts;
   readonly service: ProbeResult & ServiceFacts;
   /** The host's own status over its CLI socket, answering for this assistant's checkout. */
-  readonly host: ProbeResult;
+  readonly host: ProbeResult & HostFacts;
   /** Google Chat receiving: the host's pull consumer connected, and its subscription active. */
   readonly chat: ProbeResult & ChatFacts;
   /** The OneCLI runtime, as the instance's own Compose file names it. */
@@ -815,18 +823,30 @@ async function imageProbe({ runtime: record, observers, current }: Subject): Pro
   return { ...OK, tag };
 }
 
-async function hostProbe({ context, reservation }: Subject): Promise<ProbeResult> {
+function hostGateway(status: unknown): HostGateway | null {
+  if (!isRecord(status) || !isRecord(status.gateway)) return null;
+  const { state, since } = status.gateway;
+  if (state === 'open') return { state };
+  const closedSince = canonicalTimestamp(since);
+  return state === 'closed' && closedSince !== undefined ? { state, since: closedSince } : null;
+}
+
+async function hostProbe({ context, reservation }: Subject): Promise<ProbeResult & HostFacts> {
   if (!context.hostStatus) throw new Unobservable(`${LAUNCHER_REQUIRED}'s host status helpers.`);
+  let gateway: HostGateway | null;
   try {
-    await context.hostStatus.queryHost(context.paths.checkoutRoot(reservation.instance_id));
+    gateway = hostGateway(await context.hostStatus.queryHost(context.paths.checkoutRoot(reservation.instance_id)));
     // eslint-disable-next-line no-catch-all/no-catch-all -- Upstream queryHost reports every failure as a plain Error meaning the host is not answering.
   } catch (error) {
     return {
       status: 'degraded',
       reason: `The host is unreachable: ${redact(hostErrorMessage(error, reservation.instance_id))}`,
+      gateway: null,
     };
   }
-  return OK;
+  return gateway?.state === 'closed'
+    ? { status: 'degraded', reason: 'It cannot start work: its credential gateway is down.', gateway }
+    : { ...OK, gateway };
 }
 
 async function chatProbe({ reservation, runtime: record, observers }: Subject): Promise<ProbeResult & ChatFacts> {
@@ -1382,7 +1402,7 @@ async function findReservation(paths: ControlPlanePaths, instanceId: string): Pr
 
 async function observeWatched(subject: Subject, service: ServiceFacts): Promise<WatchedProbes> {
   const [host, chat, onecli, whatsapp, inbox, workspace, delivery] = await Promise.all([
-    probe(() => hostProbe(subject), {}),
+    probe<HostFacts>(() => hostProbe(subject), { gateway: null }),
     probe<ChatFacts>(() => chatProbe(subject), {
       consumer_connected: null,
       last_pull_at: null,
@@ -1843,7 +1863,10 @@ function probeDetail(name: (typeof PROBE_NAMES)[number], probes: AssistantProbes
           : []),
       ].join('; ');
     }
-    case 'host':
+    case 'host': {
+      const { gateway } = probes.host;
+      return gateway?.state === 'closed' ? `Down since ${formatLocalTime(gateway.since, timezone)}.` : '';
+    }
     case 'onecli':
     case 'principal':
       return '';
@@ -1961,7 +1984,9 @@ function renderStatusDetails(status: AssistantStatus, timezone: string): string[
     const detail =
       name === 'voice'
         ? [probeDetail(name, status.probes, timezone), ...(result.reason ? [result.reason] : [])].join('; ')
-        : (result.reason ?? probeDetail(name, status.probes, timezone));
+        : name === 'host'
+          ? [result.reason, probeDetail(name, status.probes, timezone)].filter(Boolean).join(' ')
+          : (result.reason ?? probeDetail(name, status.probes, timezone));
     lines.push(probeLine(result.status, name, detail));
     if (name === 'browser') lines.push(`    Saved logins: ${storeLine(status.probes.browser.login_store)}`);
     if (name === 'job_agents') lines.push(...(status.probes.job_agents.jobs ?? []).map(jobAgentLine));

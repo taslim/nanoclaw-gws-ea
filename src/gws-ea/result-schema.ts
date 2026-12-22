@@ -79,7 +79,11 @@ const probes = object({
   checkout: probe({ commit: nullable(text) }),
   image: probe({ tag: nullable(text) }),
   service: probe({ state: serviceState, running: nullable(bool) }),
-  host: probe(),
+  host: probe({
+    gateway: nullable({
+      oneOf: [object({ state: { const: 'open' } }), object({ state: { const: 'closed' }, since: time })],
+    }),
+  }),
   onecli: probe(),
   principal: probe(),
   main_identity: probe({ agent_group_id: nullable(text) }),

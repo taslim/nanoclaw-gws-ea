@@ -139,7 +139,8 @@ async function probeHealth(): Promise<void> {
     if (!response.ok) throw new Error(`status ${response.status}`);
   } catch (err) {
     const reason = 'OneCLI gateway unavailable';
-    log.error(reason, { err });
+    // Every session that loses its lease to this reports it.
+    log.warn(reason, { err });
     stopHealthMonitor();
     for (const lease of liveLeases) {
       lease.unavailable = reason;

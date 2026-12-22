@@ -12,7 +12,7 @@
  * stable.
  */
 import { INSTALL_SLUG } from './config.js';
-import { retryPendingAdoptions, stopOrphanedSessions } from './container-runner.js';
+import { getGatewayAdmission, retryPendingAdoptions, stopOrphanedSessions } from './container-runner.js';
 import { ensureEgressNetwork } from './egress-lockdown.js';
 import { getActiveSessions } from './db/sessions.js';
 import { peekSessionDriver } from './drivers/index.js';
@@ -104,7 +104,11 @@ export function startHostSweep(): void {
         try {
           ensureEgressNetwork();
         } catch (err) {
-          log.error('Egress lockdown re-heal failed', { err });
+          if (getGatewayAdmission().state === 'closed') {
+            log.info('Egress lockdown re-heal waits for the gateway', { err });
+          } else {
+            log.error('Egress lockdown re-heal failed', { err });
+          }
         }
       },
       // Stop containers whose session or agent group was deleted: the
