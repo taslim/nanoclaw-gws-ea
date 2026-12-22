@@ -129,7 +129,7 @@ function world(answer: (asked: string) => Answer = () => ({})) {
 }
 
 function refresher(w: ReturnType<typeof world>, grant: () => GoogleGrant | undefined, clock: { now: number }) {
-  const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+  const log = { info: vi.fn(), warn: vi.fn() };
   return {
     log,
     refresher: createGoogleTokenRefresher({
@@ -325,7 +325,7 @@ describe('the Google token refresher', () => {
     await r.tick();
 
     expect(w.minted).toEqual([]);
-    expect(log.error).not.toHaveBeenCalled();
+    expect(log.warn).not.toHaveBeenCalled();
   });
 
   it('stops asking Google after a revoked sign-in, falling back on nothing, until a new one is written', async () => {
@@ -336,8 +336,7 @@ describe('the Google token refresher', () => {
     await r.tick();
     await r.tick();
     expect(w.asked()).toEqual([`${CALENDAR} ${DRIVE}`]);
-    expect(log.error).toHaveBeenCalledTimes(1);
-    expect(log.warn).not.toHaveBeenCalled();
+    expect(log.warn).toHaveBeenCalledTimes(1);
 
     grant = { ...GRANT, granted_at: '2026-09-30T13:00:00.000Z' };
     await r.tick();
@@ -378,10 +377,8 @@ describe('the Google token refresher', () => {
     expect(renewed.log.info).toHaveBeenCalledWith('Renewed Google access for agents', expect.anything());
     expect(fellBack.log.warn).toHaveBeenCalled();
     expect(unnarrowed.log.warn).toHaveBeenCalled();
-    expect(revoked.log.error).toHaveBeenCalled();
-    const logged = JSON.stringify(
-      runs.map(({ log }) => [log.info.mock.calls, log.warn.mock.calls, log.error.mock.calls]),
-    );
+    expect(revoked.log.warn).toHaveBeenCalled();
+    const logged = JSON.stringify(runs.map(({ log }) => [log.info.mock.calls, log.warn.mock.calls]));
     expect(logged).not.toContain('ya29.');
     for (const consent of GRANT.consents) expect(logged).not.toContain(consent.refresh_token);
     expect(logged).not.toContain(GRANT.client_secret);

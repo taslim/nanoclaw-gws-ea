@@ -5,6 +5,7 @@ import type { ChannelSetup, InboundMessage } from '../../channels/adapter.js';
 import { requestExcerpt } from '../../channels/ask-question.js';
 import type { Answers } from '../../channels/answers.js';
 import { log } from '../../log.js';
+import { retriedWork } from '../../retried-work.js';
 import type { WhatsAppSocket } from './adapter.js';
 import { normalizedJid, resolvePerson } from './identity.js';
 import type { WhatsAppIndex } from './index-store.js';
@@ -93,6 +94,8 @@ export class WhatsAppRoutes {
     while (this.tails.size) await Promise.all(this.tails.values());
   }
 }
+
+const routing = retriedWork('WhatsApp message not routed');
 
 export function createWhatsAppInbound(options: WhatsAppInboundOptions) {
   async function schedule(raw: WAMessage, fromReplay: boolean): Promise<void> {
@@ -306,8 +309,9 @@ export function createWhatsAppInbound(options: WhatsAppInboundOptions) {
         /* eslint-disable no-catch-all/no-catch-all -- leave every failed route durably queued for replay */
         try {
           await schedule(message, fromReplay);
+          routing.over(message.key.id ?? undefined);
         } catch (error) {
-          log.error('WhatsApp message remains unrouted for replay', { messageId: message.key.id, err: error });
+          routing.failed({ messageId: message.key.id, err: error }, message.key.id ?? undefined);
         }
         /* eslint-enable no-catch-all/no-catch-all */
       }),

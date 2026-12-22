@@ -8,9 +8,10 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { closeDb, createAgentGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
 import { ensureContainerConfig, getContainerConfig, updateContainerConfigJson } from '../../db/container-configs.js';
 import type { GatewayCredentialRemoval } from '../../gateway-providers/credential-connection.js';
+import { failingWork } from '../../retried-work.js';
 import '../gws-ea-profile/index.js';
 import { appCredentialName } from './admit.js';
-import { applyMainServers, appRelayServerEntry } from './apply.js';
+import { applyMainServers, appRelayServerEntry, MainServersUnreadableError } from './apply.js';
 import { withAppLock } from './locks.js';
 import { appRedirectUri, type ConnectionFetches } from './oauth.js';
 import { ConnectionOperations } from './operations.js';
@@ -115,7 +116,7 @@ class TokenEndpoint {
 }
 
 interface LogLine {
-  readonly level: 'info' | 'warn' | 'error';
+  readonly level: 'info' | 'warn';
   readonly message: string;
   readonly fields: Record<string, unknown> | undefined;
 }
@@ -134,7 +135,6 @@ let documentsServed: boolean;
 const testLog: RefresherLog = {
   info: (message, fields) => lines.push({ level: 'info', message, fields }),
   warn: (message, fields) => lines.push({ level: 'warn', message, fields }),
-  error: (message, fields) => lines.push({ level: 'error', message, fields }),
 };
 
 function dependencies(overrides: Partial<ConnectionsRefresherDependencies> = {}): ConnectionsRefresherDependencies {
@@ -1001,4 +1001,24 @@ describe('shutdown', () => {
     expect(await store.listPendingGatewayCleanups()).toEqual([]);
     expect(gateway.held.size).toBe(0);
   });
+});
+
+it("reports main's apps for as long as every tick fails to apply them", async () => {
+  const failure = (): unknown => failingWork().find(({ text }) => text === "Could not reconcile main's apps");
+  let unreadable = true;
+  const refresher = createConnectionsRefresher(
+    dependencies({
+      apply: async () => {
+        if (unreadable) throw new MainServersUnreadableError();
+        return false;
+      },
+    }),
+  );
+  await refresher.tick();
+  await refresher.tick();
+  expect(failure()).toMatchObject({ attempts: 2 });
+
+  unreadable = false;
+  await refresher.tick();
+  expect(failure()).toBeUndefined();
 });

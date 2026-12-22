@@ -61,7 +61,7 @@ export async function recordPollFailure(reason: string, at: string): Promise<voi
     ...(unhealthy ? { health: 'unhealthy', health_reason: reason, health_since: state.health_since ?? at } : {}),
   });
   if (!unhealthy || state.unhealthy_notified_at !== null) return;
-  log.error('The inbox is unhealthy; telling the principal once', { reason, failures });
+  log.warn('The inbox is unhealthy; telling the principal once', { reason, failures });
   // Recorded before the send: a notice that fails is never repeated into a stream.
   await updateInboxState({ unhealthy_notified_at: at });
   await noticeUnhealthy();

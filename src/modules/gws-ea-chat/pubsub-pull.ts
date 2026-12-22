@@ -16,6 +16,7 @@
  * would retire an event whose first copy may yet fail.
  */
 import { log } from '../../log.js';
+import { retriedWork } from '../../retried-work.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import { GoogleApiError, googleJson, type GoogleClientOptions } from '../gws-ea-inbox/gmail-api.js';
 import { chatHealthError, type ChatHealthRecorder } from './health.js';
@@ -204,6 +205,8 @@ export interface PullConsumer {
   stop(): Promise<void>;
 }
 
+const eventHandled = retriedWork('Google Chat event not handled');
+
 /**
  * Before its first pull, and after any failure, the consumer proves Pub/Sub
  * lets the subscriber pull, so health shows it connected without waiting for
@@ -243,13 +246,13 @@ export function startPullConsumer(options: PullConsumerOptions): PullConsumer {
       } else {
         try {
           await options.handle(event);
+          eventHandled.over(message.messageId);
           /* eslint-disable-next-line no-catch-all/no-catch-all -- any failure leaves the event for Pub/Sub to deliver again */
         } catch (error) {
-          log.warn('A Chat event was not handled; Pub/Sub delivers it again', {
-            messageId: message.messageId,
-            type: event.type,
-            err: errorMessage(error),
-          });
+          eventHandled.failed(
+            { messageId: message.messageId, type: event.type, err: errorMessage(error) },
+            message.messageId,
+          );
           return;
         }
       }

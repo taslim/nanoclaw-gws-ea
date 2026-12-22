@@ -34,6 +34,7 @@ import { createSession } from '../../db/sessions.js';
 import { getContainerConfig, updateContainerConfigJson } from '../../db/container-configs.js';
 import { log } from '../../log.js';
 import { inboundDbPath } from '../../mailbox/sqlite/paths.js';
+import { failingWork } from '../../retried-work.js';
 import type { Session } from '../../types.js';
 import { MAIN, mainSession, seedMain } from '../gws-ea-matters/testing/main-conversation.js';
 import '../gws-ea-profile/index.js';
@@ -226,7 +227,7 @@ describe('the reconnect note', () => {
 });
 
 describe('a note that cannot be delivered', () => {
-  it('stays owed without holding back the others, and each distinct failure is logged once', async () => {
+  it('stays owed without holding back the others, and is reported until it goes through', async () => {
     const stuck = await refusedApp('Notes', 'https://notes.example.test/mcp');
     const fine = await refusedApp('Recipes', 'https://recipes.example.test/mcp');
     let writerBroken = true;
@@ -243,14 +244,10 @@ describe('a note that cannot be delivered', () => {
     expect(await failing.deliver()).toBe(true);
     expect(await failing.deliver()).toBe(true);
     expect(written().map(({ id }) => id)).toEqual([reconnectNoteId(fine.refused)]);
-    expect(log.error).toHaveBeenCalledOnce();
-    expect(log.error).toHaveBeenCalledWith(expect.any(String), {
-      appId: stuck.app.id,
-      name: 'TypeError',
-      code: undefined,
-    });
+    const failure = (): unknown => failingWork().find(({ text }) => text === 'Reconnect note not delivered');
+    expect(failure()).toMatchObject({ attempts: 2 });
 
-    // A different failure is logged once more; once both clear, the note goes through.
+    vi.mocked(log.warn).mockClear();
     const unavailable = vi.spyOn(store, 'get').mockRejectedValue(new ConnectionsStoreError('store_unavailable'));
     expect(await failing.deliver()).toBe(true);
     expect(await failing.deliver()).toBe(true);
@@ -260,6 +257,7 @@ describe('a note that cannot be delivered', () => {
     writerBroken = false;
     expect(await failing.deliver()).toBe(false);
     expect(written().map(({ id }) => id)).toEqual([reconnectNoteId(fine.refused), reconnectNoteId(stuck.refused)]);
+    expect(failure()).toBeUndefined();
   });
 
   it('logs unreadable main servers by error name only, never their text', async () => {
@@ -276,13 +274,14 @@ describe('a note that cannot be delivered', () => {
     expect(await notes.deliver()).toBe(true);
 
     expect(written()).toEqual([]);
-    expect(log.error).toHaveBeenCalledOnce();
-    expect(log.error).toHaveBeenCalledWith(expect.any(String), {
+    expect(log.warn).toHaveBeenCalledOnce();
+    expect(log.warn).toHaveBeenCalledWith('Reconnect note not delivered', {
       appId: refused.appId,
       name: 'SyntaxError',
       code: undefined,
     });
-    expect(JSON.stringify(vi.mocked(log.error).mock.calls)).not.toContain(operatorKey);
+    const logged = [log.debug, log.info, log.warn, log.error].flatMap((line) => vi.mocked(line).mock.calls);
+    expect(JSON.stringify(logged)).not.toContain(operatorKey);
   });
 });
 

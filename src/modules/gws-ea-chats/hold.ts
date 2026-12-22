@@ -1,4 +1,4 @@
-import { log } from '../../log.js';
+import { retriedWork } from '../../retried-work.js';
 import { getDb } from '../../db/connection.js';
 import { isContainerRunning, killContainer } from '../../container-runner.js';
 import { cancelAndWaitForWake, registerWakeVeto } from '../../wake-guard.js';
@@ -191,6 +191,7 @@ export async function declineChat(chatId: string): Promise<void> {
 export async function detachChat(chatId: string): Promise<void> {
   await inChatTail(chatId, () => closeChat(chatId, 'detached'));
 }
+const chatExpiry = retriedWork('Unanswered chat not expired');
 export const ASKING_LIFETIME_MS = 7 * 24 * 60 * 60_000;
 export async function expireAskingChats(now = Date.now()): Promise<void> {
   const due = await getDb().all<{ messaging_group_id: string }>(
@@ -203,9 +204,10 @@ export async function expireAskingChats(now = Date.now()): Promise<void> {
         if ((await getChat(chat.messaging_group_id))?.state === 'asking')
           await closeChat(chat.messaging_group_id, 'declined');
       });
+      chatExpiry.over(chat.messaging_group_id);
       // eslint-disable-next-line no-catch-all/no-catch-all -- each expired chat is durable and must not starve other expirations.
     } catch (error) {
-      log.error('Chat expiry will resume', { chat: chat.messaging_group_id, error });
+      chatExpiry.failed({ chat: chat.messaging_group_id, error }, chat.messaging_group_id);
     }
   }
 }

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { failingWork } from '../../retried-work.js';
 import { createChatHealth, type ChatHealthRecorder } from './health.js';
 import {
   ACK_DEADLINE_SECONDS,
@@ -152,7 +153,7 @@ describe('acking', () => {
     let attempts = 0;
     start(async () => {
       attempts += 1;
-      if (attempts === 1) throw new Error('Chat answered 500');
+      if (attempts <= 2) throw new Error('Chat answered 500');
     });
     const id = fake.publish(chatMessage('spaces/AAAAjuno/messages/remy.4'));
     await until(() => attempts === 1);
@@ -160,8 +161,14 @@ describe('acking', () => {
     expect(fake.acks(id)).toBe(0);
 
     await vi.advanceTimersByTimeAsync(ACK_DEADLINE_SECONDS * 1_000);
+    await until(() => attempts === 2);
+    const failure = (): unknown => failingWork().find(({ text }) => text === 'Google Chat event not handled');
+    expect(failure()).toMatchObject({ attempts: 2 });
+
+    await vi.advanceTimersByTimeAsync(ACK_DEADLINE_SECONDS * 1_000);
     await until(() => fake.acks(id) === 1);
-    expect(attempts).toBe(2);
+    expect(attempts).toBe(3);
+    expect(failure()).toBeUndefined();
   });
 
   it('hands a pulled batch over in event-time order, one event after another', async () => {

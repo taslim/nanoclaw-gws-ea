@@ -10,6 +10,7 @@ import { getContainerConfigReadAtMs, getSpawningConfigReadAtMs, isContainerRunni
 import { getContainerConfig } from '../../db/container-configs.js';
 import { getSessionsByAgentGroup } from '../../db/sessions.js';
 import { log } from '../../log.js';
+import { retriedWork } from '../../retried-work.js';
 import { readMainAgentGroupId } from '../gws-ea-profile/db.js';
 import { writeNoteForMain, type NoteForMain, type NoteForMainResult } from '../gws-ea-profile/main-note.js';
 import { createPendingPoller } from './poller.js';
@@ -25,8 +26,8 @@ export function reconnectNoteId(app: RefusedApp): string {
 interface Owed extends RefusedApp {
   /** When main's servers were first read without the app: a container that read its own later never held it. */
   readonly droppedAt?: number;
-  /** The failure last logged for this note: one that keeps failing the same way is logged once. */
-  readonly failure?: string;
+  /** Why the store last could not answer for this note, so that waiting on it is logged once. */
+  readonly storeFailure?: ConnectionsStoreError['reason'];
 }
 
 export interface ReconnectNotesDependencies {
@@ -75,6 +76,8 @@ function noteText(app: ConnectionApp): string {
   );
 }
 
+const noteDelivery = retriedWork('Reconnect note not delivered');
+
 export function createReconnectNotes(
   store: ConnectionsStore,
   dependencies: ReconnectNotesDependencies = {},
@@ -117,13 +120,13 @@ export function createReconnectNotes(
   function failed(entry: Owed, error: unknown): Owed {
     const name = error instanceof Error ? error.name : typeof error;
     const code = error instanceof ConnectionsStoreError ? error.reason : errorCode(error);
-    const failure = `${name}:${code ?? ''}`;
-    if (entry.failure !== failure) {
-      if (error instanceof ConnectionsStoreError)
+    if (error instanceof ConnectionsStoreError) {
+      if (entry.storeFailure !== error.reason)
         log.warn('Reconnect note waits on the connections store', { appId: entry.appId, code });
-      else log.error('Reconnect note not delivered; it stays owed', { appId: entry.appId, name, code });
+      return { ...entry, storeFailure: error.reason };
     }
-    return { ...entry, failure };
+    noteDelivery.failed({ appId: entry.appId, name, code }, entry.appId);
+    return entry;
   }
 
   return {
@@ -137,6 +140,7 @@ export function createReconnectNotes(
         let next: Owed | undefined;
         try {
           next = await settle(entry);
+          noteDelivery.over(entry.appId);
           // eslint-disable-next-line no-catch-all/no-catch-all -- one note's failure, logged by name, must not block the others
         } catch (error) {
           next = failed(entry, error);
@@ -151,10 +155,15 @@ export function createReconnectNotes(
   };
 }
 
+const noteCheck = retriedWork('Reconnect notes check failed');
 const delivery = createPendingPoller<ReconnectNotes>({
   intervalMs: NOTE_CHECK_INTERVAL_MS,
-  run: (notes) => notes.deliver(),
-  onError: (err) => log.error('Reconnect notes check failed', { err }),
+  run: async (notes) => {
+    const pending = await notes.deliver();
+    noteCheck.over();
+    return pending;
+  },
+  onError: (err) => noteCheck.failed({ err }),
 });
 
 /**

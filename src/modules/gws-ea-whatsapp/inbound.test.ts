@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { failingWork } from '../../retried-work.js';
 import { WhatsAppAuthStore } from './auth-store.js';
 import { WhatsAppContacts } from './contacts.js';
 import { WhatsAppRoutes } from './inbound.js';
@@ -243,7 +244,7 @@ describe('durable WhatsApp inbound and trusted context', () => {
     }
     expect(h.messages().map((m) => m.id)).toEqual(['in-flight', 'other']);
   });
-  it('retains a DM through a transient identity lookup failure and replays it once', async () => {
+  it('retains and reports a DM through a transient identity lookup failure and replays it once', async () => {
     vi.useFakeTimers();
     try {
       await h.start();
@@ -251,6 +252,7 @@ describe('durable WhatsApp inbound and trusted context', () => {
       vi.spyOn(h.socket().signalRepository.lidMapping, 'getLIDForPN').mockRejectedValueOnce(
         new Error('temporary identity lookup outage'),
       );
+      const failure = (): unknown => failingWork().find(({ text }) => text === 'WhatsApp message not routed');
       await h.socket().emit('messages.upsert', {
         type: 'notify',
         messages: [
@@ -263,7 +265,9 @@ describe('durable WhatsApp inbound and trusted context', () => {
       try {
         expect(disk.unrouted().map((message) => message.key.id)).toEqual(['identity-retry']);
         expect(h.messages()).toEqual([]);
+        expect(failure()).toMatchObject({ attempts: 1 });
         await vi.advanceTimersByTimeAsync(1000);
+        expect(failure()).toBeUndefined();
         expect(h.messages()).toMatchObject([
           { id: 'identity-retry', authenticatedSender: { userId: 'whatsapp:13000' } },
         ]);

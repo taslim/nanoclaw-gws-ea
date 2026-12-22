@@ -1057,7 +1057,7 @@ export class ConnectionOperations {
       await this.applyMain(this.store);
     } catch (error) {
       if (!(error instanceof MainServersUnreadableError)) throw error;
-      log.error('Main apps not applied', { reason: error.message });
+      log.warn('Main apps not applied', { reason: error.message });
     }
   }
 }
