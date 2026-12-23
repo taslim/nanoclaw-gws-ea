@@ -121,7 +121,8 @@ jobs:
           test "$(( ${#parallel_files[@]} + ${#chrome_files[@]} ))" -gt 0
           reporters=(--reporter=default --reporter=github-actions --reporter=json)
           if [ "${#parallel_files[@]}" -gt 0 ]; then
-            pnpm exec vitest run "${reporters[@]}" --outputFile.json="$RUNNER_TEMP/timings/parallel.json" "${parallel_files[@]}"
+            # Vitest leaves one core idle by default, for a developer's other work.
+            pnpm exec vitest run --maxWorkers=100% "${reporters[@]}" --outputFile.json="$RUNNER_TEMP/timings/parallel.json" "${parallel_files[@]}"
           fi
           if [ "${#chrome_files[@]}" -gt 0 ]; then
             tail --pid="$CHROME_FIRST_START_PID" -f /dev/null
