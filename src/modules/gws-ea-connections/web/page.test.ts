@@ -56,6 +56,8 @@ const deliveryAdapterOverride = vi.hoisted(() => ({
   adapter: null as ReturnType<typeof getDeliveryAdapter>,
 }));
 
+// A decided request wakes its session, which would otherwise ask the real Docker for a container.
+vi.mock('../../../request-wake.js', () => ({ requestWake: vi.fn(async () => true) }));
 vi.mock('../../../delivery.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../delivery.js')>();
   return {
