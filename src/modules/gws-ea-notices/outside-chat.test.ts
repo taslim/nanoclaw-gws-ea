@@ -206,9 +206,23 @@ it('gives a job agent that started over its chat’s facts, and leaves main alon
   expect(notes()).toHaveLength(1);
 });
 
-it('stays out of a chat this session no longer serves, or that ended', async () => {
-  await getDb().run("UPDATE gws_ea_chats SET state='detached'");
+it('tells main when a reminder’s turn fails, though a reminder has no route', async () => {
+  await turnFailed(undefined, { channelType: null, platformId: null, threadId: null });
+  expect(notes()).toHaveLength(1);
+});
+
+it('still hears of what the agent serving a chat fails at while the chat moves', async () => {
+  await getDb().run("UPDATE gws_ea_chats SET state='moving'");
   await turnFailed();
+  expect(notes()).toHaveLength(1);
+});
+
+it.each([
+  ['moved to another agent', "state='job', serving_agent_group_id='peer'"],
+  ['ended', "state='detached'"],
+])('stays out of a chat that %s', async (_label, change) => {
+  await getDb().run(`UPDATE gws_ea_chats SET ${change}`);
+  await turnFailed('safeguard-refusal');
   await deliver('system', { action: 'session_started_over', continuation: 'fresh-1' });
   expect(notes()).toEqual([]);
   expect(factsTold()).toBe(1);

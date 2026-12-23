@@ -185,7 +185,12 @@ async function conversationOf(session: Session): Promise<'main' | OutsideConvers
   if (session.messaging_group_id === null) return undefined;
   if (session.agent_group_id === (await getMainAgentGroupId())) return 'main';
   const chat = await getChat(session.messaging_group_id);
-  if (chat !== undefined && chatIsActive(chat) && chat.serving_agent_group_id === session.agent_group_id)
+  // Until a move is done, the agent it moves from still finishes what it had.
+  if (
+    chat !== undefined &&
+    (chatIsActive(chat) || chat.state === 'moving') &&
+    chat.serving_agent_group_id === session.agent_group_id
+  )
     return { chat: chat.messaging_group_id };
   if (session.thread_id === null || session.agent_group_id !== (await getExternalEmailAgentGroupId())) return undefined;
   return { thread: session.thread_id };
@@ -566,7 +571,8 @@ registerDeliveryAction(
       // The refused turn may be the one that brought the chat's facts.
       if ('chat' in conversation && cause === 'turn-refused') await rewriteChatContext(session);
       // A turn answering another agent is no one's to hear of: a failure never answers a failure.
-      if (isPersonRoute(route)) await tellMain(cause, conversation, batch);
+      // A chat's reminder has no route, and someone there still waits for it.
+      if (route.channelType !== 'agent') await tellMain(cause, conversation, batch);
       return;
     }
     const { principal, rest } = await whose(await messagesOf(session, batch));
