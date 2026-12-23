@@ -75,8 +75,8 @@ importers:
         specifier: 2.8.1
         version: 2.8.1
       tldts:
-        specifier: 7.6.4
-        version: 7.6.4
+        specifier: 7.6.6
+        version: 7.6.6
       undici:
         specifier: 7.30.1
         version: 7.30.1
@@ -1998,6 +1998,7 @@ packages:
   protococktail@2.1057646942.0:
     resolution: {integrity: sha512-nBFPhfqnjsgE9qvfo3Gj7GBm0MCSJCrQDhwmyhooLhIADJ9bIWbkm/WXOxACUh9i4Qwh2I2UYAyViVDZUT76iA==}
     engines: {node: '>=20.0.0'}
+    deprecated: Published before review; use 2.1029496320.0 or protococktail@3
 
   proxy-addr@2.0.8:
     resolution: {integrity: sha512-5nnx0yGyVUcY6t9RnWcARWtwT9F1D8O9rt08htPvnd49W1IgZtmLkhu9WfMzQj1cFxjHIO6connUNVW5k7AVyQ==}
@@ -2201,8 +2202,8 @@ packages:
   tldts-core@7.6.6:
     resolution: {integrity: sha512-WcgEuYSUY9eVtmGxUBFaKiTsjagUcZnyJJQMcP8db+s4jVItviIr6xScEoXHYrncORvePkWp+1r2jINTAJ/v4g==}
 
-  tldts@7.6.4:
-    resolution: {integrity: sha512-wp+ZdvQyov404xynNcjbXoJyeGM28W/aCwMmry/rJ+Y0SsObukJYkWwuxWGbNpIjeqMaEbNUtXPNtPPfI5cTFA==}
+  tldts@7.6.6:
+    resolution: {integrity: sha512-adv1gIMp9hXM1LDU2qSVPNvU40sORbc3GFqxN8cyc/dIqEIyOyCrdUu/rTRtnajqbIJtOHcq7To5roZvMymKxw==}
     hasBin: true
 
   toidentifier@1.0.1:
@@ -4645,7 +4646,7 @@ snapshots:
 
   tldts-core@7.6.6: {}
 
-  tldts@7.6.4:
+  tldts@7.6.6:
     dependencies:
       tldts-core: 7.6.6
 
