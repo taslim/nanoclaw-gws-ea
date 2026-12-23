@@ -1,11 +1,22 @@
 import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
 const DEFAULT_TIMINGS_PATH = path.join(ROOT, '.github/ci-test-timings.json');
-const DEFAULT_WEIGHT_MS = 1_000;
+/** What a file the timings do not list usually takes: only files over a second are recorded. */
+const UNLISTED_FILE_MS = 250;
+
+/**
+ * How a shard spends its time, measured on the hosted runners: Vitest runs the parallel files on one worker per core,
+ * then the Chrome files in two lanes, and every file costs a fresh worker and its imports before its first test.
+ */
+const PARALLEL_WORKERS = 4;
+const CHROME_LANES = 2;
+const FILE_OVERHEAD_MS = 800;
+const SHELL_INSTALL_MS = 14_000;
+const LINK_INSTALL_MS = 9_000;
 
 /**
  * Only these host test suites invoke external shells (`zsh`, `fish`) or `lsof`.
@@ -19,10 +30,9 @@ export const LINK_CLI_TEST_FILES = new Set<string>([
 ]);
 
 /**
- * Suites that launch real native Chrome processes. Spreading them evenly across
- * shards and running each shard's Chrome subset sequentially under Xvfb prevents
- * multiple Chrome processes from competing for 4-core CPU and a single Xvfb
- * display (starving Playwright actionability and navigation settle windows).
+ * Suites that launch real native Chrome processes. Each shard runs its own in two lanes, one suite at a time in each and
+ * every lane on its own Xvfb display: windows sharing a display hide one another, and a hidden window stops drawing. A
+ * third lane slows the tests by about 14%, towards their timeouts; the second by about 3%.
  */
 export const CHROME_HEAVY_FILES = new Set<string>([
   'src/modules/gws-ea-browser/payment-submit.test.ts',
@@ -31,6 +41,9 @@ export const CHROME_HEAVY_FILES = new Set<string>([
   'src/modules/gws-ea-browser/judge.test.ts',
   'src/modules/gws-ea-browser/judge-eval.test.ts',
   'src/modules/gws-ea-browser/purchase.test.ts',
+  'src/modules/gws-ea-browser/purchase-known-checkout.test.ts',
+  'src/modules/gws-ea-browser/purchase-unfinished-pages.test.ts',
+  'src/modules/gws-ea-browser/purchase-unrelated-notices.test.ts',
   'src/modules/gws-ea-browser/document-gate-native.test.ts',
   'src/modules/gws-ea-browser/credential-native.test.ts',
   'src/modules/gws-ea-browser/fill-native.test.ts',
@@ -53,7 +66,8 @@ export const CHROME_HEAVY_FILES = new Set<string>([
 
 export interface ShardPlan {
   readonly shards: readonly (readonly string[])[];
-  readonly weightsMs: readonly number[];
+  /** How long each shard is expected to take beyond the setup every shard shares. */
+  readonly estimatesMs: readonly number[];
 }
 
 export function loadTimings(timingsPath: string = DEFAULT_TIMINGS_PATH): Readonly<Record<string, number>> {
@@ -70,9 +84,61 @@ export function loadTimings(timingsPath: string = DEFAULT_TIMINGS_PATH): Readonl
   return result;
 }
 
+export function estimateShardMs(shardFiles: readonly string[], timings: Readonly<Record<string, number>>): number {
+  return measureShard(shardFiles, timings).ms;
+}
+
+/** How long a shard takes, and how much of that it would need if its workers and lanes were never idle. */
+function measureShard(
+  shardFiles: readonly string[],
+  timings: Readonly<Record<string, number>>,
+): { readonly ms: number; readonly busyMs: number } {
+  const { parallelFiles, chromeLanes } = splitShardFiles(shardFiles, timings);
+  const totalMs = (files: readonly string[]) => files.reduce((sum, file) => sum + fileMs(file, timings), 0);
+  const parallelMs = totalMs(parallelFiles) / PARALLEL_WORKERS;
+  const installMs =
+    (shardNeedsShells(shardFiles) ? SHELL_INSTALL_MS : 0) + (shardNeedsLink(shardFiles) ? LINK_INSTALL_MS : 0);
+  return {
+    ms:
+      installMs +
+      Math.max(parallelMs, ...parallelFiles.map((file) => fileMs(file, timings))) +
+      Math.max(...chromeLanes.map(totalMs)),
+    busyMs: installMs + parallelMs + totalMs(chromeLanes.flat()) / CHROME_LANES,
+  };
+}
+
+function fileMs(file: string, timings: Readonly<Record<string, number>>): number {
+  return (timings[file] ?? UNLISTED_FILE_MS) + FILE_OVERHEAD_MS;
+}
+
 /**
- * Deterministically assigns every discovered test file to one of `totalShards`
- * shards using Longest-Processing-Time-first (LPT) bin packing.
+ * Assigns the files, longest first, each to the least busy shard among those that would still finish within `limitMs`.
+ * Undefined when a file fits none of them.
+ */
+function fillShards(
+  longestFirst: readonly string[],
+  timings: Readonly<Record<string, number>>,
+  totalShards: number,
+  limitMs: number,
+): string[][] | undefined {
+  const buckets: string[][] = Array.from({ length: totalShards }, () => []);
+  for (const file of longestFirst) {
+    let best: { bucket: string[]; costMs: number } | undefined;
+    for (const bucket of buckets) {
+      const { ms, busyMs } = measureShard([...bucket, file], timings);
+      // What the file adds counts again, so a suite follows the install it needs instead of repeating it elsewhere.
+      const costMs = busyMs + (busyMs - measureShard(bucket, timings).busyMs);
+      if (ms <= limitMs && (!best || costMs < best.costMs)) best = { bucket, costMs };
+    }
+    if (!best) return undefined;
+    best.bucket.push(file);
+  }
+  return buckets;
+}
+
+/**
+ * Deterministically assigns every discovered test file to one of `totalShards` shards, within the shortest time limit
+ * (to about 1%) that every file fits.
  *
  * Throws if the resulting partition drops or duplicates any file.
  */
@@ -90,51 +156,22 @@ export function buildShardPlan(
     throw new Error('Duplicate test file paths passed to buildShardPlan');
   }
 
-  const weighted = uniqueFiles.map((file) => ({
-    file,
-    weightMs: timings[file] ?? DEFAULT_WEIGHT_MS,
-    chromeHeavy: CHROME_HEAVY_FILES.has(file),
-  }));
+  const longestFirst = uniqueFiles
+    .map((file) => ({ file, aloneMs: estimateShardMs([file], timings) }))
+    .sort((a, b) => b.aloneMs - a.aloneMs || a.file.localeCompare(b.file))
+    .map(({ file }) => file);
 
-  const chromeItems = weighted
-    .filter((item) => item.chromeHeavy)
-    .sort((a, b) => b.weightMs - a.weightMs || a.file.localeCompare(b.file));
-  const otherItems = weighted
-    .filter((item) => !item.chromeHeavy)
-    .sort((a, b) => b.weightMs - a.weightMs || a.file.localeCompare(b.file));
-
-  const buckets: string[][] = Array.from({ length: totalShards }, () => []);
-  const weightsMs: number[] = Array.from({ length: totalShards }, () => 0);
-  const chromeCounts: number[] = Array.from({ length: totalShards }, () => 0);
-
-  // Spread Chrome-heavy files evenly by count first (tie-broken by lightest weight)
-  // so no single runner launches 4+ native Chrome suites concurrently.
-  for (const item of chromeItems) {
-    let target = 0;
-    for (let i = 1; i < totalShards; i++) {
-      if (
-        chromeCounts[i]! < chromeCounts[target]! ||
-        (chromeCounts[i]! === chromeCounts[target]! && weightsMs[i]! < weightsMs[target]!)
-      ) {
-        target = i;
-      }
-    }
-    buckets[target]!.push(item.file);
-    weightsMs[target] = weightsMs[target]! + item.weightMs;
-    chromeCounts[target] = chromeCounts[target]! + 1;
+  // One shard could take every file within the time they take together, so the search always starts with a plan.
+  let tooShortMs = 0;
+  let enoughMs = estimateShardMs(uniqueFiles, timings);
+  let buckets = fillShards(longestFirst, timings, totalShards, enoughMs);
+  while (enoughMs - tooShortMs > enoughMs / 100) {
+    const limitMs = (tooShortMs + enoughMs) / 2;
+    const attempt = fillShards(longestFirst, timings, totalShards, limitMs);
+    if (attempt) [buckets, enoughMs] = [attempt, limitMs];
+    else tooShortMs = limitMs;
   }
-
-  // LPT bin-pack remaining files by weight to equalize total shard duration.
-  for (const item of otherItems) {
-    let lightestIndex = 0;
-    for (let i = 1; i < totalShards; i++) {
-      if (weightsMs[i]! < weightsMs[lightestIndex]!) {
-        lightestIndex = i;
-      }
-    }
-    buckets[lightestIndex]!.push(item.file);
-    weightsMs[lightestIndex] = weightsMs[lightestIndex]! + item.weightMs;
-  }
+  if (!buckets) throw new Error('No shard plan holds every test file');
 
   for (const bucket of buckets) {
     bucket.sort();
@@ -156,7 +193,7 @@ export function buildShardPlan(
     throw new Error(`Shard partition mismatch: assigned ${totalAssigned} of ${uniqueFiles.length} files`);
   }
 
-  return { shards: buckets, weightsMs };
+  return { shards: buckets, estimatesMs: buckets.map((bucket) => estimateShardMs(bucket, timings)) };
 }
 
 export function shardNeedsShells(shardFiles: readonly string[]): boolean {
@@ -167,20 +204,22 @@ export function shardNeedsLink(shardFiles: readonly string[]): boolean {
   return shardFiles.some((file) => LINK_CLI_TEST_FILES.has(file));
 }
 
-export function splitShardFiles(shardFiles: readonly string[]): {
-  readonly parallelFiles: readonly string[];
-  readonly chromeFiles: readonly string[];
-} {
-  const parallelFiles: string[] = [];
-  const chromeFiles: string[] = [];
-  for (const file of shardFiles) {
-    if (CHROME_HEAVY_FILES.has(file)) {
-      chromeFiles.push(file);
-    } else {
-      parallelFiles.push(file);
-    }
+/** Separates the files that may share the cores from the Chrome suites, longest first into the shorter lane. */
+export function splitShardFiles(
+  shardFiles: readonly string[],
+  timings: Readonly<Record<string, number>>,
+): { readonly parallelFiles: readonly string[]; readonly chromeLanes: readonly (readonly string[])[] } {
+  const lanes = Array.from({ length: CHROME_LANES }, () => ({ files: [] as string[], ms: 0 }));
+  const chromeFiles = shardFiles.filter((file) => CHROME_HEAVY_FILES.has(file));
+  for (const file of chromeFiles.sort((a, b) => fileMs(b, timings) - fileMs(a, timings) || a.localeCompare(b))) {
+    const shorter = lanes.reduce((best, lane) => (lane.ms < best.ms ? lane : best));
+    shorter.files.push(file);
+    shorter.ms += fileMs(file, timings);
   }
-  return { parallelFiles, chromeFiles };
+  return {
+    parallelFiles: shardFiles.filter((file) => !CHROME_HEAVY_FILES.has(file)),
+    chromeLanes: lanes.map((lane) => lane.files),
+  };
 }
 
 export function parseShardSpec(spec: string): { index: number; total: number } {
@@ -208,66 +247,76 @@ function discoverVitestFiles(): string[] {
     .filter((line) => line.length > 0 && line.endsWith('.test.ts'));
 }
 
-function main(args: readonly string[]): void {
-  const [command, arg, outFile, chromeOutFile] = args;
-  if (!command || !arg) {
-    throw new Error(
-      'Usage: ci-shard.ts <plan|files|needs-shells|verify> <index/total | total> [parallelOutFile] [chromeOutFile]',
-    );
-  }
+/** One Vitest JSON report: when each file's first test started and its last one ended. */
+interface VitestReport {
+  readonly testResults: readonly { readonly name: string; readonly startTime: number; readonly endTime: number }[];
+}
 
-  const files = discoverVitestFiles();
-  const timings = loadTimings();
-
-  if (command === 'verify') {
-    const total = Number(arg);
-    const plan = buildShardPlan(files, timings, total);
-    for (let i = 0; i < total; i++) {
-      const shardFiles = plan.shards[i]!;
-      const { parallelFiles, chromeFiles } = splitShardFiles(shardFiles);
-      const weightS = (plan.weightsMs[i]! / 1000).toFixed(1);
-      const chromeWeightS = (
-        chromeFiles.reduce((sum, file) => sum + (timings[file] ?? DEFAULT_WEIGHT_MS), 0) / 1000
-      ).toFixed(1);
-      const shells = shardNeedsShells(shardFiles) ? ' [shells]' : '';
-      const link = shardNeedsLink(shardFiles) ? ' [link]' : '';
-      process.stdout.write(
-        `shard ${i + 1}/${total}: ${shardFiles.length} files (${parallelFiles.length} parallel + ${chromeFiles.length} chrome), est ${weightS}s (${chromeWeightS}s chrome)${shells}${link}\n`,
-      );
+/** The files worth recording from a full run's reports, slowest first. */
+export function timingsFromReports(reports: readonly VitestReport[], root: string = ROOT): Record<string, number> {
+  const timings = new Map<string, number>();
+  for (const { testResults } of reports) {
+    for (const { name, startTime, endTime } of testResults) {
+      // The checkout sits at another path on the runner, so a file is known by its path under the repository's name.
+      const file = name.startsWith(root) ? name.slice(root.length) : name.replace(/^.*\/work\/[^/]+\/[^/]+\//u, '');
+      timings.set(file, Math.max(timings.get(file) ?? 0, Math.round(endTime - startTime)));
     }
+  }
+  return Object.fromEntries(
+    [...timings].filter(([, ms]) => ms >= 1_000).sort(([a, x], [b, y]) => y - x || a.localeCompare(b)),
+  );
+}
+
+function describeShard(index: number, plan: ShardPlan, timings: Readonly<Record<string, number>>): string {
+  const { parallelFiles, chromeLanes } = splitShardFiles(plan.shards[index]!, timings);
+  const seconds = Math.round(plan.estimatesMs[index]! / 1000);
+  return `shard ${index + 1}/${plan.shards.length}: ${parallelFiles.length} parallel + ${chromeLanes.map((lane) => lane.length).join(' + ')} chrome files, about ${seconds}s\n`;
+}
+
+const USAGE = `Usage: ci-shard.ts plan <index/total> <directory for the file lists>
+       ci-shard.ts estimate <total>
+       ci-shard.ts record <directory of Vitest JSON reports>`;
+
+function main(args: readonly string[]): void {
+  const [command, arg, listDir] = args;
+  if (!command || !arg) throw new Error(USAGE);
+
+  if (command === 'record') {
+    const reports = readdirSync(arg, { recursive: true, encoding: 'utf8' })
+      .filter((file) => file.endsWith('.json'))
+      .map((file) => JSON.parse(readFileSync(path.join(arg, file), 'utf8')) as VitestReport);
+    if (reports.length === 0) throw new Error(`No JSON reports in ${arg}`);
+    writeFileSync(DEFAULT_TIMINGS_PATH, `${JSON.stringify(timingsFromReports(reports), null, 2)}\n`, 'utf8');
     return;
   }
 
-  const { index, total } = parseShardSpec(arg);
-  const plan = buildShardPlan(files, timings, total);
-  const shardFiles = plan.shards[index - 1]!;
+  if (command === 'estimate') {
+    const timings = loadTimings();
+    const plan = buildShardPlan(discoverVitestFiles(), timings, Number(arg));
+    process.stdout.write(plan.shards.map((_, index) => describeShard(index, plan, timings)).join(''));
+    return;
+  }
 
   if (command === 'plan') {
-    if (!outFile || !chromeOutFile) {
-      throw new Error('Usage: ci-shard.ts plan <index/total> <parallelOutFile> <chromeOutFile>');
-    }
-    const { parallelFiles, chromeFiles } = splitShardFiles(shardFiles);
-    writeFileSync(outFile, parallelFiles.length > 0 ? `${parallelFiles.join('\n')}\n` : '', 'utf8');
-    writeFileSync(chromeOutFile, chromeFiles.length > 0 ? `${chromeFiles.join('\n')}\n` : '', 'utf8');
-    process.stdout.write(`needs_shells=${shardNeedsShells(shardFiles) ? 'true' : 'false'}\n`);
-    process.stdout.write(`needs_link=${shardNeedsLink(shardFiles) ? 'true' : 'false'}\n`);
-    process.stdout.write(`file_count=${shardFiles.length}\n`);
-    process.stdout.write(`parallel_count=${parallelFiles.length}\n`);
-    process.stdout.write(`chrome_count=${chromeFiles.length}\n`);
+    if (!listDir) throw new Error(USAGE);
+    const { index, total } = parseShardSpec(arg);
+    const timings = loadTimings();
+    const plan = buildShardPlan(discoverVitestFiles(), timings, total);
+    const shardFiles = plan.shards[index - 1]!;
+    if (shardFiles.length === 0) throw new Error(`Shard ${arg} has no test files`);
+    const { parallelFiles, chromeLanes } = splitShardFiles(shardFiles, timings);
+    mkdirSync(listDir, { recursive: true });
+    const writeList = (name: string, files: readonly string[]) =>
+      writeFileSync(path.join(listDir, name), files.map((file) => `${file}\n`).join(''), 'utf8');
+    writeList('parallel', parallelFiles);
+    chromeLanes.forEach((lane, index) => writeList(`chrome-${index + 1}`, lane));
+    // Standard output is the step's outputs, so the estimate goes beside it.
+    process.stderr.write(describeShard(index - 1, plan, timings));
+    process.stdout.write(`needs_shells=${shardNeedsShells(shardFiles)}\nneeds_link=${shardNeedsLink(shardFiles)}\n`);
     return;
   }
 
-  if (command === 'files') {
-    process.stdout.write(`${shardFiles.join('\n')}\n`);
-    return;
-  }
-
-  if (command === 'needs-shells') {
-    process.stdout.write(`${shardNeedsShells(shardFiles) ? 'true' : 'false'}\n`);
-    return;
-  }
-
-  throw new Error(`Unknown command: ${command}`);
+  throw new Error(USAGE);
 }
 
 const isEntrypoint = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
