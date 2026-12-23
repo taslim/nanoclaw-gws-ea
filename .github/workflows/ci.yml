@@ -69,9 +69,9 @@ jobs:
       # One failure must not hide another, and a re-run then repeats only the shard that failed.
       fail-fast: false
       matrix:
-        # The longest Chrome suite alone now takes as long as any shard, so more of them would not finish sooner. With the
+        # The longest suite and its install now take as long as any shard, so more of them would not finish sooner. With the
         # other pull request jobs they stay within the 20 that GitHub runs at once.
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The first window Chrome draws on a fresh runner loads its libraries from a cold disk and can take six seconds, more
