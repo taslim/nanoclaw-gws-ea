@@ -3,10 +3,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { describe, expect, it } from 'vitest';
+import { parse } from 'yaml';
 
 import {
   buildShardPlan,
   CHROME_HEAVY_FILES,
+  estimateShardMs,
   LINK_CLI_TEST_FILES,
   loadTimings,
   parseShardSpec,
@@ -14,6 +16,7 @@ import {
   shardNeedsLink,
   shardNeedsShells,
   splitShardFiles,
+  timingsFromReports,
 } from './ci-shard.js';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
@@ -81,8 +84,7 @@ describe('ci-shard', () => {
       2,
     );
     expect(plan.shards.flat().sort()).toEqual(['src/brand-new.test.ts', 'src/existing.test.ts']);
-    expect(plan.weightsMs[0]).toBeGreaterThan(0);
-    expect(plan.weightsMs[1]).toBeGreaterThan(0);
+    expect(plan.shards.map((shard) => shard.length)).toEqual([1, 1]);
   });
 
   it('detects shards that require external shell packages', () => {
@@ -106,13 +108,42 @@ describe('ci-shard', () => {
     expect(() => parseShardSpec('abc')).toThrow();
   });
 
-  it('loads the checked-in CI timings file cleanly and spreads Chrome-heavy suites evenly', () => {
-    const timings = loadTimings();
-    expect(Object.keys(timings).length).toBeGreaterThan(20);
-    const chromeFiles = [...CHROME_HEAVY_FILES];
-    const plan = buildShardPlan(chromeFiles, timings, 4);
-    const counts = plan.shards.map((shard) => shard.length);
-    expect(Math.max(...counts) - Math.min(...counts)).toBeLessThanOrEqual(1);
+  it('counts Chrome files one after another and parallel files across the workers, but never below the longest', () => {
+    const chrome = ['src/modules/gws-ea-browser/executor.test.ts', 'src/modules/gws-ea-browser/judge.test.ts'];
+    const parallel = ['src/a.test.ts', 'src/b.test.ts', 'src/c.test.ts', 'src/d.test.ts'];
+    const seconds = (files: readonly string[], each: number) =>
+      estimateShardMs(files, Object.fromEntries(files.map((file) => [file, each * 1000 - 1_200]))) / 1000;
+
+    expect(seconds(chrome, 40)).toBe(80);
+    expect(seconds(parallel, 40)).toBe(40);
+    expect(seconds(parallel.slice(0, 1), 40)).toBe(40);
+  });
+
+  it('keeps the suites that need the same install together when nothing else is in the way', () => {
+    const plan = buildShardPlan([...SHELL_TEST_FILES, 'src/a.test.ts', 'src/b.test.ts'], {}, 2);
+    expect(plan.shards.filter((shard) => shardNeedsShells(shard))).toHaveLength(1);
+  });
+
+  it('balances the checked-in timings to within a few seconds across the shards CI runs', () => {
+    const { jobs } = parse(readFileSync(path.join(ROOT, '.github/workflows/ci.yml'), 'utf8')) as {
+      jobs: { test: { strategy: { matrix: { shard: number[] } } } };
+    };
+    const { shard } = jobs.test.strategy.matrix;
+    // Each job takes its own number out of the job total, so a gap would drop that shard's tests.
+    expect(shard).toEqual(shard.map((_, index) => index + 1));
+
+    const { estimatesMs } = buildShardPlan(hostTestFiles(), loadTimings(), shard.length);
+    expect(Math.max(...estimatesMs) - Math.min(...estimatesMs)).toBeLessThan(10_000);
+  });
+
+  it('records the slowest time of each file over a second, by its path in the repository', () => {
+    const at = (name: string, ms: number) => ({ name, startTime: 1_000, endTime: 1_000 + ms });
+    expect(
+      timingsFromReports([
+        { testResults: [at('/home/runner/work/repo/repo/src/a.test.ts', 2_000), at(`${ROOT}src/b.test.ts`, 3_000)] },
+        { testResults: [at('/home/runner/work/repo/repo/src/a.test.ts', 4_000), at(`${ROOT}src/c.test.ts`, 900)] },
+      ]),
+    ).toEqual({ 'src/a.test.ts': 4_000, 'src/b.test.ts': 3_000 });
   });
 
   it('splits shard files into disjoint parallel and sequential Chrome lists', () => {
@@ -139,7 +170,7 @@ describe('ci-shard', () => {
       (file) =>
         file !== 'scripts/ci-shard.test.ts' &&
         !CHROME_HEAVY_FILES.has(file) &&
-        /\b(?:process\.env\.GWS_EA_BROWSER_TEST_CHROME|chromium\.launch)\b/u.test(
+        /\b(?:process\.env\.GWS_EA_BROWSER_TEST_CHROME|chromium\.launch|purchaseTestChrome)\b/u.test(
           readFileSync(path.join(ROOT, file), 'utf8'),
         ),
     );
