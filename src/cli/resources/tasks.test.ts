@@ -41,6 +41,7 @@ import type { CallerContext } from '../frame.js';
 import { getAgentMailbox } from '../../mailbox/index.js';
 import { SUPERSEDED_TASK_CONTENT } from '../../mailbox/sqlite/tasks.js';
 import { handleRecurrence } from '../../modules/scheduling/recurrence.js';
+import { nextCronRun } from '../../modules/scheduling/create.js';
 import './tasks.js';
 import '../commands/index.js'; // registers tasks-help for the help-topic test
 
@@ -121,8 +122,13 @@ describe('tasks CLI resource', () => {
     const content = JSON.parse(row.content);
     expect(content).toMatchObject({ originSessionId: 'chat-1' });
     expect(content.prompt).toBe('send a briefing');
-    // Byte for byte what an isolated task always stored: no in-conversation marker.
-    expect(row.content).toBe(JSON.stringify({ prompt: 'send a briefing', script: null, originSessionId: 'chat-1' }));
+    // No in-conversation marker, and no thread: this chat has none.
+    expect(content).toEqual({
+      prompt: 'send a briefing',
+      script: null,
+      originSessionId: 'chat-1',
+      originMessagingGroupId: 'mg-1',
+    });
     systemDb.close();
   });
 
@@ -282,7 +288,40 @@ describe('tasks CLI resource', () => {
       const text = resp.data as string;
       expect(text).toContain('wakeAgent');
       expect(text).toContain('Frequency limit');
+      expect(text).toMatch(/--top-level\b.*top level of the chat/);
     }
+  });
+
+  it('update --recurrence moves the next run onto the new schedule', async () => {
+    const created = await dispatch(
+      { id: 'c', command: 'tasks-create', args: { prompt: 'x', name: 'weekly', recurrence: '0 9 * * 1' } },
+      agentCtx(),
+    );
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const { series_id } = created.data as { series_id: string };
+    const nextRun = async () => {
+      const got = await dispatch({ id: 'g', command: 'tasks-get', args: { id: series_id } }, agentCtx());
+      if (!got.ok) throw new Error('tasks-get failed');
+      return new Date((got.data as { process_after: string }).process_after);
+    };
+    expect((await nextRun()).getUTCDay()).toBe(1);
+
+    await dispatch({ id: 'u', command: 'tasks-update', args: { id: series_id, recurrence: '0 9 * * 5' } }, agentCtx());
+    expect((await nextRun()).toISOString()).toBe(nextCronRun('0 9 * * 5'));
+
+    await dispatch(
+      {
+        id: 'u2',
+        command: 'tasks-update',
+        args: { id: series_id, recurrence: '0 9 * * 1', process_after: '2999-01-01T00:00:00Z' },
+      },
+      agentCtx(),
+    );
+    expect((await nextRun()).toISOString()).toBe('2999-01-01T00:00:00.000Z');
+
+    await dispatch({ id: 'u3', command: 'tasks-update', args: { id: series_id, recurrence: '0 9 * * 1' } }, agentCtx());
+    expect((await nextRun()).toISOString()).toBe('2999-01-01T00:00:00.000Z');
   });
 
   it('agent-shared lookup skips the task system session', async () => {
@@ -801,6 +840,7 @@ describe('tasks CLI resource', () => {
         script: null,
         originSessionId: 'chat-1',
         inConversation: true,
+        originMessagingGroupId: 'mg-1',
       });
     });
 

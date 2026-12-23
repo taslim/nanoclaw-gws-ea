@@ -142,6 +142,37 @@ describe('local task anchors through the native matters loop and core recurrence
     await keepMattersOnTime();
     expect(await at('edited-local-cron')).toBe('2032-11-03T00:00:00.000Z');
   });
+  it('keeps the first run main chose for an edited cron, then follows the local clock', async () => {
+    vi.setSystemTime(new Date('2032-11-01T21:00:00Z'));
+    await stay('Asia/Tokyo');
+    const session = await mainSession();
+    await createScheduledTask(
+      MAIN,
+      prepareScheduledTask({
+        name: 'evening reminder',
+        prompt: 'Morgan’s reminder.',
+        recurrence: '0 18 * * *',
+        timezone: HOME,
+      }),
+      { id: 'edited-and-timed', session },
+    );
+    await keepMattersOnTime();
+    vi.setSystemTime(new Date('2032-11-02T01:00:00Z'));
+    const changed = await dispatch(
+      {
+        id: 'edit-and-time',
+        command: 'tasks-update',
+        args: { id: 'edited-and-timed', recurrence: '0 9 * * *', process_after: '2032-11-02T05:30:00Z' },
+      },
+      { caller: 'agent', agentGroupId: MAIN, sessionId: session.id, messagingGroupId: 'mg-dm' },
+    );
+    expect(changed.ok).toBe(true);
+    await keepMattersOnTime();
+    expect(await at('edited-and-timed')).toBe('2032-11-02T05:30:00.000Z');
+    await complete('edited-and-timed');
+    await keepMattersOnTime();
+    expect(await at('edited-and-timed')).toBe('2032-11-03T00:00:00.000Z');
+  });
   it.each([
     ['Europe/Brussels', '2032-11-02T08:00:00.000Z', '2032-11-03T08:00:00.000Z'],
     ['Asia/Tokyo', '2032-11-02T00:00:00.000Z', '2032-11-03T00:00:00.000Z'],

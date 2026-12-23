@@ -146,6 +146,12 @@ export interface AgentQuery {
   /** Signal that no more input will be sent. */
   end(): void;
 
+  /**
+   * True once the query takes no more input. Optional: without it, a follow-up
+   * that races the close is claimed and waits for the host's claim sweep.
+   */
+  readonly closed?: boolean;
+
   /** Output event stream. */
   events: AsyncIterable<ProviderEvent>;
 
@@ -154,10 +160,11 @@ export interface AgentQuery {
 }
 
 /**
- * A failure only whoever runs the assistant can fix: its model credential is
- * missing or rejected, or its model account's balance is spent.
+ * A failure that sending the same thing again meets again. Only whoever runs
+ * the assistant can fix a missing or rejected model credential, or a spent
+ * balance; a safeguard refusal is the model's safety filter blocking the turn.
  */
-export type ProviderFailure = 'credentials' | 'billing';
+export type ProviderFailure = 'credentials' | 'billing' | 'safeguard-refusal';
 
 export type ProviderEvent =
   | { type: 'init'; continuation: string }
@@ -167,8 +174,18 @@ export type ProviderEvent =
    * (e.g. a billing/quota notice). It is logged and archived, never shown to
    * the user. `failure` is a cause the provider recognized: the host words
    * it, since every resend fails the same way until it is fixed.
+   * `answeredInputs` counts the inputs (prompt and pushes, oldest first) this
+   * result answers when it is more than one: a provider that folds pushes
+   * into the running turn reports them here. Absent means one.
    */
-  | { type: 'result'; text: string | null; isError?: boolean; error?: string; failure?: ProviderFailure }
+  | {
+      type: 'result';
+      text: string | null;
+      isError?: boolean;
+      error?: string;
+      failure?: ProviderFailure;
+      answeredInputs?: number;
+    }
   /**
    * An assistant text segment emitted mid-turn (e.g. between tool calls).
    * The SDK's final `result` carries only the LAST assistant text, so a

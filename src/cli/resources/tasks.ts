@@ -19,6 +19,7 @@ import {
   enforceRecurrenceLimit,
   makeTaskId,
   MAX_DAILY_FIRES,
+  nextCronRun,
   parseProcessAfter,
   prepareScheduledTask,
   type ScheduledTaskRow,
@@ -174,10 +175,15 @@ async function createTask(args: Record<string, unknown>, ctx: CallerContext) {
     dangerouslyOverrideRecurrenceLimit: bool(args.dangerously_override_recurrence_limit),
     timezone: await resolveGroupTimezone(group),
   });
-  const { session, row } = await createScheduledTask(group, prepared, {
-    originSessionId: ctx.caller === 'agent' ? ctx.sessionId : null,
-    session: conversation,
-  });
+  const { session, row } = await createScheduledTask(
+    group,
+    prepared,
+    { originSessionId: ctx.caller === 'agent' ? ctx.sessionId : null, session: conversation },
+    // Its replies to this chat go back into the thread it was asked in, unless asked for at the top level.
+    ctx.caller === 'agent'
+      ? { threadId: bool(args.top_level) ? null : ctx.threadId, messagingGroupId: ctx.messagingGroupId || null }
+      : undefined,
+  );
   return toOutput(session, row);
 }
 
@@ -364,12 +370,14 @@ async function updateTaskCommand(args: Record<string, unknown>, ctx: CallerConte
   // recurrence-limit check.
   let ownerGroup: string | undefined;
   let currentScript: string | null = null;
+  let currentRecurrence: string | null = null;
   if (args.process_after !== undefined || recurrence !== undefined) {
     for (const session of await selectedSessions(args, ctx)) {
       const row = await withInbound(session, (db) => selectTask(db, id));
       if (row) {
         ownerGroup = session.agent_group_id;
         currentScript = parseTaskContent(row.content).script;
+        currentRecurrence = row.recurrence;
         break;
       }
     }
@@ -384,6 +392,11 @@ async function updateTaskCommand(args: Record<string, unknown>, ctx: CallerConte
     const scriptAfter: string | null = script !== undefined ? script : currentScript;
     enforceRecurrenceLimit(recurrence, bool(args.dangerously_override_recurrence_limit), scriptAfter != null, tz);
     update.recurrence = recurrence;
+    // A changed schedule moves the next run onto its own grid; without this
+    // the task would still fire at the time the old schedule had set.
+    if (recurrence && recurrence !== currentRecurrence && args.process_after === undefined) {
+      update.processAfter = nextCronRun(recurrence, tz);
+    }
   }
   if (script !== undefined) update.script = script;
   const fields = Object.keys(update);
@@ -567,6 +580,11 @@ registerResource({
           type: 'boolean',
           description:
             'Come back as a turn of this conversation instead of running in an isolated session. Refused inside a task run, which has no conversation.',
+        },
+        {
+          name: 'top_level',
+          type: 'boolean',
+          description: 'Reply at the top level of the chat, not in the thread the task was asked from.',
         },
         {
           name: 'group',

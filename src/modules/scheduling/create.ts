@@ -76,6 +76,10 @@ export function validateRecurrence(value: string | null | undefined, tz: string 
   }
 }
 
+export function nextCronRun(recurrence: string, tz: string = TIMEZONE): string {
+  return CronExpressionParser.parse(recurrence, { tz }).next().toDate().toISOString();
+}
+
 export function enforceRecurrenceLimit(
   recurrence: string | null,
   override: boolean,
@@ -150,6 +154,8 @@ export async function createScheduledTask(
   agentGroupId: string,
   task: PreparedScheduledTask,
   options?: { id?: string; status?: 'pending' | 'paused'; originSessionId?: string | null; session?: Session },
+  /** The chat and thread it was asked from: its replies to that chat go back into that thread. */
+  origin?: { threadId?: string | null; messagingGroupId?: string | null },
 ): Promise<{ session: { id: string; agent_group_id: string }; row: ScheduledTaskRow }> {
   const id = options?.id ?? makeTaskId(task.name);
   if (!/^[a-z0-9-]+$/u.test(id)) throw new Error('task id must contain only lowercase letters, digits and hyphens');
@@ -172,6 +178,8 @@ export async function createScheduledTask(
         // by the session it sits in: a task ported from v1 shares a
         // conversation's session yet runs in isolation.
         ...(conversation ? { inConversation: true } : {}),
+        ...(origin?.threadId ? { originThreadId: origin.threadId } : {}),
+        ...(origin?.messagingGroupId ? { originMessagingGroupId: origin.messagingGroupId } : {}),
       }),
       status: options?.status ?? 'pending',
     });

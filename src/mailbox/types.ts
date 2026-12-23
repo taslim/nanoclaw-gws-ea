@@ -78,6 +78,18 @@ export interface WaitingMessage {
   processAfter: string;
 }
 
+export interface InboundRoute {
+  channelType: string | null;
+  platformId: string | null;
+  threadId: string | null;
+}
+
+/** A due trigger message, with the later of its timestamp and process_after. */
+export interface DueMessage {
+  messageId: string;
+  dueSince: string;
+}
+
 export interface ProcessingClaim {
   messageId: string;
   statusChanged: string;
@@ -144,6 +156,8 @@ export interface InboundMailbox {
   settleHeldMessages(): number;
   /** Completes the listed messages unread if they are still pending or held; any other status is left. */
   settleUnreadMessages(messageIds: readonly string[]): number;
+  /** The pending trigger messages a container would pick up now (system rows excluded). */
+  getDueInboundMessages(): DueMessage[];
   markMessageFailed(messageId: string): void;
   retryWithBackoff(messageId: string, backoffSec: number): void;
   getMessageForRetry(messageId: string, status: 'pending' | 'processing'): MessageRetry | undefined;
@@ -155,6 +169,11 @@ export interface InboundMailbox {
   getInboundMessages(messageIds: readonly string[]): InboundOrigin[];
   /** In arrival order; `since` is inclusive. */
   getInboundRecords(options?: { readonly since?: string; readonly status?: InboundStatus }): InboundRecord[];
+  /**
+   * Where an inbound chat row came from; undefined for any other kind of row.
+   * Optional: a mailbox without it derives nothing from its rows.
+   */
+  getInboundRoute?(messageId: string): InboundRoute | undefined;
   applyProcessingAcks(acks: ProcessingAck[]): void;
   getDeliveredIds(status?: 'delivered'): Set<string>;
   markDelivered(messageOutId: string, platformMessageId: string | null): void;

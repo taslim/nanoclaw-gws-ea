@@ -46,14 +46,15 @@ import {
   normalizeOptions,
   type NormalizedOption,
 } from './ask-question.js';
-import type {
-  AuthenticatedSender,
-  ChannelAdapter,
-  ChannelDefaults,
-  ChannelSetup,
-  HistoryLine,
-  InboundMessage,
-  OutboundFile,
+import {
+  markThreadNotFound,
+  type AuthenticatedSender,
+  type ChannelAdapter,
+  type ChannelDefaults,
+  type ChannelSetup,
+  type HistoryLine,
+  type InboundMessage,
+  type OutboundFile,
 } from './adapter.js';
 import { createAnswers, indexPostedRequest, POSTED_REQUEST_KEPT_MS, type Answers } from './answers.js';
 import { INSTANCE_KEY_RE } from './channel-registry.js';
@@ -644,6 +645,14 @@ export interface ChatSdkBridgeConfig {
     /** When the platform recorded a message the adapter posted, read from postMessage's raw response. */
     readonly postedAt: (raw: unknown) => Date | undefined;
   };
+  /**
+   * Whether a send error means the thread no longer exists on the platform.
+   * Such a post into a thread, with nothing of it posted yet, is branded (see
+   * isThreadNotFoundError), so delivery can re-post at the chat's top level.
+   * Never true for other errors. Leave it unset where a thread can have fewer
+   * readers than its chat (a private thread): the re-post would reach more people.
+   */
+  isThreadNotFoundError?: (err: unknown) => boolean;
 }
 
 /** A request the bridge posted as text (ChatSdkBridgeConfig.textRequests). */
@@ -922,6 +931,9 @@ interface SplitProgress {
   posted: number;
   firstId?: string;
 }
+
+/** Errors from a reply that failed after part of it was posted. */
+const partlyPosted = new WeakSet<object>();
 
 /**
  * How many parts of one split reply are posted, kept in the bridge's state
@@ -1927,18 +1939,24 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
         for (let i = resumed?.posted ?? 0; i < chunks.length; i++) {
           const chunk = chunks[i];
           const attachFiles = i === 0 && message.files && message.files.length > 0;
-          const result =
-            attachFiles && attacher
-              ? message.deliveryId === undefined
-                ? await attacher.postWithFiles(tid, { markdown: chunk }, message.files!)
-                : await attacher.postWithFiles(tid, { markdown: chunk }, message.files!, `${message.deliveryId}:${i}`)
-              : message.deliveryId !== undefined && !attachFiles && isIdempotentTextPoster(adapter)
-                ? await adapter.postTextOnce(tid, chunk, `${message.deliveryId}:${i}`)
-                : await adapter.postMessage(
-                    tid,
-                    attachFiles ? { markdown: chunk, files: fileUploads } : { markdown: chunk },
-                  );
-          if (i === 0) firstId = result?.id;
+          try {
+            const result =
+              attachFiles && attacher
+                ? message.deliveryId === undefined
+                  ? await attacher.postWithFiles(tid, { markdown: chunk }, message.files!)
+                  : await attacher.postWithFiles(tid, { markdown: chunk }, message.files!, `${message.deliveryId}:${i}`)
+                : message.deliveryId !== undefined && !attachFiles && isIdempotentTextPoster(adapter)
+                  ? await adapter.postTextOnce(tid, chunk, `${message.deliveryId}:${i}`)
+                  : await adapter.postMessage(
+                      tid,
+                      attachFiles ? { markdown: chunk, files: fileUploads } : { markdown: chunk },
+                    );
+            if (i === 0) firstId = result?.id;
+          } catch (err) {
+            // Part of the reply may be posted already (an earlier part, or files uploaded before their caption).
+            if ((i > 0 || attachFiles) && err && typeof err === 'object') partlyPosted.add(err);
+            throw err;
+          }
           await progress?.save(i + 1, firstId);
         }
         return firstId;
@@ -2042,6 +2060,23 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
   // which matches what onInbound stores in messaging_groups — avoiding a
   // duplicate-row / decode-error cascade at delivery time. See user-dm.ts for
   // the direct-addressable fallback when the adapter has no openDM at all.
+  const threadGone = config.isThreadNotFoundError;
+  if (threadGone) {
+    const deliver = bridge.deliver.bind(bridge);
+    bridge.deliver = async (platformId, threadId, message) => {
+      try {
+        return await deliver(platformId, threadId, message);
+      } catch (err) {
+        // Only a new post with nothing of it posted yet: an edit or reaction failing names a
+        // gone message, and a partly posted reply would repeat its posted part elsewhere.
+        const operation = (message.content as Record<string, unknown> | null)?.operation;
+        const isPost = operation !== 'edit' && operation !== 'reaction';
+        const nothingPosted = !(err && typeof err === 'object' && partlyPosted.has(err));
+        throw threadId !== null && isPost && nothingPosted && threadGone(err) ? markThreadNotFound(err) : err;
+      }
+    };
+  }
+
   if (adapter.openDM) {
     bridge.openDM = async (userHandle: string): Promise<string> => {
       const threadId = await adapter.openDM!(userHandle);

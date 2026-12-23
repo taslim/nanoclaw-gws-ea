@@ -55,3 +55,31 @@ it('asks an agent that sends with email_send for that tool, never for a message 
   expect(pushes[0]).toContain('<internal>done</internal>');
   expect(pushes[0]).not.toContain('<message');
 });
+
+it('leaves an agent that sends with email_send alone when its turn ends in silence', async () => {
+  const pushes: string[] = [];
+  async function* events(): AsyncGenerator<ProviderEvent> {
+    yield { type: 'init', continuation: 's1' };
+    yield { type: 'result', text: '' };
+  }
+  const routing = {
+    platformId: 'email:inbox',
+    channelType: 'email',
+    threadId: 'mail-1',
+    inReplyTo: 'm1',
+    taskRun: false,
+  };
+
+  await processQuery(
+    { push: (message: string) => void pushes.push(message), end: () => {}, events: events(), abort: () => {} },
+    routing,
+    ['m1'],
+    'claude',
+    undefined,
+    'prompt',
+    undefined,
+    true,
+  );
+
+  expect(pushes).toEqual([]);
+});

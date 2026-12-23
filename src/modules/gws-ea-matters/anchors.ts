@@ -156,12 +156,12 @@ function sight(
   };
 }
 
-/** Core armed this first run itself: it is the cron's own next slot after the task was set, read in `zone`. */
-function cronArmed(task: TaskRecord, zone: string): boolean {
+/** Core armed this first run itself: it is the cron's own next slot after `setAt`, read in `zone`. */
+function cronArmed(task: TaskRecord, zone: string, setAt: string): boolean {
   if (task.recurrence === null || task.processAfter === null) return false;
   const next = CronExpressionParser.parse(task.recurrence, {
     tz: zone,
-    currentDate: Date.parse(task.timestamp),
+    currentDate: Date.parse(setAt),
   }).next();
   return next.getTime() === Date.parse(task.processAfter);
 }
@@ -269,7 +269,7 @@ async function observeAnchor(
     sight(session, task, timeline, {
       fixed: false,
       createdAt: task.timestamp,
-      armedByCron: cronArmed(task, await resolveGroupTimezone(session.agent_group_id)),
+      armedByCron: cronArmed(task, await resolveGroupTimezone(session.agent_group_id), task.timestamp),
     });
   if (!anchor) return undefined;
   if (anchor.timelineVersion !== timeline.version)
@@ -277,11 +277,17 @@ async function observeAnchor(
   anchor = afterRun(anchor, lastRun);
   const sameRow = anchor.rowId === task.id;
   const retimedByMain = sameRow && anchor.hostRetryRowId !== task.id && task.processAfter !== anchor.appliedAt;
-  if (retimedByMain || task.recurrence !== anchor.recurrence) {
+  const rescheduled = task.recurrence !== anchor.recurrence;
+  if (retimedByMain || rescheduled) {
+    const createdAt = iso(Date.now());
     const edited = sight(session, task, timeline, {
       fixed: anchor.fixed,
-      createdAt: iso(Date.now()),
-      armedByCron: task.recurrence !== null && !retimedByMain,
+      createdAt,
+      // Editing the schedule re-arms the first run in the group's zone, which is not a time main chose.
+      armedByCron:
+        task.recurrence !== null &&
+        (!retimedByMain ||
+          (rescheduled && cronArmed(task, await resolveGroupTimezone(session.agent_group_id), createdAt))),
       previous: anchor,
     });
     if (!edited) return undefined;

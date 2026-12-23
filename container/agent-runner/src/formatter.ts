@@ -201,6 +201,12 @@ export interface RoutingContext {
    *  a batch is not a task run, its prose outside a block is scratchpad, never
    *  nudged, so a task with nothing to say stays quiet; absent is no. */
   tasksOnly?: boolean;
+  /**
+   * Nobody wrote what woke this turn: every waking row is a note from the
+   * host, a reaction or a scheduled task, so ending it in silence needs no
+   * nudge; absent is no.
+   */
+  unaddressed?: boolean;
   /** Every non-echo row that woke this turn is a failure notice. */
   failureNoticeWake?: boolean;
   /**
@@ -218,26 +224,39 @@ export interface RoutingContext {
   agentThreads?: Readonly<Record<string, string | null>>;
 }
 
+/** A scheduled task, a reaction, or a note the host wrote itself (its rows name `system` as their sender). */
+function isUnaddressed(msg: MessageInRow): boolean {
+  if (msg.kind === 'task') return true;
+  try {
+    const content = JSON.parse(msg.content);
+    return content?.sender === 'system' || content?.reaction !== undefined;
+  } catch {
+    return false;
+  }
+}
+
 /** Leaves out every session-echo row, this conversation's own dm/channel-timeline history included. */
-export function batchOf(messages: readonly MessageInRow[]): string[] {
+function batchOf(messages: readonly MessageInRow[]): string[] {
   return messages.filter((m) => !isSessionEcho(m)).map((m) => m.id);
 }
 
 /**
  * Extract routing context from a batch of messages.
- * Uses the first non-echo message's routing fields — a cross-session echo
- * row must never decide where the reply goes (its routing is NULL by
- * contract, but even a malformed row with routing set is skipped). Falls
- * back to the plain first row if the batch is somehow all echo (shouldn't
- * happen — echo rows never trigger). A batch that opens with a failure
+ * Uses the routing fields of the first non-echo message that woke the turn:
+ * accumulated context (trigger=0) rides along but never routes, and a
+ * cross-session echo row must never decide where the reply goes (its routing
+ * is NULL by contract, but even a malformed row with routing set is skipped).
+ * Falls back to the first non-echo row, then the plain first row, if nothing
+ * in the batch woke the turn. A batch that opens with a failure
  * notice routes by its first real waking message instead, so a failure
  * answers the requester, not the agent that failed.
  */
 export function extractRouting(messages: MessageInRow[]): RoutingContext {
   const nonEcho = messages.filter((m) => !isSessionEcho(m));
   const waking = nonEcho.filter((m) => m.trigger !== 0);
-  const preferred = nonEcho[0] && isFailureNotice(nonEcho[0]) ? waking.find((m) => !isFailureNotice(m)) : undefined;
-  const first = preferred ?? nonEcho[0] ?? messages[0];
+  // Reply where the turn was woken: accumulated context rides along but
+  // never routes, and a failure notice yields to a real message.
+  const first = waking.find((m) => !isFailureNotice(m)) ?? waking[0] ?? nonEcho[0] ?? messages[0];
   // Echo rows riding along with a task must not disable one-door delivery.
   const tasksOnly =
     messages.some((m) => m.kind === 'task') && messages.every((m) => m.kind === 'task' || isSessionEcho(m));
@@ -260,6 +279,7 @@ export function extractRouting(messages: MessageInRow[]): RoutingContext {
     tasksOnly,
     // Accumulated trigger=0 context rides along but did not wake the turn.
     failureNoticeWake: waking.length > 0 && waking.every(isFailureNotice),
+    unaddressed: waking.length > 0 && waking.every(isUnaddressed),
     personWaiting: waking.some((m) => m.kind === 'chat-sdk' && !showsWorkingIndicator(m.channel_type)),
     batch: batchOf(messages),
   };
