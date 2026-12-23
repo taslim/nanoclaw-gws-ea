@@ -153,8 +153,15 @@ function queue(session: Session, row: { id: string; kind?: string; content: Reco
 }
 
 /** The runner's report that a turn failed, answering `route` and naming the batch it answered. */
-function queueTurnFailed(session: Session, id: string, route: Route, batch: readonly string[]): void {
-  queue(session, { id, kind: 'system', content: { action: 'turn_failed', ...route, batch }, route });
+function queueTurnFailed(
+  session: Session,
+  id: string,
+  route: Route,
+  batch: readonly string[],
+  failure?: 'safeguard-refusal',
+): void {
+  const content = { action: 'turn_failed', ...route, batch, ...(failure === undefined ? {} : { failure }) };
+  queue(session, { id, kind: 'system', content, route });
 }
 
 async function drain(session: Session, times: number): Promise<void> {
@@ -306,6 +313,16 @@ describe('a sealed browser errand failure', () => {
     expect(mainWakes()).toBe(1);
   });
 
+  it('tells main when the safety filter stopped the job', async () => {
+    const session = await browserJob();
+    const route = { channelType: 'agent', platformId: 'ag-main', threadId: session.thread_id };
+    queueTurnFailed(session, 'browser-turn-refused', route, ['delegation'], 'safeguard-refusal');
+    await drain(session, 1);
+    expect(facts().map((fact) => fact.text)).toEqual([
+      `Browser job ${session.thread_id}: the model's safety filter stopped its turn, so the errand may be left undone, and the same words will likely be stopped again.`,
+    ]);
+  });
+
   it('tells main once when a delegated inbound message is given up', async () => {
     const session = await browserJob();
     const route = { channelType: 'agent', platformId: 'ag-main', threadId: session.thread_id };
@@ -432,6 +449,20 @@ describe('a failed turn in a thread', () => {
 
     expect(facts()).toHaveLength(2);
     expect(mainWakes()).toBe(2);
+  });
+
+  it('tells main alone when the safety filter stopped the turn', async () => {
+    const { key, session } = await emailThread();
+    await arrive(session, 'in-email');
+    queueTurnFailed(session, 'turn-1', threadRoute(session), ['in-email'], 'safeguard-refusal');
+
+    await drain(session, 1);
+
+    expect(facts().map((fact) => fact.text)).toEqual([
+      `The conversation with ${DANA} and ${NOEL} may be left unanswered: the model's safety filter stopped ` +
+        `external-email's work on it, and the same words will likely be stopped again. (thread ${key})`,
+    ]);
+    expect(mainWakes()).toBe(1);
   });
 
   it('carries the open matter the thread sits in', async () => {

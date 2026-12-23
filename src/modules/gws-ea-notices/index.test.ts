@@ -80,6 +80,8 @@ const LOST_REPLY = 'I couldn’t send my reply. Ask me for an update before repe
 const LOST_MESSAGE =
   'I couldn’t finish processing your message. Ask me to check what went through before trying again.';
 const TURN_FAILED = 'I was interrupted. Ask me to check what I finished before trying again.';
+const REFUSED =
+  'A safety filter stopped me partway through that one. Sending it again as is will probably stop the same way, but everything else is working.';
 const OUTAGE = 'I’m unavailable right now. There’s nothing you need to fix. Please check back later.';
 
 /** Morgan Ellery's direct message with main, as `seedMain` wires it. */
@@ -709,6 +711,7 @@ describe('a failed turn the runner reports', () => {
   it.each([
     ['credentials', 'Not logged in · Please run /login', OUTAGE],
     ['billing', 'Credit balance is too low', OUTAGE],
+    ['safeguard-refusal', "The model's safeguards flagged this message.", REFUSED],
     ['an unrecognized cause', 'API Error: 529 overloaded', TURN_FAILED],
   ] as const)(
     'answering Morgan, for %s, offers a safe next step, and keeps the provider error in the host log alone',
@@ -915,6 +918,19 @@ describe('a failed turn the runner reports', () => {
     expect(sent).toEqual([noticeInDm(null, TURN_FAILED)]);
     expect(onlyFact().text).toBe(
       `Your turn failed before it finished, so what it was handling may be left undone. It was about event ${REVIEW.reference}.`,
+    );
+  });
+
+  it('refused by the safety filter with no message of Morgan’s in it, tells main alone what stopped it', async () => {
+    const calendarNote = await hostNote('note-cal', 'Google Calendar reports a change.', [REVIEW], false);
+    turnFailed(main, { batch: [calendarNote], failure: 'safeguard-refusal' });
+
+    await drain(main, 1);
+
+    expect(sent).toEqual([]);
+    expect(onlyFact().text).toBe(
+      "The model's safety filter stopped your turn, so what it was handling may be left undone. " +
+        `The same words will likely be stopped again. It was about event ${REVIEW.reference}.`,
     );
   });
 

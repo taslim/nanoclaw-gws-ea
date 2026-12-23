@@ -92,6 +92,8 @@ const FAILURE_NOTICE = {
   'delivery-failed': 'I couldn’t send my reply. Ask me for an update before repeating your request.',
   'inbound-failed': 'I couldn’t finish processing your message. Ask me to check what went through before trying again.',
   'turn-failed': 'I was interrupted. Ask me to check what I finished before trying again.',
+  'turn-refused':
+    'A safety filter stopped me partway through that one. Sending it again as is will probably stop the same way, but everything else is working.',
 } satisfies Record<Cause, string>;
 
 const OUTAGE_NOTICE_TEXT = 'I’m unavailable right now. There’s nothing you need to fix. Please check back later.';
@@ -99,7 +101,10 @@ const OUTAGE_NOTICE_TEXT = 'I’m unavailable right now. There’s nothing you n
 /** Characters of a provider error the host log keeps; the container writes the report, so the host bounds it. */
 const REPORTED_ERROR_LIMIT = 2000;
 
-type Cause = 'delivery-failed' | 'inbound-failed' | 'turn-failed';
+type Cause = 'delivery-failed' | 'inbound-failed' | TurnCause;
+
+/** `turn-refused` is the model's safety filter blocking the turn, which the same words will likely meet again. */
+type TurnCause = 'turn-failed' | 'turn-refused';
 
 export interface Route {
   readonly channelType: string | null;
@@ -283,6 +288,8 @@ function whatFailed(cause: ThreadCause, threadKey: string, people: readonly stri
       return `external-email hasn't answered something that arrived in ${conversation}: it couldn't be processed, even after retrying. ${thread}`;
     case 'turn-failed':
       return `${conversation.charAt(0).toUpperCase()}${conversation.slice(1)} may be left unanswered: external-email's work on it failed before it finished. ${thread}`;
+    case 'turn-refused':
+      return `${conversation.charAt(0).toUpperCase()}${conversation.slice(1)} may be left unanswered: the model's safety filter stopped external-email's work on it, and the same words will likely be stopped again. ${thread}`;
     default: {
       const unreachable: never = cause;
       throw new Error(`Unknown failure: ${String(unreachable)}`);
@@ -310,6 +317,8 @@ async function tellOfBrowserJob(cause: Cause, errand: BrowserErrand, failed: rea
     'delivery-failed': 'its report could not be delivered, even after retrying.',
     'inbound-failed': 'a delegated message could not be processed, even after retrying.',
     'turn-failed': 'its turn failed before it finished, so the errand may be left undone.',
+    'turn-refused':
+      "the model's safety filter stopped its turn, so the errand may be left undone, and the same words will likely be stopped again.",
   };
   const thread = errand.job;
   const result = await tellDelegator(errand, {
@@ -330,6 +339,8 @@ function whatYouLeft(cause: Cause): string {
       return "Something that came to you couldn't be processed, even after retrying.";
     case 'turn-failed':
       return 'Your turn failed before it finished, so what it was handling may be left undone.';
+    case 'turn-refused':
+      return "The model's safety filter stopped your turn, so what it was handling may be left undone. The same words will likely be stopped again.";
     default: {
       const unreachable: never = cause;
       throw new Error(`Unknown failure: ${String(unreachable)}`);
@@ -472,21 +483,26 @@ function reportedRoute(content: Record<string, unknown>): Route {
   };
 }
 
-/** A cause the runner's provider recognized as one only whoever runs the assistant can fix. */
-function reportedOutage(content: Record<string, unknown>): 'credentials' | 'billing' | undefined {
-  return content.failure === 'credentials' || content.failure === 'billing' ? content.failure : undefined;
+const REPORTED_FAILURES = ['credentials', 'billing', 'safeguard-refusal'] as const;
+
+/** The cause the runner's provider recognized, if any. */
+function reportedFailure(content: Record<string, unknown>): (typeof REPORTED_FAILURES)[number] | undefined {
+  return REPORTED_FAILURES.find((failure) => failure === content.failure);
 }
 
 registerDeliveryAction(
   'turn_failed',
   async (content, session) => {
     const route = reportedRoute(content);
-    const outage = reportedOutage(content);
+    const failure = reportedFailure(content);
+    const cause: TurnCause = failure === 'safeguard-refusal' ? 'turn-refused' : 'turn-failed';
+    // Only whoever runs the assistant can fix these.
+    const outage = failure === 'credentials' || failure === 'billing';
     log.warn('Agent turn failed', {
       sessionId: session.id,
       agentGroupId: session.agent_group_id,
       channelType: route.channelType,
-      failure: outage,
+      failure,
       error: typeof content.error === 'string' ? content.error.slice(0, REPORTED_ERROR_LIMIT) : undefined,
     });
     const conversation = await conversationOf(session);
@@ -494,11 +510,11 @@ registerDeliveryAction(
     const batch = idsOf(content.batch);
     if (conversation !== 'main') {
       if ('job' in conversation) {
-        await tellOfBrowserJob('turn-failed', conversation, batch);
+        await tellOfBrowserJob(cause, conversation, batch);
         return;
       }
       // A turn answering another agent is no one's to hear of: a failure never answers a failure.
-      if (isPersonRoute(route)) await tellMain('turn-failed', conversation.thread, batch);
+      if (isPersonRoute(route)) await tellMain(cause, conversation.thread, batch);
       return;
     }
     const { principal, rest } = await whose(await messagesOf(session, batch));
@@ -510,10 +526,10 @@ registerDeliveryAction(
     }
     const [first] = principal;
     if (first !== undefined) {
-      await tellPrincipal('turn-failed', session, principal, first, outage ? OUTAGE_NOTICE_TEXT : undefined);
+      await tellPrincipal(cause, session, principal, first, outage ? OUTAGE_NOTICE_TEXT : undefined);
     }
     // A turn the principal started only partly, or not at all.
-    if (first === undefined || rest.length > 0) await tellMainOfItsOwn('turn-failed', batch, carriedBy(rest, false));
+    if (first === undefined || rest.length > 0) await tellMainOfItsOwn(cause, batch, carriedBy(rest, false));
   },
   unguarded(
     "reports a failure to the principal, main, or a browser errand's delegating group only; the principal's notice passes the outbound guard",
