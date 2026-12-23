@@ -92,6 +92,7 @@ export async function waitForCompletion<T>(
   const requestCapMs = options.requestCapMs ?? DEFAULT_REQUEST_CAP_MS;
 
   const inflight = new Set<Request>();
+  let sentByReplacedDocument: readonly Request[] = [];
   let navigated = false;
   let navigationWait: Promise<void> | undefined;
   let allDoneResolve: (() => void) | undefined;
@@ -106,10 +107,17 @@ export async function waitForCompletion<T>(
 
   const onRequest = (req: Request): void => {
     if (!isTrackedNetworkRequest(req)) return;
+    if (req.isNavigationRequest() && req.frame() === page.mainFrame()) sentByReplacedDocument = [...inflight];
     inflight.add(req);
   };
   const onRequestDone = (req: Request): void => {
     if (inflight.delete(req)) checkDrained();
+  };
+  // Chrome may never report how a replaced document's requests ended. A same-document navigation does not come here, and
+  // its requests are still waited for.
+  const onNewDocument = (): void => {
+    for (const req of sentByReplacedDocument) inflight.delete(req);
+    checkDrained();
   };
   const onFrameNavigated = (frame: Frame): void => {
     if (frame !== page.mainFrame()) return;
@@ -125,6 +133,7 @@ export async function waitForCompletion<T>(
     page.on('requestfinished', onRequestDone);
     page.on('requestfailed', onRequestDone);
     page.on('framenavigated', onFrameNavigated);
+    page.on('domcontentloaded', onNewDocument);
   }
 
   let value: T;
@@ -162,6 +171,7 @@ export async function waitForCompletion<T>(
       page.off('requestfinished', onRequestDone);
       page.off('requestfailed', onRequestDone);
       page.off('framenavigated', onFrameNavigated);
+      page.off('domcontentloaded', onNewDocument);
     }
   }
 }
