@@ -66,13 +66,27 @@ describe('time and place craft at the point of use', () => {
   });
 
   it.each(['errands', 'travel'])(
-    '%s reads public pages itself and sends the browser what needs interaction',
+    '%s reads public pages itself and delegates interaction via start_browser_errand',
     (skill) => {
       const text = read(`container/skills/${skill}/SKILL.md`);
       expect(text).toMatch(/own pages? yourself/u);
       expect(text).toMatch(/needs interaction or a sign-in/u);
+      expect(text).toContain('`start_browser_errand`');
+      expect(text).not.toMatch(/browser destination with `send_message`/u);
     },
   );
+
+  it('keeps agent-browser read-only and routes interactive web flows to start_browser_errand', () => {
+    const skill = read('container/skills/agent-browser/SKILL.md');
+    expect(skill).toMatch(/^description: Read-only browsing of public JS-rendered pages/mu);
+    expect(skill).toContain('start_browser_errand');
+    expect(skill).not.toContain('Example: Form submission');
+    expect(skill).not.toContain('Authentication with saved state');
+
+    const delegation = read('src/modules/gws-ea-browser/main-guidance.md');
+    expect(delegation).toContain('Read public pages yourself (read-only)');
+    expect(delegation).toContain('never `agent-browser`');
+  });
 
   it('leaves the meetings example no meeting length to copy', () => {
     expect(read('container/skills/meetings/SKILL.md')).not.toMatch(/\d+[ -]minutes?\b/u);
