@@ -4,7 +4,7 @@ import { registerTools } from './server.js';
 export const chatReachOut = requestTool({
   name: 'chat_reach_out',
   description:
-    'Start a WhatsApp conversation on the principal’s own recent request in their verified DM. The host checks first-contact rules, opens a direct chat or named group with the principal, and hands your words to the assistant working there, which writes the first message. Cite the host-marked principal message. A refusal must go by email or back to the principal; never retry it. After a timeout use request_status before repeating.',
+    'Start a WhatsApp conversation on the principal’s own recent request in their verified DM. The host checks first-contact rules, opens a direct chat or named group with the principal, links it to an open matter (or nowhere), and queues your brief for the assistant working there, which writes and sends the first message. Cite the host-marked principal message. A refusal must go by email or back to the principal; never retry it. After a timeout use request_status before repeating.',
   properties: {
     people: {
       type: 'array',
@@ -28,6 +28,10 @@ export const chatReachOut = requestTool({
       description:
         'Your words for the assistant working in the new chat. Up to 8,000 characters; include only context safe for the people there.',
     },
+    matter: {
+      type: 'string',
+      description: 'An open matter key to link this chat to, or nowhere.',
+    },
     group: {
       type: 'string',
       description: 'A name for a new group with the principal and these people. Omit for a DM to one person.',
@@ -42,7 +46,7 @@ export const chatReachOut = requestTool({
         'The host-marked id of the principal’s own unforwarded WhatsApp outreach request from their verified DM, no older than 24 hours.',
     },
   },
-  required: ['people', 'message', 'principal_message'],
+  required: ['people', 'message', 'matter', 'principal_message'],
   additionalProperties: false,
   repeatable: false,
   timeoutMs: 120_000,

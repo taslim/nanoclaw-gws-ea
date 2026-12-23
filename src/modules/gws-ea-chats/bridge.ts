@@ -402,7 +402,7 @@ const handoff: ActionAnswer = async (content, session, requestId) => {
     const id = handoffId(session, requestId);
     if ((await listChatHandoffs(chatId)).some((entry) => entry.id === id)) {
       await flushChatHandoffs(chatId);
-      return { chat: chatId, message: 'Your words are kept for this chat.' };
+      return { chat: chatId, message: 'This brief was already queued for this chat’s assistant.' };
     }
     const files = stagedFiles(session, requestId, content.files);
     const matter = content.matter === 'nowhere' ? 'nowhere' : await requestedMatter(content.matter, session);
@@ -467,8 +467,8 @@ const handoff: ActionAnswer = async (content, session, requestId) => {
       chat: chatId,
       message:
         unansweredAt === undefined
-          ? 'Your words are kept for this chat.'
-          : `Your words are kept for this chat. Note: a message already went out here (${elapsedWords(unansweredAt, new Date())}) with no reply yet.`,
+          ? 'Queued for this chat’s assistant, which decides what to send; nothing from this brief has been sent yet.'
+          : `Queued for this chat’s assistant, which decides what to send; nothing from this brief has been sent yet. Note: a message already went out here (${elapsedWords(unansweredAt, new Date())}) with no reply yet.`,
     };
   });
 };

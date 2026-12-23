@@ -18,6 +18,8 @@ import type { DeliveryGuardSpec, GuardedDeliveryHandler } from '../../delivery-g
 import { hasControlCharacters, isRecord } from '../../gws-ea/validation.js';
 import { ALLOW, DENY, defineGuardedAction } from '../../guard/index.js';
 import { runInConversationTail } from '../../router.js';
+import { placeInMatter, setLinkHandler } from '../gws-ea-matters/db.js';
+import { requestedMatter } from '../gws-ea-matters/tool-matter.js';
 import { addPerson, getPerson, updatePerson } from '../gws-ea-people/db.js';
 import { checkOutbound } from '../gws-ea-privacy/outbound.js';
 import { getExternalChatAgentGroupId, getMainAgentGroupId } from '../gws-ea-profile/db.js';
@@ -104,7 +106,17 @@ async function assertOutreachConversation(platformId: string, external: string):
 const reachOut: ActionAnswer = async (content, session, requestId) => {
   const unknown = Object.keys(content).find(
     (key) =>
-      !['action', 'requestId', 'delivers', 'people', 'message', 'group', 'principal_message', 'calendar'].includes(key),
+      ![
+        'action',
+        'requestId',
+        'delivers',
+        'people',
+        'message',
+        'matter',
+        'group',
+        'principal_message',
+        'calendar',
+      ].includes(key),
   );
   if (unknown) throw invalidArgs(`Unknown outreach field ${unknown}.`);
   const principal = await requirePrincipalDirectMessage(textOf(content.principal_message, 'principal_message', 512));
@@ -113,6 +125,22 @@ const reachOut: ActionAnswer = async (content, session, requestId) => {
   const subject = content.group === undefined ? undefined : textOf(content.group, 'group', 100);
   if (subject === undefined && people.length !== 1)
     throw invalidArgs('A direct conversation needs one person; give group a name for a group.');
+  const id = `chat-outreach-${createHash('sha256').update(`${session.id}\0${requestId}`).digest('hex')}`;
+  const existingHandoff = await getDb().get<{ messaging_group_id: string }>(
+    'SELECT messaging_group_id FROM gws_ea_chat_handoffs WHERE id=?',
+    id,
+  );
+  if (existingHandoff) {
+    await flushChatHandoffs(existingHandoff.messaging_group_id);
+    return {
+      chat: existingHandoff.messaging_group_id,
+      status: 'connected',
+      handoff: 'queued',
+      sent: false,
+    };
+  }
+  const matter = content.matter === 'nowhere' ? 'nowhere' : await requestedMatter(content.matter, session);
+  if (matter === undefined) throw invalidArgs('matter is required: name an open matter or "nowhere".');
   const check = await checkOutbound([message, ...(subject === undefined ? [] : [subject])], 'others');
   if (!check.allowed) throw forbidden(`Nothing was handed over: ${check.reason}`);
   const external = await getExternalChatAgentGroupId();
@@ -133,7 +161,6 @@ const reachOut: ActionAnswer = async (content, session, requestId) => {
   }
   if (new Set(resolved.map(({ person }) => person.lid)).size !== resolved.length)
     throw invalidArgs('Those numbers resolve to the same person; list each person once.');
-  const id = `chat-outreach-${createHash('sha256').update(`${session.id}\0${requestId}`).digest('hex')}`;
   const admitted: WhatsAppOutreachRequest = { requestId: id, principalMessageId: principal.id };
   let facts: ChatJoinFacts;
   let participants: readonly Record<string, unknown>[] | undefined;
@@ -190,12 +217,10 @@ const reachOut: ActionAnswer = async (content, session, requestId) => {
     const reopening = previous?.state === 'detached' || previous?.state === 'declined';
     if (reopening) await reopenClosedChat(previous, facts, external, 'connected');
     await getDb().transaction(async () => {
-      if (reopening) {
-        await getDb().run('UPDATE gws_ea_chats SET placed_nowhere=1 WHERE messaging_group_id=?', group.id);
-      } else {
+      if (!reopening) {
         await getDb().run(
           `INSERT INTO gws_ea_chats(messaging_group_id,state,serving_agent_group_id,principal_present,connected_at,placed_nowhere,created_at,updated_at)
-        VALUES(?,'connected',?,?,?,1,?,?) ON CONFLICT(messaging_group_id) DO UPDATE SET state='connected',connected_at=COALESCE(gws_ea_chats.connected_at,excluded.connected_at),placed_nowhere=1,updated_at=excluded.updated_at`,
+        VALUES(?,'connected',?,?,?,0,?,?) ON CONFLICT(messaging_group_id) DO UPDATE SET state='connected',connected_at=COALESCE(gws_ea_chats.connected_at,excluded.connected_at),updated_at=excluded.updated_at`,
           group.id,
           external,
           Number(facts.members.some((member) => member.isPrincipal)),
@@ -213,14 +238,24 @@ const reachOut: ActionAnswer = async (content, session, requestId) => {
         if (!chat) throw new Error('The outreach chat was not stored.');
         await ensureChatWiring(chat);
       }
+      if (matter === 'nowhere') {
+        await getDb().run('UPDATE gws_ea_chats SET placed_nowhere=1 WHERE messaging_group_id=?', group.id);
+      } else {
+        await placeInMatter(matter, [{ kind: 'chat', reference: group.id }]);
+        await setLinkHandler({ kind: 'chat', reference: group.id }, external);
+      }
       if (calendar !== undefined) await setChatCalendar(group.id, calendar);
-      await recordChatHandoff({ id, messaging_group_id: group.id, message, matter_id: null, created_at: now }, []);
+      await recordChatHandoff(
+        { id, messaging_group_id: group.id, message, matter_id: matter === 'nowhere' ? null : matter, created_at: now },
+        [],
+      );
     });
     await flushChatHandoffs(group.id);
     return {
       chat: group.id,
       status: 'connected',
-      handoff: 'handed_over',
+      handoff: 'queued',
+      sent: false,
       ...(participants === undefined ? {} : { participants }),
     };
   });

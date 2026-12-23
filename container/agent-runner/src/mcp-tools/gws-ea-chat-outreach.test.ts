@@ -8,14 +8,18 @@ import { chatReachOut } from './gws-ea-chat-outreach.js';
 beforeEach(() => initTestSessionDb());
 afterEach(() => closeSessionDb());
 
-it('requires people, words and the principal citation in a closed outreach schema', () => {
+it('requires people, words, matter and the principal citation in a closed outreach schema', () => {
   const valid = new Ajv().compile(chatReachOut.tool.inputSchema);
   const args = {
     people: [{ name: 'Morgan', number: '+15551112222', person: 'p-morgan' }],
     message: 'Arrange coffee.',
+    matter: 'm-1234567890ab',
     principal_message: 'principal-own',
   };
   expect(valid(args)).toBe(true);
+  expect(valid({ ...args, matter: 'nowhere' })).toBe(true);
+  expect(valid({ ...args, matter: undefined })).toBe(false);
+  expect(valid({ ...args, matter: 7 })).toBe(false);
   expect(valid({ ...args, group: 'Coffee' })).toBe(true);
   expect(valid({ ...args, calendar: 'juno@example.com' })).toBe(true);
   expect(valid({ ...args, calendar: 7 })).toBe(false);
@@ -27,6 +31,7 @@ it('lets the durable tool row identify the operation while carrying the citation
   const args = {
     people: [{ name: 'Morgan', number: '+15551112222' }],
     message: 'Arrange coffee.',
+    matter: 'nowhere',
     principal_message: 'principal-own',
     group: 'Coffee',
   };
@@ -37,6 +42,7 @@ it('lets the durable tool row identify the operation while carrying the citation
   while (getUndeliveredMessages().length === 0) await Bun.sleep(1);
   const row = getUndeliveredMessages()[0];
   expect(JSON.parse(row.content)).toEqual({ ...args, action: 'chat_reach_out', requestId: row.id });
+  const payload = { chat: 'chat-new', status: 'connected', handoff: 'queued', sent: false };
   getInboundDb()
     .prepare('INSERT INTO messages_in(id,kind,timestamp,content,trigger) VALUES(?,?,?,?,0)')
     .run(
@@ -46,8 +52,9 @@ it('lets the durable tool row identify the operation while carrying the citation
       JSON.stringify({
         type: 'action_response',
         requestId: row.id,
-        frame: { id: row.id, ok: true, data: { chat: 'chat-new', message: 'The request was handed over.' } },
+        frame: { id: row.id, ok: true, data: payload },
       }),
     );
-  expect(await waiting).toMatchObject({ content: [{ type: 'text', text: 'The request was handed over.' }] });
+  const result = await waiting;
+  expect(JSON.parse((result.content[0] as { text: string }).text)).toEqual(payload);
 });
