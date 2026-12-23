@@ -108,6 +108,7 @@ describe('the email tools', () => {
         {
           people: ['sales@acme.example', 'ops@acme.example'],
           message: 'Ask sales for their quote, copying ops.',
+          matter: 'nowhere',
         },
       ],
       [
@@ -287,13 +288,16 @@ describe('the email tools', () => {
     expect(calendar.description).not.toMatch(/primary/iu);
   });
 
-  it('tell main a thread is handed over only once placed, and that naming its matter places it', () => {
+  it('tell main that new or unplaced threads require matter (an open matter id or "nowhere")', () => {
     expect(emailHandoff.tool.description).toContain(
-      'A thread you have not placed is refused until you place it, or name its matter here.',
+      'A new thread or an unplaced existing thread requires matter: pass an open matter id or "nowhere".',
     );
     const matter = emailHandoff.tool.inputSchema.properties?.matter as { readonly description: string };
-    expect(matter.description).toContain('placing it there if you had not placed it');
-    expect(matter.description).toContain('A new thread without one is placed nowhere.');
+    expect(matter.description).toContain(
+      'Required for a new thread or an unplaced existing thread: the id of an open matter (such as m-1a2b3c4d5e6f) or "nowhere".',
+    );
+    expect(matter.description).toContain('Optional on an already-placed thread unless moving it into an open matter.');
+    expect(matter.description).not.toMatch(/without one is placed nowhere/iu);
   });
 
   it('leave a handoff that names no thread and no one for the host to judge', async () => {

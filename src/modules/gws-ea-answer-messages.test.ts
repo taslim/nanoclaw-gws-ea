@@ -180,7 +180,7 @@ const REVIEWED: Readonly<Record<string, Review>> = {
     kind: 'host-only',
     reason: 'the host maintains the expectation deadline; the message confirms the next answer will reach this chat',
   },
-  'gws-ea-chats/outreach.ts reachOut: created_at, id, matter_id, messaging_group_id': {
+  'gws-ea-chats/outreach.ts applyPlacementAndHandoff: created_at, id, matter_id, messaging_group_id': {
     kind: 'host-only',
     reason: 'the stored first-contact handoff record, not a tool answer',
   },
@@ -338,7 +338,7 @@ const REVIEWED: Readonly<Record<string, Review>> = {
     kind: 'host-only',
     reason: "Google's error status, read by host code",
   },
-  'gws-ea-external-email/bridge.ts admit: bookingCalendar, context, files, matter, target': {
+  'gws-ea-external-email/bridge.ts admit: alreadyCommitted, bookingCalendar, context, files, matter, target': {
     kind: 'host-only',
     reason: "a handoff's parts on their way to external-email's inbound row, not an answer",
   },

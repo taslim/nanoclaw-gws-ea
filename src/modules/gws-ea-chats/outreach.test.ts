@@ -35,6 +35,7 @@ import '../gws-ea-matters/index.js';
 import '../gws-ea-chat-agents/index.js';
 import './index.js';
 import {
+  getChannelAdapterExact,
   initChannelAdapters,
   registerChannelAdapter,
   teardownChannelAdapters,
@@ -49,6 +50,7 @@ import { inboundDbPath } from '../../mailbox/sqlite/paths.js';
 import { resolveSession, writeOutboundDirect, writeSessionMessage } from '../../session-manager.js';
 import type { Session } from '../../types.js';
 import { retireChatGateway } from '../gws-ea-chat-agents/gateway.js';
+import { closeMatter, getMatter, openMatter } from '../gws-ea-matters/db.js';
 import { FakeCalendar } from '../gws-ea-meetings/testing/fake-calendar.js';
 import { addPerson, getPerson, getPersonLevel } from '../gws-ea-people/db.js';
 import { addPrivateValue } from '../gws-ea-privacy/db.js';
@@ -58,7 +60,7 @@ import { WHATSAPP_DIRECTORY_ENV } from '../gws-ea-whatsapp/paths.js';
 import { transportHarness, type TransportHarness } from '../gws-ea-whatsapp/testing/harness.js';
 import { getChat } from './db.js';
 import { decideChatEngagement } from './engage.js';
-import { getChatCalendar } from './handoffs.js';
+import { chatIsPlaced, getChatCalendar, listChatHandoffs } from './handoffs.js';
 
 let h: TransportHarness;
 let adapter: WhatsAppAdapter;
@@ -109,6 +111,7 @@ const people = [{ name: 'Morgan Ellery', number: '+15551112222' }];
 const fields = {
   people,
   message: 'Introduce yourself as my assistant and arrange coffee next week.',
+  matter: 'nowhere',
   principal_message: 'principal-outreach',
 };
 
@@ -173,6 +176,7 @@ it('opens and connects the DM on the principal’s request, hands the job to its
   const result = accepted(await request(fields, main, 'same-outreach'));
   const chatId = result.chat;
   if (typeof chatId !== 'string') throw new Error('Missing chat id');
+  expect(result).toEqual({ chat: chatId, status: 'connected', handoff: 'queued', sent: false });
   expect(await request(fields, main, 'same-outreach')).toMatchObject({ ok: true, data: result });
   expect(await getChat(chatId)).toMatchObject({ state: 'connected', serving_agent_group_id: 'external' });
   expect(await getPersonLevel('whatsapp:12000')).toBe('known');
@@ -325,7 +329,12 @@ it('reports every mixed group outcome through the tool and request_status, and s
     const frame = await Bun.stdin.json();
     initTestSessionDb();
     try {
-      const waiting = chatReachOut.handler({ people: [], message: 'Handoff', principal_message: 'principal-outreach' });
+      const waiting = chatReachOut.handler({
+        people: [],
+        message: 'Handoff',
+        matter: 'nowhere',
+        principal_message: 'principal-outreach',
+      });
       while (getUndeliveredMessages().length === 0) await Bun.sleep(1);
       const request = getUndeliveredMessages()[0];
       getInboundDb().prepare('INSERT INTO messages_in(id,kind,timestamp,content,trigger) VALUES(?,?,?,?,0)').run(
@@ -612,4 +621,268 @@ it('reports truthful WhatsApp link state when chat_reach_out is refused while di
     ok: false,
     error: { code: 'forbidden', message: expect.stringContaining('not linked yet') },
   });
+});
+
+it('links an open matter on chat_reach_out so external-chat sees the matter on turn 1 and can leave silent tell_main accounts', async () => {
+  await mark('principal-outreach');
+  const { matter } = await openMatter({
+    title: 'Coffee with Morgan',
+    openLoop: 'Coordinate coffee next week.',
+    links: [],
+  });
+  const result = accepted(await request({ ...fields, matter: matter.id }));
+  const chatId = String(result.chat);
+  expect(result).toEqual({ chat: chatId, status: 'connected', handoff: 'queued', sent: false });
+  expect(
+    await getDb().get<{ placed_nowhere: number }>(
+      'SELECT placed_nowhere FROM gws_ea_chats WHERE messaging_group_id=?',
+      chatId,
+    ),
+  ).toEqual({ placed_nowhere: 0 });
+  const loaded = await getMatter(matter.id);
+  expect(loaded?.links).toEqual([expect.objectContaining({ kind: 'chat', reference: chatId, handler: 'external' })]);
+  const session = await findSessionForAgent('external', chatId, null);
+  if (!session) throw new Error('No serving session');
+  const rows = inbox(session);
+  expect(rows.find((row) => row.id.startsWith('chat-context-'))?.content.text).toContain(
+    `Open matter keys: ${matter.id}.`,
+  );
+  expect(rows.find((row) => row.id.startsWith('chat-outreach-'))?.content.text).toContain(
+    `From main for matter ${matter.id}:`,
+  );
+  const tell = getDeliveryAction('chat_tell_main');
+  if (!tell) throw new Error('chat_tell_main is not registered');
+  await tell(
+    {
+      action: 'chat_tell_main',
+      requestId: 'silent-account-1',
+      account: 'Asked Morgan about coffee next week. Waiting on their reply.',
+    },
+    session,
+  );
+  expect(inbox(session).find((row) => row.id === 'action-resp-silent-account-1')?.content.frame).toMatchObject({
+    ok: true,
+  });
+  expect((await getMatter(matter.id))?.links[0]?.account?.text).toBe(
+    'Asked Morgan about coffee next week. Waiting on their reply.',
+  );
+});
+
+it('refuses missing, unknown, or closed matter on chat_reach_out before any WhatsApp lookup or chat creation', async () => {
+  await mark('principal-outreach');
+  const { matter: closed } = await openMatter({ title: 'Done', openLoop: 'Already finished.', links: [] });
+  await closeMatter({ id: closed.id, outcome: 'Finished' });
+  const { matter: _omitted, ...withoutMatter } = fields;
+  expect(await request(withoutMatter)).toMatchObject({
+    ok: false,
+    error: { code: 'invalid-args', message: expect.stringContaining('matter is required') },
+  });
+  expect(await request({ ...fields, matter: 'not-a-matter' })).toMatchObject({
+    ok: false,
+    error: { code: 'invalid-args', message: expect.stringContaining('matter must be the id of an open matter') },
+  });
+  expect(await request({ ...fields, matter: 'm-deadbeef1234' })).toMatchObject({
+    ok: false,
+    error: { code: 'invalid-args', message: expect.stringContaining('There is no matter') },
+  });
+  expect(await request({ ...fields, matter: closed.id })).toMatchObject({
+    ok: false,
+    error: { code: 'forbidden', message: expect.stringContaining('is closed') },
+  });
+  expect(h.socket().numberQueries).toEqual([]);
+  expect(h.socket().sends).toEqual([]);
+  expect(await getDb().all('SELECT * FROM gws_ea_chats')).toEqual([]);
+});
+
+it('reopens a detached chat linked to a new open matter without setting placed_nowhere', async () => {
+  await mark('principal-outreach');
+  const first = accepted(await request(fields));
+  const chatId = String(first.chat);
+  const leave = getDeliveryAction('chat_leave');
+  if (!leave) throw new Error('Missing chat_leave action');
+  await leave({ action: 'chat_leave', requestId: 'leave-before-reopen', chat: chatId }, main);
+  await mark('principal-reopen', 'Message Morgan again about lunch.');
+  const { matter } = await openMatter({ title: 'Lunch with Morgan', openLoop: 'Schedule lunch.', links: [] });
+  const reopened = accepted(await request({ ...fields, principal_message: 'principal-reopen', matter: matter.id }));
+  expect(reopened).toEqual({ chat: chatId, status: 'connected', handoff: 'queued', sent: false });
+  expect(
+    await getDb().get<{ placed_nowhere: number }>(
+      'SELECT placed_nowhere FROM gws_ea_chats WHERE messaging_group_id=?',
+      chatId,
+    ),
+  ).toEqual({ placed_nowhere: 0 });
+  expect((await getMatter(matter.id))?.links).toEqual([
+    expect.objectContaining({ kind: 'chat', reference: chatId, handler: 'external' }),
+  ]);
+});
+
+it('links an open matter on a group chat_reach_out', async () => {
+  await mark('principal-outreach', 'Make a coffee group with Morgan and me.');
+  const { matter } = await openMatter({ title: 'Coffee group', openLoop: 'Coordinate coffee group.', links: [] });
+  const result = accepted(await request({ ...fields, group: 'Coffee crew', matter: matter.id }));
+  const chatId = String(result.chat);
+  expect(result).toMatchObject({ chat: chatId, status: 'connected', handoff: 'queued', sent: false });
+  expect(
+    await getDb().get<{ placed_nowhere: number }>(
+      'SELECT placed_nowhere FROM gws_ea_chats WHERE messaging_group_id=?',
+      chatId,
+    ),
+  ).toEqual({ placed_nowhere: 0 });
+  expect((await getMatter(matter.id))?.links).toEqual([
+    expect.objectContaining({ kind: 'chat', reference: chatId, handler: 'external' }),
+  ]);
+});
+
+it('handles chat_reach_out on an already-connected chat with a new matter or nowhere without losing links', async () => {
+  await mark('principal-outreach');
+  const { matter: firstMatter } = await openMatter({ title: 'First errand', openLoop: 'Ask Morgan.', links: [] });
+  const first = accepted(await request({ ...fields, matter: firstMatter.id }));
+  const chatId = String(first.chat);
+
+  await mark('principal-second', 'Follow up with Morgan on a second errand.');
+  const { matter: secondMatter } = await openMatter({ title: 'Second errand', openLoop: 'Ask again.', links: [] });
+  const second = accepted(await request({ ...fields, principal_message: 'principal-second', matter: secondMatter.id }));
+  expect(second.chat).toBe(chatId);
+  expect((await getMatter(secondMatter.id))?.links).toEqual([
+    expect.objectContaining({ kind: 'chat', reference: chatId, handler: 'external' }),
+  ]);
+
+  await mark('principal-nowhere', 'Send a quick note to Morgan.');
+  const third = accepted(await request({ ...fields, principal_message: 'principal-nowhere', matter: 'nowhere' }));
+  expect(third.chat).toBe(chatId);
+  expect(
+    await getDb().get<{ placed_nowhere: number }>(
+      'SELECT placed_nowhere FROM gws_ea_chats WHERE messaging_group_id=?',
+      chatId,
+    ),
+  ).toEqual({ placed_nowhere: 1 });
+  expect((await getMatter(secondMatter.id))?.links).toEqual([
+    expect.objectContaining({ kind: 'chat', reference: chatId, handler: 'external' }),
+  ]);
+});
+
+it('replays a committed chat_reach_out after its matter closes without refusing or re-querying WhatsApp', async () => {
+  await mark('principal-outreach');
+  const { matter } = await openMatter({ title: 'Coffee', openLoop: 'Ask Morgan.', links: [] });
+  const first = accepted(await request({ ...fields, matter: matter.id }, main, 'replay-after-close'));
+  await closeMatter({ id: matter.id, outcome: 'Done' });
+  const queriesBefore = h.socket().numberQueries.length;
+  // Simulate a host stop after commit before answering main: remove the cached action response.
+  const mainDb = new Database(inboundDbPath(main.agent_group_id, main.id));
+  try {
+    mainDb.prepare('DELETE FROM messages_in WHERE id=?').run('action-resp-replay-after-close');
+  } finally {
+    mainDb.close();
+  }
+  const replayed = accepted(await request({ ...fields, matter: matter.id }, main, 'replay-after-close'));
+  expect(replayed).toEqual(first);
+  expect(h.socket().numberQueries.length).toBe(queriesBefore);
+});
+
+it('clears placed_nowhere when chat_reach_out links a nowhere-placed connected chat to an open matter', async () => {
+  await mark('principal-outreach');
+  const first = accepted(await request(fields));
+  const chatId = String(first.chat);
+  expect(
+    await getDb().get<{ placed_nowhere: number }>(
+      'SELECT placed_nowhere FROM gws_ea_chats WHERE messaging_group_id=?',
+      chatId,
+    ),
+  ).toEqual({ placed_nowhere: 1 });
+
+  await mark('principal-link', 'Follow up with Morgan for the new matter.');
+  const { matter } = await openMatter({ title: 'Follow-up errand', openLoop: 'Ask Morgan.', links: [] });
+  const linked = accepted(await request({ ...fields, principal_message: 'principal-link', matter: matter.id }));
+  expect(linked.chat).toBe(chatId);
+  expect(
+    await getDb().get<{ placed_nowhere: number }>(
+      'SELECT placed_nowhere FROM gws_ea_chats WHERE messaging_group_id=?',
+      chatId,
+    ),
+  ).toEqual({ placed_nowhere: 0 });
+  expect(await chatIsPlaced(chatId)).toBe(true);
+
+  await closeMatter({ id: matter.id, outcome: 'Done' });
+  expect(await chatIsPlaced(chatId)).toBe(false);
+});
+
+it('leaves a detached chat detached with no wiring or handoff if its matter closes during WhatsApp lookup or reopen', async () => {
+  await mark('principal-outreach');
+  const first = accepted(await request(fields));
+  const chatId = String(first.chat);
+  const leave = getDeliveryAction('chat_leave');
+  if (!leave) throw new Error('Missing chat_leave action');
+  await leave({ action: 'chat_leave', requestId: 'leave-before-failed-reopen', chat: chatId }, main);
+  expect(await getChat(chatId)).toMatchObject({ state: 'detached' });
+
+  // Case 1: matter closes while WhatsApp lookup runs.
+  const { matter: closedDuringLookup } = await openMatter({
+    title: 'Closes during lookup',
+    openLoop: 'Ask Morgan.',
+    links: [],
+  });
+  await mark('principal-reopen-lookup', 'Message Morgan again.');
+  const liveAdapter = getChannelAdapterExact('whatsapp') as WhatsAppAdapter;
+  const openDM = liveAdapter.openDM.bind(liveAdapter);
+  vi.spyOn(liveAdapter, 'openDM').mockImplementationOnce(async (lid) => {
+    const platformId = await openDM(lid);
+    await closeMatter({ id: closedDuringLookup.id, outcome: 'Closed mid-lookup' });
+    return platformId;
+  });
+  expect(
+    await request({ ...fields, principal_message: 'principal-reopen-lookup', matter: closedDuringLookup.id }),
+  ).toMatchObject({
+    ok: false,
+    error: { code: 'forbidden', message: expect.stringContaining('is closed') },
+  });
+  expect(await getChat(chatId)).toMatchObject({ state: 'detached' });
+  expect((await getMessagingGroup(chatId))?.detached_at).not.toBeNull();
+  expect(await getMessagingGroupAgents(chatId)).toEqual([]);
+  expect(await listChatHandoffs(chatId)).toEqual([]);
+
+  // Case 2: matter closes during reopen cleanup (after pre-reopen check, before transaction commits).
+  const now = new Date().toISOString();
+  await getDb().run(
+    "INSERT INTO gws_ea_job_agents(agent_group_id,messaging_group_id,state,created_at,updated_at) VALUES('peer',?,'retiring',?,?)",
+    chatId,
+    now,
+    now,
+  );
+  const { matter: closedDuringReopen } = await openMatter({
+    title: 'Closes during reopen',
+    openLoop: 'Ask Morgan.',
+    links: [],
+  });
+  await mark('principal-reopen-tx', 'Message Morgan again.');
+  vi.mocked(retireChatGateway).mockImplementationOnce(async () => {
+    await closeMatter({ id: closedDuringReopen.id, outcome: 'Closed mid-reopen' });
+  });
+  expect(
+    await request({ ...fields, principal_message: 'principal-reopen-tx', matter: closedDuringReopen.id }),
+  ).toMatchObject({
+    ok: false,
+    error: { code: 'forbidden', message: expect.stringContaining('is closed') },
+  });
+  expect(await getChat(chatId)).toMatchObject({ state: 'detached' });
+  expect((await getMessagingGroup(chatId))?.detached_at).not.toBeNull();
+  expect(await getMessagingGroupAgents(chatId)).toEqual([]);
+  expect(await listChatHandoffs(chatId)).toEqual([]);
+});
+
+it('leaves no messaging group or chat row if a new outreach chat’s matter closes during WhatsApp lookup', async () => {
+  await mark('principal-outreach');
+  const { matter } = await openMatter({ title: 'Closes mid-lookup', openLoop: 'Ask Morgan.', links: [] });
+  const liveAdapter = getChannelAdapterExact('whatsapp') as WhatsAppAdapter;
+  const openDM = liveAdapter.openDM.bind(liveAdapter);
+  vi.spyOn(liveAdapter, 'openDM').mockImplementationOnce(async (lid) => {
+    const platformId = await openDM(lid);
+    await closeMatter({ id: matter.id, outcome: 'Closed' });
+    return platformId;
+  });
+  expect(await request({ ...fields, matter: matter.id })).toMatchObject({
+    ok: false,
+    error: { code: 'forbidden', message: expect.stringContaining('is closed') },
+  });
+  expect(await getDb().all("SELECT * FROM messaging_groups WHERE platform_id='12000@lid'")).toEqual([]);
+  expect(await getDb().all('SELECT * FROM gws_ea_chats')).toEqual([]);
 });

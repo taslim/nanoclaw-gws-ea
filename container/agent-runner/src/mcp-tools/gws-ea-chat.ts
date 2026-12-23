@@ -42,7 +42,7 @@ export const chatHandoff = requestTool({
   ...common,
   name: 'chat_handoff',
   description:
-    'Hand words and files to one connected chat. The host finds the assistant working there. Place new work in an open matter, or nowhere. Private details need a recent host-marked principal message from that target chat asking to share them. A moving chat keeps the handoff until its move finishes.',
+    'Queue words and files for the assistant working in one connected chat; nothing is sent until that assistant writes. Place new work in an open matter, or nowhere. Private details need a recent host-marked principal message from that target chat asking to share them. A moving chat keeps the handoff until its move finishes.',
   properties: {
     chat: { type: 'string', description: 'The messaging-group key from ncl chats.' },
     message: {

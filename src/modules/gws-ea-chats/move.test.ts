@@ -653,7 +653,10 @@ it('records job admission and the checked handoff durably without doing the move
       'promote',
     ),
   );
-  expect(answer).toEqual({ chat: chatId, message: 'Your words are kept for this chat.' });
+  expect(answer).toEqual({
+    chat: chatId,
+    message: 'Queued for this chat’s assistant, which decides what to send; nothing from this brief has been sent yet.',
+  });
   expect(await host.chat.getChat(chatId)).toMatchObject({
     state: 'moving',
     serving_agent_group_id: old.agent_group_id,

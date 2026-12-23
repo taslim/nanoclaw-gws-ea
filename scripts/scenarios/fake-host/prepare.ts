@@ -470,7 +470,7 @@ try {
       {
         action: 'email_handoff',
         requestId: 'synthetic-fixture-handoff',
-        ...(threadId === null ? { people: [...thread.namedPeople] } : { thread_key: threadId }),
+        ...(threadId === null ? { people: [...thread.namedPeople], matter: 'nowhere' } : { thread_key: threadId }),
         message: thread.brief,
         ...(thread.bookingCalendar === undefined ? {} : { calendar: thread.bookingCalendar }),
       },

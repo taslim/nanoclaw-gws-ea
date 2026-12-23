@@ -351,7 +351,11 @@ it('notes an unanswered delivered outbound chat message on subsequent handoffs u
   await withExistingMailboxSession('external', session.id, (mailbox) => mailbox.markDelivered('out-1', null));
 
   const followUp = await request(main, 'chat_handoff', { chat: id, message: 'Switch to 7pm.' }, {}, 'h2');
-  expect(String((accepted(followUp) as { message?: string }).message)).toContain('a message already went out here');
+  const followUpMsg = String((accepted(followUp) as { message?: string }).message);
+  expect(followUpMsg).toContain(
+    'Queued for this chat’s assistant, which decides what to send; nothing from this brief has been sent yet.',
+  );
+  expect(followUpMsg).toContain('a message already went out here');
   const h2Row = rows(session)
     .filter((row) => row.id.startsWith('chat-handoff-'))
     .at(-1);
@@ -368,9 +372,11 @@ it('notes an unanswered delivered outbound chat message on subsequent handoffs u
     trigger: true,
   });
   const afterReply = await request(main, 'chat_handoff', { chat: id, message: 'Lock in 7pm.' }, {}, 'h3');
-  expect(String((accepted(afterReply) as { message?: string }).message)).not.toContain(
-    'a message already went out here',
+  const afterReplyMsg = String((accepted(afterReply) as { message?: string }).message);
+  expect(afterReplyMsg).toBe(
+    'Queued for this chat’s assistant, which decides what to send; nothing from this brief has been sent yet.',
   );
+  expect(afterReplyMsg).not.toContain('a message already went out here');
 });
 it('refuses unplaced chats and private details until the principal’s own exact-chat message clears them', async () => {
   const id = await chat();
