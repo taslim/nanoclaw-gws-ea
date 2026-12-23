@@ -35,6 +35,23 @@ vi.mock('./host-process.js', async (original) => {
     },
   };
 });
+/**
+ * Verifies the fixed test installation once instead of hashing its 21,000 files before every spawn. host-process.test.ts
+ * keeps the real check in front of the real CLI, and host-cli-receipt.test.ts covers what it refuses.
+ */
+vi.mock('./host-cli-receipt.js', async (original) => {
+  const actual = await original<typeof import('./host-cli-receipt.js')>();
+  const verified = new Map<string, ReturnType<typeof actual.verifyHostCliReceipt>>();
+  return {
+    ...actual,
+    verifyHostCliReceipt: (...[directory, transport]: Parameters<typeof actual.verifyHostCliReceipt>) => {
+      const key = JSON.stringify([directory, transport.package, transport.version]);
+      const result = verified.get(key) ?? actual.verifyHostCliReceipt(directory, transport);
+      verified.set(key, result);
+      return result;
+    },
+  };
+});
 /** The host's public-only proxy refuses loopback, so the stub is reached through a forwarder that admits only it. */
 vi.mock('../gws-ea-browser/proxy.js', async (original) => {
   const actual = await original<typeof import('../gws-ea-browser/proxy.js')>();
