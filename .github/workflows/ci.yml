@@ -73,6 +73,12 @@ jobs:
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The first Chrome start on a fresh runner reads its installation from a cold disk and has taken 14 seconds, longer
+      # than the test that happens to make it may. It runs beside the installs; the Chrome tests wait for it.
+      - name: Start Chrome once in the background
+        run: |
+          timeout 120 google-chrome --headless --user-data-dir="$RUNNER_TEMP/chrome-first-start" --dump-dom about:blank > /dev/null 2>&1 &
+          echo "CHROME_FIRST_START_PID=$!" >> "$GITHUB_ENV"
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -101,13 +107,10 @@ jobs:
         if: steps.shard.outputs.needs_link == 'true'
         run: node --import tsx scripts/install-link-cli-for-tests.ts "$RUNNER_TEMP/link-cli"
 
-      # The first Chrome start on a fresh runner reads its whole installation from a cold disk and can take longer than
-      # the test that happens to make it may.
-      - name: Start Chrome once
-        run: time google-chrome --headless --user-data-dir="$RUNNER_TEMP/chrome-warm-up" --dump-dom about:blank
-
       - name: Host tests including native browser fixtures, shard ${{ matrix.shard }} of ${{ strategy.job-total }}
         env:
+          # In memory: the suites write thousands of small repositories and databases, and the runner's disk stalls on them.
+          TMPDIR: /dev/shm
           GWS_EA_FISH_TEST_BINARY: /usr/bin/fish
           GWS_EA_BROWSER_TEST_CHROME: /usr/bin/google-chrome
           GWS_EA_LINK_CLI_TEST_INSTALL: ${{ steps.shard.outputs.needs_link == 'true' && format('{0}/link-cli', runner.temp) || '' }}
@@ -121,6 +124,7 @@ jobs:
             pnpm exec vitest run "${reporters[@]}" --outputFile.json="$RUNNER_TEMP/timings/parallel.json" "${parallel_files[@]}"
           fi
           if [ "${#chrome_files[@]}" -gt 0 ]; then
+            tail --pid="$CHROME_FIRST_START_PID" -f /dev/null
             xvfb-run --auto-servernum pnpm exec vitest run --fileParallelism=false "${reporters[@]}" --outputFile.json="$RUNNER_TEMP/timings/chrome.json" "${chrome_files[@]}"
           fi
 
