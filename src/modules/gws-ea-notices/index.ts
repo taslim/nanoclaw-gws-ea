@@ -11,6 +11,10 @@
  *   - an inbound message the host gave up processing (registerInboundFailedHook);
  *   - a turn the agent runner reports as failed (the `turn_failed` delivery action).
  *
+ * The runner also reports a conversation an agent could not resume
+ * (`session_started_over`), which costs an agent that keeps nothing else
+ * whatever it was told once.
+ *
  * The runner names the messages a turn answered on its report and beside
  * every message the turn wrote to a person, so each failure comes with the
  * inbound messages it concerns. Who hears depends on whose conversation it
@@ -45,6 +49,9 @@
  *     another agent rather than the thread is no one's to hear of, so a
  *     failure never answers a failure. An email that did not go out is not
  *     told here: `email_send` answers the turn that asked for it.
+ *   - an outside chat, the session of the agent serving it: main, the same
+ *     way, naming the chat with its open matters. A reply that did not go out
+ *     is told too, since no tool answered for it.
  *   - a browser errand: the agent that delegated it, woken by a fact naming
  *     the job (`tellDelegator`).
  *
@@ -73,10 +80,14 @@ import { withExistingMailboxSession } from '../../session-manager.js';
 import type { Session } from '../../types.js';
 import { errandSource, hasBrowserAccess } from '../gws-ea-browser/access.js';
 import { tellDelegator, type BrowserErrand } from '../gws-ea-browser/notices.js';
+import { rewriteChatContext } from '../gws-ea-chats/context.js';
+import { chatIsActive, getChat } from '../gws-ea-chats/db.js';
+import { chatMatterIds } from '../gws-ea-chats/handoffs.js';
 import { conversationPeople, EMAIL_CHANNEL_TYPE, PRINCIPAL_PLATFORM_ID } from '../gws-ea-inbox/runtime.js';
 import { markLookFailed } from '../gws-ea-matters/db.js';
 import { lookSeries } from '../gws-ea-matters/looks.js';
 import {
+  getExternalChatAgentGroupId,
   getExternalEmailAgentGroupId,
   getBrowserAgentGroupId,
   getMainAgentGroupId,
@@ -155,14 +166,16 @@ async function deliverToPrincipal(text: string, route: Route | undefined, notice
   /* eslint-enable no-catch-all/no-catch-all */
 }
 
+/** Someone outside is on the other end, and main alone knows why. */
+type OutsideConversation = { readonly thread: string } | { readonly chat: string };
+
 /**
  * Whose conversation a session's is: one of `main`'s, an outside email thread
- * of `external-email`'s, a browser errand of an agent with browser access,
- * or no one's (any other session, a task session included).
+ * of `external-email`'s, an outside chat of the agent serving it, a browser
+ * errand of an agent with browser access, or no one's (any other session, a
+ * task session included).
  */
-async function conversationOf(
-  session: Session,
-): Promise<'main' | { readonly thread: string } | BrowserErrand | undefined> {
+async function conversationOf(session: Session): Promise<'main' | OutsideConversation | BrowserErrand | undefined> {
   const source =
     session.messaging_group_id === null && session.agent_group_id === (await getBrowserAgentGroupId())
       ? errandSource(session.thread_id)
@@ -171,6 +184,9 @@ async function conversationOf(
     return { job: session.thread_id, session, source };
   if (session.messaging_group_id === null) return undefined;
   if (session.agent_group_id === (await getMainAgentGroupId())) return 'main';
+  const chat = await getChat(session.messaging_group_id);
+  if (chat !== undefined && chatIsActive(chat) && chat.serving_agent_group_id === session.agent_group_id)
+    return { chat: chat.messaging_group_id };
   if (session.thread_id === null || session.agent_group_id !== (await getExternalEmailAgentGroupId())) return undefined;
   return { thread: session.thread_id };
 }
@@ -278,18 +294,25 @@ function factId(prefix: string, parts: readonly string[]): string {
   return `${prefix}-${createHash('sha256').update(parts.join('\n')).digest('hex').slice(0, 32)}`;
 }
 
-type ThreadCause = Exclude<Cause, 'delivery-failed'>;
+/** `started-over`: its agent could not resume the conversation, and keeps no other memory of it. */
+type OutsideCause = Cause | 'started-over';
 
-function whatFailed(cause: ThreadCause, threadKey: string, people: readonly string[]): string {
-  const conversation = people.length === 0 ? 'an email conversation' : `the conversation with ${LIST.format(people)}`;
-  const thread = `(thread ${threadKey})`;
+function capitalized(text: string): string {
+  return `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
+}
+
+function whatFailed(cause: OutsideCause, conversation: string, agent: string): string {
   switch (cause) {
+    case 'delivery-failed':
+      return `A reply ${agent} wrote in ${conversation} didn't go out, even after retrying, so someone there may still be waiting.`;
     case 'inbound-failed':
-      return `external-email hasn't answered something that arrived in ${conversation}: it couldn't be processed, even after retrying. ${thread}`;
+      return `Something that arrived in ${conversation} hasn't been answered: it couldn't be processed, even after retrying.`;
     case 'turn-failed':
-      return `${conversation.charAt(0).toUpperCase()}${conversation.slice(1)} may be left unanswered: external-email's work on it failed before it finished. ${thread}`;
+      return `${capitalized(conversation)} may be left unanswered: ${agent}'s work on it failed before it finished.`;
     case 'turn-refused':
-      return `${conversation.charAt(0).toUpperCase()}${conversation.slice(1)} may be left unanswered: the model's safety filter stopped external-email's work on it, and the same words will likely be stopped again. ${thread}`;
+      return `${capitalized(conversation)} may be left unanswered: the model's safety filter stopped ${agent}'s work on it, and the same words will likely be stopped again. It no longer remembers that turn, so anything you handed it there needs handing over again if it still matters.`;
+    case 'started-over':
+      return `In ${conversation}, ${agent} lost everything said so far and started over, so it no longer has what you handed it. Hand over again what still matters, and say what is already settled.`;
     default: {
       const unreachable: never = cause;
       throw new Error(`Unknown failure: ${String(unreachable)}`);
@@ -297,28 +320,46 @@ function whatFailed(cause: ThreadCause, threadKey: string, people: readonly stri
   }
 }
 
-/** Wakes main, and the thread piece brings the thread's open matter with it. */
-async function tellMain(cause: ThreadCause, threadKey: string, failed: readonly string[]): Promise<void> {
-  const result = await writeNoteForMain({
-    id: factId(`external-email-${cause}`, [threadKey, ...[...failed].sort()]),
-    timestamp: new Date().toISOString(),
-    text: whatFailed(cause, threadKey, await conversationPeople(threadKey)),
-    wake: true,
-    pieces: [{ kind: 'thread', reference: threadKey }],
-  });
+async function emailConversation(threadKey: string): Promise<string> {
+  const people = await conversationPeople(threadKey);
+  return people.length === 0 ? 'an email conversation' : `the conversation with ${LIST.format(people)}`;
+}
+
+/** Wakes main, and brings the conversation's open matters with it. */
+async function tellMain(
+  cause: OutsideCause,
+  conversation: OutsideConversation,
+  failed: readonly string[],
+): Promise<void> {
+  const parts = [...failed].sort();
+  const note =
+    'chat' in conversation
+      ? {
+          id: factId(`outside-chat-${cause}`, [conversation.chat, ...parts]),
+          text: whatFailed(cause, `chat ${conversation.chat}`, 'the chat agent'),
+          matters: await chatMatterIds(conversation.chat),
+        }
+      : {
+          id: factId(`external-email-${cause}`, [conversation.thread, ...parts]),
+          text: `${whatFailed(cause, await emailConversation(conversation.thread), 'external-email')} (thread ${conversation.thread})`,
+          pieces: [{ kind: 'thread', reference: conversation.thread } as const],
+        };
+  const result = await writeNoteForMain({ ...note, timestamp: new Date().toISOString(), wake: true });
   if (result === 'no-main' || result === 'no-principal') {
-    log.warn('Nobody to tell of an external-email failure', { threadKey, cause, result });
+    log.warn('Nobody to tell of a failure in an outside conversation', { ...conversation, cause, result });
   }
 }
 
 /** Whom it reaches, and where, is `tellDelegator`'s routing. */
-async function tellOfBrowserJob(cause: Cause, errand: BrowserErrand, failed: readonly string[]): Promise<void> {
-  const words: Record<Cause, string> = {
+async function tellOfBrowserJob(cause: OutsideCause, errand: BrowserErrand, failed: readonly string[]): Promise<void> {
+  const words: Record<OutsideCause, string> = {
     'delivery-failed': 'its report could not be delivered, even after retrying.',
     'inbound-failed': 'a delegated message could not be processed, even after retrying.',
     'turn-failed': 'its turn failed before it finished, so the errand may be left undone.',
     'turn-refused':
       "the model's safety filter stopped its turn, so the errand may be left undone, and the same words will likely be stopped again.",
+    'started-over':
+      'it lost its earlier conversation and started over, so it no longer has what you asked for. Send again what still matters, and say what is already done.',
   };
   const thread = errand.job;
   const result = await tellDelegator(errand, {
@@ -433,7 +474,16 @@ registerDeliveryFailedHook(async (failed, session) => {
     return;
   }
   const posts = failed.filter(isPersonFacingPost);
-  if (route !== 'main' || posts.length === 0) return;
+  if (posts.length === 0) return;
+  if (route !== undefined && route !== 'main' && 'chat' in route) {
+    await tellMain(
+      'delivery-failed',
+      route,
+      posts.map((post) => post.id),
+    );
+    return;
+  }
+  if (route !== 'main') return;
   const { principal, rest } = await whose(await messagesOf(session, [...new Set(posts.flatMap(answeredBy))]));
   const own = new Set(principal.map((message) => message.id));
   const toPrincipal = posts.find((post) => answeredBy(post).some((id) => own.has(id)));
@@ -457,7 +507,7 @@ registerInboundFailedHook(async (failed, session) => {
       await tellOfBrowserJob('inbound-failed', conversation, ids);
       return;
     }
-    await tellMain('inbound-failed', conversation.thread, ids);
+    await tellMain('inbound-failed', conversation, ids);
     return;
   }
   const { principal, rest } = await whose(await messagesOf(session, ids));
@@ -513,8 +563,10 @@ registerDeliveryAction(
         await tellOfBrowserJob(cause, conversation, batch);
         return;
       }
+      // The refused turn may be the one that brought the chat's facts.
+      if ('chat' in conversation && cause === 'turn-refused') await rewriteChatContext(session);
       // A turn answering another agent is no one's to hear of: a failure never answers a failure.
-      if (isPersonRoute(route)) await tellMain(cause, conversation.thread, batch);
+      if (isPersonRoute(route)) await tellMain(cause, conversation, batch);
       return;
     }
     const { principal, rest } = await whose(await messagesOf(session, batch));
@@ -536,4 +588,29 @@ registerDeliveryAction(
   unguarded(
     "reports a failure to the principal, main, or a browser errand's delegating group only; the principal's notice passes the outbound guard",
   ),
+);
+
+registerDeliveryAction(
+  'session_started_over',
+  async (content, session) => {
+    const conversation = await conversationOf(session);
+    log.info('Agent started over without its earlier conversation', {
+      sessionId: session.id,
+      agentGroupId: session.agent_group_id,
+    });
+    // main keeps memory and its archive.
+    if (conversation === undefined || conversation === 'main') return;
+    const started = [typeof content.continuation === 'string' ? content.continuation : session.id];
+    if ('job' in conversation) {
+      await tellOfBrowserJob('started-over', conversation, started);
+      return;
+    }
+    if ('chat' in conversation) {
+      await rewriteChatContext(session);
+      // A job agent starts over by age as a matter of course, and keeps memory and an archive of its own.
+      if (session.agent_group_id !== (await getExternalChatAgentGroupId())) return;
+    }
+    await tellMain('started-over', conversation, started);
+  },
+  unguarded("tells main or a browser errand's delegating group only, and repeats a chat's own facts to its agent"),
 );

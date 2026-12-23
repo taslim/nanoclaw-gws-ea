@@ -22,6 +22,10 @@ function continuationKey(providerName: string): string {
   return `continuation:${providerName.toLowerCase()}`;
 }
 
+function droppedKey(providerName: string): string {
+  return `dropped-continuation:${providerName.toLowerCase()}`;
+}
+
 function getValue(key: string): string | undefined {
   return getAgentMailbox().operations.getState(key)?.value;
 }
@@ -86,10 +90,18 @@ export function getContinuation(providerName: string): string | undefined {
 
 export function setContinuation(providerName: string, id: string): void {
   setValue(continuationKey(providerName), id);
+  deleteValue(droppedKey(providerName));
 }
 
+/** Marked first, so a container that stops in between still knows the next session replaces one. */
 export function clearContinuation(providerName: string): void {
+  if (getContinuation(providerName) !== undefined) setValue(droppedKey(providerName), new Date().toISOString());
   deleteValue(continuationKey(providerName));
+}
+
+/** Was a conversation dropped that no later one has replaced yet? */
+export function continuationDropped(providerName: string): boolean {
+  return getValue(droppedKey(providerName)) !== undefined;
 }
 
 /**

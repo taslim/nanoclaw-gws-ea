@@ -107,7 +107,8 @@ async function drain(provider: AgentProvider, continuation?: string) {
   const query = provider.query({ prompt: 'hi', cwd: tmp, continuation });
   const events: Array<{ type: string; [k: string]: unknown }> = [];
   for await (const e of query.events) events.push(e as (typeof events)[0]);
-  return { query, results: events.filter((e) => e.type === 'result') };
+  const started = events.filter((e) => e.type === 'init').map((e) => e.fresh === true);
+  return { query, started, results: events.filter((e) => e.type === 'result') };
 }
 
 const refusedTurn = (withEvent = true) => [
@@ -208,7 +209,8 @@ it('forgets the week view it delivered only when a rewind drops turns, since the
     scripts.push(refusedTurn());
     await drain(provider, SESSION);
     expect(forget).not.toHaveBeenCalled();
-    await drain(provider, SESSION);
+    // A rewind keeps the conversation: it is no fresh start.
+    expect((await drain(provider, SESSION)).started).toEqual([false]);
     await drain(provider, SESSION);
 
     expect(calls[1].resumeSessionAt).toBe(KEPT_ENTRY);
@@ -225,8 +227,8 @@ it.each([
   writeTranscript(transcriptHasUuid ? [{ uuid: REFUSED_USER, parentUuid: KEPT_ENTRY }] : []);
   const provider = newProvider();
   scripts.push(refusedTurn(withEvent));
-  await drain(provider, SESSION);
-  await drain(provider, SESSION);
+  expect((await drain(provider, SESSION)).started).toEqual([false]);
+  expect((await drain(provider, SESSION)).started).toEqual([true]);
 
   expect(calls[1].resume).toBeUndefined();
   expect(calls[1].resumeSessionAt).toBeUndefined();

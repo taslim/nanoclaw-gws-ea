@@ -145,8 +145,23 @@ const contextTails = new Map<string, Promise<void>>();
  * and one repeated after a stop between the row and its record lands once.
  */
 export async function writeChatContext(session: Session): Promise<void> {
+  await inContextOrder(session, () => writeCurrentChatContext(session));
+}
+
+/**
+ * For a session whose agent lost what it was told: the current facts again, changed or not. The version stays,
+ * since a repeated one would be taken for a row already written.
+ */
+export async function rewriteChatContext(session: Session): Promise<void> {
+  await inContextOrder(session, async () => {
+    await getDb().run("UPDATE gws_ea_chat_contexts SET fingerprint='' WHERE session_id=?", session.id);
+    await writeCurrentChatContext(session);
+  });
+}
+
+async function inContextOrder(session: Session, work: () => Promise<void>): Promise<void> {
   const previous = contextTails.get(session.id) ?? Promise.resolve();
-  const result = previous.then(() => writeCurrentChatContext(session));
+  const result = previous.then(work);
   const tail = result.then(
     () => undefined,
     () => undefined,

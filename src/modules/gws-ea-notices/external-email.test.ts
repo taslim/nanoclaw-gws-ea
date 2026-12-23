@@ -323,6 +323,18 @@ describe('a sealed browser errand failure', () => {
     ]);
   });
 
+  it('asks main for the errand again when the job lost its conversation', async () => {
+    const session = await browserJob();
+    const route = { channelType: 'agent', platformId: 'ag-main', threadId: session.thread_id };
+    const content = { action: 'session_started_over', continuation: 'fresh-1' };
+    queue(session, { id: 'browser-over', kind: 'system', content, route });
+    await drain(session, 1);
+    expect(facts().map((fact) => fact.text)).toEqual([
+      `Browser job ${session.thread_id}: it lost its earlier conversation and started over, so it no longer has what you asked for. Send again what still matters, and say what is already done.`,
+    ]);
+    expect(mainWakes()).toBe(1);
+  });
+
   it('tells main once when a delegated inbound message is given up', async () => {
     const session = await browserJob();
     const route = { channelType: 'agent', platformId: 'ag-main', threadId: session.thread_id };
@@ -401,7 +413,7 @@ describe('what arrived in a thread, given up after its last retry', () => {
     // Its words are all main reads; beside them only the thread it names, for the host if main's turn fails.
     expect(Object.keys(fact).sort()).toEqual(['id', 'pieces', 'sender', 'senderId', 'text']);
     expect(fact.text).toBe(
-      `external-email hasn't answered something that arrived in the conversation with ${DANA} and ${NOEL}: ` +
+      `Something that arrived in the conversation with ${DANA} and ${NOEL} hasn't been answered: ` +
         `it couldn't be processed, even after retrying. (thread ${key})`,
     );
     expect(mainWakes()).toBe(1);
@@ -460,7 +472,24 @@ describe('a failed turn in a thread', () => {
 
     expect(facts().map((fact) => fact.text)).toEqual([
       `The conversation with ${DANA} and ${NOEL} may be left unanswered: the model's safety filter stopped ` +
-        `external-email's work on it, and the same words will likely be stopped again. (thread ${key})`,
+        `external-email's work on it, and the same words will likely be stopped again. It no longer remembers that turn, ` +
+        `so anything you handed it there needs handing over again if it still matters. (thread ${key})`,
+    ]);
+    expect(mainWakes()).toBe(1);
+  });
+
+  it('asks main once to hand over again when external-email lost the thread’s conversation', async () => {
+    const { key, session } = await emailThread();
+    const content = { action: 'session_started_over', continuation: 'fresh-1' };
+    queue(session, { id: 'over-1', kind: 'system', content, route: threadRoute(session) });
+
+    await drain(session, 1);
+    await forgetOutcome(session, 'over-1', 0);
+    await drain(session, 1);
+
+    expect(facts().map((fact) => fact.text)).toEqual([
+      `In the conversation with ${DANA} and ${NOEL}, external-email lost everything said so far and started over, so it no longer ` +
+        `has what you handed it. Hand over again what still matters, and say what is already settled. (thread ${key})`,
     ]);
     expect(mainWakes()).toBe(1);
   });
