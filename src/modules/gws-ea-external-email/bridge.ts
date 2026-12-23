@@ -334,6 +334,7 @@ interface Admitted {
   readonly files: readonly OutboundFile[];
   readonly bookingCalendar: string | undefined;
   readonly matter: MatterChoice;
+  readonly alreadyCommitted: boolean;
   readonly context: RoutingContext;
 }
 
@@ -429,7 +430,7 @@ async function admit(content: Record<string, unknown>, session: Session, request
   if (!check.allowed) throw forbidden(`Nothing was handed over: ${check.reason}`);
   await assertLinksOpenable([message, ...fileTexts], target);
   const bookingCalendar = calendarId === undefined ? undefined : await bookingCalendarOf(calendarId, context);
-  return { target, message, files, bookingCalendar, matter, context };
+  return { target, message, files, bookingCalendar, matter, alreadyCommitted, context };
 }
 
 /** Whether main has placed the thread, in an open matter or nowhere. */
@@ -537,9 +538,13 @@ const handOver: ActionAnswer = async (content, session, requestId) => {
   const metBefore = target.kind === 'new' ? await previouslyContactedAddresses(outsidePeople, threadKey) : [];
   const unansweredAt = target.kind === 'thread' ? await unansweredOutboundAt(threadKey) : undefined;
   const unansweredAge = unansweredAt === undefined ? undefined : elapsedWords(unansweredAt, handoff.context.at);
-  await recordHandoff(threadKey, handoff, handoffMessageId(requestId), at);
-  const { session: thread } = await resolveSession(externalEmail, inbox, threadKey, 'per-thread');
-  await writeHandoff(thread, threadKey, handoff, { metBefore, unansweredAge }, requestId, at);
+  if (!handoff.alreadyCommitted) {
+    await recordHandoff(threadKey, handoff, handoffMessageId(requestId), at);
+  }
+  if (!handoff.alreadyCommitted || (await threadPlacement(threadKey))?.released === true) {
+    const { session: thread } = await resolveSession(externalEmail, inbox, threadKey, 'per-thread');
+    await writeHandoff(thread, threadKey, handoff, { metBefore, unansweredAge }, requestId, at);
+  }
   const joined =
     matter.kind === 'matter'
       ? [await joinRequestedMatter(matter.id, { kind: 'thread', reference: threadKey })]

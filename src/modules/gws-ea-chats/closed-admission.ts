@@ -13,6 +13,7 @@ export async function reopenClosedChat(
   facts: ChatJoinFacts,
   external: string,
   state: 'asking' | 'connected',
+  withinTransaction?: (reopened: Chat) => Promise<void>,
 ): Promise<Chat> {
   if (chat.state !== 'detached' && chat.state !== 'declined')
     throw new Error('Only a closed chat can start a new admission lifetime.');
@@ -42,6 +43,7 @@ export async function reopenClosedChat(
     const reopened = await getChat(chat.messaging_group_id);
     if (!reopened) throw new Error('The reopened chat disappeared.');
     await ensureChatWiring(reopened);
+    if (withinTransaction) await withinTransaction(reopened);
     return reopened;
   });
 }

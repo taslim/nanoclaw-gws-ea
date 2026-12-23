@@ -199,25 +199,46 @@ const reachOut: ActionAnswer = async (content, session, requestId) => {
   }
   return runInConversationTail({ channelType: 'whatsapp', platformId: facts.platformId }, async () => {
     await assertOutreachConversation(facts.platformId, external);
+    if (matter !== 'nowhere') await requestedMatter(matter, session);
     for (const { input, person } of resolved) await keepKnown(input, person);
     const now = new Date().toISOString();
-    await createMessagingGroupIfAbsent({
-      id: `mg-chat-${randomUUID()}`,
-      channel_type: 'whatsapp',
-      instance: 'whatsapp',
-      platform_id: facts.platformId,
-      name: facts.name,
-      is_group: Number(facts.isGroup),
-      unknown_sender_policy: 'public',
-      created_at: now,
-    });
-    const group = await getMessagingGroupByPlatform('whatsapp', facts.platformId, 'whatsapp');
-    if (!group) throw new Error('The outreach conversation was not stored.');
-    const previous = await getChat(group.id);
-    const reopening = previous?.state === 'detached' || previous?.state === 'declined';
-    if (reopening) await reopenClosedChat(previous, facts, external, 'connected');
-    await getDb().transaction(async () => {
-      if (!reopening) {
+    const existingGroup = await getMessagingGroupByPlatform('whatsapp', facts.platformId, 'whatsapp');
+    const previous = existingGroup ? await getChat(existingGroup.id) : undefined;
+    const applyPlacementAndHandoff = async (chatId: string): Promise<void> => {
+      if (matter === 'nowhere') {
+        await getDb().run('UPDATE gws_ea_chats SET placed_nowhere=1 WHERE messaging_group_id=?', chatId);
+      } else {
+        await requestedMatter(matter, session);
+        await getDb().run('UPDATE gws_ea_chats SET placed_nowhere=0 WHERE messaging_group_id=?', chatId);
+        await placeInMatter(matter, [{ kind: 'chat', reference: chatId }]);
+        await setLinkHandler({ kind: 'chat', reference: chatId }, external);
+      }
+      if (calendar !== undefined) await setChatCalendar(chatId, calendar);
+      await recordChatHandoff(
+        { id, messaging_group_id: chatId, message, matter_id: matter === 'nowhere' ? null : matter, created_at: now },
+        [],
+      );
+    };
+    let chatId: string;
+    if (previous?.state === 'detached' || previous?.state === 'declined') {
+      await reopenClosedChat(previous, facts, external, 'connected', () =>
+        applyPlacementAndHandoff(previous.messaging_group_id),
+      );
+      chatId = previous.messaging_group_id;
+    } else {
+      chatId = await getDb().transaction(async () => {
+        await createMessagingGroupIfAbsent({
+          id: `mg-chat-${randomUUID()}`,
+          channel_type: 'whatsapp',
+          instance: 'whatsapp',
+          platform_id: facts.platformId,
+          name: facts.name,
+          is_group: Number(facts.isGroup),
+          unknown_sender_policy: 'public',
+          created_at: now,
+        });
+        const group = await getMessagingGroupByPlatform('whatsapp', facts.platformId, 'whatsapp');
+        if (!group) throw new Error('The outreach conversation was not stored.');
         await getDb().run(
           `INSERT INTO gws_ea_chats(messaging_group_id,state,serving_agent_group_id,principal_present,connected_at,placed_nowhere,created_at,updated_at)
         VALUES(?,'connected',?,?,?,0,?,?) ON CONFLICT(messaging_group_id) DO UPDATE SET state='connected',connected_at=COALESCE(gws_ea_chats.connected_at,excluded.connected_at),updated_at=excluded.updated_at`,
@@ -237,22 +258,13 @@ const reachOut: ActionAnswer = async (content, session, requestId) => {
         const chat = await getChat(group.id);
         if (!chat) throw new Error('The outreach chat was not stored.');
         await ensureChatWiring(chat);
-      }
-      if (matter === 'nowhere') {
-        await getDb().run('UPDATE gws_ea_chats SET placed_nowhere=1 WHERE messaging_group_id=?', group.id);
-      } else {
-        await placeInMatter(matter, [{ kind: 'chat', reference: group.id }]);
-        await setLinkHandler({ kind: 'chat', reference: group.id }, external);
-      }
-      if (calendar !== undefined) await setChatCalendar(group.id, calendar);
-      await recordChatHandoff(
-        { id, messaging_group_id: group.id, message, matter_id: matter === 'nowhere' ? null : matter, created_at: now },
-        [],
-      );
-    });
-    await flushChatHandoffs(group.id);
+        await applyPlacementAndHandoff(group.id);
+        return group.id;
+      });
+    }
+    await flushChatHandoffs(chatId);
     return {
-      chat: group.id,
+      chat: chatId,
       status: 'connected',
       handoff: 'queued',
       sent: false,

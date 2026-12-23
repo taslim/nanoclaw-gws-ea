@@ -791,17 +791,39 @@ describe('email_handoff', () => {
     expect(await externalEmailSessions()).toBe(0);
   });
 
-  it('replays a committed new-thread handoff cleanly even after its matter has closed', async () => {
+  it('replays a committed new-thread handoff cleanly even after its matter has closed without releasing the closure hold', async () => {
     const { matter } = await openMatter({ title: 'Lunch with Remy', openLoop: 'Pat owes Remy lunch.', links: [] });
     const fields = { people: [REMY], message: 'Find a lunch slot.', matter: matter.id };
     const first = await handoff(fields, undefined, 'act-replayed-matter');
+    const key = keyOf(first);
+    const session = await requireThreadSession(key);
     await closeMatter({ id: matter.id, outcome: 'Had lunch.' });
+    await heldMail(session, key, 'remy-after-close', 'Checking back in next month.');
+    expect(await threadPlacement(key)).toEqual({ placement: 'nowhere', released: false });
     dropAnswer(main, 'act-replayed-matter');
 
     const replayed = await handoff(fields, undefined, 'act-replayed-matter');
     expect(replayed).toEqual(first);
     expect(await count('gws_ea_threads')).toBe(1);
-    expect(texts(await requireThreadSession(keyOf(first)))).toHaveLength(1);
+    expect(await threadPlacement(key)).toEqual({ placement: 'nowhere', released: false });
+    expect(rows(session).find((row) => row.id === 'remy-after-close')?.status).toBe('held');
+    expect(texts(session)).toHaveLength(2);
+  });
+
+  it('replays a committed existing-thread handoff after its matter closes without releasing the closure hold', async () => {
+    const { matter } = await openMatter({ title: 'Coffee with Jane', openLoop: 'Pat wants coffee.', links: [] });
+    const { key, session } = await inboundThread('g-replay-closed-existing', JANE, 'unplaced');
+    const fields = { thread_key: key, message: 'Offer Tuesday.', matter: matter.id };
+    const first = await handoff(fields, undefined, 'act-replayed-existing-matter');
+    await closeMatter({ id: matter.id, outcome: 'Had coffee.' });
+    await heldMail(session, key, 'jane-after-close', 'Follow up later.');
+    expect(await threadPlacement(key)).toEqual({ placement: 'nowhere', released: false });
+    dropAnswer(main, 'act-replayed-existing-matter');
+
+    const replayed = await handoff(fields, undefined, 'act-replayed-existing-matter');
+    expect(replayed).toEqual(first);
+    expect(await threadPlacement(key)).toEqual({ placement: 'nowhere', released: false });
+    expect(rows(session).find((row) => row.id === 'jane-after-close')?.status).toBe('held');
   });
 });
 
