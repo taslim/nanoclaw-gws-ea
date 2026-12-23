@@ -112,7 +112,7 @@ describe('ci-shard', () => {
     const chrome = ['src/modules/gws-ea-browser/executor.test.ts', 'src/modules/gws-ea-browser/judge.test.ts'];
     const parallel = ['src/a.test.ts', 'src/b.test.ts', 'src/c.test.ts', 'src/d.test.ts'];
     const seconds = (files: readonly string[], each: number) =>
-      estimateShardMs(files, Object.fromEntries(files.map((file) => [file, each * 1000 - 1_200]))) / 1000;
+      estimateShardMs(files, Object.fromEntries(files.map((file) => [file, each * 1000 - 900]))) / 1000;
 
     expect(seconds(chrome, 40)).toBe(80);
     expect(seconds(parallel, 40)).toBe(40);

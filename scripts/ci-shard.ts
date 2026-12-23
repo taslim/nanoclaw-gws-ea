@@ -13,9 +13,9 @@ const UNLISTED_FILE_MS = 250;
  * then the Chrome files one at a time, and every file costs a fresh worker and its imports before its first test.
  */
 const PARALLEL_WORKERS = 4;
-const FILE_OVERHEAD_MS = 1_200;
-const SHELL_INSTALL_MS = 15_000;
-const LINK_INSTALL_MS = 8_000;
+const FILE_OVERHEAD_MS = 900;
+const SHELL_INSTALL_MS = 18_000;
+const LINK_INSTALL_MS = 9_000;
 
 /**
  * Only these host test suites invoke external shells (`zsh`, `fish`) or `lsof`.
