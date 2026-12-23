@@ -108,8 +108,8 @@ describe('ci-shard', () => {
     expect(() => parseShardSpec('abc')).toThrow();
   });
 
-  it('counts Chrome files one after another and parallel files across the workers, but never below the longest', () => {
-    const chrome = ['src/modules/gws-ea-browser/executor.test.ts', 'src/modules/gws-ea-browser/judge.test.ts'];
+  it('counts Chrome files across two lanes and parallel files across the workers, but never below the longest', () => {
+    const chrome = ['executor', 'judge', 'fill-native'].map((name) => `src/modules/gws-ea-browser/${name}.test.ts`);
     const parallel = ['src/a.test.ts', 'src/b.test.ts', 'src/c.test.ts', 'src/d.test.ts'];
     const seconds = (files: readonly string[], each: number) =>
       estimateShardMs(files, Object.fromEntries(files.map((file) => [file, each * 1000 - 800]))) / 1000;
@@ -146,18 +146,20 @@ describe('ci-shard', () => {
     ).toEqual({ 'src/a.test.ts': 4_000, 'src/b.test.ts': 3_000 });
   });
 
-  it('splits shard files into disjoint parallel and sequential Chrome lists', () => {
+  it('splits shard files into the parallel list and two Chrome lanes of about the same length', () => {
     const sample = [
       'src/a.test.ts',
       'src/modules/gws-ea-browser/fill-native.test.ts',
       'src/b.test.ts',
       'src/modules/gws-ea-browser/watch-runtime.test.ts',
+      'src/modules/gws-ea-browser/judge.test.ts',
     ];
-    expect(splitShardFiles(sample)).toEqual({
+    const timings = { 'src/modules/gws-ea-browser/fill-native.test.ts': 9_000 };
+    expect(splitShardFiles(sample, timings)).toEqual({
       parallelFiles: ['src/a.test.ts', 'src/b.test.ts'],
-      chromeFiles: [
-        'src/modules/gws-ea-browser/fill-native.test.ts',
-        'src/modules/gws-ea-browser/watch-runtime.test.ts',
+      chromeLanes: [
+        ['src/modules/gws-ea-browser/fill-native.test.ts'],
+        ['src/modules/gws-ea-browser/judge.test.ts', 'src/modules/gws-ea-browser/watch-runtime.test.ts'],
       ],
     });
   });

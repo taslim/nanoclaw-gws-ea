@@ -69,8 +69,9 @@ jobs:
       # One failure must not hide another, and a re-run then repeats only the shard that failed.
       fail-fast: false
       matrix:
-        # Together with the other pull request jobs, the 20 that GitHub runs at once.
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+        # The longest Chrome suite alone now takes as long as any shard, so more of them would not finish sooner. With the
+        # other pull request jobs they stay within the 20 that GitHub runs at once.
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The first window Chrome draws on a fresh runner loads its libraries from a cold disk and can take six seconds, more
@@ -98,7 +99,7 @@ jobs:
 
       - name: Plan balanced test shard ${{ matrix.shard }} of ${{ strategy.job-total }}
         id: shard
-        run: node --import tsx scripts/ci-shard.ts plan "${{ matrix.shard }}/${{ strategy.job-total }}" "$RUNNER_TEMP/shard-parallel-files.txt" "$RUNNER_TEMP/shard-chrome-files.txt" >> "$GITHUB_OUTPUT"
+        run: node --import tsx scripts/ci-shard.ts plan "${{ matrix.shard }}/${{ strategy.job-total }}" "$RUNNER_TEMP/shard" >> "$GITHUB_OUTPUT"
 
       - name: Install completion test shells
         if: steps.shard.outputs.needs_shells == 'true'
@@ -119,18 +120,26 @@ jobs:
           GWS_EA_LINK_CLI_TEST_INSTALL: ${{ steps.shard.outputs.needs_link == 'true' && format('{0}/link-cli', runner.temp) || '' }}
         run: |
           test -x "$GWS_EA_BROWSER_TEST_CHROME"
-          mapfile -t parallel_files < "$RUNNER_TEMP/shard-parallel-files.txt"
-          mapfile -t chrome_files < "$RUNNER_TEMP/shard-chrome-files.txt"
-          test "$(( ${#parallel_files[@]} + ${#chrome_files[@]} ))" -gt 0
-          reporters=(--reporter=default --reporter=github-actions --reporter=json)
-          if [ "${#parallel_files[@]}" -gt 0 ]; then
-            # Vitest leaves one core idle by default, for a developer's other work.
-            pnpm exec vitest run --maxWorkers=100% "${reporters[@]}" --outputFile.json="$RUNNER_TEMP/timings/parallel.json" "${parallel_files[@]}"
-          fi
-          if [ "${#chrome_files[@]}" -gt 0 ]; then
-            tail --pid="$CHROME_FIRST_WINDOW_PID" -f /dev/null
-            xvfb-run --auto-servernum pnpm exec vitest run --fileParallelism=false "${reporters[@]}" --outputFile.json="$RUNNER_TEMP/timings/chrome.json" "${chrome_files[@]}"
-          fi
+          failed=0
+          # Runs one of the shard's file lists: run_list <list> <command that starts Vitest...>
+          run_list() {
+            local list=$1 files
+            shift
+            mapfile -t files < "$RUNNER_TEMP/shard/$list" || return 1
+            [ "${#files[@]}" -eq 0 ] || "$@" --reporter=default --reporter=github-actions --reporter=json \
+              --outputFile.json="$RUNNER_TEMP/timings/$list.json" "${files[@]}"
+          }
+          # Vitest leaves one core idle by default, for a developer's other work.
+          run_list parallel pnpm exec vitest run --maxWorkers=100% || failed=1
+
+          tail --pid="$CHROME_FIRST_WINDOW_PID" -f /dev/null
+          # Each lane names its display: two that look for a free one at the same moment can pick the same.
+          chrome_lane() { run_list "chrome-$1" xvfb-run --server-num="10$1" pnpm exec vitest run --fileParallelism=false; }
+          chrome_lane 2 > "$RUNNER_TEMP/chrome-2.log" 2>&1 &
+          chrome_lane 1 || failed=1
+          wait "$!" || failed=1
+          cat "$RUNNER_TEMP/chrome-2.log"
+          exit "$failed"
 
       - name: Keep the test timings
         if: github.event_name == 'push'
