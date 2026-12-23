@@ -596,6 +596,18 @@ describe('recorded divergence: delivery consults outbound guards, and the runner
     const messagesOut = await readFile(path.join(originalCwd, 'container/agent-runner/src/db/messages-out.ts'), 'utf8');
     expect(messagesOut).toContain('mergeEntries(msg.content, { batch })');
   });
+
+  it("names a safety filter's refusal as the cause, so the host never invites a retry that will be refused again", async () => {
+    const claude = await readFile(path.join(originalCwd, 'container/agent-runner/src/providers/claude.ts'), 'utf8');
+    expect(claude).toContain("failure: 'safeguard-refusal',");
+  });
+
+  it('asks a silent turn for an answer only when someone wrote, and never the agent that sends with email_send', async () => {
+    const pollLoop = await readFile(path.join(originalCwd, 'container/agent-runner/src/poll-loop.ts'), 'utf8');
+    const gate = /const needsAnswerNudge = \(\): boolean =>([\s\S]*?);\n/u.exec(pollLoop)?.[1] ?? '';
+    expect(gate).toContain('!routing.unaddressed');
+    expect(gate).toContain('!runnerCapabilities().has(EMAIL_SEND_CAPABILITY)');
+  });
 });
 
 describe('recorded divergence: a module can read the inbound messages a failure names', () => {
