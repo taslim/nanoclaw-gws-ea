@@ -73,12 +73,15 @@ jobs:
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # The first Chrome start on a fresh runner reads its installation from a cold disk and has taken 14 seconds, longer
-      # than the test that happens to make it may. It runs beside the installs; the Chrome tests wait for it.
-      - name: Start Chrome once in the background
+      # The first window Chrome draws on a fresh runner loads its libraries from a cold disk and can take six seconds, more
+      # than a click waits for its page to hold still. This one closes itself once drawn. It runs beside the installs, and
+      # the Chrome tests wait for it. A headless start does not help: it never loads what draws a window.
+      - name: Draw a first Chrome window in the background
         run: |
-          timeout 120 google-chrome --headless --user-data-dir="$RUNNER_TEMP/chrome-first-start" --dump-dom about:blank > /dev/null 2>&1 &
-          echo "CHROME_FIRST_START_PID=$!" >> "$GITHUB_ENV"
+          timeout 60 xvfb-run --auto-servernum google-chrome --no-first-run --no-default-browser-check \
+            --user-data-dir="$RUNNER_TEMP/chrome-first-window" \
+            'data:text/html,<p>drawn</p><script>requestAnimationFrame(() => requestAnimationFrame(() => close()))</script>' > /dev/null 2>&1 &
+          echo "CHROME_FIRST_WINDOW_PID=$!" >> "$GITHUB_ENV"
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -125,7 +128,7 @@ jobs:
             pnpm exec vitest run --maxWorkers=100% "${reporters[@]}" --outputFile.json="$RUNNER_TEMP/timings/parallel.json" "${parallel_files[@]}"
           fi
           if [ "${#chrome_files[@]}" -gt 0 ]; then
-            tail --pid="$CHROME_FIRST_START_PID" -f /dev/null
+            tail --pid="$CHROME_FIRST_WINDOW_PID" -f /dev/null
             xvfb-run --auto-servernum pnpm exec vitest run --fileParallelism=false "${reporters[@]}" --outputFile.json="$RUNNER_TEMP/timings/chrome.json" "${chrome_files[@]}"
           fi
 
