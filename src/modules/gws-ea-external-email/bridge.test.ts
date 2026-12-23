@@ -386,6 +386,7 @@ describe('email_handoff', () => {
     const frame = await handoff({
       people: [REMY, PRINCIPAL],
       message: 'Pat forwarded Remy’s lunch invitation and said to reply: yes to Thursday, and ask where.',
+      matter: 'nowhere',
     });
     const key = keyOf(frame);
 
@@ -438,7 +439,11 @@ describe('email_handoff', () => {
       now(),
     );
 
-    const first = await handoff({ people: [REMY], message: 'Offer noon Friday.' }, undefined, 'act-first');
+    const first = await handoff(
+      { people: [REMY], message: 'Offer noon Friday.', matter: 'nowhere' },
+      undefined,
+      'act-first',
+    );
     const key = keyOf(first);
     const session = await requireThreadSession(key);
     expect(rows(session)[0].content.text).toContain(
@@ -455,7 +460,11 @@ describe('email_handoff', () => {
       now(),
     );
     const janeKey = keyOf(
-      await handoff({ people: [JANE], message: 'Introduce yourself to Jane.' }, undefined, 'act-jane'),
+      await handoff(
+        { people: [JANE], message: 'Introduce yourself to Jane.', matter: 'nowhere' },
+        undefined,
+        'act-jane',
+      ),
     );
     const janeSession = await requireThreadSession(janeKey);
     expect(rows(janeSession)[0].content.text).not.toContain('skip the cold introduction');
@@ -474,8 +483,12 @@ describe('email_handoff', () => {
   });
 
   it('lands each handoff in its own thread’s session, with two concurrent threads to the same person', async () => {
-    const first = keyOf(await handoff({ people: [REMY], message: 'Find 30 minutes with Remy next week.' }));
-    const second = keyOf(await handoff({ people: [REMY], message: 'Ask Remy for the signed lease.' }));
+    const first = keyOf(
+      await handoff({ people: [REMY], message: 'Find 30 minutes with Remy next week.', matter: 'nowhere' }),
+    );
+    const second = keyOf(
+      await handoff({ people: [REMY], message: 'Ask Remy for the signed lease.', matter: 'nowhere' }),
+    );
     expect(first).not.toBe(second);
 
     expect(data(await handoff({ thread_key: first, message: 'Pat prefers mornings.' })).thread_key).toBe(first);
@@ -563,15 +576,15 @@ describe('email_handoff', () => {
   it('refuses a private value in the message, a recipient, a text file, or a file’s name, tells main why, and hands nothing over', async () => {
     await addPrivateValue({ label: 'Personal email', kind: 'email', value: PERSONAL_EMAIL });
 
-    const inMessage = await handoff({ people: [REMY], message: `Send the card to ${HOME}.` });
-    const inRecipient = await handoff({ people: [REMY, PERSONAL_EMAIL], message: 'Loop Pat in.' });
+    const inMessage = await handoff({ people: [REMY], message: `Send the card to ${HOME}.`, matter: 'nowhere' });
+    const inRecipient = await handoff({ people: [REMY, PERSONAL_EMAIL], message: 'Loop Pat in.', matter: 'nowhere' });
     const inFile = await handoff(
-      { people: [REMY], message: 'The notes are attached.', files: ['notes.txt'] },
+      { people: [REMY], message: 'The notes are attached.', files: ['notes.txt'], matter: 'nowhere' },
       { 'notes.txt': Buffer.from(`Home: ${HOME}`) },
     );
     // A file that is not text carries the value in its name alone.
     const inFileName = await handoff(
-      { people: [REMY], message: 'The map is attached.', files: [`${HOME}.pdf`] },
+      { people: [REMY], message: 'The map is attached.', files: [`${HOME}.pdf`], matter: 'nowhere' },
       { [`${HOME}.pdf`]: Buffer.from([0x25, 0x50, 0x44, 0x46, 0xff, 0x00, 0x9c]) },
     );
 
@@ -592,11 +605,16 @@ describe('email_handoff', () => {
     const secret = path.join(TEST_DIR, 'secret.txt');
     fs.writeFileSync(secret, 'the board deck');
     const linked = await handoff(
-      { people: [REMY], message: 'Attached.', files: ['deck.txt'] },
+      { people: [REMY], message: 'Attached.', files: ['deck.txt'], matter: 'nowhere' },
       { 'deck.txt': { linkTo: secret } },
     );
-    const escaping = await handoff({ people: [REMY], message: 'Attached.', files: ['../secret.txt'] });
-    const absolute = await handoff({ people: [REMY], message: 'Attached.', files: [secret] });
+    const escaping = await handoff({
+      people: [REMY],
+      message: 'Attached.',
+      files: ['../secret.txt'],
+      matter: 'nowhere',
+    });
+    const absolute = await handoff({ people: [REMY], message: 'Attached.', files: [secret], matter: 'nowhere' });
 
     for (const answer of [linked, escaping, absolute]) expect(refusal(answer)).toMatch(/staged with this request/u);
     expect(await count('gws_ea_threads')).toBe(0);
@@ -609,7 +627,12 @@ describe('email_handoff', () => {
     const notes = Buffer.from('Agenda: the lease, then lunch.');
     const requestId = 'act-files';
     const frame = await handoff(
-      { people: [REMY], message: 'Send Remy the agenda and notes.', files: ['agenda.pdf', 'notes.txt'] },
+      {
+        people: [REMY],
+        message: 'Send Remy the agenda and notes.',
+        files: ['agenda.pdf', 'notes.txt'],
+        matter: 'nowhere',
+      },
       { 'agenda.pdf': agenda, 'notes.txt': notes },
       requestId,
     );
@@ -636,7 +659,7 @@ describe('email_handoff', () => {
       ).toEqual(bytes);
     }
     // Recorded for this thread alone.
-    const other = keyOf(await handoff({ people: [JANE], message: 'Say hello to Jane.' }));
+    const other = keyOf(await handoff({ people: [JANE], message: 'Say hello to Jane.', matter: 'nowhere' }));
     expect(await findThreadFile(other, sha256(notes))).toBeUndefined();
     // main's staged copies are gone once handed over.
     expect(fs.existsSync(path.join(sessionDir(main.agent_group_id, main.id), 'outbox', requestId))).toBe(false);
@@ -653,7 +676,7 @@ describe('email_handoff', () => {
     dataDir.path = release('a1b2c3d4');
     const key = keyOf(
       await handoff(
-        { people: [REMY], message: 'Send Remy the agenda.', files: ['agenda.txt'] },
+        { people: [REMY], message: 'Send Remy the agenda.', files: ['agenda.txt'], matter: 'nowhere' },
         { 'agenda.txt': agenda },
         'act-release',
       ),
@@ -675,21 +698,26 @@ describe('email_handoff', () => {
   });
 
   it('records the calendar main names for the thread’s bookings, when the principal’s and writable', async () => {
-    const named = await handoff({ people: [REMY], message: 'Book the team sync.', calendar: TEAM_CALENDAR });
+    const named = await handoff({
+      people: [REMY],
+      message: 'Book the team sync.',
+      calendar: TEAM_CALENDAR,
+      matter: 'nowhere',
+    });
     const key = keyOf(named);
     expect(await getThreadBookingCalendar(key)).toBe(TEAM_CALENDAR);
     expect(String(data(named).message).endsWith(` Its bookings go on calendar ${TEAM_CALENDAR}.`)).toBe(true);
 
     for (const calendarId of [SHARED_CALENDAR, PARTNER_CALENDAR, 'someone@else.example']) {
-      expect(refusal(await handoff({ people: [JANE], message: 'Book it.', calendar: calendarId }))).toMatch(
-        /principal's calendars the assistant can write to/u,
-      );
+      expect(
+        refusal(await handoff({ people: [JANE], message: 'Book it.', calendar: calendarId, matter: 'nowhere' })),
+      ).toMatch(/principal's calendars the assistant can write to/u);
     }
     expect(await count('gws_ea_threads')).toBe(1);
   });
 
   it('writes nothing twice when a request is replayed', async () => {
-    const fields = { people: [REMY], message: 'Find 30 minutes with Remy.', files: ['notes.txt'] };
+    const fields = { people: [REMY], message: 'Find 30 minutes with Remy.', files: ['notes.txt'], matter: 'nowhere' };
     const staged = { 'notes.txt': Buffer.from('Agenda: the lease, then lunch.') };
     const first = await handoff(fields, staged, 'act-replayed');
     // The host stopped before it answered, its files still staged, so the
@@ -746,10 +774,13 @@ describe('email_handoff', () => {
     expect(String(data(started).message)).toMatch(new RegExp(` It joins matter ${matter.id}\\.$`, 'u'));
   });
 
-  it('hands nothing over naming a matter that does not exist or has closed', async () => {
+  it('hands nothing over for a new thread without matter, or naming a matter that does not exist or has closed', async () => {
     const { matter } = await openMatter({ title: 'Lunch with Remy', openLoop: 'Pat owes Remy lunch.', links: [] });
     await closeMatter({ id: matter.id, outcome: 'Had lunch.' });
 
+    expect(refusal(await handoff({ people: [REMY], message: 'Find a lunch slot.' }))).toBe(
+      'Nothing was handed over: matter is required for a new thread; name an open matter or "nowhere".',
+    );
     expect(refusal(await handoff({ people: [REMY], message: 'Find a lunch slot.', matter: 'm-000000000000' }))).toBe(
       'There is no matter m-000000000000: name an open one by its id, as ncl matters list gives it.',
     );
@@ -758,6 +789,19 @@ describe('email_handoff', () => {
     );
     expect(await count('gws_ea_threads')).toBe(0);
     expect(await externalEmailSessions()).toBe(0);
+  });
+
+  it('replays a committed new-thread handoff cleanly even after its matter has closed', async () => {
+    const { matter } = await openMatter({ title: 'Lunch with Remy', openLoop: 'Pat owes Remy lunch.', links: [] });
+    const fields = { people: [REMY], message: 'Find a lunch slot.', matter: matter.id };
+    const first = await handoff(fields, undefined, 'act-replayed-matter');
+    await closeMatter({ id: matter.id, outcome: 'Had lunch.' });
+    dropAnswer(main, 'act-replayed-matter');
+
+    const replayed = await handoff(fields, undefined, 'act-replayed-matter');
+    expect(replayed).toEqual(first);
+    expect(await count('gws_ea_threads')).toBe(1);
+    expect(texts(await requireThreadSession(keyOf(first)))).toHaveLength(1);
   });
 });
 
@@ -769,7 +813,7 @@ describe('email_handoff and placement', () => {
     expect(refusal(await handoff({ thread_key: key, message: 'Offer Tuesday.' }))).toBe(
       `Nothing was handed over: thread ${key} is not placed yet. Place it first: in an open matter with ` +
         'ncl matters place, in a new one with ncl matters open, or nowhere with ncl matters place --nowhere. ' +
-        'Or name its open matter here.',
+        'Or name its open matter or "nowhere" here.',
     );
     expect(rows(session).map((row) => [row.id, row.status])).toEqual([['jane-1', 'held']]);
     expect(await threadPlacement(key)).toEqual({ placement: 'unplaced', released: false });
@@ -855,10 +899,34 @@ describe('email_handoff and placement', () => {
     expect(await threadPlacement(key)).toEqual({ placement: 'nowhere', released: true });
   });
 
+  it('places an unplaced thread nowhere when the handoff names "nowhere", and preserves an existing matter link', async () => {
+    const { key, session } = await inboundThread('g-coffee-nowhere', JANE, 'unplaced');
+    await heldMail(session, key, 'jane-1', 'Is Tuesday good for Pat?');
+
+    const frame = await handoff(
+      { thread_key: key, message: 'Offer Tuesday.', matter: 'nowhere' },
+      undefined,
+      'act-placed-nowhere',
+    );
+    expect(data(frame).thread_key).toBe(key);
+    expect(String(data(frame).message)).not.toContain('It joins matter');
+    expect(await threadPlacement(key)).toEqual({ placement: 'nowhere', released: true });
+    expect(rows(session).map((row) => [row.id, row.status])).toEqual([
+      ['jane-1', 'pending'],
+      ['handoff-act-placed-nowhere', 'pending'],
+    ]);
+
+    const { matter } = await openMatter({ title: 'Coffee with Jane', openLoop: 'Pat wants coffee.', links: [] });
+    await placeInMatter(matter.id, [{ kind: 'thread', reference: key }]);
+    data(await handoff({ thread_key: key, message: 'Make it 3pm.', matter: 'nowhere' }, undefined, 'act-keep-matter'));
+    expect(await threadPlacement(key)).toEqual({ placement: 'matter', released: true });
+    expect((await getMatter(matter.id))?.links).toEqual([expect.objectContaining({ kind: 'thread', reference: key })]);
+  });
+
   it('places a thread main starts and hands it over as it begins: nowhere, or in the matter it names, worked by external-email', async () => {
     const { matter } = await openMatter({ title: 'Lunch with Remy', openLoop: 'Pat owes Remy lunch.', links: [] });
 
-    const alone = keyOf(await handoff({ people: [REMY], message: 'Thank Remy for the book.' }));
+    const alone = keyOf(await handoff({ people: [REMY], message: 'Thank Remy for the book.', matter: 'nowhere' }));
     const kept = keyOf(await handoff({ people: [REMY], message: 'Find a lunch slot.', matter: matter.id }));
 
     expect(await threadPlacement(alone)).toEqual({ placement: 'nowhere', released: true });
@@ -890,7 +958,11 @@ describe('a Google link in a handoff', () => {
       mimeType: 'application/vnd.google-apps.presentation',
     });
     const url = `https://docs.google.com/presentation/d/${deck}/edit`;
-    expect(refusal(await handoff({ people: [REMY], message: `Remy asked for the board deck: send ${url}` }))).toBe(
+    expect(
+      refusal(
+        await handoff({ people: [REMY], message: `Remy asked for the board deck: send ${url}`, matter: 'nowhere' }),
+      ),
+    ).toBe(
       `Nothing was handed over: ${REMY} may not be able to open ${url}: it belongs to the principal (${PRINCIPAL}), and the assistant can only view it, so it can't see who else may open it or share it. Ask the principal to share it with them, leave them out, or send it without the link.`,
     );
     expect(await count('gws_ea_threads')).toBe(0);
@@ -917,7 +989,11 @@ describe('a Google link in a handoff', () => {
 
   it('checks the people main names, never the principal among them', async () => {
     const agenda = await shared('Agenda', [REMY]);
-    const frame = await handoff({ people: [REMY, PRINCIPAL], message: `Share the agenda: ${docUrl(agenda)}` });
+    const frame = await handoff({
+      people: [REMY, PRINCIPAL],
+      message: `Share the agenda: ${docUrl(agenda)}`,
+      matter: 'nowhere',
+    });
     expect(texts(await requireThreadSession(keyOf(frame)))).toHaveLength(1);
   });
 
@@ -925,9 +1001,9 @@ describe('a Google link in a handoff', () => {
     const agenda = await shared('Agenda', [REMY]);
     for (let attempt = 0; attempt < 3; attempt += 1)
       drive.failNext('getFile', new GoogleApiError(503, 'Backend Error'));
-    expect(refusal(await handoff({ people: [REMY], message: `Share the agenda: ${docUrl(agenda)}` }))).toBe(
-      `Nothing was handed over: ${LINKS_UNCHECKED}`,
-    );
+    expect(
+      refusal(await handoff({ people: [REMY], message: `Share the agenda: ${docUrl(agenda)}`, matter: 'nowhere' })),
+    ).toBe(`Nothing was handed over: ${LINKS_UNCHECKED}`);
     expect(await externalEmailSessions()).toBe(0);
   });
 });
@@ -1158,7 +1234,7 @@ describe('what went out in a thread, as the host knows it', () => {
   it("counts from main's latest words: an email sent before them answers for nothing after", async () => {
     vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-14T15:00:00.000Z') });
     try {
-      const key = keyOf(await handoff({ people: [REMY], message: 'Find a lunch slot.' }));
+      const key = keyOf(await handoff({ people: [REMY], message: 'Find a lunch slot.', matter: 'nowhere' }));
       const session = await requireThreadSession(key);
       vi.setSystemTime(new Date('2026-12-14T15:05:00.000Z'));
       await emailed(key, 'sent-1');
@@ -1209,7 +1285,9 @@ describe('a handoff that comes to nothing', () => {
   afterEach(() => setDiagnostics(undefined));
 
   async function handedOver(): Promise<{ key: string; session: Session }> {
-    const key = keyOf(await handoff({ people: [REMY], message: 'Find a lunch slot.' }, undefined, 'act-lunch'));
+    const key = keyOf(
+      await handoff({ people: [REMY], message: 'Find a lunch slot.', matter: 'nowhere' }, undefined, 'act-lunch'),
+    );
     return { key, session: await requireThreadSession(key) };
   }
 

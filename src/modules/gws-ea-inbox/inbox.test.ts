@@ -2279,8 +2279,13 @@ describe('placement before action', () => {
 
   it("gives the principal's email on a thread external-email works to external-email for that thread and the rest of their ask to main only through external-email", async () => {
     const noelThread = String(
-      accepted(await mainAsks('email_handoff', { people: [NOEL], message: 'Find 30 minutes for the renewal call.' }))
-        .thread_key,
+      accepted(
+        await mainAsks('email_handoff', {
+          people: [NOEL],
+          message: 'Find 30 minutes for the renewal call.',
+          matter: 'nowhere',
+        }),
+      ).thread_key,
     );
     await attachGmailThread(noelThread, 'g-noel');
     const session = await requireThreadSession(noelThread);
@@ -2320,8 +2325,13 @@ describe('placement before action', () => {
 
   it('tells external-email the principal wrote nothing when their email on its thread holds only a recording, and that the recording is information for main', async () => {
     const noelThread = String(
-      accepted(await mainAsks('email_handoff', { people: [NOEL], message: 'Find 30 minutes for the renewal call.' }))
-        .thread_key,
+      accepted(
+        await mainAsks('email_handoff', {
+          people: [NOEL],
+          message: 'Find 30 minutes for the renewal call.',
+          matter: 'nowhere',
+        }),
+      ).thread_key,
     );
     await attachGmailThread(noelThread, 'g-noel');
     const session = await requireThreadSession(noelThread);
@@ -2718,8 +2728,13 @@ describe('placement before action', () => {
 
   it("takes the reply to a thread main started straight to external-email, at the thread's pace, and asks main nothing", async () => {
     const threadKey = String(
-      accepted(await mainAsks('email_handoff', { people: [NOEL], message: 'Ask Noel for the signed renewal.' }))
-        .thread_key,
+      accepted(
+        await mainAsks('email_handoff', {
+          people: [NOEL],
+          message: 'Ask Noel for the signed renewal.',
+          matter: 'nowhere',
+        }),
+      ).thread_key,
     );
     // external-email's first send gave the thread its Gmail thread.
     await attachGmailThread(threadKey, 'g-signed');

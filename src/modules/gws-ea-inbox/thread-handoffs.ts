@@ -39,6 +39,16 @@ export async function openHandoff(threadKey: string, messageId: string, at: stri
   );
 }
 
+/** Whether this request's handoff is already recorded on the thread. */
+export async function hasRecordedHandoff(threadKey: string, messageId: string): Promise<boolean> {
+  const row = await getDb().get(
+    'SELECT 1 AS present FROM gws_ea_thread_handoffs WHERE thread_key = ? AND message_id = ?',
+    threadKey,
+    messageId,
+  );
+  return row !== undefined;
+}
+
 export async function openHandoffs(threadKey?: string): Promise<OpenHandoff[]> {
   const rows = await getDb().all<{ thread_key: string; message_id: string }>(
     `SELECT thread_key, message_id FROM gws_ea_thread_handoffs

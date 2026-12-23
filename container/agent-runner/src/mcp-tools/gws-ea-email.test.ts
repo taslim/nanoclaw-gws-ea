@@ -108,6 +108,7 @@ describe('the email tools', () => {
         {
           people: ['sales@acme.example', 'ops@acme.example'],
           message: 'Ask sales for their quote, copying ops.',
+          matter: 'nowhere',
         },
       ],
       [

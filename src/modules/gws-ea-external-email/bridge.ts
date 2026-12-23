@@ -55,7 +55,7 @@ import { elapsedWords } from '../gws-ea-dates/elapsed.js';
 import { handoffDeadline } from '../gws-ea-inbox/pace.js';
 import { listed, loadRoutingContext, releaseHeldMail, type RoutingContext } from '../gws-ea-inbox/route-mail.js';
 import { assistantAddresses, EMAIL_CHANNEL_TYPE, INBOX_PLATFORM_ID } from '../gws-ea-inbox/runtime.js';
-import { openHandoff, outsideSends, outsideSendsWords } from '../gws-ea-inbox/thread-handoffs.js';
+import { hasRecordedHandoff, openHandoff, outsideSends, outsideSendsWords } from '../gws-ea-inbox/thread-handoffs.js';
 import {
   createThread,
   getThread,
@@ -75,7 +75,7 @@ import {
   type ThreadAddress,
 } from '../gws-ea-inbox/thread-map.js';
 import { untrusted } from '../gws-ea-inbox/untrusted.js';
-import { placeInMatter, setLinkHandler } from '../gws-ea-matters/db.js';
+import { getMatter, placeInMatter, setLinkHandler } from '../gws-ea-matters/db.js';
 import { joinRequestedMatter, requestedMatter } from '../gws-ea-matters/tool-matter.js';
 import { createMeetingsCalendarApi, type MeetingsCalendarApi } from '../gws-ea-meetings/calendar-api.js';
 import { getThreadBookingCalendar, setThreadBookingCalendar } from '../gws-ea-meetings/thread-calendar.js';
@@ -322,12 +322,18 @@ function handoffText(
     .join('\n');
 }
 
+type MatterChoice =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'nowhere' }
+  | { readonly kind: 'matter'; readonly id: string }
+  | { readonly kind: 'already_joined'; readonly id: string };
+
 interface Admitted {
   readonly target: Target;
   readonly message: string;
   readonly files: readonly OutboundFile[];
   readonly bookingCalendar: string | undefined;
-  readonly matter: string | undefined;
+  readonly matter: MatterChoice;
   readonly context: RoutingContext;
 }
 
@@ -357,6 +363,47 @@ async function assertLinksOpenable(texts: readonly string[], target: Target): Pr
   if (!links.allowed) throw forbidden(`Nothing was handed over: ${links.reason}`);
 }
 
+/** to: main */
+async function resolveMatterChoice(
+  value: unknown,
+  target: Target,
+  threadKey: string,
+  alreadyCommitted: boolean,
+  session: Session,
+): Promise<MatterChoice> {
+  if (typeof value === 'string' && value.trim() === 'nowhere') return { kind: 'nowhere' };
+  if (value === undefined || value === null) {
+    if (!alreadyCommitted) {
+      if (target.kind === 'new') {
+        throw invalidArgs(
+          'Nothing was handed over: matter is required for a new thread; name an open matter or "nowhere".',
+        );
+      }
+      if (!(await isPlaced(target.threadKey))) {
+        throw forbidden(
+          `Nothing was handed over: thread ${target.threadKey} is not placed yet. Place it first: in an open matter with ` +
+            'ncl matters place, in a new one with ncl matters open, or nowhere with ncl matters place --nowhere. ' +
+            'Or name its open matter or "nowhere" here.',
+        );
+      }
+    }
+    return { kind: 'none' };
+  }
+  if (alreadyCommitted && typeof value === 'string') {
+    const id = value.trim();
+    const existing = await getMatter(id);
+    if (existing?.links.some((link) => link.kind === 'thread' && link.reference === threadKey)) {
+      return { kind: 'already_joined', id: existing.id };
+    }
+    if (existing !== undefined) return { kind: 'matter', id: existing.id };
+  }
+  const id = await requestedMatter(value, session);
+  if (id === undefined) {
+    throw invalidArgs('matter must be the id of an open matter, such as m-1a2b3c4d5e6f, or "nowhere"');
+  }
+  return { kind: 'matter', id };
+}
+
 /**
  * Every check runs before anything is written.
  * to: main
@@ -368,14 +415,12 @@ async function admit(content: Record<string, unknown>, session: Session, request
   const context = await loadRoutingContext(await assistantAddresses(), new Date());
   const target = await targetOf(content, context);
   const files = stagedFiles(session, requestId, names, 'Nothing was handed over');
-  const matter = await requestedMatter(content.matter, session);
-  if (target.kind === 'thread' && matter === undefined && !(await isPlaced(target.threadKey))) {
-    throw forbidden(
-      `Nothing was handed over: thread ${target.threadKey} is not placed yet. Place it first: in an open matter with ` +
-        'ncl matters place, in a new one with ncl matters open, or nowhere with ncl matters place --nowhere. ' +
-        'Or name its open matter here.',
-    );
-  }
+  const threadKey = target.kind === 'thread' ? target.threadKey : newThreadKey(session, requestId);
+  const alreadyCommitted =
+    target.kind === 'new'
+      ? (await getThread(threadKey)) !== undefined
+      : await hasRecordedHandoff(threadKey, handoffMessageId(requestId));
+  const matter = await resolveMatterChoice(content.matter, target, threadKey, alreadyCommitted, session);
   const fileTexts = files.flatMap((file) => [
     file.filename,
     ...(isUtf8(file.data) ? [file.data.toString('utf8')] : []),
@@ -405,8 +450,9 @@ async function recordHandoff(threadKey: string, handoff: Admitted, messageId: st
       await createThread(null, at, threadKey);
       await placeThread(threadKey, 'nowhere');
     }
-    if (target.kind === 'thread' && matter !== undefined && !(await isPlaced(threadKey))) {
-      await placeInMatter(matter, [thread]);
+    if (target.kind === 'thread' && !(await isPlaced(threadKey))) {
+      if (matter.kind === 'matter') await placeInMatter(matter.id, [thread]);
+      else if (matter.kind === 'nowhere') await placeThread(threadKey, 'nowhere');
     }
     await releaseThread(threadKey);
     await setLinkHandler(thread, THREAD_HANDLER);
@@ -495,7 +541,11 @@ const handOver: ActionAnswer = async (content, session, requestId) => {
   const { session: thread } = await resolveSession(externalEmail, inbox, threadKey, 'per-thread');
   await writeHandoff(thread, threadKey, handoff, { metBefore, unansweredAge }, requestId, at);
   const joined =
-    matter === undefined ? [] : [await joinRequestedMatter(matter, { kind: 'thread', reference: threadKey })];
+    matter.kind === 'matter'
+      ? [await joinRequestedMatter(matter.id, { kind: 'thread', reference: threadKey })]
+      : matter.kind === 'already_joined'
+        ? [`It joins matter ${matter.id}.`]
+        : [];
   return {
     thread_key: threadKey,
     message: [
