@@ -599,7 +599,7 @@ describe('recorded divergence: delivery consults outbound guards, and the runner
 
   it("names a safety filter's refusal as the cause, so the host never invites a retry that will be refused again", async () => {
     const claude = await readFile(path.join(originalCwd, 'container/agent-runner/src/providers/claude.ts'), 'utf8');
-    expect(claude).toContain("failure: 'safeguard-refusal',");
+    expect(claude).toContain("failure: 'safeguard-refusal'");
   });
 
   it('asks a silent turn for an answer only when someone wrote, and never the agent that sends with email_send', async () => {

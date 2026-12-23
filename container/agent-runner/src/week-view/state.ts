@@ -51,6 +51,12 @@ export function recordDelivered(id: string, snapshot: DeliveredView, dir = WEEK_
     } catch {}
   }
 }
+/** For a session whose transcript lost the turns that carried its view. */
+export function forgetDelivered(id: string, dir = WEEK_VIEW_STATE_DIR): void {
+  try {
+    fs.rmSync(file(id, dir), { force: true });
+  } catch {}
+}
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }

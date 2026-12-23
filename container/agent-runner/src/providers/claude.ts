@@ -10,6 +10,7 @@ import type { MemorySessionHookRegistration } from '../memory/session-hook.js';
 import { createPlanningRuntime, PLANNING_AGENTS, type PlanningRuntime } from '../planning-agents.js';
 import type { ResolvedRuntimeConfiguration } from '../provider-contracts/registry.js';
 import { toolEnded, toolStarted, type ToolOutcome } from '../tool-log.js';
+import { forgetDelivered } from '../week-view/state.js';
 // The execution-policy, inference, MCP, and memory derivations live in
 // claude-config.ts. The runtime contract (provider-contracts/claude.ts)
 // declares them; core calls them and hands the results to this provider's
@@ -470,6 +471,8 @@ export class ClaudeProvider implements AgentProvider {
         // Also in memory when it came from disk: the save is best effort.
         this.pendingRefusal ??= applied;
         saveRefusalRecovery(configDirectory, applied);
+        // The dropped turn may have carried week view and Manual changes the session no longer holds.
+        forgetDelivered(applied.sessionId);
         log(`Safeguard refusal recovery: resuming ${resume} at ${resumeSessionAt}, before the refused turn`);
       } else {
         log(`Safeguard refusal recovery: starting a fresh session (${plan.reason})`);
@@ -731,7 +734,8 @@ export class ClaudeProvider implements AgentProvider {
               text: m.result ?? null,
               isError: true,
               error: historyRefused ? HISTORY_REFUSED_NOTICE : SAFEGUARD_REFUSAL_NOTICE,
-              failure: 'safeguard-refusal',
+              // Kept history the filter refuses says nothing against this message, which a fresh session may answer.
+              ...(historyRefused ? {} : { failure: 'safeguard-refusal' as const }),
               ...folded,
             };
             continue;

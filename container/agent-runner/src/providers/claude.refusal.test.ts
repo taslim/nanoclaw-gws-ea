@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it, mock } from 'bun:test';
+import { afterEach, beforeEach, expect, it, mock, spyOn } from 'bun:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,6 +6,7 @@ import path from 'node:path';
 import { getUndeliveredMessages } from '../db/messages-out.js';
 import { closeSessionDb, getInboundDb, initTestSessionDb } from '../mailbox/sqlite/connection.js';
 import { processQuery } from '../poll-loop.js';
+import * as weekView from '../week-view/state.js';
 import { HISTORY_REFUSED_NOTICE, RESUME_REJECTED_NOTICE, SAFEGUARD_REFUSAL_NOTICE } from './claude-refusal.js';
 import type { AgentProvider } from './types.js';
 
@@ -196,6 +197,27 @@ it('rewinds after a no-fallback refusal whose result is not marked as an error',
   });
 });
 
+it('forgets the week view it delivered only when a rewind drops turns, since the session no longer holds it', async () => {
+  writeTranscript([
+    { uuid: KEPT_ENTRY, parentUuid: null },
+    { uuid: REFUSED_USER, parentUuid: KEPT_ENTRY },
+  ]);
+  const forget = spyOn(weekView, 'forgetDelivered').mockImplementation(() => undefined);
+  try {
+    const provider = newProvider();
+    scripts.push(refusedTurn());
+    await drain(provider, SESSION);
+    expect(forget).not.toHaveBeenCalled();
+    await drain(provider, SESSION);
+    await drain(provider, SESSION);
+
+    expect(calls[1].resumeSessionAt).toBe(KEPT_ENTRY);
+    expect(forget.mock.calls).toEqual([[SESSION]]);
+  } finally {
+    forget.mockRestore();
+  }
+});
+
 it.each([
   ['the refusal carried only text (no refusal event)', false, true],
   ['the refused message is not in the transcript', true, false],
@@ -333,10 +355,9 @@ it('starts fresh when the turn right after a rewind is refused too', async () =>
   await drain(newProvider(), SESSION);
 
   expect(calls[1]).toMatchObject({ resume: SESSION, resumeSessionAt: KEPT_ENTRY });
-  // The notice says the chat starts over; "keep chatting normally" would not be true here.
-  expect(results).toEqual([
-    { type: 'result', text: FLAGGED, isError: true, error: HISTORY_REFUSED_NOTICE, failure: 'safeguard-refusal' },
-  ]);
+  // The notice says the chat starts over; "keep chatting normally" would not be true here. The kept history was
+  // refused, not this message, so the host is not told that the same words will stop again.
+  expect(results).toEqual([{ type: 'result', text: FLAGGED, isError: true, error: HISTORY_REFUSED_NOTICE }]);
   expect(calls[2]).toMatchObject({ resume: undefined, resumeSessionAt: undefined, resumeDropsTurn: undefined });
 });
 

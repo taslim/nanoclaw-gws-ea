@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import type { ViewEntry } from './state.js';
+import { forgetDelivered, type ViewEntry } from './state.js';
 
 let root: string;
 let file: string;
@@ -76,6 +76,15 @@ describe('the native week hooks', () => {
     expect(startup).not.toContain('Principal Manual');
     expect(startup).not.toContain('Finish the board deck');
     expect(run('SessionStart', 'resume').stdout).toBe('');
+  });
+  it('prints the view and edited Manual sections again when the resume dropped the turn that carried them', () => {
+    const edited = 'Priorities (Oct 5)\nLook back edited these priorities';
+    fs.writeFileSync(file, JSON.stringify(view('first', undefined, [PROFILE, edited])));
+    run('SessionStart', 'startup');
+    forgetDelivered('provider-a', path.join(root, 'state'));
+    const resume = run('SessionStart', 'resume').stdout;
+    expect(resume).toContain('Eight coming days');
+    expect(resume).toContain(edited);
   });
   it('prints only Manual sections edited since composition, again after a compaction, and none twice in a turn', () => {
     const edited = 'Priorities (Oct 5)\nLook back edited these priorities';

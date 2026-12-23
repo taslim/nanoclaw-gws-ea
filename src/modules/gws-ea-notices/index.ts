@@ -340,7 +340,7 @@ function whatYouLeft(cause: Cause): string {
     case 'turn-failed':
       return 'Your turn failed before it finished, so what it was handling may be left undone.';
     case 'turn-refused':
-      return "The model's safety filter stopped your turn, so what it was handling may be left undone. The same words will likely be stopped again.";
+      return "The model's safety filter stopped your turn, so what it was handling may be left undone, and that turn is no longer in your history. Check what it already sent or changed before redoing any of it. The same words will likely be stopped again.";
     default: {
       const unreachable: never = cause;
       throw new Error(`Unknown failure: ${String(unreachable)}`);
@@ -528,8 +528,10 @@ registerDeliveryAction(
     if (first !== undefined) {
       await tellPrincipal(cause, session, principal, first, outage ? OUTAGE_NOTICE_TEXT : undefined);
     }
-    // A turn the principal started only partly, or not at all.
-    if (first === undefined || rest.length > 0) await tellMainOfItsOwn(cause, batch, carriedBy(rest, false));
+    // A turn the principal started only partly, or not at all. A refused turn also leaves main's history,
+    // so main hears of one the principal started too, or it could repeat what that turn finished.
+    if (first === undefined || rest.length > 0 || cause === 'turn-refused')
+      await tellMainOfItsOwn(cause, batch, carriedBy(rest, false));
   },
   unguarded(
     "reports a failure to the principal, main, or a browser errand's delegating group only; the principal's notice passes the outbound guard",

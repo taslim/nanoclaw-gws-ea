@@ -82,6 +82,9 @@ const LOST_MESSAGE =
 const TURN_FAILED = 'I was interrupted. Ask me to check what I finished before trying again.';
 const REFUSED =
   'A safety filter stopped me partway through that one. Sending it again as is will probably stop the same way, but everything else is working.';
+const REFUSED_FOR_MAIN =
+  "The model's safety filter stopped your turn, so what it was handling may be left undone, and that turn is no longer in your history. " +
+  'Check what it already sent or changed before redoing any of it. The same words will likely be stopped again.';
 const OUTAGE = 'I’m unavailable right now. There’s nothing you need to fix. Please check back later.';
 
 /** Morgan Ellery's direct message with main, as `seedMain` wires it. */
@@ -733,7 +736,7 @@ describe('a failed turn the runner reports', () => {
             failure: failure === 'an unrecognized cause' ? undefined : failure,
           }),
         );
-        expect(facts()).toEqual([]);
+        expect(facts().map((fact) => fact.text)).toEqual(failure === 'safeguard-refusal' ? [REFUSED_FOR_MAIN] : []);
       } finally {
         warned.mockRestore();
       }
@@ -928,10 +931,7 @@ describe('a failed turn the runner reports', () => {
     await drain(main, 1);
 
     expect(sent).toEqual([]);
-    expect(onlyFact().text).toBe(
-      "The model's safety filter stopped your turn, so what it was handling may be left undone. " +
-        `The same words will likely be stopped again. It was about event ${REVIEW.reference}.`,
-    );
+    expect(onlyFact().text).toBe(`${REFUSED_FOR_MAIN} It was about event ${REVIEW.reference}.`);
   });
 
   it('answering another agent, tells Morgan nothing, and main that its turn failed', async () => {
