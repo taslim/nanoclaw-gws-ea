@@ -584,7 +584,7 @@ export class ClaudeProvider implements AgentProvider {
         if (message.type === 'system' && subtype === 'init') {
           sessionId = message.session_id;
           started = true;
-          yield { type: 'init', continuation: message.session_id };
+          yield { type: 'init', continuation: message.session_id, ...(resume === undefined ? { fresh: true } : {}) };
           // The SDK has acted on the recovery, and the poll loop has stored the
           // new continuation; until now a restart redoes the recovery.
           if (applied) {

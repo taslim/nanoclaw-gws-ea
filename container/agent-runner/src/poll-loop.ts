@@ -17,6 +17,7 @@ import { getAgentMailbox } from './mailbox/index.js';
 import type { ProviderTurnCause } from './mailbox/model.generated.js';
 import {
   clearContinuation,
+  continuationDropped,
   getContinuation,
   clearCurrentReplyRoute,
   migrateLegacyContinuation,
@@ -654,6 +655,14 @@ export async function processQuery(
       touchHeartbeat();
 
       if (event.type === 'init') {
+        // Every turn repeats `init`; only the query's first can start a conversation. Reported before the new
+        // one is stored, so a container that stops in between reports again rather than never.
+        if (
+          queryContinuation === undefined &&
+          event.fresh &&
+          (initialContinuation !== undefined || continuationDropped(providerName))
+        )
+          await reportStartedOver(event.continuation);
         queryContinuation = event.continuation;
         // Persist immediately so a mid-turn container crash still lets the
         // next wake resume the conversation. Without this, the session id
@@ -1003,6 +1012,19 @@ async function reportTurnFailed(
       ...(failure ? { failure } : {}),
       ...(routing.batch === undefined ? {} : { batch: routing.batch }),
     }),
+  });
+}
+
+/**
+ * The agent no longer holds this session's earlier conversation, so what the host or another agent told it once
+ * is gone too. The host decides what to tell it again.
+ */
+async function reportStartedOver(continuation: string): Promise<void> {
+  log('Earlier conversation not resumed: reporting session_started_over to the host');
+  await writeMessageOut({
+    id: generateId(),
+    kind: 'system',
+    content: JSON.stringify({ action: 'session_started_over', continuation }),
   });
 }
 

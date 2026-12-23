@@ -167,7 +167,8 @@ export interface AgentQuery {
 export type ProviderFailure = 'credentials' | 'billing' | 'safeguard-refusal';
 
 export type ProviderEvent =
-  | { type: 'init'; continuation: string }
+  /** `fresh` when the query resumed no earlier conversation, whatever continuation it was given. */
+  | { type: 'init'; continuation: string; fresh?: boolean }
   /**
    * A completed turn. `isError` marks a failed turn and prevents retries.
    * `text` is model output; `error` is an optional provider diagnostic

@@ -112,8 +112,13 @@ describe('poll loop — continuation whose transcript was deleted', () => {
       await loop;
     }
 
-    const texts = getUndeliveredMessages().map((m) => (JSON.parse(m.content) as { text: string }).text);
+    const sent = getUndeliveredMessages();
+    const texts = sent.filter((m) => m.kind === 'chat').map((m) => (JSON.parse(m.content) as { text: string }).text);
     expect(texts).toEqual(['fresh reply']);
+    // The host hears that the earlier conversation is gone, once.
+    expect(sent.filter((m) => m.kind === 'system').map((m) => JSON.parse(m.content) as unknown)).toEqual([
+      { action: 'session_started_over', continuation: FRESH_ID },
+    ]);
     expect(resumes).toEqual([undefined]);
     expect(getContinuation('claude')).toBe(FRESH_ID);
   });
