@@ -359,8 +359,8 @@ was lost, or is still broken a minute after the check found it:
 - an agent says it emailed someone and the host has no record of the email.
 
 A continuing problem is announced once, again only if it becomes much worse, and
-once more when it is over. Each line names the command that repairs it or shows
-more. An assistant turned off with `gws-ea stop` is not reported, nor is one being
+once more when it is over, on a line that starts with ✅ and does not mention you.
+Every other line starts with ❌ and names the command that repairs it or shows more. An assistant turned off with `gws-ea stop` is not reported, nor is one being
 updated; one that a failed update left stopped is. `gws-ea alerts` and `gws-ea status` list what is still open and warn when
 the checks themselves have stopped.
 

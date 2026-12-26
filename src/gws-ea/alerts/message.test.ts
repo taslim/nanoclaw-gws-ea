@@ -41,9 +41,9 @@ describe('the alerts message', () => {
     expect(message(news(open(pollError)), news(open(signedOut)))).toBe(
       [
         `<${OPERATOR}> New`,
-        '• *Juno*: WhatsApp is signed out.',
+        '❌ *Juno*: WhatsApp is signed out.',
         `  \`gws-ea whatsapp link --id ${ONE}\``,
-        '• *Juno*: Error: “The inbox poll could not finish” (4 times)',
+        '❌ *Juno*: Error: “The inbox poll could not finish” (4 times)',
         `  \`gws-ea logs --id ${ONE} --session ${SESSION}\``,
       ].join('\n'),
     );
@@ -51,12 +51,41 @@ describe('the alerts message', () => {
 
   it('does not notify the operator of something that is only over', () => {
     const text = message(news(open(signedOut), 'cleared'));
-    expect(text).toBe('Over\n• *Juno*: WhatsApp is signed out.');
+    expect(text).toBe('✅ *Juno*: WhatsApp is connected again.');
+  });
+
+  it.each<[ProblemSubject, string]>([
+    [mailbox, '“Session mailbox work failed” is no longer failing.'],
+    [{ signal: 'failing', text: UNLISTED }, 'Work whose text is not shown here is no longer failing.'],
+    [pollError, '“The inbox poll could not finish” has not come up again.'],
+    [
+      { signal: 'warning', text: UNLISTED, at: 'src/delivery.ts:41' },
+      'The warning at src/delivery.ts:41, its text not shown here, has not come up again.',
+    ],
+    [{ signal: 'claim', code: 'claimed_email_not_sent' }, 'It has not again claimed an email that was never sent.'],
+    [{ signal: 'refusal', action: 'browser_batch', code: 'failed' }, 'browser_batch has not answered failed again.'],
+    [{ signal: 'refusal', action: null, code: 'failed' }, 'The host has not recorded failed again.'],
+  ])('says of %o that it is over, not what was wrong', (subject, expected) => {
+    expect(message(news(open(subject), 'cleared'), news(open(subject, TWO), 'cleared'))).toBe(
+      `✅ *Juno*, *Remy*: ${expected}`,
+    );
+  });
+
+  it('keeps what is over apart from what is new', () => {
+    expect(message(news(open(mailbox), 'cleared'), news(open(signedOut)))).toBe(
+      [
+        `<${OPERATOR}> New`,
+        '❌ *Juno*: WhatsApp is signed out.',
+        `  \`gws-ea whatsapp link --id ${ONE}\``,
+        '',
+        '✅ *Juno*: “Session mailbox work failed” is no longer failing.',
+      ].join('\n'),
+    );
   });
 
   it('puts assistants with the same problem on one line', () => {
     const text = message(news(open(pollError)), news(open(pollError, TWO, 9)));
-    expect(text.match(/•/gu)).toHaveLength(1);
+    expect(text.match(/❌/gu)).toHaveLength(1);
     expect(text).toContain('*Juno*, *Remy*: Error: “The inbox poll could not finish”\n');
   });
 
@@ -64,12 +93,12 @@ describe('the alerts message', () => {
     expect(message(news(open(mailbox)))).toBe(
       [
         `<${OPERATOR}> New`,
-        '• *Juno*: It keeps trying again, and failing: “Session mailbox work failed”',
+        '❌ *Juno*: It keeps trying again, and failing: “Session mailbox work failed”',
         `  \`gws-ea logs --session ${SESSION} --id ${ONE}\``,
       ].join('\n'),
     );
     const text = message(news(open(mailbox)), news(open(mailbox, TWO)));
-    expect(text.match(/•/gu)).toHaveLength(1);
+    expect(text.match(/❌/gu)).toHaveLength(1);
     expect(text).toContain('*Juno*, *Remy*');
   });
 
@@ -85,7 +114,7 @@ describe('the alerts message', () => {
     const text = message(...warnings, news(open(signedOut)));
     expect(Buffer.byteLength(text)).toBeLessThanOrEqual(4096);
     expect(text).toContain('WhatsApp is signed out.');
-    const kept = text.match(/•/gu)?.length ?? 0;
+    const kept = text.match(/❌/gu)?.length ?? 0;
     expect(text).toContain(`${warnings.length + 1 - kept} more: \`gws-ea alerts\``);
   });
 

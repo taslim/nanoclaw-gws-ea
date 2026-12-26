@@ -171,11 +171,11 @@ describe('an alerts pass', () => {
     }
 
     expect(texts()).toEqual([
-      [`<${OPERATOR_USER}> New`, `• *Juno*, *Remy*: Error: “${LISTED_TEXT}”`, '  `gws-ea alerts`'].join('\n'),
-      [`<${OPERATOR_USER}> New`, '• *Ada*: WhatsApp is signed out.', `  \`gws-ea whatsapp link --id ${ada}\``].join(
+      [`<${OPERATOR_USER}> New`, `❌ *Juno*, *Remy*: Error: “${LISTED_TEXT}”`, '  `gws-ea alerts`'].join('\n'),
+      [`<${OPERATOR_USER}> New`, '❌ *Ada*: WhatsApp is signed out.', `  \`gws-ea whatsapp link --id ${ada}\``].join(
         '\n',
       ),
-      'Over\n• *Ada*: WhatsApp is signed out.',
+      '✅ *Ada*: WhatsApp is connected again.',
     ]);
   }, 30_000);
 
@@ -191,7 +191,7 @@ describe('an alerts pass', () => {
     expect(texts()).toEqual([
       [
         `<${OPERATOR_USER}> New`,
-        '• *Juno*: It cannot start work: its credential gateway is down.',
+        '❌ *Juno*: It cannot start work: its credential gateway is down.',
         `  \`gws-ea status --details --id ${juno}\``,
       ].join('\n'),
     ]);
@@ -242,10 +242,10 @@ describe('an alerts pass', () => {
     expect(texts()).toEqual([
       [
         `<${OPERATOR_USER}> New`,
-        `• *Juno*, *Remy*: It keeps trying again, and failing: “${LISTED_TEXT}”`,
+        `❌ *Juno*, *Remy*: It keeps trying again, and failing: “${LISTED_TEXT}”`,
         '  `gws-ea alerts`',
       ].join('\n'),
-      `Over\n• *Juno*, *Remy*: It keeps trying again, and failing: “${LISTED_TEXT}”`,
+      `✅ *Juno*, *Remy*: “${LISTED_TEXT}” is no longer failing.`,
     ]);
   });
 
@@ -283,7 +283,7 @@ describe('an alerts pass', () => {
     await pass();
     await pass();
     expect(texts()).toEqual([
-      [`<${OPERATOR_USER}> New`, '• *Remy*: Its service has stopped.', `  \`gws-ea start --id ${remy}\``].join('\n'),
+      [`<${OPERATOR_USER}> New`, '❌ *Remy*: Its service has stopped.', `  \`gws-ea start --id ${remy}\``].join('\n'),
     ]);
   });
 
@@ -387,7 +387,7 @@ describe('an alerts pass', () => {
     await pass();
     now += 8 * 24 * 60 * 60 * 1000;
     expect(await pass()).toMatchObject({ announced: 1 });
-    expect(texts().at(-1)).toMatch(/^Over/u);
+    expect(texts().at(-1)).toMatch(/^✅/u);
   });
 
   it('leaves the work to a pass already under way', async () => {
