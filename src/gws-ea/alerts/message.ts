@@ -218,9 +218,7 @@ function render(
   });
   const text = [...sections, ...(left === 0 ? [] : [`${left} more: \`gws-ea alerts\``])].join('\n\n');
   // Something that is over is not worth a notification.
-  if (entries.every(({ change }) => change === 'cleared')) return text;
-  // At the end of the first line, so that every message begins with its status.
-  return text.replace(/^.*/u, (first) => `${first} <${operatorUserId}>`);
+  return entries.some(({ change }) => change !== 'cleared') ? `<${operatorUserId}> ${text}` : text;
 }
 
 /** One message for everything a pass found, cut to the most severe when it would be too long. */

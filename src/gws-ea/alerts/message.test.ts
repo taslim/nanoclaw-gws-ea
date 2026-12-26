@@ -40,7 +40,7 @@ describe('the alerts message', () => {
   it('mentions the operator and gives each new problem the command that repairs or shows it', () => {
     expect(message(news(open(pollError)), news(open(signedOut)))).toBe(
       [
-        `❌ New <${OPERATOR}>`,
+        `<${OPERATOR}> ❌ New`,
         '• *Juno*: WhatsApp is signed out.',
         `  \`gws-ea whatsapp link --id ${ONE}\``,
         '• *Juno*: Error: “The inbox poll could not finish” (4 times)',
@@ -74,7 +74,7 @@ describe('the alerts message', () => {
   it('keeps what is over apart from what is new', () => {
     expect(message(news(open(mailbox), 'cleared'), news(open(signedOut)))).toBe(
       [
-        `❌ New <${OPERATOR}>`,
+        `<${OPERATOR}> ❌ New`,
         '• *Juno*: WhatsApp is signed out.',
         `  \`gws-ea whatsapp link --id ${ONE}\``,
         '',
@@ -93,7 +93,7 @@ describe('the alerts message', () => {
   it('says what keeps failing, once however many assistants it fails in', () => {
     expect(message(news(open(mailbox)))).toBe(
       [
-        `❌ New <${OPERATOR}>`,
+        `<${OPERATOR}> ❌ New`,
         '• *Juno*: It keeps trying again, and failing: “Session mailbox work failed”',
         `  \`gws-ea logs --session ${SESSION} --id ${ONE}\``,
       ].join('\n'),

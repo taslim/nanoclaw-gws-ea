@@ -171,8 +171,8 @@ describe('an alerts pass', () => {
     }
 
     expect(texts()).toEqual([
-      [`❌ New <${OPERATOR_USER}>`, `• *Juno*, *Remy*: Error: “${LISTED_TEXT}”`, '  `gws-ea alerts`'].join('\n'),
-      [`❌ New <${OPERATOR_USER}>`, '• *Ada*: WhatsApp is signed out.', `  \`gws-ea whatsapp link --id ${ada}\``].join(
+      [`<${OPERATOR_USER}> ❌ New`, `• *Juno*, *Remy*: Error: “${LISTED_TEXT}”`, '  `gws-ea alerts`'].join('\n'),
+      [`<${OPERATOR_USER}> ❌ New`, '• *Ada*: WhatsApp is signed out.', `  \`gws-ea whatsapp link --id ${ada}\``].join(
         '\n',
       ),
       '✅ Fixed\n• *Ada*: WhatsApp is connected again.',
@@ -190,7 +190,7 @@ describe('an alerts pass', () => {
     expect(waits).toEqual([60_000]);
     expect(texts()).toEqual([
       [
-        `❌ New <${OPERATOR_USER}>`,
+        `<${OPERATOR_USER}> ❌ New`,
         '• *Juno*: It cannot start work: its credential gateway is down.',
         `  \`gws-ea status --details --id ${juno}\``,
       ].join('\n'),
@@ -241,7 +241,7 @@ describe('an alerts pass', () => {
     await pass();
     expect(texts()).toEqual([
       [
-        `❌ New <${OPERATOR_USER}>`,
+        `<${OPERATOR_USER}> ❌ New`,
         `• *Juno*, *Remy*: It keeps trying again, and failing: “${LISTED_TEXT}”`,
         '  `gws-ea alerts`',
       ].join('\n'),
@@ -283,7 +283,7 @@ describe('an alerts pass', () => {
     await pass();
     await pass();
     expect(texts()).toEqual([
-      [`❌ New <${OPERATOR_USER}>`, '• *Remy*: Its service has stopped.', `  \`gws-ea start --id ${remy}\``].join('\n'),
+      [`<${OPERATOR_USER}> ❌ New`, '• *Remy*: Its service has stopped.', `  \`gws-ea start --id ${remy}\``].join('\n'),
     ]);
   });
 
