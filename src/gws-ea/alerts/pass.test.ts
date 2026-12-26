@@ -171,11 +171,11 @@ describe('an alerts pass', () => {
     }
 
     expect(texts()).toEqual([
-      [`<${OPERATOR_USER}> New`, `❌ *Juno*, *Remy*: Error: “${LISTED_TEXT}”`, '  `gws-ea alerts`'].join('\n'),
-      [`<${OPERATOR_USER}> New`, '❌ *Ada*: WhatsApp is signed out.', `  \`gws-ea whatsapp link --id ${ada}\``].join(
+      [`❌ New <${OPERATOR_USER}>`, `• *Juno*, *Remy*: Error: “${LISTED_TEXT}”`, '  `gws-ea alerts`'].join('\n'),
+      [`❌ New <${OPERATOR_USER}>`, '• *Ada*: WhatsApp is signed out.', `  \`gws-ea whatsapp link --id ${ada}\``].join(
         '\n',
       ),
-      '✅ *Ada*: WhatsApp is connected again.',
+      '✅ Fixed\n• *Ada*: WhatsApp is connected again.',
     ]);
   }, 30_000);
 
@@ -190,8 +190,8 @@ describe('an alerts pass', () => {
     expect(waits).toEqual([60_000]);
     expect(texts()).toEqual([
       [
-        `<${OPERATOR_USER}> New`,
-        '❌ *Juno*: It cannot start work: its credential gateway is down.',
+        `❌ New <${OPERATOR_USER}>`,
+        '• *Juno*: It cannot start work: its credential gateway is down.',
         `  \`gws-ea status --details --id ${juno}\``,
       ].join('\n'),
     ]);
@@ -241,11 +241,11 @@ describe('an alerts pass', () => {
     await pass();
     expect(texts()).toEqual([
       [
-        `<${OPERATOR_USER}> New`,
-        `❌ *Juno*, *Remy*: It keeps trying again, and failing: “${LISTED_TEXT}”`,
+        `❌ New <${OPERATOR_USER}>`,
+        `• *Juno*, *Remy*: It keeps trying again, and failing: “${LISTED_TEXT}”`,
         '  `gws-ea alerts`',
       ].join('\n'),
-      `✅ *Juno*, *Remy*: “${LISTED_TEXT}” is no longer failing.`,
+      `✅ Fixed\n• *Juno*, *Remy*: “${LISTED_TEXT}” is no longer failing.`,
     ]);
   });
 
@@ -283,7 +283,7 @@ describe('an alerts pass', () => {
     await pass();
     await pass();
     expect(texts()).toEqual([
-      [`<${OPERATOR_USER}> New`, '❌ *Remy*: Its service has stopped.', `  \`gws-ea start --id ${remy}\``].join('\n'),
+      [`❌ New <${OPERATOR_USER}>`, '• *Remy*: Its service has stopped.', `  \`gws-ea start --id ${remy}\``].join('\n'),
     ]);
   });
 

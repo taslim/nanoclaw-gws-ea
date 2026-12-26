@@ -40,10 +40,10 @@ describe('the alerts message', () => {
   it('mentions the operator and gives each new problem the command that repairs or shows it', () => {
     expect(message(news(open(pollError)), news(open(signedOut)))).toBe(
       [
-        `<${OPERATOR}> New`,
-        '❌ *Juno*: WhatsApp is signed out.',
+        `❌ New <${OPERATOR}>`,
+        '• *Juno*: WhatsApp is signed out.',
         `  \`gws-ea whatsapp link --id ${ONE}\``,
-        '❌ *Juno*: Error: “The inbox poll could not finish” (4 times)',
+        '• *Juno*: Error: “The inbox poll could not finish” (4 times)',
         `  \`gws-ea logs --id ${ONE} --session ${SESSION}\``,
       ].join('\n'),
     );
@@ -51,7 +51,7 @@ describe('the alerts message', () => {
 
   it('does not notify the operator of something that is only over', () => {
     const text = message(news(open(signedOut), 'cleared'));
-    expect(text).toBe('✅ *Juno*: WhatsApp is connected again.');
+    expect(text).toBe('✅ Fixed\n• *Juno*: WhatsApp is connected again.');
   });
 
   it.each<[ProblemSubject, string]>([
@@ -67,38 +67,39 @@ describe('the alerts message', () => {
     [{ signal: 'refusal', action: null, code: 'failed' }, 'The host has not recorded failed again.'],
   ])('says of %o that it is over, not what was wrong', (subject, expected) => {
     expect(message(news(open(subject), 'cleared'), news(open(subject, TWO), 'cleared'))).toBe(
-      `✅ *Juno*, *Remy*: ${expected}`,
+      `✅ Fixed\n• *Juno*, *Remy*: ${expected}`,
     );
   });
 
   it('keeps what is over apart from what is new', () => {
     expect(message(news(open(mailbox), 'cleared'), news(open(signedOut)))).toBe(
       [
-        `<${OPERATOR}> New`,
-        '❌ *Juno*: WhatsApp is signed out.',
+        `❌ New <${OPERATOR}>`,
+        '• *Juno*: WhatsApp is signed out.',
         `  \`gws-ea whatsapp link --id ${ONE}\``,
         '',
-        '✅ *Juno*: “Session mailbox work failed” is no longer failing.',
+        '✅ Fixed',
+        '• *Juno*: “Session mailbox work failed” is no longer failing.',
       ].join('\n'),
     );
   });
 
   it('puts assistants with the same problem on one line', () => {
     const text = message(news(open(pollError)), news(open(pollError, TWO, 9)));
-    expect(text.match(/❌/gu)).toHaveLength(1);
+    expect(text.match(/•/gu)).toHaveLength(1);
     expect(text).toContain('*Juno*, *Remy*: Error: “The inbox poll could not finish”\n');
   });
 
   it('says what keeps failing, once however many assistants it fails in', () => {
     expect(message(news(open(mailbox)))).toBe(
       [
-        `<${OPERATOR}> New`,
-        '❌ *Juno*: It keeps trying again, and failing: “Session mailbox work failed”',
+        `❌ New <${OPERATOR}>`,
+        '• *Juno*: It keeps trying again, and failing: “Session mailbox work failed”',
         `  \`gws-ea logs --session ${SESSION} --id ${ONE}\``,
       ].join('\n'),
     );
     const text = message(news(open(mailbox)), news(open(mailbox, TWO)));
-    expect(text.match(/❌/gu)).toHaveLength(1);
+    expect(text.match(/•/gu)).toHaveLength(1);
     expect(text).toContain('*Juno*, *Remy*');
   });
 
@@ -114,7 +115,7 @@ describe('the alerts message', () => {
     const text = message(...warnings, news(open(signedOut)));
     expect(Buffer.byteLength(text)).toBeLessThanOrEqual(4096);
     expect(text).toContain('WhatsApp is signed out.');
-    const kept = text.match(/❌/gu)?.length ?? 0;
+    const kept = text.match(/•/gu)?.length ?? 0;
     expect(text).toContain(`${warnings.length + 1 - kept} more: \`gws-ea alerts\``);
   });
 

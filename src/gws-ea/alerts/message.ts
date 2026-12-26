@@ -111,7 +111,7 @@ function words(subject: ProblemSubject, seen?: Sightings): string {
   }
 }
 
-/** Read alone, it must not sound like the problem: what was only logged or answered is known to have stopped, not fixed. */
+/** What was only logged, answered or claimed is known to have stopped, and nothing more. */
 function overWords(subject: ProblemSubject): string {
   switch (subject.signal) {
     case 'health':
@@ -188,11 +188,10 @@ function grouped(announcements: readonly Announcement[]): Entry[] {
   );
 }
 
-const SECTIONS: readonly (readonly [Announcement['change'], heading: string | null])[] = [
-  ['opened', 'New'],
-  ['worse', 'Much worse'],
-  // Each of its lines says so itself.
-  ['cleared', null],
+const HEADINGS: readonly (readonly [Announcement['change'], string])[] = [
+  ['opened', '❌ New'],
+  ['worse', '❌ Much worse'],
+  ['cleared', '✅ Fixed'],
 ];
 
 function bullet({ change, problems }: Entry, nameOf: (instanceId: string) => string): string {
@@ -201,10 +200,10 @@ function bullet({ change, problems }: Entry, nameOf: (instanceId: string) => str
     .map(({ instance_id }) => `*${nameOf(instance_id)}*`)
     .sort()
     .join(', ');
-  if (change === 'cleared') return `✅ ${names}: ${overWords(first.subject)}`;
+  if (change === 'cleared') return `• ${names}: ${overWords(first.subject)}`;
   const what = words(first.subject, others.length === 0 ? sightings(first) : undefined);
   const command = others.length === 0 ? problemCommand(first) : ['gws-ea', 'alerts'];
-  return `❌ ${names}: ${what}\n  \`${command.join(' ')}\``;
+  return `• ${names}: ${what}\n  \`${command.join(' ')}\``;
 }
 
 function render(
@@ -213,15 +212,15 @@ function render(
   operatorUserId: string,
   nameOf: (instanceId: string) => string,
 ): string {
-  const sections = SECTIONS.flatMap(([change, heading]) => {
+  const sections = HEADINGS.flatMap(([change, heading]) => {
     const own = entries.filter((entry) => entry.change === change);
-    return own.length === 0
-      ? []
-      : [[...(heading === null ? [] : [heading]), ...own.map((entry) => bullet(entry, nameOf))].join('\n')];
+    return own.length === 0 ? [] : [[heading, ...own.map((entry) => bullet(entry, nameOf))].join('\n')];
   });
   const text = [...sections, ...(left === 0 ? [] : [`${left} more: \`gws-ea alerts\``])].join('\n\n');
   // Something that is over is not worth a notification.
-  return entries.some(({ change }) => change !== 'cleared') ? `<${operatorUserId}> ${text}` : text;
+  if (entries.every(({ change }) => change === 'cleared')) return text;
+  // At the end of the first line, so that every message begins with its status.
+  return text.replace(/^.*/u, (first) => `${first} <${operatorUserId}>`);
 }
 
 /** One message for everything a pass found, cut to the most severe when it would be too long. */
