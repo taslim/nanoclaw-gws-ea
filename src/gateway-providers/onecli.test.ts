@@ -213,6 +213,23 @@ describe('OneCLI gateway package', () => {
     }
   });
 
+  it('is reached once the gateway itself answers, not when only OneCLI does', async () => {
+    let gateway = (): Promise<Response> => Promise.reject(new DOMException('timed out', 'TimeoutError'));
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      const { host, pathname } = new URL(String(url));
+      if (pathname === '/v1/gateway-url') return Response.json({ url: 'http://gateway.test' });
+      expect(host).toBe('gateway.test');
+      return gateway();
+    });
+    try {
+      await expect(provider.approvals.reach!(new AbortController().signal)).rejects.toThrow('timed out');
+      gateway = async () => new Response('', { status: 404 });
+      await expect(provider.approvals.reach!(new AbortController().signal)).resolves.toBeUndefined();
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
   it('rejects the subscription when polling returns 503', async () => {
     const fetchMock = vi
       .spyOn(globalThis, 'fetch')

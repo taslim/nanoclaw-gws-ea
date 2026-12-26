@@ -348,6 +348,16 @@ async function ensureSession(input: GatewaySessionInput, signal: AbortSignal): P
   };
 }
 
+/** The poll is held open while there is nothing to approve, so its silence cannot tell a gateway that hangs. */
+async function reachGateway(signal: AbortSignal): Promise<void> {
+  const gatewayUrl = await resolveGatewayUrl(authHeaders(), signal);
+  // Any answer shows it is there; one that cannot serve then refuses the poll at once.
+  const response = await fetch(`${gatewayUrl}/healthz`, {
+    signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]),
+  });
+  await response.body?.cancel();
+}
+
 async function subscribeApprovals(
   decide: (request: GatewayApprovalRequest) => Promise<GatewayApprovalDecision>,
   signal: AbortSignal,
@@ -547,5 +557,5 @@ registerGatewayProvider({
   },
   agentSkills: ['onecli-gateway'],
   sessions: { ensure: ensureSession },
-  approvals: { legacyActions: ['onecli_credential'], subscribe: subscribeApprovals },
+  approvals: { legacyActions: ['onecli_credential'], reach: reachGateway, subscribe: subscribeApprovals },
 });

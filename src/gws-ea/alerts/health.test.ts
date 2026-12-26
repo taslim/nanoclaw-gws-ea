@@ -173,6 +173,12 @@ describe('looking twice', () => {
     ['confirms a gateway closed since before the first look', closed(BEFORE), closed(BEFORE), ['gateway_down']],
     ['does not take a second drop for one long one', closed(BEFORE), closed(BETWEEN), []],
     ['confirms work failing since before the first look', failing(BEFORE, 1), failing(BEFORE, 2), [WORK]],
+    [
+      'says only that the gateway is down while work fails with it',
+      { host: { ...gatewayDown, failing: [{ text: WORK, since: BEFORE, attempts: 9, session: null }] } },
+      { host: { ...gatewayDown, failing: [{ text: WORK, since: BEFORE, attempts: 10, session: null }] } },
+      ['gateway_down'],
+    ],
     ['does not take a second failure for one long one', failing(BEFORE, 9), failing(BETWEEN, 2), []],
     ['leaves work that has not been tried again to the next pass', failing(BEFORE, 1), failing(BEFORE, 1), []],
     [

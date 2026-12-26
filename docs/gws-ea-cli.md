@@ -349,7 +349,8 @@ it also reports an assistant that has stopped. It posts one message when somethi
 was lost, or is still broken a minute after the check found it:
 
 - an assistant's service, host, Google sign-in, inbox or replies stop working;
-- its credential gateway is down, so it cannot start work;
+- its credential gateway is down, so it cannot start work; the warnings and
+  retries this causes are not listed besides;
 - the host keeps failing at work it tries again by itself, such as starting a
   session or reading its messages;
 - the host logs an error, which means it gave something up;

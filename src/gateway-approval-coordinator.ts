@@ -49,9 +49,11 @@ const MAX_AUDIT_BYTES = 8_192;
 const MAX_PROVIDER_APPROVAL_MS = 60 * 60_000;
 const CREDENTIAL_SCOPE_TIMEOUT_MS = 5_000;
 /**
- * A bridge that fails fast — a socket that will not bind, a gateway that is
- * down — rejects well inside this window. One that is still running after it
- * has demonstrably reached its provider, so admission may reopen.
+ * A bridge that fails fast — a socket that will not bind, a gateway that
+ * refuses — rejects well inside this window, so one still running after it may
+ * reopen admission. A gateway that hangs is silent for longer than this: a
+ * provider that can meet one implements `reach`, and the window starts only
+ * once the gateway has answered.
  */
 const SUBSCRIPTION_READY_MS = 2_000;
 const RECONNECT_BASE_MS = 1_000;
@@ -187,11 +189,15 @@ async function superviseSubscription(
   let backoffMs = RECONNECT_BASE_MS;
   while (!activeController.signal.aborted) {
     let running = true;
-    const attempt = startSubscription(provider, activeController).finally(() => {
+    let answered: () => void = () => {};
+    const stayedUp = new Promise<void>((resolve) => {
+      answered = resolve;
+    }).then(() => sleep(SUBSCRIPTION_READY_MS, activeController.signal));
+    const attempt = startSubscription(provider, activeController, answered).finally(() => {
       running = false;
     });
 
-    await Promise.race([attempt, sleep(SUBSCRIPTION_READY_MS, activeController.signal)]);
+    await Promise.race([attempt, stayedUp]);
     if (activeController.signal.aborted) break;
     if (running) {
       restoreAvailability(provider.kind);
@@ -218,24 +224,23 @@ async function superviseSubscription(
 }
 
 /** Normalize a provider's subscribe — sync throw included — into one settled outcome. */
-function startSubscription(
+async function startSubscription(
   provider: GatewayProviderDefinition,
-  activeController: AbortController,
+  { signal }: AbortController,
+  answered: () => void,
 ): Promise<SubscriptionOutcome> {
   try {
-    return provider.approvals
-      .subscribe(
-        (request) => decideGatewayRequest(provider.kind, request),
-        activeController.signal,
-        resolveGatewayRequest,
-        { ownsAgentGroup: async (id) => typeof id === 'string' && id.length > 0 && !!(await getAgentGroup(id)) },
-      )
-      .then<SubscriptionOutcome, SubscriptionOutcome>(
-        () => ({ ok: true }),
-        (err) => ({ ok: false, err }),
-      );
+    if (provider.approvals.reach) await provider.approvals.reach(signal);
+    answered();
+    await provider.approvals.subscribe(
+      (request) => decideGatewayRequest(provider.kind, request),
+      signal,
+      resolveGatewayRequest,
+      { ownsAgentGroup: async (id) => typeof id === 'string' && id.length > 0 && !!(await getAgentGroup(id)) },
+    );
+    return { ok: true };
   } catch (err) {
-    return Promise.resolve({ ok: false, err });
+    return { ok: false, err };
   }
 }
 

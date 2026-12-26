@@ -127,8 +127,12 @@ export function confirmedReading(first: HealthReading, second: HealthReading, fi
     failing:
       second.failing &&
       new Map(
-        // Work that failed once has not been tried again yet, so nothing is known of whether it lasts.
-        [...second.failing].map(([text, run]) => [text, { ...run, confirmed: run.attempts > 1 && lasted(run.since) }]),
+        // Work that failed once has not been tried again yet, so nothing is known of whether it lasts. Nor is it known
+        // while the gateway is down, which already says why work fails.
+        [...second.failing].map(([text, run]) => [
+          text,
+          { ...run, confirmed: second.gatewayClosedSince === null && run.attempts > 1 && lasted(run.since) },
+        ]),
       ),
   };
 }

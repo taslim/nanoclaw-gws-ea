@@ -87,6 +87,7 @@ interface GatewayProviderDefinition {
   };
   approvals: {
     legacyActions?: readonly string[];
+    reach?(signal: AbortSignal): Promise<void>;
     subscribe(decide: Decider, signal: AbortSignal): Promise<void>;
   };
 }
@@ -202,6 +203,11 @@ the coordinator settles holds as denied (or unavailable for durable adapters), c
 (`stopGatewaySessionsForUnavailability`), stops the running sessions, and
 resubscribes with capped exponential backoff. A retry that survives its
 fail-fast window reopens admission (`resumeGatewaySessionAdmission`).
+
+A gateway that hangs neither answers nor refuses, so its subscription outlives
+that window without working. A provider that can meet one implements
+`approvals.reach`: core calls it before every `subscribe`, and the window starts
+only once it resolves. It must give up on its own when nothing answers.
 
 When approval handling and session admission run in separate processes, the
 provider can implement `availability.publish` and `availability.read`. Only the

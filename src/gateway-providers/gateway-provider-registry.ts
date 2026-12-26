@@ -173,6 +173,12 @@ export interface GatewayProviderDefinition {
     legacyActions?: readonly string[];
     /** Persist decisions until acknowledged. Requires decide and listPending. */
     durable?: boolean;
+    /**
+     * Resolves once the gateway answers, and rejects when it does not in time.
+     * Runs before each `subscribe`. Required of a gateway whose subscription
+     * could wait on one that hangs, which otherwise looks like one that works.
+     */
+    reach?(signal: AbortSignal): Promise<void>;
     subscribe(
       decide: (request: GatewayApprovalRequest) => Promise<GatewayApprovalDecision>,
       signal: AbortSignal,
