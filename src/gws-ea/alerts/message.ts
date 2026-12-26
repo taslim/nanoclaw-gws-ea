@@ -6,23 +6,70 @@ import type { Announcement, HealthCondition, OpenProblem, ProblemSubject, Sighti
 const MAX_BYTES = 4096;
 
 const HEALTH: Readonly<
-  Record<HealthCondition, { readonly words: string; readonly command: readonly [string, ...string[]] }>
+  Record<
+    HealthCondition,
+    { readonly words: string; readonly over: string; readonly command: readonly [string, ...string[]] }
+  >
 > = {
-  service_stopped: { words: 'Its service has stopped.', command: ['start'] },
-  host_unreachable: { words: 'Its service runs, but its host does not answer.', command: ['restart'] },
-  gateway_down: { words: 'It cannot start work: its credential gateway is down.', command: ['status', '--details'] },
-  google_signed_out: { words: 'Its Google connection needs repair.', command: ['connect-google'] },
-  chat_not_receiving: { words: 'It is not receiving Google Chat messages.', command: ['status'] },
-  whatsapp_signed_out: { words: 'WhatsApp is signed out.', command: ['whatsapp', 'link'] },
-  inbox_failing: { words: 'It cannot read its inbox.', command: ['status'] },
-  calendar_updates_failing: { words: 'It does not hear about calendar changes.', command: ['status'] },
-  credentials_unavailable: { words: 'Its credential vault is not answering.', command: ['status'] },
-  replies_failing: { words: 'Its replies are not being delivered.', command: ['status'] },
+  service_stopped: { words: 'Its service has stopped.', over: 'Its service is running again.', command: ['start'] },
+  host_unreachable: {
+    words: 'Its service runs, but its host does not answer.',
+    over: 'Its host answers again.',
+    command: ['restart'],
+  },
+  gateway_down: {
+    words: 'It cannot start work: its credential gateway is down.',
+    over: 'It can start work again: its credential gateway is back.',
+    command: ['status', '--details'],
+  },
+  google_signed_out: {
+    words: 'Its Google connection needs repair.',
+    over: 'Its Google connection works again.',
+    command: ['connect-google'],
+  },
+  chat_not_receiving: {
+    words: 'It is not receiving Google Chat messages.',
+    over: 'It receives Google Chat messages again.',
+    command: ['status'],
+  },
+  whatsapp_signed_out: {
+    words: 'WhatsApp is signed out.',
+    over: 'WhatsApp is connected again.',
+    command: ['whatsapp', 'link'],
+  },
+  inbox_failing: { words: 'It cannot read its inbox.', over: 'It can read its inbox again.', command: ['status'] },
+  calendar_updates_failing: {
+    words: 'It does not hear about calendar changes.',
+    over: 'It hears about calendar changes again.',
+    command: ['status'],
+  },
+  credentials_unavailable: {
+    words: 'Its credential vault is not answering.',
+    over: 'Its credential vault answers again.',
+    command: ['status'],
+  },
+  replies_failing: {
+    words: 'Its replies are not being delivered.',
+    over: 'Its replies are being delivered again.',
+    command: ['status'],
+  },
 };
 
-const CLAIMS: ReadonlyMap<string, string> = new Map([
-  ['claimed_email_not_sent', 'It said it had emailed someone outside, and no such email was sent.'],
-  ['handoff_unsettled', 'It was asked to handle an email and ended without saying what it did.'],
+const CLAIMS: ReadonlyMap<string, { readonly words: string; readonly over: string }> = new Map([
+  [
+    'claimed_email_not_sent',
+    {
+      words: 'It said it had emailed someone outside, and no such email was sent.',
+      over: 'It has not again claimed an email that was never sent.',
+    },
+  ],
+  [
+    'handoff_unsettled',
+    {
+      words: 'It was asked to handle an email and ended without saying what it did.',
+      over: 'It has not again left an email without saying what it did.',
+    },
+  ],
 ]);
 
 const SEVERITY: Readonly<Record<ProblemSubject['signal'], number>> = {
@@ -55,11 +102,34 @@ function words(subject: ProblemSubject, seen?: Sightings): string {
       return `${kind}${subject.at === null ? '' : ` at ${subject.at}`}, its text not shown here${often}`;
     }
     case 'claim':
-      return `${CLAIMS.get(subject.code) ?? subject.code}${often}`;
+      return `${CLAIMS.get(subject.code)?.words ?? subject.code}${often}`;
     case 'refusal': {
       const code = subject.code === UNLISTED ? 'a code not shown here' : subject.code;
       if (subject.action === null) return `The host recorded ${code}${often}`;
       return `${subject.action === UNLISTED ? 'A tool' : subject.action} answered ${code}${often}`;
+    }
+  }
+}
+
+/** What was only logged, answered or claimed is known to have stopped, and nothing more. */
+function overWords(subject: ProblemSubject): string {
+  switch (subject.signal) {
+    case 'health':
+      return HEALTH[subject.condition].over;
+    case 'failing':
+      return `${subject.text === UNLISTED ? 'Work whose text is not shown here' : `“${subject.text}”`} is no longer failing.`;
+    case 'error':
+    case 'warning': {
+      if (subject.text !== UNLISTED) return `“${subject.text}” has not come up again.`;
+      const where = subject.at === null ? '' : ` at ${subject.at}`;
+      return `The ${subject.signal}${where}, its text not shown here, has not come up again.`;
+    }
+    case 'claim':
+      return CLAIMS.get(subject.code)?.over ?? `${subject.code} has not come up again.`;
+    case 'refusal': {
+      const code = subject.code === UNLISTED ? 'a code not shown here' : subject.code;
+      if (subject.action === null) return `The host has not recorded ${code} again.`;
+      return `${subject.action === UNLISTED ? 'A tool' : subject.action} has not answered ${code} again.`;
     }
   }
 }
@@ -119,9 +189,9 @@ function grouped(announcements: readonly Announcement[]): Entry[] {
 }
 
 const HEADINGS: readonly (readonly [Announcement['change'], string])[] = [
-  ['opened', 'New'],
-  ['worse', 'Much worse'],
-  ['cleared', 'Over'],
+  ['opened', '❌ New'],
+  ['worse', '❌ Much worse'],
+  ['cleared', '✅ Fixed'],
 ];
 
 function bullet({ change, problems }: Entry, nameOf: (instanceId: string) => string): string {
@@ -130,8 +200,8 @@ function bullet({ change, problems }: Entry, nameOf: (instanceId: string) => str
     .map(({ instance_id }) => `*${nameOf(instance_id)}*`)
     .sort()
     .join(', ');
+  if (change === 'cleared') return `• ${names}: ${overWords(first.subject)}`;
   const what = words(first.subject, others.length === 0 ? sightings(first) : undefined);
-  if (change === 'cleared') return `• ${names}: ${what}`;
   const command = others.length === 0 ? problemCommand(first) : ['gws-ea', 'alerts'];
   return `• ${names}: ${what}\n  \`${command.join(' ')}\``;
 }
