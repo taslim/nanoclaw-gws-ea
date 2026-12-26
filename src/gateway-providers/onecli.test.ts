@@ -213,6 +213,41 @@ describe('OneCLI gateway package', () => {
     }
   });
 
+  it('is reached once the gateway itself answers, and gives up on one that hangs', async () => {
+    const deadlines: { ms: number; pass: () => void }[] = [];
+    const timeoutMock = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+      const deadline = new AbortController();
+      deadlines.push({ ms, pass: () => deadline.abort(new DOMException('timed out', 'TimeoutError')) });
+      return deadline.signal;
+    });
+    let hanging = true;
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+      const { host, pathname } = new URL(String(url));
+      if (pathname === '/v1/gateway-url') return Response.json({ url: 'http://gateway.test' });
+      expect(host).toBe('gateway.test');
+      if (!hanging) return new Response('', { status: 404 });
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+      });
+    });
+    try {
+      const settled = vi.fn();
+      const reached = provider.approvals.reach!(new AbortController().signal);
+      reached.then(settled, settled);
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+      expect(settled).not.toHaveBeenCalled();
+      expect(deadlines.map(({ ms }) => ms)).toEqual([5_000, 5_000]);
+      deadlines.at(-1)?.pass();
+      await expect(reached).rejects.toThrow('timed out');
+
+      hanging = false;
+      await expect(provider.approvals.reach!(new AbortController().signal)).resolves.toBeUndefined();
+    } finally {
+      fetchMock.mockRestore();
+      timeoutMock.mockRestore();
+    }
+  });
+
   it('rejects the subscription when polling returns 503', async () => {
     const fetchMock = vi
       .spyOn(globalThis, 'fetch')

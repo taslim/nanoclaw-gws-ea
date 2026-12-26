@@ -138,6 +138,29 @@ describe('a logged problem', () => {
     expect(watch.run(warn())).toEqual(['opened The inbox poll failed']);
   });
 
+  it('counts no warning a gateway that is down explains, and still announces an error', () => {
+    const watch = new Watch();
+    const warning = () => logged(watch.at(-1000), { level: 'warn' });
+    const since = watch.at(-2000);
+    const down: HealthReading = {
+      state: 'observed',
+      conditions: new Map([['gateway_down', 'bad']]),
+      gatewayClosedSince: since,
+      failing: null,
+    };
+    expect(watch.run({ [ONE]: { records: [warning()], health: down } })).toEqual(['opened gateway_down']);
+    for (let pass = 2; pass <= 12; pass += 1) {
+      expect(watch.run({ [ONE]: { records: [warning()], health: down } })).toEqual([]);
+    }
+    expect(watch.run({ [ONE]: { records: [logged(watch.at(-1000))], health: down } })).toEqual([
+      'opened The inbox poll failed',
+    ]);
+
+    const back = { gateway_down: 'good' } as const;
+    const after = Array.from({ length: 6 }, () => watch.run({ [ONE]: { records: [warning()], health: health(back) } }));
+    expect(after).toEqual([[], ['cleared gateway_down'], [], [], [], ['opened The inbox poll failed']]);
+  });
+
   it('takes a crash the host was restarted from for a warning', () => {
     const watch = new Watch();
     const crash = () => ({ [ONE]: { records: [logged(watch.at(), { level: 'fatal' })] } });

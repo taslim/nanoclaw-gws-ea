@@ -715,6 +715,44 @@ describe('gateway approval coordinator', () => {
     error.mockRestore();
   });
 
+  it('stays closed while a hanging gateway answers nothing, and reopens once it answers', async () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
+    const coordinator = await import('./gateway-approval-coordinator.js');
+    const unavailable = vi.fn();
+    const available = vi.fn();
+    const bridge = provider({ rejectable: true });
+    let hanging = false;
+    const gaveUp = () =>
+      new Promise<void>((_resolve, reject) => setTimeout(() => reject(new Error('timed out')), 5_000));
+    await coordinator.startGatewayApprovalCoordinator(
+      {
+        ...bridge,
+        approvals: {
+          ...bridge.approvals,
+          reach: () => (hanging ? gaveUp() : Promise.resolve()),
+          subscribe: (...args) => (hanging ? gaveUp() : bridge.approvals.subscribe(...args)),
+        },
+      },
+      delivery,
+      unavailable,
+      { onAvailable: available },
+    );
+    await vi.advanceTimersByTimeAsync(3_000);
+
+    hanging = true;
+    failSubscription?.(new Error('socket closed'));
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(unavailable).toHaveBeenCalledTimes(1);
+    expect(available).not.toHaveBeenCalled();
+    expect(warn.mock.calls.filter(([text]) => text === 'Gateway approval subscription failed')).toHaveLength(1);
+
+    hanging = false;
+    await vi.advanceTimersByTimeAsync(70_000);
+    expect(available).toHaveBeenCalledTimes(1);
+    expect(unavailable).toHaveBeenCalledTimes(1);
+  });
+
   it('expires stale approval rows before subscribing after a restart', async () => {
     await createPendingApproval({
       approval_id: 'stale-gateway-approval',

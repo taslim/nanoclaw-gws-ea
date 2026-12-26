@@ -352,6 +352,12 @@ function wrong(health: HealthReading): ObservedSubject[] {
   ];
 }
 
+/** A gateway that is down makes much else warn, and is said once for all of it. */
+function explainedByGateway(subject: RecordedSubject, { time }: DiagnosticRecord, health: HealthReading): boolean {
+  const since = health.state === 'observed' ? health.gatewayClosedSince : null;
+  return subject.signal === 'warning' && since !== null && time >= since;
+}
+
 /** Whether the look found anything wrong that is not an open problem already. */
 export function findsNews(previous: readonly Problem[], instanceId: string, health: HealthReading): boolean {
   const open = new Set(
@@ -382,7 +388,7 @@ export function advanceProblems(previous: readonly Problem[], input: PassInput):
     }
     for (const record of reading.records) {
       const subject = subjectOf(record);
-      if (subject === undefined) continue;
+      if (subject === undefined || explainedByGateway(subject, record, reading.health)) continue;
       const key = keyOf(instanceId, subject);
       subjects.set(key, subject);
       entries.set(key, [...(entries.get(key) ?? []), record]);
