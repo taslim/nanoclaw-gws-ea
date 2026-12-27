@@ -21,6 +21,7 @@ import '../permissions/index.js';
 import '../gws-ea-profile/index.js';
 import '../gws-ea-people/index.js';
 import '../gws-ea-privacy/index.js';
+import '../gws-ea-workspace/index.js';
 import '../gws-ea-matters/index.js';
 import '../gws-ea-chats/index.js';
 import '../gws-ea-artifacts/index.js';
@@ -39,9 +40,11 @@ import {
   registerChannelAdapter,
   teardownChannelAdapters,
 } from '../../channels/channel-registry.js';
+import { setChatPrincipalEmail } from '../gws-ea-chats/db.js';
 import { refreshChatRoster, setChatMemberEmail } from '../gws-ea-chats/roster.js';
 import { addPrivateValue } from '../gws-ea-privacy/db.js';
 import { addPrincipalAddress } from '../gws-ea-profile/db.js';
+import { reserveJobsRootFolder } from '../gws-ea-workspace/db.js';
 import { hostGoogleAccessToken } from '../gws-ea-google/index.js';
 import { FakeDrive } from '../gws-ea-workspace/testing/fake-drive.js';
 import { prepareArtifactSource, saveArtifact } from '../gws-ea-artifacts/db.js';
@@ -84,8 +87,7 @@ const markers = new Map<string, string>();
 const bodyReads: string[] = [];
 const folderCreates: { readonly id: string; readonly name?: string }[] = [];
 const folderReservations: (string | undefined)[] = [];
-// The shared fake chooses its own IDs; this HTTP boundary preserves Drive's reserved native IDs.
-const folderIds = new Map<string, string>();
+const createdFolderIds = new Set<string>();
 let generatedFolderIds = 0;
 let hideFolders = false;
 let loseFolderResponse = false;
@@ -168,7 +170,6 @@ function enableArtifacts(): void {
 }
 async function privateArtifactLink(): Promise<string> {
   enableArtifacts();
-  await addPrincipalAddress('principal@example.com');
   const saved = await saveArtifact(
     { agentGroupId: job.agent_group_id, sessionId: job.id, isMain: false },
     { requestId: 'fixture-artifact', action: 'save', fingerprint: 'fixture-artifact' },
@@ -191,7 +192,7 @@ beforeEach(async () => {
   bodyReads.length = 0;
   folderCreates.length = 0;
   folderReservations.length = 0;
-  folderIds.clear();
+  createdFolderIds.clear();
   generatedFolderIds = 0;
   hideFolders = false;
   loseFolderResponse = false;
@@ -204,10 +205,20 @@ beforeEach(async () => {
     { key: 'whatsapp:11', isPrincipal: true },
   ];
   drive = new FakeDrive('assistant@example.com');
+  drive.addAccount('principal@example.com');
   drive.addAccount('mira@example.com');
   drive.addAccount('new@example.com');
   await runMigrations(await initTestDb());
   const at = new Date().toISOString();
+  await addPrincipalAddress('principal@example.com');
+  const jobsRoot = await drive.createFile({
+    id: 'jobs-root',
+    name: 'Jobs',
+    mimeType: 'application/vnd.google-apps.folder',
+    writersCanShare: false,
+    ignoreDefaultVisibility: true,
+  });
+  await reserveJobsRootFolder(jobsRoot.id, at);
   for (const id of ['job', 'external'])
     await createAgentGroup({ id, name: id, folder: id, agent_provider: null, created_at: at });
   await getDb().run(
@@ -264,8 +275,7 @@ beforeEach(async () => {
         : rawBody
           ? JSON.parse(rawBody)
           : undefined;
-      const nativeFileId = decodeURIComponent(url.pathname.split('/')[4] ?? '');
-      const fileId = folderIds.get(nativeFileId) ?? nativeFileId;
+      const fileId = decodeURIComponent(url.pathname.split('/')[4] ?? '');
       if (url.pathname === '/drive/v3/files/generateIds')
         return Response.json({ ids: [`reserved-folder-${++generatedFolderIds}`] });
       if (url.hostname === 'docs.googleapis.com') {
@@ -412,27 +422,19 @@ beforeEach(async () => {
         init?.method === 'POST'
       ) {
         const input = body as Parameters<FakeDrive['createFile']>[0] & { readonly id?: string };
-        if (input.id !== undefined && folderIds.has(input.id))
+        if (input.id !== undefined && createdFolderIds.has(input.id))
           return Response.json({ error: { message: 'ID already used' } }, { status: 409 });
         if (input.mimeType === 'application/vnd.google-apps.folder') {
           const reservation = await getDb().get<{ folder_id: string }>(
-            'SELECT folder_id FROM gws_ea_job_document_folders WHERE agent_group_id=?',
+            'SELECT folder_id FROM gws_ea_job_folders WHERE agent_group_id=?',
             'job',
           );
           folderReservations.push(reservation?.folder_id);
         }
-        const made = await drive.createFile({
-          ...input,
-          ...(input.parents === undefined
-            ? {}
-            : {
-                parents: input.parents.map((parent) => folderIds.get(parent) ?? parent),
-              }),
-        });
-        const nativeId = input.id ?? made.id;
+        const made = await drive.createFile(input);
         if (made.mimeType === 'application/vnd.google-apps.folder') {
-          folderIds.set(nativeId, made.id);
-          folderCreates.push({ ...made, id: nativeId });
+          createdFolderIds.add(made.id);
+          folderCreates.push({ ...made, id: made.id });
           if (loseFolderResponse) {
             loseFolderResponse = false;
             throw new TypeError('Connection lost after creating folder');
@@ -451,7 +453,7 @@ beforeEach(async () => {
             throw new TypeError('Connection lost after creating document');
           }
         }
-        return Response.json({ ...made, id: nativeId, capabilities: { canShare: true } });
+        return Response.json({ ...made, capabilities: { canShare: true } });
       }
       if (url.pathname === '/drive/v3/files') {
         const marker = /value='([^']+)'/u.exec(url.searchParams.get('q') ?? '')?.[1];
@@ -460,7 +462,9 @@ beforeEach(async () => {
       }
       if (url.pathname.includes('/permissions')) {
         if (init?.method === 'POST')
-          return Response.json(await drive.createPermission(fileId, body as { emailAddress: string; role: 'reader' }));
+          return Response.json(
+            await drive.createPermission(fileId, body as Parameters<FakeDrive['createPermission']>[1]),
+          );
         return Response.json({ permissions: await drive.listPermissions(fileId) });
       }
       if (url.pathname.endsWith('/comments')) return Response.json({ comments: await drive.listComments(fileId) });
@@ -468,9 +472,9 @@ beforeEach(async () => {
         return Response.json({
           id: await drive.permissionId(decodeURIComponent(url.pathname.split('/').at(-1) ?? '')),
         });
-      const file = hideFolders && folderIds.has(nativeFileId) ? undefined : await drive.getFile(fileId);
+      const file = hideFolders && createdFolderIds.has(fileId) ? undefined : await drive.getFile(fileId);
       return file
-        ? Response.json({ ...file, id: nativeFileId, capabilities: { canShare: file.canShare } })
+        ? Response.json({ ...file, capabilities: { canShare: file.canShare } })
         : Response.json({}, { status: 404 });
     }),
   );
@@ -486,21 +490,21 @@ afterEach(async () => {
 it('creates in the job folder, records ownership, reads and edits through the host, and shares only with main-supplied members', async () => {
   const file = await made();
   const ownership = await getDb().get<{ folder_id: string }>(
-    'SELECT f.folder_id FROM gws_ea_job_document_folders f JOIN gws_ea_job_documents d ON d.agent_group_id=f.agent_group_id WHERE d.file_id=?',
+    'SELECT f.folder_id FROM gws_ea_job_folders f JOIN gws_ea_job_files d ON d.agent_group_id=f.agent_group_id WHERE d.file_id=?',
     file,
   );
-  expect(drive.file(file)?.parents).toEqual([folderIds.get(ownership?.folder_id ?? '') ?? ownership?.folder_id]);
+  expect(drive.file(file)?.parents).toEqual([ownership?.folder_id]);
   const observed = accepted(await request(job, 'doc_read', { file }));
   expect(observed).toMatchObject({ text: 'Friday at the lake.', revision: 'r1' });
   accepted(await request(job, 'doc_edit', { file, revision: observed.revision, find: 'Friday', replace: 'Saturday' }));
   expect(documents.get(file)?.text).toBe('Saturday at the lake.');
-  accepted(await request(job, 'doc_share', { file }));
+  accepted(await request(job, 'workspace_share', { file }));
   expect((await drive.listPermissions(file)).map((permission) => permission.emailAddress)).toContain(
     'mira@example.com',
   );
-  expect(drive.writes.filter((call) => call.op === 'createPermission').map((call) => call.input)).toEqual([
-    { type: 'user', emailAddress: 'mira@example.com', role: 'reader' },
-  ]);
+  expect(
+    drive.writes.filter((call) => call.op === 'createPermission' && call.fileId === file).map((call) => call.input),
+  ).toEqual([{ type: 'user', emailAddress: 'mira@example.com', role: 'reader' }]);
   expect(vi.mocked(hostGoogleAccessToken).mock.calls.every(([service]) => service === 'drive-host')).toBe(true);
 });
 it('refuses a first edit after a collaborator changes the observed document, then edits only after a new read', async () => {
@@ -581,7 +585,7 @@ it('returns the actual created file ID and URL through the runner tool mailbox',
       },
     ],
   });
-  accepted(await request(job, 'doc_share', { file: data.file }));
+  accepted(await request(job, 'workspace_share', { file: data.file }));
   expect((await drive.listPermissions(String(data.file))).map((permission) => permission.emailAddress)).toContain(
     'mira@example.com',
   );
@@ -609,10 +613,11 @@ it('shares and reads job documents from a native WhatsApp roster with only human
   });
   try {
     const file = await made();
-    accepted(await request(job, 'doc_share', { file }));
+    accepted(await request(job, 'workspace_share', { file }));
     expect((await drive.listPermissions(file)).map((permission) => permission.emailAddress)).toEqual([
       'assistant@example.com',
       'mira@example.com',
+      'principal@example.com',
     ]);
     const outside = await outsideFile();
     await drive.createPermission(outside, { emailAddress: 'mira@example.com', role: 'reader' });
@@ -645,7 +650,7 @@ it('checks each fresh member before reading a document it did not make', async (
 it('refuses edit/share on an accessible outside file and every document action from external-chat', async () => {
   const file = await outsideFile();
   await drive.createPermission(file, { emailAddress: 'mira@example.com', role: 'reader' });
-  for (const action of ['doc_edit', 'doc_share'])
+  for (const action of ['doc_edit', 'workspace_share'])
     expect(
       refused(
         await request(job, action, {
@@ -656,7 +661,17 @@ it('refuses edit/share on an accessible outside file and every document action f
         }),
       ),
     ).toContain('made for this job');
-  for (const action of ['doc_create', 'doc_read', 'doc_edit', 'doc_write', 'doc_tab', 'doc_share'])
+  for (const action of [
+    'doc_create',
+    'doc_read',
+    'doc_edit',
+    'doc_write',
+    'doc_tab',
+    'doc_comments',
+    'workspace_list',
+    'workspace_share',
+    'workspace_export_pdf',
+  ])
     expect(refused(await request(external, action, {}))).toContain('job');
   expect(JOB_DOCUMENT_ACTIONS.map(([name]) => name)).toEqual([
     'doc_create',
@@ -664,7 +679,10 @@ it('refuses edit/share on an accessible outside file and every document action f
     'doc_edit',
     'doc_write',
     'doc_tab',
-    'doc_share',
+    'doc_comments',
+    'workspace_list',
+    'workspace_share',
+    'workspace_export_pdf',
   ]);
 });
 it('keeps private values behind the existing matcher on writes and new shares, honoring only this chat’s clearance', async () => {
@@ -686,7 +704,7 @@ it('keeps private values behind the existing matcher on writes and new shares, h
   ).toContain('private address');
   expect(documents.get(file)?.text).toBe('Friday at the lake.');
   documents.set(file, { title: 'Trip plan', text: '123 Secret Lane', revision: 3 });
-  expect(refused(await request(job, 'doc_share', { file }))).toContain('private address');
+  expect(refused(await request(job, 'workspace_share', { file }))).toContain('private address');
   await getDb().run(
     'INSERT INTO gws_ea_chat_clearances(messaging_group_id,private_value_id,principal_message_id,cleared_at) VALUES(?,?,?,?)',
     'other',
@@ -694,7 +712,7 @@ it('keeps private values behind the existing matcher on writes and new shares, h
     'principal-mark',
     new Date().toISOString(),
   );
-  expect(refused(await request(job, 'doc_share', { file }))).toContain('private address');
+  expect(refused(await request(job, 'workspace_share', { file }))).toContain('private address');
   await getDb().run(
     'INSERT INTO gws_ea_chat_clearances(messaging_group_id,private_value_id,principal_message_id,cleared_at) VALUES(?,?,?,?)',
     'trip',
@@ -702,7 +720,7 @@ it('keeps private values behind the existing matcher on writes and new shares, h
     'principal-mark',
     new Date().toISOString(),
   );
-  accepted(await request(job, 'doc_share', { file }));
+  accepted(await request(job, 'workspace_share', { file }));
 });
 it.each(['anyone', 'group', 'domain', 'user'])(
   'does not apply a chat clearance to a job document with outside %s readers',
@@ -729,7 +747,7 @@ it.each(['anyone', 'group', 'domain', 'user'])(
     ).toContain('private address');
     expect(documents.get(file)?.text).toBe('Friday at the lake.');
     documents.set(file, { title: 'Trip plan', text: '123 Secret Lane', revision: 3 });
-    expect(refused(await request(job, 'doc_share', { file }))).toContain('private address');
+    expect(refused(await request(job, 'workspace_share', { file }))).toContain('private address');
   },
 );
 it('does not make ordinary edits depend on a document having a narrow access list', async () => {
@@ -739,7 +757,7 @@ it('does not make ordinary edits depend on a document having a narrow access lis
     await request(job, 'doc_edit', { file, revision: await observedRevision(file), find: 'Friday', replace: 'Sunday' }),
   );
   expect(documents.get(file)?.text).toBe('Sunday at the lake.');
-  accepted(await request(job, 'doc_share', { file }));
+  accepted(await request(job, 'workspace_share', { file }));
 });
 it.each(['reply', 'quote'])(
   'checks private details in a document comment’s %s before granting a member access',
@@ -753,7 +771,7 @@ it.each(['reply', 'quote'])(
         ? { replies: [{ content: '123 Secret Lane' }] }
         : { quotedFileContent: { mimeType: 'text/plain', value: '123 Secret Lane' } }),
     });
-    expect(refused(await request(job, 'doc_share', { file }))).toContain('private address');
+    expect(refused(await request(job, 'workspace_share', { file }))).toContain('private address');
     expect((await drive.listPermissions(file)).map((permission) => permission.emailAddress)).not.toContain(
       'mira@example.com',
     );
@@ -770,9 +788,9 @@ it('refuses a hidden Google link that members cannot open before an edit or a ne
   ).toContain('main');
   expect(documents.get(file)?.text).toBe('Friday at the lake.');
   documents.set(file, { title: 'Trip plan', text: link, revision: 3 });
-  expect(refused(await request(job, 'doc_share', { file }))).toContain('main');
+  expect(refused(await request(job, 'workspace_share', { file }))).toContain('main');
   await drive.createPermission(privateFile, { emailAddress: 'mira@example.com', role: 'reader' });
-  accepted(await request(job, 'doc_share', { file }));
+  accepted(await request(job, 'workspace_share', { file }));
 });
 it('replays a completed create without creating twice after its mailbox answer is lost', async () => {
   const createFields = { title: 'Trip plan', text: 'lake' };
@@ -809,7 +827,7 @@ it('recovers an ambiguous create by its scoped native marker without issuing a s
   loseAnswer(job, 'ambiguous-create');
   expect(accepted(await request(job, 'doc_create', fields, 'ambiguous-create')).file).toBe(file);
   expect(documents.size).toBe(1);
-  expect(await getDb().get('SELECT file_id FROM gws_ea_job_documents WHERE file_id=?', file)).toBeDefined();
+  expect(await getDb().get('SELECT file_id FROM gws_ea_job_files WHERE file_id=?', file)).toBeDefined();
 });
 it('keeps a started create unconfirmed when Google cannot find its marker, without creating again', async () => {
   loseCreateResponse = true;
@@ -832,22 +850,28 @@ it('reports an ambiguous edit honestly when its recorded revision has changed in
 it('shares with freshly joined members only after main supplies their emails, including the principal when supplied', async () => {
   const file = await made();
   members.push({ key: 'whatsapp:33', isPrincipal: false });
-  expect(refused(await request(job, 'doc_share', { file }))).toContain('email');
-  expect(drive.writes.filter((call) => call.op === 'createPermission')).toHaveLength(0);
+  expect(refused(await request(job, 'workspace_share', { file }))).toContain('email');
+  expect(drive.writes.filter((call) => call.op === 'createPermission' && call.fileId === file)).toHaveLength(0);
   await setChatMemberEmail('trip', 'whatsapp:33', 'new@example.com', 'member');
-  expect(refused(await request(job, 'doc_share', { file }))).toContain('main');
+  expect(refused(await request(job, 'workspace_share', { file }))).toContain('main');
   await setChatMemberEmail('trip', 'whatsapp:33', 'new@example.com', 'main');
   drive.addAccount('juno@example.com');
   await setChatMemberEmail('trip', 'whatsapp:11', 'juno@example.com', 'main');
-  accepted(await request(job, 'doc_share', { file }));
+  accepted(await request(job, 'workspace_share', { file }));
+  // On isolated folders, the pinned principal already inherits writer access from the folder;
+  // chat shares add non-principal members without granting a second principal address.
   expect((await drive.listPermissions(file)).map((permission) => permission.emailAddress)).toEqual(
-    expect.arrayContaining(['mira@example.com', 'new@example.com', 'juno@example.com']),
+    expect.arrayContaining(['mira@example.com', 'new@example.com', 'principal@example.com']),
+  );
+  expect((await drive.listPermissions(file)).map((permission) => permission.emailAddress)).not.toContain(
+    'juno@example.com',
   );
 });
 it('lets a cleared private write reach verified principal and assistant accounts without exposing their addresses to the job', async () => {
   const hidden = await addPrivateValue({ kind: 'address', value: '123 Secret Lane', label: 'Home' });
   await addPrincipalAddress('juno@example.com');
   drive.addAccount('juno@example.com');
+  await setChatPrincipalEmail('trip', 'juno@example.com');
   const file = await made();
   await drive.createPermission(file, { emailAddress: 'juno@example.com', role: 'writer' });
   await getDb().run(
@@ -879,18 +903,20 @@ it('reuses one native job folder after its creation acknowledgement is lost', as
   accepted(await request(job, 'doc_create', fields, 'lost-folder'));
   expect(folderCreates).toHaveLength(1);
   const recorded = await getDb().get<{ folder_id: string }>(
-    'SELECT folder_id FROM gws_ea_job_document_folders WHERE agent_group_id=?',
+    'SELECT folder_id FROM gws_ea_job_folders WHERE agent_group_id=?',
     'job',
   );
   expect(recorded?.folder_id).toBe(folderCreates[0].id);
 });
 it('resumes a reserved folder ID when the host stopped before sending the create', async () => {
   const id = await generateDriveFileId({ token: async () => 'host-only-token' });
+  const now = new Date().toISOString();
   await getDb().run(
-    'INSERT INTO gws_ea_job_document_folders(agent_group_id,folder_id,created_at) VALUES(?,?,?)',
+    "INSERT INTO gws_ea_job_folders(agent_group_id,folder_id,state,created_at,updated_at) VALUES(?,?,'legacy',?,?)",
     'job',
     id,
-    new Date().toISOString(),
+    now,
+    now,
   );
   await made();
   expect(folderCreates).toEqual([expect.objectContaining({ id, name: 'Documents' })]);
@@ -898,7 +924,8 @@ it('resumes a reserved folder ID when the host stopped before sending the create
 });
 it('names the visible job folder without exposing an internal agent identifier', async () => {
   await made();
-  expect(folderCreates[0].name).toBe('Documents');
+  expect(folderCreates[0].name).toBe('Trip');
+  expect(folderCreates[0].name).not.toContain('job');
 });
 it('keeps an ambiguous folder under the same reserved ID when Drive cannot confirm its existence', async () => {
   loseFolderResponse = true;
@@ -922,7 +949,7 @@ it('checks artifact-only links before an edit or a document share exposes them',
   ).toContain('artifact access');
   expect(documents.get(file)?.text).toBe('Friday at the lake.');
   documents.set(file, { title: 'Trip plan', text: link, revision: 3 });
-  expect(refused(await request(job, 'doc_share', { file }))).toContain('artifact access');
+  expect(refused(await request(job, 'workspace_share', { file }))).toContain('artifact access');
 });
 
 it('allows private artifact links beside Google links for a native principal-only document audience', async () => {
@@ -939,7 +966,7 @@ it('allows private artifact links beside Google links for a native principal-onl
     }),
   );
   expect(documents.get(file)?.text).toBe(`Friday at ${artifact} ${google}.`);
-  accepted(await request(job, 'doc_share', { file }));
+  accepted(await request(job, 'workspace_share', { file }));
 });
 it.each([false, true])(
   'refuses private artifact links for a non-principal assigned a principal email (Google link: %s)',
@@ -960,8 +987,8 @@ it.each([false, true])(
     ).toContain('artifact access');
     expect(documents.get(file)?.text).toBe('Friday at the lake.');
     documents.set(file, { title: 'Trip plan', text: replacement, revision: 3 });
-    expect(refused(await request(job, 'doc_share', { file }))).toContain('artifact access');
-    expect(drive.writes.filter((call) => call.op === 'createPermission')).toEqual([]);
+    expect(refused(await request(job, 'workspace_share', { file }))).toContain('artifact access');
+    expect(drive.writes.filter((call) => call.op === 'createPermission' && call.fileId === file)).toEqual([]);
   },
 );
 

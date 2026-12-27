@@ -162,10 +162,25 @@ const REVIEWED: Readonly<Record<string, Review>> = {
       reason:
         "the message gives the newly created tab id on add and confirms rename or delete; the file, operation, target tab and title echo the agent's own input",
     },
-  'gws-ea-chat-agents/docs.ts share: file, shared': {
-    kind: 'host-only',
-    reason:
-      "the file is the agent's input; the host retains its checked recipient receipt and the message confirms access for the current members",
+  'gws-ea-chat-agents/docs.ts docComments: comments, file, total, truncated': {
+    kind: 'rendered',
+    reason: 'the message renders each comment id, resolution state, quoted snippet, text, replies and truncation count',
+  },
+  'gws-ea-chat-agents/docs.ts answer: comment, file, operation, reply': {
+    kind: 'rendered',
+    reason: 'the message states the reply id on reply and confirms resolve or reopen on the comment id',
+  },
+  'gws-ea-chat-agents/docs.ts workspaceList: files': {
+    kind: 'rendered',
+    reason: 'the message lists every owned file id, kind, title and URL',
+  },
+  'gws-ea-chat-agents/docs.ts answer: audience, file, role, shared, url': {
+    kind: 'rendered',
+    reason: 'the message states the shared file id, audience, role, recipients and canonical URL',
+  },
+  'gws-ea-chat-agents/docs.ts answer: bytes, file, path, sha256': {
+    kind: 'rendered',
+    reason: 'the message gives the staged PDF path inside /workspace/inbox/ and its byte length',
   },
   'gws-ea-chats/bridge.ts handoff: chat': {
     kind: 'host-only',

@@ -877,3 +877,30 @@ it('refuses chat_handoff and chat_leave with the real logged-out state when What
   });
   expect(leave).not.toHaveBeenCalled();
 });
+
+it('records a verified principal_email on chat_handoff, rejects unknown addresses, and clears it when leaving', async () => {
+  const id = await chat();
+  const { addPrincipalAddress } = await import('../gws-ea-profile/db.js');
+  await addPrincipalAddress('work@company.example');
+  expect(
+    refused(
+      await request(main, 'chat_handoff', {
+        chat: id,
+        message: 'Set up the project folder.',
+        matter: 'nowhere',
+        principal_email: 'stranger@other.example',
+      }),
+    ),
+  ).toContain('configured email');
+  accepted(
+    await request(main, 'chat_handoff', {
+      chat: id,
+      message: 'Set up the project folder.',
+      matter: 'nowhere',
+      principal_email: 'WORK@company.example',
+    }),
+  );
+  expect((await getChat(id))?.principal_email).toBe('work@company.example');
+  accepted(await request(main, 'chat_leave', { chat: id }));
+  expect((await getChat(id))?.principal_email).toBeNull();
+});

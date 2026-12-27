@@ -25,7 +25,7 @@ export async function reopenClosedChat(
     await getDb().run(
       `UPDATE gws_ea_chats SET state = ?, serving_agent_group_id = ?,
       asking_notified_at = NULL, connected_at = ?, created_at = ?, updated_at = ?, settled_at = NULL,
-      calendar_id = NULL, placed_nowhere = 0, move_source_session_id = NULL, move_request_id = NULL,
+      calendar_id = NULL, principal_email = NULL, placed_nowhere = 0, move_source_session_id = NULL, move_request_id = NULL,
       move_pending_reminder_ids_json = '[]', move_failed = 0 WHERE messaging_group_id = ?`,
       state,
       external,

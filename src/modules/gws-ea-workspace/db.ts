@@ -54,6 +54,54 @@ export async function getHomeFolder(): Promise<HomeFolderRecord> {
   return { folderId: row?.folder_id ?? null, toldFolderId: row?.told_folder_id ?? null };
 }
 
+export async function getJobsRootFolder(): Promise<string | null> {
+  const row = await getDb().get<{ jobs_root_folder_id: string | null }>(
+    'SELECT jobs_root_folder_id FROM gws_ea_workspace_folder WHERE singleton = 1',
+  );
+  return row?.jobs_root_folder_id ?? null;
+}
+
+/**
+ * Atomically reserves `candidateId` as the singleton unshared Jobs root when none
+ * is recorded yet, returning the winning ID (ours or a concurrent caller's).
+ */
+export async function reserveJobsRootFolder(candidateId: string, at: string): Promise<string> {
+  const db = getDb();
+  return db.transaction(async () => {
+    await db.run(
+      'UPDATE gws_ea_workspace_folder SET jobs_root_folder_id = ?, updated_at = ? WHERE singleton = 1 AND jobs_root_folder_id IS NULL',
+      candidateId,
+      at,
+    );
+    const row = await db.get<{ jobs_root_folder_id: string | null }>(
+      'SELECT jobs_root_folder_id FROM gws_ea_workspace_folder WHERE singleton = 1',
+    );
+    if (!row?.jobs_root_folder_id) throw new Error('Failed to reserve jobs root folder ID');
+    return row.jobs_root_folder_id;
+  });
+}
+
+/**
+ * Atomically replaces a permanently deleted Jobs root ID with `replacementId`,
+ * returning the winning ID if another caller already replaced it.
+ */
+export async function replaceJobsRootFolder(previousId: string, replacementId: string, at: string): Promise<string> {
+  const db = getDb();
+  return db.transaction(async () => {
+    await db.run(
+      'UPDATE gws_ea_workspace_folder SET jobs_root_folder_id = ?, updated_at = ? WHERE singleton = 1 AND jobs_root_folder_id = ?',
+      replacementId,
+      at,
+      previousId,
+    );
+    const row = await db.get<{ jobs_root_folder_id: string | null }>(
+      'SELECT jobs_root_folder_id FROM gws_ea_workspace_folder WHERE singleton = 1',
+    );
+    if (!row?.jobs_root_folder_id) throw new Error('Failed to replace jobs root folder ID');
+    return row.jobs_root_folder_id;
+  });
+}
+
 /**
  * Drops the grants recorded for the previous folder; the folder `main` was
  * told of stays until it is told of this one.

@@ -183,7 +183,9 @@ it('creates plain or HTML initial content with the private recovery marker toget
     }),
   ).toBe('doc-1');
   const [url, init] = fetch.mock.calls[0];
-  expect(String(url)).toBe('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id');
+  expect(String(url)).toBe(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id&ignoreDefaultVisibility=true',
+  );
   expect(new Headers(init?.headers).get('content-type')).toMatch(/^multipart\/related; boundary=/u);
   const plainBody = Buffer.from(init?.body as Uint8Array).toString('utf8');
   expect(plainBody).toContain(
@@ -191,6 +193,7 @@ it('creates plain or HTML initial content with the private recovery marker toget
       name: 'Trip plan',
       mimeType: 'application/vnd.google-apps.document',
       parents: ['job-folder'],
+      writersCanShare: false,
       appProperties: { nc_job_doc: requestKey },
     }),
   );

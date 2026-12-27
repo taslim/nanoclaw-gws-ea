@@ -24,15 +24,18 @@
  * (`failNext`).
  */
 import { GoogleApiError } from '../../gws-ea-inbox/gmail-api.js';
-import type {
-  DriveAccessProposal,
-  DriveApi,
-  DriveComment,
-  DriveFile,
-  DrivePermission,
-  DrivePermissionDetail,
-  DriveUser,
-  ShareRole,
+import {
+  MAX_DRIVE_EXPORT_BYTES,
+  type CreatePermissionInput,
+  type DriveAccessProposal,
+  type DriveApi,
+  type DriveComment,
+  type DriveCommentReply,
+  type DriveFile,
+  type DrivePermission,
+  type DrivePermissionDetail,
+  type DriveUser,
+  type ShareRole,
 } from '../drive-api.js';
 
 export type DriveOp = keyof DriveApi;
@@ -43,7 +46,14 @@ export interface DriveCall {
   readonly input?: unknown;
 }
 
-const WRITES: ReadonlySet<DriveOp> = new Set(['createFile', 'updateFile', 'createPermission', 'deletePermission']);
+const WRITES: ReadonlySet<DriveOp> = new Set([
+  'createFile',
+  'updateFile',
+  'createPermission',
+  'updatePermission',
+  'deletePermission',
+  'createCommentReply',
+]);
 
 /** Roles from least to most access, as Drive ranks them. */
 const ROLE_RANK = ['reader', 'commenter', 'writer', 'fileOrganizer', 'organizer', 'owner'];
@@ -65,6 +75,8 @@ interface StoredFile {
   /** Set once someone changes it. */
   lastChange?: { readonly at: string; readonly by: DriveUser };
   readonly comments: DriveComment[];
+  writersCanShare: boolean;
+  exportBytes?: Buffer;
 }
 
 interface Account {
@@ -146,6 +158,11 @@ export class FakeDrive implements DriveApi {
     this.live(fileId).comments.push(comment);
   }
 
+  /** Set the bytes returned by `exportFile` for this file. */
+  setExportBytes(fileId: string, bytes: Buffer): void {
+    this.live(fileId).exportBytes = bytes;
+  }
+
   /** Someone asks for access to the file. */
   addProposal(fileId: string, proposal: DriveAccessProposal): void {
     this.live(fileId).proposals.push(proposal);
@@ -182,6 +199,7 @@ export class FakeDrive implements DriveApi {
       ],
       proposals: [],
       comments: [],
+      writersCanShare: true,
       owner: { emailAddress: owner.email, permissionId: owner.permissionId },
       sharingUser: { emailAddress: sharer.email, permissionId: sharer.permissionId },
       ...(input.sharedAt === undefined ? {} : { sharedWithMeTime: input.sharedAt }),
@@ -201,15 +219,22 @@ export class FakeDrive implements DriveApi {
   }
 
   async createFile(input: {
+    readonly id?: string;
     readonly name: string;
     readonly mimeType: string;
     readonly parents?: readonly string[];
+    readonly writersCanShare?: boolean;
+    readonly ignoreDefaultVisibility?: boolean;
   }): Promise<DriveFile> {
-    this.begin('createFile', undefined, input);
+    this.begin('createFile', input.id, input);
     for (const parent of input.parents ?? []) this.live(parent);
+    const id = input.id ?? `file-${String(this.nextFile++)}`;
+    if (this.files.has(id)) {
+      throw new GoogleApiError(409, `File ID ${id} already exists.`, { reason: 'duplicate' });
+    }
     const owner = this.account(this.owner);
     const file: StoredFile = {
-      id: `file-${String(this.nextFile++)}`,
+      id,
       name: input.name,
       mimeType: input.mimeType,
       parents: [...(input.parents ?? [])],
@@ -218,6 +243,7 @@ export class FakeDrive implements DriveApi {
       permissions: [{ id: owner.permissionId, type: 'user', role: 'owner', emailAddress: owner.email }],
       proposals: [],
       comments: [],
+      writersCanShare: input.writersCanShare ?? true,
       owner: { emailAddress: owner.email, permissionId: owner.permissionId },
     };
     this.files.set(file.id, file);
@@ -226,12 +252,13 @@ export class FakeDrive implements DriveApi {
 
   async updateFile(
     fileId: string,
-    changes: { readonly name?: string; readonly trashed?: boolean },
+    changes: { readonly name?: string; readonly trashed?: boolean; readonly writersCanShare?: boolean },
   ): Promise<DriveFile> {
     this.begin('updateFile', fileId, changes);
     const file = this.live(fileId);
     if (changes.name !== undefined) file.name = changes.name;
     if (changes.trashed !== undefined) file.trashed = changes.trashed;
+    if (changes.writersCanShare !== undefined) file.writersCanShare = changes.writersCanShare;
     return this.view(file);
   }
 
@@ -263,12 +290,23 @@ export class FakeDrive implements DriveApi {
     return [...merged.values()];
   }
 
-  async createPermission(
-    fileId: string,
-    input: { readonly emailAddress: string; readonly role: ShareRole },
-  ): Promise<DrivePermission> {
+  async createPermission(fileId: string, input: CreatePermissionInput): Promise<DrivePermission> {
     this.begin('createPermission', fileId, input);
     const file = this.live(fileId);
+    if (input.type === 'anyone') {
+      const id = input.view === 'published' ? 'anyoneWithLink:published' : 'anyoneWithLink';
+      const index = file.permissions.findIndex((permission) => permission.id === id);
+      const held = file.permissions[index];
+      const permission: DrivePermission = {
+        id,
+        type: 'anyone',
+        role: held === undefined ? input.role : (higher(held.role, input.role) as ShareRole),
+        ...(input.view === undefined ? {} : { view: input.view }),
+      };
+      if (index >= 0) file.permissions[index] = permission;
+      else file.permissions.push(permission);
+      return permission;
+    }
     const account = this.accounts.get(input.emailAddress.toLowerCase());
     if (account === undefined) {
       throw new GoogleApiError(
@@ -293,6 +331,22 @@ export class FakeDrive implements DriveApi {
     };
     file.permissions.push(permission);
     return permission;
+  }
+
+  async updatePermission(
+    fileId: string,
+    permissionId: string,
+    input: { readonly role: ShareRole },
+  ): Promise<DrivePermission> {
+    this.begin('updatePermission', fileId, { permissionId, ...input });
+    const file = this.live(fileId);
+    const index = file.permissions.findIndex((permission) => permission.id === permissionId);
+    if (index < 0) {
+      throw new GoogleApiError(404, `Permission ${permissionId} not found on ${fileId}`, { reason: 'notFound' });
+    }
+    const updated: DrivePermission = { ...file.permissions[index]!, role: input.role };
+    file.permissions[index] = updated;
+    return updated;
   }
 
   async deletePermission(fileId: string, permissionId: string): Promise<boolean> {
@@ -325,6 +379,46 @@ export class FakeDrive implements DriveApi {
   async listComments(fileId: string): Promise<DriveComment[]> {
     this.begin('listComments', fileId);
     return [...this.live(fileId).comments];
+  }
+
+  async createCommentReply(
+    fileId: string,
+    commentId: string,
+    input: { readonly content?: string; readonly action?: 'resolve' | 'reopen' },
+  ): Promise<DriveCommentReply> {
+    this.begin('createCommentReply', fileId, { commentId, ...input });
+    const file = this.live(fileId);
+    const index = file.comments.findIndex((comment) => comment.id === commentId);
+    if (index < 0) {
+      throw new GoogleApiError(404, `Comment ${commentId} not found on ${fileId}`, { reason: 'notFound' });
+    }
+    const existing = file.comments[index]!;
+    const reply: DriveCommentReply = {
+      id: `reply-${(existing.replies?.length ?? 0) + 1}`,
+      ...(input.content === undefined ? {} : { content: input.content }),
+      ...(input.action === undefined ? {} : { action: input.action }),
+      modifiedTime: new Date().toISOString(),
+    };
+    file.comments[index] = {
+      ...existing,
+      ...(input.action === 'resolve' ? { resolved: true } : input.action === 'reopen' ? { resolved: false } : {}),
+      replies: [...(existing.replies ?? []), reply],
+      modifiedTime: reply.modifiedTime,
+    };
+    return reply;
+  }
+
+  async exportFile(fileId: string, mimeType: string, options?: { readonly maxBytes?: number }): Promise<Buffer> {
+    this.begin('exportFile', fileId, { mimeType });
+    const file = this.live(fileId);
+    const bytes = file.exportBytes ?? Buffer.from('%PDF-1.4\n% fake export\n%%EOF\n');
+    const maxBytes = options?.maxBytes ?? MAX_DRIVE_EXPORT_BYTES;
+    if (bytes.length > maxBytes) {
+      throw new GoogleApiError(403, `Exported file exceeds the ${maxBytes}-byte limit.`, {
+        reason: 'exportSizeLimitExceeded',
+      });
+    }
+    return bytes;
   }
 
   // -------------------------------------------------------------------------
@@ -406,9 +500,12 @@ export function delegatingDriveApi(current: () => DriveApi): DriveApi {
     updateFile: (fileId, changes) => current().updateFile(fileId, changes),
     listPermissions: (fileId) => current().listPermissions(fileId),
     createPermission: (fileId, input) => current().createPermission(fileId, input),
+    updatePermission: (fileId, permissionId, input) => current().updatePermission(fileId, permissionId, input),
     deletePermission: (fileId, permissionId) => current().deletePermission(fileId, permissionId),
     permissionId: (emailAddress) => current().permissionId(emailAddress),
     listAccessProposals: (fileId) => current().listAccessProposals(fileId),
     listComments: (fileId) => current().listComments(fileId),
+    createCommentReply: (fileId, commentId, input) => current().createCommentReply(fileId, commentId, input),
+    exportFile: (fileId, mimeType, options) => current().exportFile(fileId, mimeType, options),
   };
 }

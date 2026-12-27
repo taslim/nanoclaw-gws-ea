@@ -33,3 +33,17 @@ export const gwsEaWorkspaceHomeFolderMigration: ModuleMigration = {
     `);
   },
 };
+
+/**
+ * Unshared root folder in the assistant's Drive outside `GWS_EA_HOME_FOLDER_ID`
+ * where newly isolated chat-job folders live.
+ */
+export const gwsEaWorkspaceJobsRootMigration: ModuleMigration = {
+  version: 2,
+  name: 'module:gws-ea-workspace:jobs-root',
+  async up(db) {
+    await db.exec(`
+      ALTER TABLE gws_ea_workspace_folder ADD COLUMN jobs_root_folder_id TEXT;
+    `);
+  },
+};

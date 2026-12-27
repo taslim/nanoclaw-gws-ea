@@ -6,10 +6,14 @@ export interface Chat {
   readonly state: ChatState;
   readonly serving_agent_group_id: string;
   readonly principal_present: number;
+  readonly principal_email?: string | null;
   readonly asking_notified_at: string | null;
   readonly connected_at: string | null;
   readonly created_at: string;
   readonly updated_at: string;
+}
+export async function setChatPrincipalEmail(chatId: string, email: string | null): Promise<void> {
+  await getDb().run('UPDATE gws_ea_chats SET principal_email = ? WHERE messaging_group_id = ?', email, chatId);
 }
 export async function getChat(id: string): Promise<Chat | undefined> {
   if (!(await getDb().hasTable('gws_ea_chats'))) return undefined;
