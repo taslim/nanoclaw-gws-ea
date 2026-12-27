@@ -1,0 +1,376 @@
+/**
+ * Defense-in-depth cell value and formula validator for host-mediated Google
+ * Sheets writes.
+ *
+ * Security boundaries:
+ * - Rejects non-finite numbers (`NaN`, `Infinity`, `-Infinity`), oversized
+ *   cells/batches, forbidden control characters (C0 except tab/LF/CR, DEL, C1),
+ *   and lone UTF-16 surrogates under both `USER_ENTERED` and `RAW`.
+ * - Under `USER_ENTERED`, scans formulas (starting with `=` after optional
+ *   leading whitespace, or `+`/`-`/`@` expressions that Google Sheets may
+ *   evaluate as formulas) with a real lexer that skips double-quoted string
+ *   literals (`""` escaping) and single-quoted sheet names (`'Sheet'!`), while
+ *   still catching nested calls, array literals, whitespace/comments between an
+ *   identifier and `(`, case-insensitivity, and `_xlfn.`/`_xlws.` prefixes.
+ * - Blocks all external-fetch / exfiltration functions (`IMPORTRANGE`,
+ *   `IMPORTDATA`, `IMPORTHTML`, `IMPORTXML`, `IMPORTFEED`, `IMAGE`,
+ *   `WEBSERVICE`, `FILTERXML`, `RTD`, `CALL`, `REGISTER.ID`).
+ * - Allows `HYPERLINK(url, [label])` only when the first argument is a static
+ *   double-quoted string literal that parses as an absolute `http:` or `https:`
+ *   URL without embedded credentials, and returns every normalized URL in
+ *   `links` so host privacy and link checks scan them.
+ */
+
+export const MAX_SHEET_CELL_CHARS = 50_000;
+export const MAX_SHEET_WRITE_ROWS = 5_000;
+export const MAX_SHEET_WRITE_COLS = 100;
+export const MAX_SHEET_WRITE_CELLS = 25_000;
+
+export const BLOCKED_SHEET_FUNCTIONS: ReadonlySet<string> = new Set([
+  'IMPORTRANGE',
+  'IMPORTDATA',
+  'IMPORTHTML',
+  'IMPORTXML',
+  'IMPORTFEED',
+  'IMAGE',
+  'WEBSERVICE',
+  'FILTERXML',
+  'RTD',
+  'CALL',
+  'REGISTER.ID',
+]);
+
+export type SheetCellInput = string | number | boolean | null;
+export type SheetValueInputOption = 'USER_ENTERED' | 'RAW';
+
+export interface ValidateSheetCellOptions {
+  readonly valueInputOption?: SheetValueInputOption;
+}
+
+export interface ValidatedSheetValues {
+  readonly links: readonly string[];
+}
+
+export class SheetsFormulaError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SheetsFormulaError';
+  }
+}
+
+function hasForbiddenCellChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (
+      (code <= 0x001f && code !== 0x0009 && code !== 0x000a && code !== 0x000d) ||
+      (code >= 0x007f && code <= 0x009f)
+    ) {
+      return true;
+    }
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next < 0xdc00 || next > 0xdfff) return true;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasAnyControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x001f || (code >= 0x007f && code <= 0x009f)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function normalizeSafeHttpUrl(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (trimmed === '' || hasAnyControlChar(trimmed) || hasForbiddenCellChar(trimmed)) return undefined;
+  const parsed = URL.parse(trimmed);
+  if (parsed === null) return undefined;
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+  if (parsed.username !== '' || parsed.password !== '') return undefined;
+  if (hasAnyControlChar(parsed.href) || hasForbiddenCellChar(parsed.href)) return undefined;
+  return parsed.href;
+}
+
+type FormulaToken =
+  | { readonly kind: 'ident'; readonly value: string }
+  | { readonly kind: 'string'; readonly value: string; readonly closed: boolean }
+  | { readonly kind: 'sheet'; readonly value: string }
+  | { readonly kind: 'lparen' }
+  | { readonly kind: 'rparen' }
+  | { readonly kind: 'sep' }
+  | { readonly kind: 'other'; readonly value: string };
+
+function isWhitespaceChar(ch: string): boolean {
+  return /^\s$/u.test(ch);
+}
+
+function isIdentStart(code: number): boolean {
+  return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a) || code === 0x5f;
+}
+
+function isIdentPart(code: number): boolean {
+  return isIdentStart(code) || (code >= 0x30 && code <= 0x39) || code === 0x2e;
+}
+
+/**
+ * Attempts to read a single-quoted sheet name (`'My Sheet'!` with `''` escapes)
+ * starting at `start`. Only succeeds when a closing `'` is immediately followed
+ * by `!`, so an ordinary apostrophe in prose cannot swallow a formula call.
+ */
+function tryReadSheetName(source: string, start: number): { readonly end: number; readonly value: string } | undefined {
+  let i = start + 1;
+  let value = '';
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === "'") {
+      if (source[i + 1] === "'") {
+        value += "'";
+        i += 2;
+        continue;
+      }
+      if (source[i + 1] === '!') {
+        return { end: i + 1, value };
+      }
+      return undefined;
+    }
+    value += ch;
+    i += 1;
+  }
+  return undefined;
+}
+
+function tokenizeFormula(source: string): FormulaToken[] {
+  const tokens: FormulaToken[] = [];
+  let i = 0;
+
+  while (i < source.length) {
+    const ch = source[i] ?? '';
+    const code = source.charCodeAt(i);
+    if (isWhitespaceChar(ch)) {
+      i += 1;
+      continue;
+    }
+
+    // Block comment `/* ... */` (defensive handling if present between identifier and `(`).
+    if (code === 0x2f && source.charCodeAt(i + 1) === 0x2a) {
+      const close = source.indexOf('*/', i + 2);
+      if (close === -1) {
+        tokens.push({ kind: 'other', value: '/*' });
+        i += 2;
+      } else {
+        i = close + 2;
+      }
+      continue;
+    }
+
+    // Double-quoted string literal with `""` escaping.
+    if (code === 0x22) {
+      i += 1;
+      let value = '';
+      let closed = false;
+      while (i < source.length) {
+        if (source.charCodeAt(i) === 0x22) {
+          if (source.charCodeAt(i + 1) === 0x22) {
+            value += '"';
+            i += 2;
+            continue;
+          }
+          closed = true;
+          i += 1;
+          break;
+        }
+        value += source[i];
+        i += 1;
+      }
+      tokens.push({ kind: 'string', value, closed });
+      continue;
+    }
+
+    // Single-quoted sheet name `'Sheet Name'!`.
+    if (code === 0x27) {
+      const sheet = tryReadSheetName(source, i);
+      if (sheet !== undefined) {
+        tokens.push({ kind: 'sheet', value: sheet.value });
+        i = sheet.end;
+        continue;
+      }
+      tokens.push({ kind: 'other', value: "'" });
+      i += 1;
+      continue;
+    }
+
+    if (isIdentStart(code)) {
+      const start = i;
+      i += 1;
+      while (i < source.length && isIdentPart(source.charCodeAt(i))) {
+        i += 1;
+      }
+      tokens.push({ kind: 'ident', value: source.slice(start, i) });
+      continue;
+    }
+
+    if (code === 0x28) {
+      tokens.push({ kind: 'lparen' });
+      i += 1;
+      continue;
+    }
+
+    if (code === 0x29) {
+      tokens.push({ kind: 'rparen' });
+      i += 1;
+      continue;
+    }
+
+    if (code === 0x2c || code === 0x3b) {
+      tokens.push({ kind: 'sep' });
+      i += 1;
+      continue;
+    }
+
+    tokens.push({ kind: 'other', value: source[i] ?? '' });
+    i += 1;
+  }
+
+  return tokens;
+}
+
+function canonicalFunctionName(identifier: string): string {
+  let name = identifier.toUpperCase();
+  while (name.startsWith('_XLFN.') || name.startsWith('_XLWS.')) {
+    name = name.slice(6);
+  }
+  return name;
+}
+
+function hasMatchingCloseParen(tokens: readonly FormulaToken[], openIndex: number): boolean {
+  let depth = 0;
+  for (let i = openIndex; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token?.kind === 'lparen') depth += 1;
+    else if (token?.kind === 'rparen') {
+      depth -= 1;
+      if (depth === 0) return true;
+    }
+  }
+  return false;
+}
+
+function validateFormulaTokens(tokens: readonly FormulaToken[], links: Set<string>): void {
+  for (let i = 0; i < tokens.length; i += 1) {
+    const current = tokens[i];
+    const next = tokens[i + 1];
+    if (current?.kind !== 'ident' || next?.kind !== 'lparen') continue;
+
+    const fnName = canonicalFunctionName(current.value);
+    if (BLOCKED_SHEET_FUNCTIONS.has(fnName)) {
+      throw new SheetsFormulaError(`Sheets formula function ${fnName} is blocked because it can fetch external URLs.`);
+    }
+
+    if (fnName === 'HYPERLINK') {
+      const urlToken = tokens[i + 2];
+      const afterUrl = tokens[i + 3];
+      if (urlToken?.kind !== 'string' || !urlToken.closed) {
+        throw new SheetsFormulaError('HYPERLINK requires a static double-quoted string literal as its first argument.');
+      }
+      if (afterUrl?.kind !== 'sep' && afterUrl?.kind !== 'rparen') {
+        throw new SheetsFormulaError(
+          'HYPERLINK first argument must be a static URL literal with no dynamic concatenation or expressions.',
+        );
+      }
+      if (!hasMatchingCloseParen(tokens, i + 1)) {
+        throw new SheetsFormulaError('HYPERLINK call is missing a closing parenthesis.');
+      }
+      const normalized = normalizeSafeHttpUrl(urlToken.value);
+      if (normalized === undefined) {
+        throw new SheetsFormulaError(
+          'HYPERLINK URL must be an absolute http:// or https:// URL without embedded credentials.',
+        );
+      }
+      links.add(normalized);
+    }
+  }
+}
+
+function isPotentialFormula(trimmedStart: string): boolean {
+  if (trimmedStart === '') return false;
+  const first = trimmedStart[0];
+  return first === '=' || first === '+' || first === '-' || first === '@';
+}
+
+export function validateSheetCellValue(
+  value: SheetCellInput,
+  options?: ValidateSheetCellOptions,
+): ValidatedSheetValues {
+  if (value === null || typeof value === 'boolean') {
+    return { links: [] };
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new SheetsFormulaError('Sheet cell number must be finite.');
+    }
+    return { links: [] };
+  }
+  if (typeof value !== 'string') {
+    throw new SheetsFormulaError('Unsupported sheet cell value type.');
+  }
+  if (value.length > MAX_SHEET_CELL_CHARS) {
+    throw new SheetsFormulaError(`Sheet cell exceeds maximum length of ${MAX_SHEET_CELL_CHARS} characters.`);
+  }
+  if (hasForbiddenCellChar(value)) {
+    throw new SheetsFormulaError('Sheet cell contains unsupported control characters or lone surrogates.');
+  }
+
+  const mode = options?.valueInputOption ?? 'USER_ENTERED';
+  if (mode === 'RAW') {
+    return { links: [] };
+  }
+
+  const trimmedStart = value.trimStart();
+  if (!isPotentialFormula(trimmedStart)) {
+    return { links: [] };
+  }
+
+  const links = new Set<string>();
+  const body = trimmedStart.slice(1);
+  const tokens = tokenizeFormula(body);
+  validateFormulaTokens(tokens, links);
+  return { links: [...links] };
+}
+
+export function validateSheetRows(
+  rows: readonly (readonly SheetCellInput[])[],
+  options?: ValidateSheetCellOptions,
+): ValidatedSheetValues {
+  if (rows.length > MAX_SHEET_WRITE_ROWS) {
+    throw new SheetsFormulaError(`Sheet write exceeds maximum of ${MAX_SHEET_WRITE_ROWS} rows.`);
+  }
+
+  const links = new Set<string>();
+  let totalCells = 0;
+
+  for (const row of rows) {
+    if (row.length > MAX_SHEET_WRITE_COLS) {
+      throw new SheetsFormulaError(`Sheet write row exceeds maximum of ${MAX_SHEET_WRITE_COLS} columns.`);
+    }
+    totalCells += row.length;
+    if (totalCells > MAX_SHEET_WRITE_CELLS) {
+      throw new SheetsFormulaError(`Sheet write exceeds maximum of ${MAX_SHEET_WRITE_CELLS} cells.`);
+    }
+    for (const cell of row) {
+      const checked = validateSheetCellValue(cell, options);
+      for (const link of checked.links) {
+        links.add(link);
+      }
+    }
+  }
+
+  return { links: [...links] };
+}
