@@ -350,6 +350,29 @@ describe('the Drive client', () => {
       status: 403,
       reason: 'exportSizeLimitExceeded',
     });
+
+    let cancelled = false;
+    const declaredOversizeApi = createDriveApi({
+      token: async () => 'tok',
+      fetch: async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new Uint8Array([1, 2, 3]));
+            },
+            cancel() {
+              cancelled = true;
+              throw new Error('stream close failure');
+            },
+          }),
+          { status: 200, headers: { 'content-length': '999999' } },
+        ),
+    });
+    await expect(declaredOversizeApi.exportFile('doc-1', 'application/pdf', { maxBytes: 100 })).rejects.toMatchObject({
+      status: 403,
+      reason: 'exportSizeLimitExceeded',
+    });
+    expect(cancelled).toBe(true);
   });
 
   it('refuses an unreadable answer rather than guessing', async () => {

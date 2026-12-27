@@ -634,6 +634,19 @@ it('lists, replies to, resolves, and reopens doc_comments safely with privacy ch
 
   accepted(await request(job, 'doc_comments', { file, operation: 'resolve', comment: 'c-1', text: 'Done!' }));
   expect((await drive.listComments(file))[0]?.resolved).toBe(true);
+
+  // Thread with >20 replies keeps the newest 20 so lost-response recovery can still inspect reply #21.
+  drive.comment(file, {
+    id: 'c-many',
+    content: 'Long thread',
+    resolved: false,
+    replies: Array.from({ length: 21 }, (_, index) => ({ id: `r-${index + 1}`, content: `Reply ${index + 1}` })),
+  });
+  const many = accepted(await request(job, 'doc_comments', { file, operation: 'list' }));
+  expect(many.truncated).toBe(true);
+  expect(many.message).toContain('1 earlier reply omitted');
+  expect(many.message).toContain('Reply 21');
+  expect(many.message).not.toContain('Reply 1\n');
 });
 
 it('detects direct principal private edits before mutation or PDF export and blocks external writer history leaks (H2)', async () => {
@@ -750,6 +763,39 @@ it('recovers a folder that was blocked before its initial principal grant succee
   );
   expect(recoveredRow?.state).toBe('ready');
   expect(recoveredRow?.principal_permission_id).toBeTruthy();
+});
+
+it('keeps an uncreated reserved folder resumable when its pinned principal email is removed and main supplies another', async () => {
+  const jobsRoot = await ensureJobsRootFolder(drive, { token: async () => 'host-only-token' });
+  const now = new Date().toISOString();
+  await getDb().run(
+    `INSERT INTO gws_ea_job_folders(agent_group_id, folder_id, parent_folder_id, state, principal_email, principal_permission_id, created_at, updated_at)
+     VALUES('job', 'reserved-uncreated-1', ?, 'reserved', 'removed@example.com', NULL, ?, ?)`,
+    jobsRoot,
+    now,
+    now,
+  );
+
+  // Removed principal email fails validation without clobbering `reserved` to `blocked`.
+  expect(refused(await request(job, 'doc_create', { title: 'Plan', text: 'Draft' }))).toContain(
+    'no longer in the principal profile',
+  );
+  expect(
+    (await getDb().get<{ state: string }>("SELECT state FROM gws_ea_job_folders WHERE agent_group_id='job'"))?.state,
+  ).toBe('reserved');
+
+  // Once main supplies a valid principal_email, folder creation resumes with the saved Drive ID!
+  await setChatPrincipalEmail('launch', 'principal@example.com');
+  const created = accepted(await request(job, 'doc_create', { title: 'Plan', text: 'Draft' }));
+  const row = await getDb().get<{ folder_id: string; state: string; principal_email: string }>(
+    "SELECT folder_id, state, principal_email FROM gws_ea_job_folders WHERE agent_group_id='job'",
+  );
+  expect(row).toEqual({
+    folder_id: 'reserved-uncreated-1',
+    state: 'ready',
+    principal_email: 'principal@example.com',
+  });
+  expect(drive.file(String(created.file))?.parents).toEqual(['reserved-uncreated-1']);
 });
 
 it('recovers refused and blocked folders live and refuses switching principal_email on chat_handoff once granted (H3)', async () => {

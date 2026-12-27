@@ -417,11 +417,13 @@ export async function ensureJobFolder(
   }
 
   // Validate pinned principal identity is in the current principal profile.
+  // Keep `reserved` untouched when the Drive folder has not been created yet so correcting
+  // `principal_email` can still resume folder creation using the saved Drive ID.
   if (
     row.principal_email === null ||
     !principal.listed.some((address) => address.toLowerCase() === row!.principal_email!.toLowerCase())
   ) {
-    if (row.state !== 'blocked') {
+    if (row.state !== 'blocked' && row.state !== 'reserved') {
       await updateFolderRow(agentGroupId, { state: 'blocked' });
     }
     throw forbidden(

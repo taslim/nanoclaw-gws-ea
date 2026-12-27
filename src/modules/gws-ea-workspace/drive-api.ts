@@ -576,7 +576,12 @@ export function createDriveApi(options: GoogleClientOptions): DriveApi {
       if (contentLengthHeader !== null) {
         const declared = Number(contentLengthHeader);
         if (Number.isFinite(declared) && declared > maxBytes) {
-          throw new GoogleApiError(413, `Exported file exceeds the ${maxBytes}-byte limit.`);
+          if (response.body) {
+            await response.body.cancel().catch(() => undefined);
+          }
+          throw new GoogleApiError(403, `Exported file exceeds the ${maxBytes}-byte limit.`, {
+            reason: 'exportSizeLimitExceeded',
+          });
         }
       }
       if (!response.body) {
