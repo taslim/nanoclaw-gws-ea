@@ -56,7 +56,8 @@ import {
   type JobFileKind,
 } from './workspace-folders.js';
 import {
-  checkLinksForRecipients,
+  assertOutsideFileReadable,
+  checkWorkspaceExportQuota,
   enforceFileSafety,
   memberEmails,
   readFilePrivacySnapshot,
@@ -406,8 +407,13 @@ const read: ActionAnswer = async (content, session) => {
   return inChatConversation(chat.messaging_group_id, async () => {
     await requireJob(session);
     if (!ownedFile) {
-      const recipients = memberEmails(await listChatMembers(chat.messaging_group_id));
-      await checkLinksForRecipients([canonicalFileUrl(file, 'doc')], recipients);
+      await assertOutsideFileReadable({
+        drive,
+        fileId: file,
+        kind: 'doc',
+        chatId: chat.messaging_group_id,
+        agentGroupId: session.agent_group_id,
+      });
     }
     const document = await docs.read(file);
     if (ownedFile) {
@@ -977,7 +983,8 @@ const workspaceList: ActionAnswer = async (content, session) => {
 async function grantPermissionReconciled(
   file: string,
   target:
-    { readonly type: 'user'; readonly emailAddress: string } | { readonly type: 'anyone'; readonly view?: 'published' },
+    | { readonly type: 'user'; readonly emailAddress: string; readonly view?: 'published' }
+    | { readonly type: 'anyone'; readonly view?: 'published' },
   role: ShareRole,
   existingPermissions: readonly DrivePermission[],
 ): Promise<string> {
@@ -1011,6 +1018,7 @@ async function grantPermissionReconciled(
   const existing = active.find(
     (permission) =>
       permission.type === 'user' &&
+      (target.view === undefined ? permission.view === undefined : permission.view === target.view) &&
       ((targetPermId !== undefined && permission.id === targetPermId) ||
         permission.emailAddress?.toLowerCase() === target.emailAddress.toLowerCase()),
   );
@@ -1029,6 +1037,7 @@ async function grantPermissionReconciled(
     type: 'user',
     emailAddress: target.emailAddress,
     role,
+    ...(target.view === undefined ? {} : { view: target.view }),
   });
   return created.id;
 }
@@ -1050,8 +1059,10 @@ const workspaceShare: ActionAnswer = async (content, session, requestId) => {
 
   const chat = await requireJob(session);
   const ownedFile = await requireOwnedJobFile(file, session.agent_group_id);
-  if (ownedFile.kind === 'form' && audience === 'anyone' && role !== 'reader') {
-    throw invalidArgs('Google Forms responder links only support reader access.');
+  if (ownedFile.kind === 'form' && role !== 'reader') {
+    throw invalidArgs(
+      'Google Forms sharing grants responder access (reader only) so respondent submissions stay protected.',
+    );
   }
   if (
     (audience === 'emails' || audience === 'anyone') &&
@@ -1143,14 +1154,17 @@ const workspaceShare: ActionAnswer = async (content, session, requestId) => {
     }
 
     const existingPermissions = await drive.listPermissions(file);
-    const url = canonicalFileUrl(file, liveOwned.kind);
+    const formPublishedView = liveOwned.kind === 'form' ? ('published' as const) : undefined;
+    const url =
+      liveOwned.kind === 'form' && snapshot.responderUrl
+        ? snapshot.responderUrl
+        : canonicalFileUrl(file, liveOwned.kind);
 
     if (audience === 'anyone') {
-      const view = liveOwned.kind === 'form' ? ('published' as const) : undefined;
       try {
         await grantPermissionReconciled(
           file,
-          { type: 'anyone', ...(view === undefined ? {} : { view }) },
+          { type: 'anyone', ...(formPublishedView === undefined ? {} : { view: formPublishedView }) },
           role,
           existingPermissions,
         );
@@ -1181,7 +1195,16 @@ const workspaceShare: ActionAnswer = async (content, session, requestId) => {
     const failed: Array<{ readonly email: string; readonly reason: string }> = [];
     for (const emailAddress of targetEmails) {
       try {
-        await grantPermissionReconciled(file, { type: 'user', emailAddress }, role, existingPermissions);
+        await grantPermissionReconciled(
+          file,
+          {
+            type: 'user',
+            emailAddress,
+            ...(formPublishedView === undefined ? {} : { view: formPublishedView }),
+          },
+          role,
+          existingPermissions,
+        );
         granted.push(emailAddress);
       } catch (error) {
         if (isShareRefusal(error)) {
@@ -1220,26 +1243,6 @@ const workspaceShare: ActionAnswer = async (content, session, requestId) => {
     return answer;
   });
 };
-
-async function checkSessionPdfQuota(session: Session): Promise<void> {
-  const rows = await getDb().all<{ result_json: string }>(
-    "SELECT result_json FROM gws_ea_job_file_requests WHERE session_id=? AND action='export_pdf' AND state='done' AND result_json IS NOT NULL",
-    session.id,
-  );
-  if (rows.length >= MAX_SESSION_PDF_EXPORTS) {
-    throw forbidden(`This session has reached its limit of ${MAX_SESSION_PDF_EXPORTS} PDF exports.`);
-  }
-  let totalBytes = 0;
-  for (const row of rows) {
-    const parsed: unknown = JSON.parse(row.result_json);
-    if (isRecord(parsed) && typeof parsed.bytes === 'number' && Number.isFinite(parsed.bytes)) {
-      totalBytes += parsed.bytes;
-    }
-  }
-  if (totalBytes >= MAX_SESSION_PDF_TOTAL_BYTES) {
-    throw forbidden('This session has reached its cumulative PDF export size limit.');
-  }
-}
 
 const EXPORTABLE_KINDS: ReadonlySet<JobFileKind> = new Set(['doc', 'sheet', 'slide']);
 
@@ -1283,7 +1286,11 @@ const workspaceExportPdf: ActionAnswer = async (content, session, requestId) => 
     });
     if (safety.usedChatClearance) await markFileChatClearedHistory(file);
 
-    await checkSessionPdfQuota(session);
+    await checkWorkspaceExportQuota(session, {
+      maxCount: MAX_SESSION_PDF_EXPORTS,
+      maxTotalBytes: MAX_SESSION_PDF_TOTAL_BYTES,
+      label: 'PDF exports',
+    });
     if (!pending) await recordRequest(session, requestId, 'export_pdf', fingerprint, file);
 
     let bytes: Buffer;
@@ -1304,6 +1311,13 @@ const workspaceExportPdf: ActionAnswer = async (content, session, requestId) => 
     if (bytes.length < PDF_MAGIC.length || !bytes.subarray(0, PDF_MAGIC.length).equals(PDF_MAGIC)) {
       throw forbidden('Google Drive did not return a valid PDF document.');
     }
+
+    await checkWorkspaceExportQuota(session, {
+      incomingBytes: bytes.length,
+      maxCount: MAX_SESSION_PDF_EXPORTS,
+      maxTotalBytes: MAX_SESSION_PDF_TOTAL_BYTES,
+      label: 'PDF exports',
+    });
 
     const after = await readFilePrivacySnapshot(file, liveOwned.kind, drive);
     if (after.revision !== before.revision) {

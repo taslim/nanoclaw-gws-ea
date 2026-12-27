@@ -76,6 +76,7 @@ interface StoredFile {
   lastChange?: { readonly at: string; readonly by: DriveUser };
   readonly comments: DriveComment[];
   writersCanShare: boolean;
+  version: number;
   exportBytes?: Buffer;
 }
 
@@ -150,7 +151,16 @@ export class FakeDrive implements DriveApi {
   /** `by`, an account, changes the file at `at`. */
   edit(fileId: string, by: string, at: string): void {
     const account = this.account(by);
-    this.live(fileId).lastChange = { at, by: { emailAddress: account.email, permissionId: account.permissionId } };
+    const file = this.live(fileId);
+    file.lastChange = { at, by: { emailAddress: account.email, permissionId: account.permissionId } };
+    file.version += 1;
+  }
+
+  /** Advance the file's Drive version counter (simulates an out-of-band server edit). */
+  bumpVersion(fileId: string): string {
+    const file = this.live(fileId);
+    file.version += 1;
+    return String(file.version);
   }
 
   /** Someone comments on the file. */
@@ -200,6 +210,7 @@ export class FakeDrive implements DriveApi {
       proposals: [],
       comments: [],
       writersCanShare: true,
+      version: 1,
       owner: { emailAddress: owner.email, permissionId: owner.permissionId },
       sharingUser: { emailAddress: sharer.email, permissionId: sharer.permissionId },
       ...(input.sharedAt === undefined ? {} : { sharedWithMeTime: input.sharedAt }),
@@ -244,6 +255,7 @@ export class FakeDrive implements DriveApi {
       proposals: [],
       comments: [],
       writersCanShare: input.writersCanShare ?? true,
+      version: 1,
       owner: { emailAddress: owner.email, permissionId: owner.permissionId },
     };
     this.files.set(file.id, file);
@@ -259,6 +271,7 @@ export class FakeDrive implements DriveApi {
     if (changes.name !== undefined) file.name = changes.name;
     if (changes.trashed !== undefined) file.trashed = changes.trashed;
     if (changes.writersCanShare !== undefined) file.writersCanShare = changes.writersCanShare;
+    file.version += 1;
     return this.view(file);
   }
 
@@ -315,7 +328,9 @@ export class FakeDrive implements DriveApi {
         { reason: 'invalidSharingRequest' },
       );
     }
-    const index = file.permissions.findIndex((permission) => permission.id === account.permissionId);
+    const index = file.permissions.findIndex(
+      (permission) => permission.id === account.permissionId && permission.view === input.view,
+    );
     const held = file.permissions[index];
     if (held !== undefined) {
       // Sharing again with someone who has access raises their role, never lowers it.
@@ -328,6 +343,7 @@ export class FakeDrive implements DriveApi {
       type: 'user',
       role: input.role,
       emailAddress: account.email,
+      ...(input.view === undefined ? {} : { view: input.view }),
     };
     file.permissions.push(permission);
     return permission;
@@ -484,6 +500,7 @@ export class FakeDrive implements DriveApi {
       ...(file.lastChange === undefined
         ? {}
         : { modifiedTime: file.lastChange.at, lastModifyingUser: file.lastChange.by }),
+      version: String(file.version),
     };
   }
 }
