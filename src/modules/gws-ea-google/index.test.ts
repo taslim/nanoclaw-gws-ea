@@ -209,11 +209,14 @@ async function loadAsHost(grantFile: string) {
   return { google, start, asked, fetch };
 }
 
-/** A skill's SKILL.md, which it must ship, and its instructions.md when it has one. */
+/** Every Markdown file in a skill directory (`SKILL.md`, `instructions.md`, and sibling playbooks). */
 function readSkill(skill: string): string {
-  const instructions = path.join(SKILLS_DIR, skill, 'instructions.md');
-  const resident = fs.existsSync(instructions) ? fs.readFileSync(instructions, 'utf8') : '';
-  return `${fs.readFileSync(path.join(SKILLS_DIR, skill, 'SKILL.md'), 'utf8')}\n${resident}`;
+  const dir = path.join(SKILLS_DIR, skill);
+  const files = fs
+    .readdirSync(dir)
+    .filter((entry) => entry.endsWith('.md'))
+    .sort();
+  return files.map((file) => fs.readFileSync(path.join(dir, file), 'utf8')).join('\n');
 }
 
 /**
@@ -235,7 +238,7 @@ function gogPaths(args: string): string[] {
 function taughtGogCommands(skill: string): string[] {
   const text = readSkill(skill);
   const inline = [...text.matchAll(/`gog ([^`\n]+)/gu)].map((match) => match[1]);
-  const blocks = [...text.matchAll(/^```[a-z]*\n([\s\S]*?)^```/gmu)].flatMap((block) =>
+  const blocks = [...text.matchAll(/^[ \t]*```[a-z]*\n([\s\S]*?)^[ \t]*```/gmu)].flatMap((block) =>
     [...block[1].matchAll(/(?:^|[\s(|;&])gog ([^\n]+)/gmu)].map((match) => match[1]),
   );
   return [...inline, ...blocks].flatMap(gogPaths);
@@ -292,10 +295,10 @@ describe("Workspace's commands", () => {
   const count = (prefix: string): number =>
     WORKSPACE_GOG_COMMANDS.filter((command) => command.startsWith(prefix)).length;
 
-  it('are every command gog 0.43.0 has under Drive, Docs, Sheets, Slides and Forms that main can reach, and every method of their five APIs', () => {
+  it('are every command gog 0.52.0 has under Drive, Docs, Sheets, Slides and Forms that main can reach, and every method of their five APIs', () => {
     expect(new Set(WORKSPACE_GOG_COMMANDS).size).toBe(WORKSPACE_GOG_COMMANDS.length);
     for (const command of WORKSPACE_GOG_COMMANDS) expect(command).toMatch(/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/u);
-    // gog 0.43.0's command index: each product's runnable commands, Slides' and
+    // gog 0.52.0's command index: each product's runnable commands, Slides' and
     // Forms' batch-submit permissions among them, and `batch`'s six. Drive's
     // leave out the six that call a host with no agent credential.
     expect({
@@ -305,7 +308,7 @@ describe("Workspace's commands", () => {
       slides: count('slides.'),
       forms: count('forms.'),
       batch: count('batch.'),
-    }).toEqual({ drive: 41, docs: 72, sheets: 67, slides: 48, forms: 18, batch: 6 });
+    }).toEqual({ drive: 41, docs: 77, sheets: 70, slides: 48, forms: 18, batch: 6 });
     // Every method of the Discovery documents of Drive v3, Docs v1, Sheets v4, Slides v1 and Forms v1.
     expect({
       drive: count('api.drive.'),
@@ -314,7 +317,7 @@ describe("Workspace's commands", () => {
       slides: count('api.slides.'),
       forms: count('api.forms.'),
     }).toEqual({ drive: 64, docs: 3, sheets: 17, slides: 5, forms: 10 });
-    expect(WORKSPACE_GOG_COMMANDS).toHaveLength(353);
+    expect(WORKSPACE_GOG_COMMANDS).toHaveLength(361);
   });
 
   it('include what gog has no command for, through a Discovery call', () => {
@@ -426,7 +429,24 @@ describe("the Google services' skills", () => {
     // gog refuses to answer an event the principal organizes: every answer goes through respond_to_event.
     expect(taughtGogCommands('gcalendar')).not.toContain('calendar.respond');
     expect(taughtGogCommands('gworkspace')).toEqual(
-      expect.arrayContaining(['docs.export', 'api.call', 'api.docs.documents.batchupdate']),
+      expect.arrayContaining([
+        'docs.export',
+        'docs.tabs.add',
+        'docs.insert-table',
+        'docs.cell-style',
+        'docs.table-row.pin-header',
+        'docs.page-layout',
+        'docs.suggestions.insert',
+        'docs.comments.add',
+        'sheets.table.create',
+        'sheets.freeze',
+        'sheets.upsert',
+        'slides.table.create',
+        'batch.begin',
+        'batch.end',
+        'api.call',
+        'api.docs.documents.batchupdate',
+      ]),
     );
   });
 

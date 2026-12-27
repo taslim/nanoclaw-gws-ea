@@ -72,7 +72,7 @@ const EXTERNAL_CHAT_TOOLS = [
   'remind',
   'tell_main',
 ];
-const JOB_DOCUMENT_TOOLS = ['doc_create', 'doc_edit', 'doc_read', 'doc_share'];
+const JOB_DOCUMENT_TOOLS = ['doc_create', 'doc_edit', 'doc_read', 'doc_share', 'doc_tab', 'doc_write'];
 /** main's calendar tools through the host, which Google Calendar's key grants with gog's calendar commands. */
 const CALENDAR_TOOLS = [
   'cancel_event',

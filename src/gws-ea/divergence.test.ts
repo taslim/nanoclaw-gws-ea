@@ -1425,14 +1425,14 @@ describe('recorded divergence: the agent image carries the pinned Google tool', 
     return source.replace(/\\\n\s*/g, ' ').split('\n');
   }
 
-  it("installs gog v0.43.0, checked against the release's SHA-256 for each architecture", async () => {
+  it("installs gog v0.52.0, checked against the release's SHA-256 for each architecture", async () => {
     const instructions = await dockerfileInstructions();
     const arg = (name: string) => instructions.find((line) => line.startsWith(`ARG ${name}=`))?.split('=')[1];
 
-    expect(arg('GOGCLI_VERSION')).toBe('0.43.0');
-    // From v0.43.0's checksums.txt, equal to the GitHub release's asset digests.
-    expect(arg('GOGCLI_SHA256_AMD64')).toBe('a16d4b8b917e36b96b09b30ecb7a5049d06ff1e88b856a101eec12b86b33fe05');
-    expect(arg('GOGCLI_SHA256_ARM64')).toBe('f66e3c9ab7664b7633d57d2d5303e0db75deb4045e1b32c3493c0d8ba68a70f7');
+    expect(arg('GOGCLI_VERSION')).toBe('0.52.0');
+    // From v0.52.0's checksums.txt, equal to the GitHub release's asset digests.
+    expect(arg('GOGCLI_SHA256_AMD64')).toBe('17d143efb77a1ef582e71b67b41f1cca815660380f0d3ea8892175654b12c50d');
+    expect(arg('GOGCLI_SHA256_ARM64')).toBe('cfea91532d65990c0d41cf5f89dce197210e5a230dc4f2cbce04a2fba2679b37');
     const install = instructions.find((line) => line.startsWith('RUN') && line.includes('gogcli'));
     expect(install).toContain(
       'releases/download/v${GOGCLI_VERSION}/gogcli_${GOGCLI_VERSION}_linux_${TARGETARCH}.tar.gz',

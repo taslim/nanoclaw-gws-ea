@@ -151,6 +151,17 @@ const REVIEWED: Readonly<Record<string, Review>> = {
     kind: 'host-only',
     reason: "the document id is the agent's own input; the message confirms the edit",
   },
+  "gws-ea-chat-agents/docs.ts answer: ...(targetTab.id === '' ? {} : { tab: targetTab.id }), file, mode": {
+    kind: 'host-only',
+    reason:
+      "the document id, mode and tab echo the agent's own input or the single tab already read; the message confirms the rewrite or append",
+  },
+  'gws-ea-chat-agents/docs.ts answer: ...(createdTabId !== undefined ? { tab: createdTabId } : targetTabId !== undefined ? { tab: targetTabId } : {}), ...(title !== undefined ? { title } : {}), file, operation':
+    {
+      kind: 'rendered',
+      reason:
+        "the message gives the newly created tab id on add and confirms rename or delete; the file, operation, target tab and title echo the agent's own input",
+    },
   'gws-ea-chat-agents/docs.ts share: file, shared': {
     kind: 'host-only',
     reason:

@@ -36,7 +36,7 @@ const CAPABILITY_DESCRIPTIONS: Readonly<Record<GoogleCapability, string>> = {
 };
 
 /**
- * gog v0.43.0's exact command paths (`GOG_ENABLE_COMMANDS_EXACT`, where a
+ * gog v0.52.0's exact command paths (`GOG_ENABLE_COMMANDS_EXACT`, where a
  * parent does not enable its children); each key's skill teaches only these.
  * Events are read and written only through main's host calendar tools, which
  * keep the principal on their own events, check invitations for private

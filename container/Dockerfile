@@ -137,9 +137,9 @@ RUN --mount=type=cache,target=/root/.cache/pnpm \
 # sending off; and JSON output with untrusted-content markers, which keep other
 # people's text visibly apart from instructions. A group holding no Google
 # capability gets none of them.
-ARG GOGCLI_VERSION=0.43.0
-ARG GOGCLI_SHA256_AMD64=a16d4b8b917e36b96b09b30ecb7a5049d06ff1e88b856a101eec12b86b33fe05
-ARG GOGCLI_SHA256_ARM64=f66e3c9ab7664b7633d57d2d5303e0db75deb4045e1b32c3493c0d8ba68a70f7
+ARG GOGCLI_VERSION=0.52.0
+ARG GOGCLI_SHA256_AMD64=17d143efb77a1ef582e71b67b41f1cca815660380f0d3ea8892175654b12c50d
+ARG GOGCLI_SHA256_ARM64=cfea91532d65990c0d41cf5f89dce197210e5a230dc4f2cbce04a2fba2679b37
 ARG TARGETARCH
 RUN case "$TARGETARCH" in \
         amd64) sha="$GOGCLI_SHA256_AMD64" ;; \
