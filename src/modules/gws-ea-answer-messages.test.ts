@@ -182,6 +182,18 @@ const REVIEWED: Readonly<Record<string, Review>> = {
     kind: 'rendered',
     reason: 'the message gives the staged PDF path inside /workspace/inbox/ and its byte length',
   },
+  'gws-ea-chat-agents/forms.ts answer: file, responder_url, revision, url': {
+    kind: 'rendered',
+    reason: 'the message gives the created form id, edit URL, responder link when present, and revision',
+  },
+  'gws-ea-chat-agents/forms.ts answer: file, revision': {
+    kind: 'rendered',
+    reason: 'the message confirms the applied edit count on the form id and reports the new revision',
+  },
+  'gws-ea-chat-agents/forms.ts answer: file, is_accepting_responses, is_published, public_responders, responder_url': {
+    kind: 'rendered',
+    reason: 'the message reports the publish state, response acceptance, public responder access, and responder link',
+  },
   'gws-ea-chats/bridge.ts handoff: chat': {
     kind: 'host-only',
     reason: "the chat id is main's own input; the message confirms the handoff",

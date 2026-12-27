@@ -87,7 +87,7 @@ describe('createFormsApi.create and findCreated', () => {
     expect(requests[1].url.searchParams.get('fields')).toBe('parents');
     expect(requests[1].url.searchParams.get('supportsAllDrives')).toBe('true');
 
-    // 3. Drive PATCH: move out of root into target folder + stamp appProperties
+    // 3. Drive PATCH: move out of root into target folder + lock writersCanShare + stamp appProperties
     expect(requests[2].method).toBe('PATCH');
     expect(requests[2].url.pathname).toBe('/drive/v3/files/form-1');
     expect(requests[2].url.searchParams.get('addParents')).toBe('job-folder');
@@ -95,6 +95,7 @@ describe('createFormsApi.create and findCreated', () => {
     expect(requests[2].url.searchParams.get('supportsAllDrives')).toBe('true');
     expect(requests[2].body).toEqual({
       appProperties: { [FORM_REQUEST_KEY_PROPERTY]: REQUEST_KEY },
+      writersCanShare: false,
     });
 
     // 4. Forms batchUpdate: apply description with requiredRevisionId
@@ -177,6 +178,66 @@ describe('createFormsApi.create and findCreated', () => {
     await expect(api.findCreated('ambiguous-key')).rejects.toThrow(/uniquely confirm/u);
     await expect(api.findCreated('incomplete-key')).rejects.toThrow(/uniquely confirm/u);
     await expect(api.findCreated("bad'key")).rejects.toThrow(FormsValidationError);
+  });
+
+  it('uses driveToken for Drive v3 requests and token for Forms v1 requests, and refuses unconfirmed folder moves', async () => {
+    const seen: RecordedRequest[] = [];
+    const customFetch = (async (input: string | URL, init?: RequestInit) => {
+      const request: RecordedRequest = {
+        method: init?.method ?? 'GET',
+        url: new URL(String(input)),
+        headers: Object.fromEntries(new Headers(init?.headers).entries()),
+        body: typeof init?.body === 'string' ? (JSON.parse(init.body) as unknown) : undefined,
+      };
+      seen.push(request);
+      if (request.url.origin === 'https://forms.googleapis.com' && request.url.pathname === '/v1/forms') {
+        return new Response(JSON.stringify({ formId: 'form-split', revisionId: 'rev-1' }), { status: 200 });
+      }
+      if (request.url.origin === 'https://www.googleapis.com' && request.method === 'GET') {
+        if (request.url.pathname === '/drive/v3/files') {
+          return new Response(JSON.stringify({ files: [{ id: 'form-split' }] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ parents: ['root'] }), { status: 200 });
+      }
+      if (request.url.origin === 'https://www.googleapis.com' && request.method === 'PATCH') {
+        return new Response(JSON.stringify({ id: 'form-split', parents: ['job-folder'] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ writeControl: { requiredRevisionId: 'rev-2' }, replies: [{}] }), {
+        status: 200,
+      });
+    }) as typeof globalThis.fetch;
+
+    const splitApi = createFormsApi({
+      token: async () => 'forms-only-token',
+      driveToken: async () => 'drive-only-token',
+      fetch: customFetch,
+    });
+
+    await splitApi.create({
+      title: 'Split Token Form',
+      description: 'Desc',
+      folder: 'job-folder',
+      requestKey: REQUEST_KEY,
+    });
+    expect(await splitApi.findCreated(REQUEST_KEY)).toBe('form-split');
+
+    const formsAuths = seen
+      .filter((req) => req.url.origin === 'https://forms.googleapis.com')
+      .map((req) => req.headers.authorization);
+    const driveAuths = seen
+      .filter((req) => req.url.origin === 'https://www.googleapis.com')
+      .map((req) => req.headers.authorization);
+    expect(formsAuths).toEqual(['Bearer forms-only-token', 'Bearer forms-only-token']);
+    expect(driveAuths).toEqual(['Bearer drive-only-token', 'Bearer drive-only-token', 'Bearer drive-only-token']);
+
+    const unmoved = stubGoogle((req) => {
+      if (req.url.pathname === '/v1/forms') return { status: 200, body: { formId: 'form-bad' } };
+      if (req.method === 'GET') return { status: 200, body: { parents: ['root'] } };
+      return { status: 200, body: { id: 'form-bad', parents: ['root'] } };
+    });
+    await expect(
+      unmoved.api.create({ title: 'Stuck', folder: 'job-folder', requestKey: REQUEST_KEY }),
+    ).rejects.toMatchObject({ name: 'GoogleApiError', status: 502 });
   });
 });
 
@@ -742,7 +803,7 @@ describe('pure request builders', () => {
 
     expect(
       buildAddQuestionRequest(
-        { kind: 'radio', title: 'Meal', options: ['Veg', 'Fish'], shuffle: true, required: true },
+        { kind: 'radio', title: 'Meal', options: ['Veg', 'Fish'], shuffle: true, includeOther: true, required: true },
         2,
       ),
     ).toEqual({
@@ -752,7 +813,11 @@ describe('pure request builders', () => {
           questionItem: {
             question: {
               required: true,
-              choiceQuestion: { type: 'RADIO', options: [{ value: 'Veg' }, { value: 'Fish' }], shuffle: true },
+              choiceQuestion: {
+                type: 'RADIO',
+                options: [{ value: 'Veg' }, { value: 'Fish' }, { isOther: true }],
+                shuffle: true,
+              },
             },
           },
         },
@@ -760,9 +825,17 @@ describe('pure request builders', () => {
       },
     });
 
-    expect(buildAddQuestionRequest({ kind: 'checkbox', title: 'Days', options: ['Mon', 'Tue'] }, 3)).toMatchObject({
+    expect(
+      buildAddQuestionRequest({ kind: 'checkbox', title: 'Days', options: ['Mon', 'Tue'], includeOther: true }, 3),
+    ).toMatchObject({
       createItem: {
-        item: { questionItem: { question: { choiceQuestion: { type: 'CHECKBOX' } } } },
+        item: {
+          questionItem: {
+            question: {
+              choiceQuestion: { type: 'CHECKBOX', options: [{ value: 'Mon' }, { value: 'Tue' }, { isOther: true }] },
+            },
+          },
+        },
         location: { index: 3 },
       },
     });
@@ -773,6 +846,9 @@ describe('pure request builders', () => {
         location: { index: 4 },
       },
     });
+    expect(() =>
+      buildAddQuestionRequest({ kind: 'dropdown', title: 'Size', options: ['S', 'M'], includeOther: true }, 4),
+    ).toThrow(FormsValidationError);
 
     expect(
       buildAddQuestionRequest(

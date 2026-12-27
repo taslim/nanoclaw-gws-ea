@@ -141,6 +141,15 @@ export interface ListFormResponsesOptions {
   readonly questionTitles?: ReadonlyMap<string, string> | Readonly<Record<string, string>>;
 }
 
+export interface FormsClientOptions extends GoogleClientOptions {
+  /**
+   * OAuth token provider carrying Drive scope (`https://www.googleapis.com/auth/drive`),
+   * used for `www.googleapis.com/drive/v3` requests (`create` folder move / metadata PATCH
+   * and `findCreated`). Defaults to `token` when omitted.
+   */
+  readonly driveToken?: () => Promise<string>;
+}
+
 export interface FormsApi {
   create(input: CreateFormInput): Promise<string>;
   /** Recover a create already attempted; an absent match is not authority to create another. */
@@ -177,6 +186,7 @@ export type AddFormQuestionInput =
       readonly kind: 'radio' | 'checkbox' | 'dropdown';
       readonly options: readonly string[];
       readonly shuffle?: boolean;
+      readonly includeOther?: boolean;
     })
   | (AddFormQuestionBase & {
       readonly kind: 'scale';
@@ -207,6 +217,7 @@ export type UpdateFormQuestionSpec =
       readonly kind: 'radio' | 'checkbox' | 'dropdown';
       readonly options: readonly string[];
       readonly shuffle?: boolean;
+      readonly includeOther?: boolean;
       readonly required?: boolean;
     }
   | {
@@ -367,8 +378,11 @@ function buildQuestionPayload(spec: UpdateFormQuestionSpec): {
           `Choice question (${spec.kind}) exceeds maximum of ${MAX_CHOICE_OPTIONS} options`,
         );
       }
+      if (spec.includeOther === true && spec.kind === 'dropdown') {
+        throw new FormsValidationError('Dropdown questions do not support an "Other" option');
+      }
       const seen = new Set<string>();
-      const options = spec.options.map((raw, idx) => {
+      const options: Array<{ readonly value: string } | { readonly isOther: true }> = spec.options.map((raw, idx) => {
         const value = validateSingleLineText(raw, `Option ${idx + 1}`);
         const key = value.trim();
         if (seen.has(key)) {
@@ -377,6 +391,9 @@ function buildQuestionPayload(spec: UpdateFormQuestionSpec): {
         seen.add(key);
         return { value };
       });
+      if (spec.includeOther === true) {
+        options.push({ isOther: true });
+      }
       return {
         fieldName: 'choiceQuestion',
         body: {
@@ -1049,7 +1066,11 @@ function parseFormResponse(
 const FORMS_BASE = 'https://forms.googleapis.com/v1/forms';
 const DRIVE_FILES = 'https://www.googleapis.com/drive/v3/files';
 
-export function createFormsApi(options: GoogleClientOptions): FormsApi {
+export function createFormsApi(options: FormsClientOptions): FormsApi {
+  const driveOptions: GoogleClientOptions = {
+    ...options,
+    token: options.driveToken ?? options.token,
+  };
   const formUrl = (formId: string) => `${FORMS_BASE}/${encodeURIComponent(formId)}`;
 
   async function runBatchUpdate(
@@ -1128,7 +1149,7 @@ export function createFormsApi(options: GoogleClientOptions): FormsApi {
       // Step 2: Read existing Drive parents so the form moves cleanly out of My Drive root without duplicate parents.
       const metaParams = new URLSearchParams({ fields: 'parents', supportsAllDrives: 'true' });
       const driveMeta = await googleJson(
-        options,
+        driveOptions,
         `${DRIVE_FILES}/${encodeURIComponent(formId)}?${metaParams.toString()}`,
       );
       if (!isRecord(driveMeta)) throw unreadable('Drive', 'file parents');
@@ -1138,7 +1159,7 @@ export function createFormsApi(options: GoogleClientOptions): FormsApi {
       const removeParents = existingParents.filter((parent) => parent !== folder);
       const needsAddParent = !existingParents.includes(folder);
 
-      // Step 3: Move into the target folder and stamp the recovery requestKey in Drive appProperties.
+      // Step 3: Move into the target folder, lock writersCanShare, and stamp the recovery requestKey in Drive appProperties.
       const patchParams = new URLSearchParams({
         supportsAllDrives: 'true',
         fields: 'id,parents',
@@ -1146,17 +1167,24 @@ export function createFormsApi(options: GoogleClientOptions): FormsApi {
       if (needsAddParent) patchParams.set('addParents', folder);
       if (removeParents.length > 0) patchParams.set('removeParents', removeParents.join(','));
       const patched = await googleJson(
-        options,
+        driveOptions,
         `${DRIVE_FILES}/${encodeURIComponent(formId)}?${patchParams.toString()}`,
         {
           method: 'PATCH',
           body: {
             appProperties: { [FORM_REQUEST_KEY_PROPERTY]: requestKey },
+            writersCanShare: false,
           },
         },
       );
       if (!isRecord(patched) || typeof patched.id !== 'string') {
         throw unreadable('Drive', 'updated form metadata');
+      }
+      if (
+        !Array.isArray(patched.parents) ||
+        !patched.parents.some((parent) => typeof parent === 'string' && parent === folder)
+      ) {
+        throw new GoogleApiError(502, 'Google Drive did not confirm moving the form into the job folder');
       }
 
       // Step 4: Apply initial description via Forms batchUpdate (not accepted by forms.create).
@@ -1180,7 +1208,7 @@ export function createFormsApi(options: GoogleClientOptions): FormsApi {
         supportsAllDrives: 'true',
         includeItemsFromAllDrives: 'true',
       });
-      const payload = await googleJson(options, `${DRIVE_FILES}?${query.toString()}`);
+      const payload = await googleJson(driveOptions, `${DRIVE_FILES}?${query.toString()}`);
       if (!isRecord(payload) || !Array.isArray(payload.files)) {
         throw unreadable('Drive', 'form search');
       }
