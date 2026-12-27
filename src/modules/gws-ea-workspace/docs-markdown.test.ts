@@ -200,10 +200,12 @@ describe('compileDocsBatchRequests', () => {
       },
     });
 
-    // Nested ordered item receives a post-strip bullet override after leading \t is removed:
-    // "🎉 Celebrate\n" has length 13 -> "Done" starts at 10 + 13 = 23, end = 28.
-    const bulletRequests = requests.filter((r) => 'createParagraphBullets' in r);
-    expect(bulletRequests).toEqual([
+    // Nested ordered item re-inserts its leading \t right before the override
+    // createParagraphBullets so Google Docs preserves nesting level 1 instead of
+    // flattening to level 0: "🎉 Celebrate\n" has length 13 -> "Done" is [23, 28),
+    // becomes "\tDone" [23, 29) for the override, and strips back to [23, 28).
+    const postRoot = requests.slice(bulletIdx);
+    expect(postRoot).toEqual([
       {
         createParagraphBullets: {
           range: { startIndex: 10, endIndex: 29, tabId: 't.1' },
@@ -211,8 +213,14 @@ describe('compileDocsBatchRequests', () => {
         },
       },
       {
+        insertText: {
+          location: { index: 23, tabId: 't.1' },
+          text: '\t',
+        },
+      },
+      {
         createParagraphBullets: {
-          range: { startIndex: 23, endIndex: 28, tabId: 't.1' },
+          range: { startIndex: 23, endIndex: 29, tabId: 't.1' },
           bulletPreset: 'NUMBERED_DECIMAL_ALPHA_ROMAN',
         },
       },
@@ -402,5 +410,90 @@ describe('Markdown edge cases and Docs API regression checks', () => {
     expect(html).toContain('1. first');
     expect(html).toContain('2. second');
     expect(html).toContain('3. third');
+  });
+
+  it('preserves source order for continuation paragraphs around nested lists in HTML and Docs batches', () => {
+    const parsed = parseMarkdownForDocs(['- Before', '  - Child', '', '  After', '- Next'].join('\n'));
+    expect(parsed.plainText).toBe('Before\nChild\nAfter\nNext');
+
+    const html = renderMarkdownHtml(parsed);
+    expect(html).toContain('<ul><li>Before<ul><li>Child</li></ul><p>After</p></li><li>Next</li></ul>');
+
+    const requests = compileDocsBatchRequests(parsed, {
+      tabId: 't.0',
+      mode: 'replace',
+      bodyEndIndex: 2,
+      trailingParagraphEmpty: true,
+    });
+    expect(
+      requests.some(
+        (r) => 'insertText' in r && (r.insertText as { text: string }).text === 'Before\n\tChild\nAfter\nNext',
+      ),
+    ).toBe(true);
+    // Continuation "After" sits at post-strip range [14, 20) ("Before\n" = 7, "Child\n" = 6 -> 1+7+6=14, "After\n" = 6 -> 20).
+    expect(requests).toContainEqual({
+      deleteParagraphBullets: { range: { startIndex: 14, endIndex: 20, tabId: 't.0' } },
+    });
+  });
+
+  it('preserves list boundaries when adjacent nested ordered lists restart', () => {
+    const parsed = parseMarkdownForDocs(['- Parent', '', '  3. Three', '', '  7) Seven'].join('\n'));
+    expect(parsed.plainText).toBe('Parent\n3. Three\n7. Seven');
+
+    const html = renderMarkdownHtml(parsed);
+    expect(html).toContain(
+      '<ul><li>Parent<ol start="3"><li>Three</li></ol><ol start="7"><li>Seven</li></ol></li></ul>',
+    );
+
+    const requests = compileDocsBatchRequests(parsed, {
+      mode: 'replace',
+      bodyEndIndex: 2,
+      trailingParagraphEmpty: true,
+    });
+    expect(
+      requests.some(
+        (r) => 'insertText' in r && (r.insertText as { text: string }).text === '• Parent\n3. Three\n7. Seven',
+      ),
+    ).toBe(true);
+  });
+
+  it('preserves nesting depth when an unordered child list is nested inside an ordered parent list', () => {
+    const parsed = parseMarkdownForDocs(['1. First', '   - Sub A', '   - Sub B', '2. Second'].join('\n'));
+    const requests = compileDocsBatchRequests(parsed, {
+      tabId: 't.0',
+      mode: 'replace',
+      bodyEndIndex: 2,
+      trailingParagraphEmpty: true,
+    });
+    const firstBulletIdx = requests.findIndex((r) => 'createParagraphBullets' in r);
+    expect(firstBulletIdx).toBeGreaterThan(0);
+    // "First\n" (6) -> Sub A starts at 7, "Sub A\n" (6) -> Sub B starts at 13, "Sub B\n" (6) -> ends at 19.
+    // Re-inserting \t at 13 and 7 expands the override range to [7, 21).
+    expect(requests.slice(firstBulletIdx)).toEqual([
+      {
+        createParagraphBullets: {
+          range: { startIndex: 1, endIndex: 28, tabId: 't.0' },
+          bulletPreset: 'NUMBERED_DECIMAL_ALPHA_ROMAN',
+        },
+      },
+      {
+        insertText: {
+          location: { index: 13, tabId: 't.0' },
+          text: '\t',
+        },
+      },
+      {
+        insertText: {
+          location: { index: 7, tabId: 't.0' },
+          text: '\t',
+        },
+      },
+      {
+        createParagraphBullets: {
+          range: { startIndex: 7, endIndex: 21, tabId: 't.0' },
+          bulletPreset: 'BULLET_DISC_CIRCLE_SQUARE',
+        },
+      },
+    ]);
   });
 });

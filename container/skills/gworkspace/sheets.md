@@ -22,7 +22,7 @@ A tracker is the source of truth for a piece of work: keep it current, change th
 
 ## Polish so it reads cleanly
 
-Apply these right after populating a new sheet—or batch them in one `gog batch begin --spreadsheet <spreadsheetId>` / `gog batch end`:
+Apply these right after populating a new sheet. To group the batch-capable polish calls atomically, capture `batch_id` from `gog batch begin --spreadsheet <spreadsheetId>` (`BATCH_ID=$(gog batch begin --spreadsheet <spreadsheetId> --name 'sheet-polish' | node -e 'const d = JSON.parse(require("fs").readFileSync(0, "utf8")); process.stdout.write(d.batch_id ?? "");')`), pass `--batch "$BATCH_ID"` to each command below that supports it, and commit with `gog batch end "$BATCH_ID"` (run `sheets validation set` outside the batch—it does not take `--batch`):
 
 - **Freeze the header row:** `gog sheets freeze <spreadsheetId> --sheet 'Plan' --rows 1`
 - **Auto-fit column widths:** `gog sheets resize-columns <spreadsheetId> 'Plan!A:E' --auto` (or `--width 180`)

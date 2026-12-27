@@ -28,10 +28,10 @@ A form runs from building to close, and you own all of it.
 ## Track responses and close
 
 - Google doesn't email you responses, and you can't turn that on. While the form is open, keep it in the matter it serves (`ncl matters place <id> --file <formId>`), with the matter's next look set for when responses are worth reading, more often near the deadline.
-- At each look, read `gog forms responses list <formId>` and keep any tracker sheet of responses current.
+- At each look, read every page of `gog forms responses list <formId>` (it defaults to 20 per page and returns `nextPageToken` when more remain—keep calling with `--page '<nextPageToken>'` until no token is returned) before updating any tracker sheet.
 - When the deadline arrives or the job is done, close it:
   `gog forms publish <formId> --accepting-responses=false`
-  Read responses one last time, bring the sheet up to date, and close the matter if nothing else remains.
+  Read every remaining response page one last time (`--page '<nextPageToken>'` until none remains), bring the sheet up to date, and close the matter if nothing else remains.
 
 ## Filling out someone else's form
 

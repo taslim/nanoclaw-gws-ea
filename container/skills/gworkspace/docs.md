@@ -49,36 +49,39 @@ gog docs insert-table <docId> --rows 3 --cols 3 --at-end --tab '<tab>' \
 
 List tables on a tab to confirm 1-based `--table-index` values: `gog docs tables list <docId> [--tab '<tab>']`.
 
-Polish tables so they scan effortlessly:
+Polish tables so they scan effortlessly (pass the same `--tab '<tab>'` on multi-tab docs so edits target the right tab instead of the first tab):
 
 - **Pin the header row** so it repeats across page breaks:
-  `gog docs table-row pin-header <docId> --table 1 --rows 1`
+  `gog docs table-row pin-header <docId> --table 1 --rows 1 --tab '<tab>'`
 - **Prevent ugly mid-row page splits:**
-  `gog docs table-row style <docId> --table 1 --prevent-overflow`
-- **Style header or body cells** (shading, bold, borders, padding):
+  `gog docs table-row style <docId> --table 1 --prevent-overflow --tab '<tab>'`
+- **Style header or body cells** (keep multi-cell shading/padding/borders separate from text-style flags like `--bold`, which `cell-style` only allows on a single cell):
   ```bash
-  gog docs cell-style <docId> --table-index 1 --row 1 --col 1 --col-span 3 \
-    --background-color '#F3F4F6' --bold --padding-all 6pt --border-all '0.75pt,#D0D7DE,SOLID'
+  gog docs cell-style <docId> --table-index 1 --row 1 --col 1 --col-span 3 --tab '<tab>' \
+    --background-color '#F3F4F6' --padding-all 6pt --border-all '0.75pt,#D0D7DE,SOLID'
+  gog docs cell-style <docId> --table-index 1 --row 1 --col 1 --tab '<tab>' --bold
   ```
+  Repeat the single-cell `--bold` command for each header column (`--col 1`, `--col 2`, …).
 - **Set column widths** (in points; letter page with 1in margins is 468pt wide):
-  `gog docs table-column-width <docId> --table-index 1 --col 1 --width 120`
+  `gog docs table-column-width <docId> --table-index 1 --col 1 --width 120 --tab '<tab>'`
   (or `--evenly-distributed` without `--col` to equalize all columns).
 - **Update one cell** (supports Markdown inline formatting):
-  `gog docs cell-update <docId> --table-index 1 --row 2 --col 3 --content '**Confirmed**' --format markdown`
+  `gog docs cell-update <docId> --table-index 1 --row 2 --col 3 --tab '<tab>' --content '**Confirmed**' --format markdown`
 - **Merge cells** (1-based `r1,c1:r2,c2`):
-  `gog docs table-merge <docId> --table 1 --range '1,1:1,3'`
+  `gog docs table-merge <docId> --table 1 --range '1,1:1,3' --tab '<tab>'`
 
 ## Page layout and batching
 
-- Switch layout or tighten margins per tab:
-  `gog docs page-layout <docId> --layout pageless`
-  or `gog docs page-layout <docId> --layout pages --margin-left 0.75in --margin-right 0.75in --margin-top 0.75in --margin-bottom 0.75in`
+- Switch layout or tighten margins per tab (pass `--tab '<tab>'` on multi-tab docs; omitting it targets the default tab):
+  `gog docs page-layout <docId> --layout pageless --tab '<tab>'`
+  or `gog docs page-layout <docId> --layout pages --margin-left 0.75in --margin-right 0.75in --margin-top 0.75in --margin-bottom 0.75in --tab '<tab>'`
 - When applying several styling or structural updates at once, group them into one atomic `gog batch` (batching lives under top-level `batch`, not under `docs`). Read `batch_id` from `gog batch begin` output and pass it to `--batch`:
 
   ```bash
   BATCH_ID=$(gog batch begin --doc <docId> --name 'table-polish' | node -e 'const d = JSON.parse(require("fs").readFileSync(0, "utf8")); process.stdout.write(d.batch_id ?? "");')
-  gog docs cell-style <docId> --table-index 1 --row 1 --col 1 --col-span 3 --background-color '#F3F4F6' --bold --batch "$BATCH_ID"
-  gog docs table-column-width <docId> --table-index 1 --col 1 --width 130 --batch "$BATCH_ID"
+  gog docs cell-style <docId> --table-index 1 --row 1 --col 1 --col-span 3 --tab '<tab>' --background-color '#F3F4F6' --batch "$BATCH_ID"
+  gog docs cell-style <docId> --table-index 1 --row 1 --col 1 --tab '<tab>' --bold --batch "$BATCH_ID"
+  gog docs table-column-width <docId> --table-index 1 --col 1 --width 130 --tab '<tab>' --batch "$BATCH_ID"
   gog batch end "$BATCH_ID"
   ```
 

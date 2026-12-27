@@ -68,6 +68,10 @@ export interface StyledRun {
 export interface ListEntry {
   readonly depth: number;
   readonly ordered: boolean;
+  /** Unique identifier of the source Markdown list node containing this entry. */
+  readonly listId: number;
+  /** True when this entry is a continuation block appearing after a nested list inside the same parent list item. */
+  readonly continuation?: boolean;
   /** 1-based start number of the list containing this entry when `ordered` is true. */
   readonly startNumber?: number;
   /** Real 1-based ordinal (`startNumber + itemIndex`) for every ordered list entry. */
@@ -174,6 +178,7 @@ function pushRun(runs: StyledRun[], text: string, marks: TextStyleMarks): void {
 interface ParseContext {
   readonly definitions: ReadonlyMap<string, string>;
   readonly links: Set<string>;
+  nextListId: number;
 }
 
 function collectDefinitions(root: Root): Map<string, string> {
@@ -326,6 +331,8 @@ function collectListItems(list: List, depth: number, context: ParseContext, out:
   if (depth >= MAX_LIST_DEPTH) {
     throw new MarkdownValidationError(`Markdown list nesting exceeds maximum depth of ${MAX_LIST_DEPTH}.`);
   }
+  const listId = context.nextListId;
+  context.nextListId += 1;
   const ordered = Boolean(list.ordered);
   const startNumber = ordered ? (list.start ?? 1) : undefined;
 
@@ -335,7 +342,33 @@ function collectListItems(list: List, depth: number, context: ParseContext, out:
     if (typeof item.checked === 'boolean') {
       pushRun(itemRuns, item.checked ? '☑ ' : '☐ ', {});
     }
-    const nestedLists: List[] = [];
+    let emittedPrimary = false;
+    let emittedAny = false;
+    const flushRuns = (forceEmpty: boolean): void => {
+      if (itemRuns.length === 0 && !forceEmpty) return;
+      if (!emittedPrimary) {
+        out.push({
+          depth,
+          ordered,
+          listId,
+          ...(startNumber === undefined ? {} : { startNumber, ordinal: startNumber + itemIndex }),
+          runs: itemRuns.splice(0),
+        });
+        emittedPrimary = true;
+        emittedAny = true;
+      } else {
+        out.push({
+          depth,
+          ordered,
+          listId,
+          continuation: true,
+          ...(startNumber === undefined ? {} : { startNumber, ordinal: startNumber + itemIndex }),
+          runs: itemRuns.splice(0),
+        });
+        emittedAny = true;
+      }
+    };
+
     for (const block of item.children) {
       switch (block.type) {
         case 'paragraph':
@@ -343,7 +376,10 @@ function collectListItems(list: List, depth: number, context: ParseContext, out:
           collectPhrasingRuns(block.children, {}, 'softbreak', context, itemRuns);
           break;
         case 'list':
-          nestedLists.push(block);
+          flushRuns(false);
+          emittedPrimary = true;
+          emittedAny = true;
+          collectListItems(block, depth + 1, context, out);
           break;
         case 'code': {
           const codeText = sanitizeCodeText(block.value).replace(/\n/gu, '\v');
@@ -409,17 +445,7 @@ function collectListItems(list: List, depth: number, context: ParseContext, out:
           );
       }
     }
-    if (itemRuns.length > 0 || nestedLists.length === 0) {
-      out.push({
-        depth,
-        ordered,
-        ...(startNumber === undefined ? {} : { startNumber, ordinal: startNumber + itemIndex }),
-        runs: itemRuns,
-      });
-    }
-    for (const nested of nestedLists) {
-      collectListItems(nested, depth + 1, context, out);
-    }
+    flushRuns(!emittedAny);
   }
 }
 
@@ -605,7 +631,9 @@ function blockPlainText(block: MarkdownBlock): string {
       return block.items
         .map((item) => {
           const prefix =
-            item.ordered && item.startNumber !== 1 && item.ordinal !== undefined ? `${item.ordinal}. ` : '';
+            !item.continuation && item.ordered && item.startNumber !== 1 && item.ordinal !== undefined
+              ? `${item.ordinal}. `
+              : '';
           return `${prefix}${normalizeBreaks(runsText(item.runs))}`;
         })
         .join('\n');
@@ -633,6 +661,7 @@ export function parseMarkdownForDocs(source: string): ParsedMarkdownDocument {
   const context: ParseContext = {
     definitions: collectDefinitions(root),
     links: new Set<string>(),
+    nextListId: 1,
   };
   const blocks: MarkdownBlock[] = [];
   collectBlocks(root.children, context, blocks);
@@ -679,29 +708,54 @@ function renderRunsHtml(runs: readonly StyledRun[]): string {
 
 function renderListHtml(items: readonly ListEntry[]): string {
   const parts: string[] = [];
-  const stack: Array<{ readonly tag: 'ul' | 'ol'; readonly start?: number }> = [];
+  const stack: Array<{ readonly tag: 'ul' | 'ol'; readonly listId: number; hasOpenLi: boolean }> = [];
+  const closeTop = (): void => {
+    const popped = stack.pop();
+    if (!popped) return;
+    if (popped.hasOpenLi) parts.push('</li>');
+    parts.push(`</${popped.tag}>`);
+  };
+
   for (const item of items) {
     const tag: 'ul' | 'ol' = item.ordered ? 'ol' : 'ul';
     const targetDepth = item.depth + 1;
     while (stack.length > targetDepth) {
-      parts.push(`</${stack.pop()?.tag}>`);
+      closeTop();
     }
+
     const top = stack.at(-1);
-    if (stack.length === targetDepth && top && top.tag !== tag) {
-      parts.push(`</${stack.pop()?.tag}>`);
+    if (item.continuation && stack.length === targetDepth && top && top.hasOpenLi) {
+      parts.push(`<p>${renderRunsHtml(item.runs)}</p>`);
+      continue;
     }
-    while (stack.length < targetDepth) {
+
+    if (stack.length === targetDepth && top) {
+      if (top.tag !== tag || (tag === 'ol' && top.listId !== item.listId)) {
+        closeTop();
+      } else if (top.hasOpenLi) {
+        parts.push('</li>');
+        top.hasOpenLi = false;
+      }
+    }
+
+    while (stack.length < targetDepth - 1) {
+      parts.push('<ul><li>');
+      stack.push({ tag: 'ul', listId: -1, hasOpenLi: true });
+    }
+    if (stack.length < targetDepth) {
       const startAttr =
-        tag === 'ol' && stack.length === targetDepth - 1 && item.startNumber !== undefined && item.startNumber !== 1
-          ? ` start="${item.startNumber}"`
-          : '';
+        tag === 'ol' && item.startNumber !== undefined && item.startNumber !== 1 ? ` start="${item.startNumber}"` : '';
       parts.push(`<${tag}${startAttr}>`);
-      stack.push({ tag, ...(item.startNumber === undefined ? {} : { start: item.startNumber }) });
+      stack.push({ tag, listId: item.listId, hasOpenLi: false });
     }
-    parts.push(`<li>${renderRunsHtml(item.runs)}</li>`);
+
+    const current = stack.at(-1);
+    parts.push(`<li>${renderRunsHtml(item.runs)}`);
+    if (current) current.hasOpenLi = true;
   }
+
   while (stack.length > 0) {
-    parts.push(`</${stack.pop()?.tag}>`);
+    closeTop();
   }
   return parts.join('');
 }
@@ -1048,7 +1102,8 @@ function emitListBlock(
   if (hasExplicitStart) {
     // Google Docs `createParagraphBullets` always starts numbering at 1; render
     // list trees with a non-1 start using each item's real ordinal and indentation.
-    const markerOf = (item: ListEntry): string => (item.ordered ? `${item.ordinal ?? 1}. ` : '• ');
+    const markerOf = (item: ListEntry): string =>
+      item.continuation ? '' : item.ordered ? `${item.ordinal ?? 1}. ` : '• ';
     const lines = items.map((item) => `${markerOf(item)}${runsText(item.runs)}`);
     const fullText = lines.join('\n') + (needsTrailingNewline ? '\n' : '');
     if (fullText.length === 0) return;
@@ -1079,7 +1134,9 @@ function emitListBlock(
     return;
   }
 
-  const lines = items.map((item) => `${'\t'.repeat(item.depth)}${runsText(item.runs)}`);
+  const lines = items.map((item) =>
+    item.continuation ? runsText(item.runs) : `${'\t'.repeat(item.depth)}${runsText(item.runs)}`,
+  );
   const fullText = lines.join('\n') + (needsTrailingNewline ? '\n' : '');
   if (fullText.length === 0) return;
 
@@ -1104,13 +1161,13 @@ function emitListBlock(
 
   let cursor = baseIndex;
   for (const item of items) {
-    const contentStart = cursor + item.depth;
+    const contentStart = cursor + (item.continuation ? 0 : item.depth);
     pushInlineStyleRequests(item.runs, contentStart, tabId, undefined, requests);
     cursor = contentStart + runsText(item.runs).length + 1; // +1 for newline
   }
 
   // First createParagraphBullets call converts all leading \t into nesting levels
-  // and strips them across the whole contiguous list.
+  // and strips them across the whole contiguous list, giving root items one shared listId.
   const rootPreset = items[0]?.ordered ? 'NUMBERED_DECIMAL_ALPHA_ROMAN' : 'BULLET_DISC_CIRCLE_SQUARE';
   requests.push({
     createParagraphBullets: {
@@ -1119,37 +1176,78 @@ function emitListBlock(
     },
   });
 
-  // If mixed ordered/unordered sublists exist, override each differing run using
-  // post-strip offsets (leading \t characters have now been removed).
-  const rootOrdered = Boolean(items[0]?.ordered);
+  // Compute post-strip paragraph ranges (every leading \t has been removed).
+  const strippedItems: Array<{ readonly item: ListEntry; readonly start: number; readonly end: number }> = [];
   let strippedCursor = baseIndex;
-  let runStart: number | undefined;
-  let runOrdered: boolean | undefined;
-  const flushOverride = (end: number): void => {
-    if (runStart === undefined || runOrdered === undefined || runOrdered === rootOrdered) return;
+  for (const item of items) {
+    const end = strippedCursor + runsText(item.runs).length + 1;
+    strippedItems.push({ item, start: strippedCursor, end });
+    strippedCursor = end;
+  }
+
+  // If mixed ordered/unordered sublists exist, re-insert each differing run's leading \t
+  // characters right before calling createParagraphBullets so Google Docs preserves nesting
+  // depth instead of flattening the run to level 0, then immediately strips those tabs back out.
+  const rootOrdered = Boolean(items[0]?.ordered);
+  const overrideRuns: Array<{
+    readonly ordered: boolean;
+    readonly entries: Array<{ readonly item: ListEntry; readonly start: number; readonly end: number }>;
+  }> = [];
+  for (const entry of strippedItems) {
+    if (entry.item.continuation || entry.item.ordered === rootOrdered) {
+      continue;
+    }
+    const prev = overrideRuns.at(-1);
+    const prevLast = prev?.entries.at(-1);
+    if (prev && prevLast && prev.ordered === entry.item.ordered && prevLast.end === entry.start) {
+      prev.entries.push(entry);
+    } else {
+      overrideRuns.push({ ordered: entry.item.ordered, entries: [entry] });
+    }
+  }
+  for (let i = overrideRuns.length - 1; i >= 0; i -= 1) {
+    const run = overrideRuns[i];
+    if (!run || run.entries.length === 0) continue;
+    let addedTabs = 0;
+    for (let j = run.entries.length - 1; j >= 0; j -= 1) {
+      const entry = run.entries[j];
+      if (!entry || entry.item.depth <= 0) continue;
+      requests.push({
+        insertText: {
+          location: location(entry.start, tabId),
+          text: '\t'.repeat(entry.item.depth),
+        },
+      });
+      addedTabs += entry.item.depth;
+    }
+    const runStart = run.entries[0]!.start;
+    const runEnd = run.entries.at(-1)!.end + addedTabs;
     requests.push({
       createParagraphBullets: {
-        range: range(runStart, end, tabId),
-        bulletPreset: runOrdered ? 'NUMBERED_DECIMAL_ALPHA_ROMAN' : 'BULLET_DISC_CIRCLE_SQUARE',
+        range: range(runStart, runEnd, tabId),
+        bulletPreset: run.ordered ? 'NUMBERED_DECIMAL_ALPHA_ROMAN' : 'BULLET_DISC_CIRCLE_SQUARE',
       },
     });
-    runStart = undefined;
-    runOrdered = undefined;
-  };
-  for (const item of items) {
-    const itemEnd = strippedCursor + runsText(item.runs).length + 1;
-    if (item.ordered !== rootOrdered) {
-      if (runStart === undefined || runOrdered !== item.ordered) {
-        flushOverride(strippedCursor);
-        runStart = strippedCursor;
-        runOrdered = item.ordered;
-      }
-    } else {
-      flushOverride(strippedCursor);
-    }
-    strippedCursor = itemEnd;
   }
-  flushOverride(strippedCursor);
+
+  // Continuation blocks inside a list item stay unbulleted and indented to their parent's depth.
+  for (const entry of strippedItems) {
+    if (!entry.item.continuation) continue;
+    const indent = (entry.item.depth + 1) * 18;
+    requests.push({
+      deleteParagraphBullets: { range: range(entry.start, entry.end, tabId) },
+    });
+    requests.push({
+      updateParagraphStyle: {
+        range: range(entry.start, entry.end, tabId),
+        paragraphStyle: baseParagraphStyle({
+          indentStart: { magnitude: indent, unit: 'PT' },
+          indentFirstLine: { magnitude: indent, unit: 'PT' },
+        }),
+        fields: FULL_PARAGRAPH_STYLE_FIELDS,
+      },
+    });
+  }
 }
 
 /**
