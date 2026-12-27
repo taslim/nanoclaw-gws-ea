@@ -387,6 +387,7 @@ export function syncSharedSkillLinks(
     }
 
     for (const skill of desiredSkills) {
+      const target = `/app/skills/${skill}`;
       let entry: fs.Stats | undefined;
       try {
         entry = skillsDir.lstat(skill);
@@ -394,8 +395,13 @@ export function syncSharedSkillLinks(
         /* missing */
       }
       if (!entry) {
-        skillsDir.symlink(`/app/skills/${skill}`, skill);
-      } else if (!entry.isSymbolicLink() && warnOnConflict) {
+        skillsDir.symlink(target, skill);
+      } else if (entry.isSymbolicLink()) {
+        if (skillsDir.readlink(skill) !== target) {
+          skillsDir.unlink(skill);
+          skillsDir.symlink(target, skill);
+        }
+      } else if (warnOnConflict) {
         log.warn(
           'Shared skill not symlinked: real entry occupies the path (template overlay or stale pre-refactor copy)',
           { skill, path: path.join(skillsPath, skill) },
