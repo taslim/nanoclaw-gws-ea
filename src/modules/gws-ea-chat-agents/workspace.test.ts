@@ -53,6 +53,7 @@ import { GoogleApiError } from '../gws-ea-inbox/gmail-api.js';
 import { JOB_DOCUMENT_ACTIONS } from './docs.js';
 import { jobDocumentsMigration, jobFilesMigration } from './docs-migration.js';
 import { ensureJobsRootFolder } from './workspace-folders.js';
+import { assertOutsideFileReadable, checkWorkspaceExportQuota, registerFilePrivacyReader } from './workspace-policy.js';
 
 let drive: FakeDrive;
 let job: Session;
@@ -1003,4 +1004,185 @@ it('upgrades legacy dogfood job document tables cleanly, preserves old-fingerpri
   expect(
     refused(await request(job, 'workspace_share', { file: legacyDoc.id, audience: 'anyone', role: 'writer' })),
   ).toContain('version history');
+});
+
+it('enforces affirmative principal access and cross-job isolation on outside-file reads in principal-only chats (Codex P0 #1)', async () => {
+  // Switch chat to principal-only.
+  await refreshChatRoster('launch', [{ key: 'whatsapp:11', isPrincipal: true }]);
+
+  // An unshared file in the assistant's Drive must NOT be readable by a principal-only chat!
+  const privateToAssistant = await drive.createFile({
+    name: 'Assistant Internal',
+    mimeType: 'application/vnd.google-apps.document',
+  });
+  await expect(
+    assertOutsideFileReadable({
+      drive,
+      fileId: privateToAssistant.id,
+      kind: 'doc',
+      chatId: 'launch',
+      agentGroupId: 'job',
+    }),
+  ).rejects.toThrow(/principal has access/u);
+
+  // A responder-only (view='published') permission on an outside form does NOT grant full form_read access (M9).
+  const publishedOnlyForm = await drive.createFile({
+    name: 'Responder Only Form',
+    mimeType: 'application/vnd.google-apps.form',
+  });
+  await drive.createPermission(publishedOnlyForm.id, {
+    type: 'user',
+    emailAddress: 'principal@example.com',
+    role: 'reader',
+    view: 'published',
+  });
+  await expect(
+    assertOutsideFileReadable({
+      drive,
+      fileId: publishedOnlyForm.id,
+      kind: 'form',
+      chatId: 'launch',
+      agentGroupId: 'job',
+    }),
+  ).rejects.toThrow(/principal has access/u);
+
+  // Sharing it explicitly with the pinned principal permits reading.
+  await drive.createPermission(privateToAssistant.id, {
+    type: 'user',
+    emailAddress: 'principal@example.com',
+    role: 'reader',
+  });
+  await expect(
+    assertOutsideFileReadable({
+      drive,
+      fileId: privateToAssistant.id,
+      kind: 'doc',
+      chatId: 'launch',
+      agentGroupId: 'job',
+    }),
+  ).resolves.toBeUndefined();
+
+  // A file belonging to ANOTHER job is ALWAYS rejected even if shared with the principal!
+  const now = new Date().toISOString();
+  await createAgentGroup({
+    id: 'other-job',
+    name: 'Other Job',
+    folder: 'other-job',
+    agent_provider: null,
+    created_at: now,
+  });
+  await createMessagingGroup({
+    id: 'other-chat',
+    channel_type: 'whatsapp',
+    instance: 'whatsapp',
+    platform_id: 'other@g.us',
+    name: 'Other',
+    is_group: 1,
+    unknown_sender_policy: 'public',
+    created_at: now,
+  });
+  await getDb().run(
+    "INSERT INTO gws_ea_chats(messaging_group_id,state,serving_agent_group_id,principal_present,created_at,updated_at) VALUES('other-chat','job','other-job',1,?,?)",
+    now,
+    now,
+  );
+  await getDb().run(
+    "INSERT INTO gws_ea_job_agents(agent_group_id,messaging_group_id,state,created_at,updated_at) VALUES('other-job','other-chat','active',?,?)",
+    now,
+    now,
+  );
+  await getDb().run(
+    "INSERT INTO gws_ea_job_files(file_id,agent_group_id,kind,title,had_chat_cleared_content,created_at) VALUES(?,'other-job','doc','Secret',0,?)",
+    privateToAssistant.id,
+    now,
+  );
+  await expect(
+    assertOutsideFileReadable({
+      drive,
+      fileId: privateToAssistant.id,
+      kind: 'doc',
+      chatId: 'launch',
+      agentGroupId: 'job',
+    }),
+  ).rejects.toThrow(/belongs to another job/u);
+});
+
+it('grants named Form responders view=published reader access with responderUrl and blocks Form collaborator roles (Codex P0 #5)', async () => {
+  const formFile = await drive.createFile({
+    name: 'RSVP Form',
+    mimeType: 'application/vnd.google-apps.form',
+  });
+  const now = new Date().toISOString();
+  await getDb().run(
+    "INSERT INTO gws_ea_job_files(file_id,agent_group_id,kind,title,had_chat_cleared_content,created_at) VALUES(?,'job','form','RSVP Form',0,?)",
+    formFile.id,
+    now,
+  );
+  registerFilePrivacyReader('form', async () => ({
+    texts: ['RSVP Form', 'Will you attend?'],
+    revision: 'f1',
+    responderUrl: `https://docs.google.com/forms/d/e/${formFile.id}/viewform`,
+  }));
+
+  // Collaborator roles (writer/commenter) are refused on Forms so respondent submissions stay protected.
+  expect(
+    refused(
+      await request(job, 'workspace_share', {
+        file: formFile.id,
+        audience: 'emails',
+        emails: ['investor@external.example'],
+        role: 'writer',
+      }),
+    ),
+  ).toContain('responder access (reader only)');
+
+  // Named email responder share uses view='published' and returns responderUrl.
+  const shared = accepted(
+    await request(job, 'workspace_share', {
+      file: formFile.id,
+      audience: 'emails',
+      emails: ['investor@external.example'],
+      role: 'reader',
+    }),
+  );
+  expect(shared.url).toBe(`https://docs.google.com/forms/d/e/${formFile.id}/viewform`);
+  expect(
+    (await drive.listPermissions(formFile.id)).some(
+      (p) =>
+        p.type === 'user' &&
+        p.emailAddress === 'investor@external.example' &&
+        p.role === 'reader' &&
+        p.view === 'published',
+    ),
+  ).toBe(true);
+});
+
+it('tracks PDF and thumbnail counts independently while enforcing one shared cumulative byte quota', async () => {
+  const now = new Date().toISOString();
+  for (let i = 0; i < 10; i += 1) {
+    await getDb().run(
+      `INSERT INTO gws_ea_job_file_requests(session_id,request_id,action,state,fingerprint,file_id,result_json,created_at)
+       VALUES(?,?,'export_pdf','done',?,?,?,?)`,
+      job.id,
+      `thumb-${i}`,
+      `fp-thumb-${i}`,
+      'deck-1',
+      JSON.stringify({ file: 'deck-1', slide_id: `s-${i}`, bytes: 1024 }),
+      now,
+    );
+  }
+  // 10 thumbnails do NOT exhaust the 10-PDF count limit.
+  await expect(
+    checkWorkspaceExportQuota(job, { kind: 'pdf', maxCount: 10, maxTotalBytes: 50_000, label: 'PDF exports' }),
+  ).resolves.toBeUndefined();
+  // But shared cumulative bytes across thumbnails + incoming PDF still enforce the byte cap!
+  await expect(
+    checkWorkspaceExportQuota(job, {
+      kind: 'pdf',
+      incomingBytes: 45_000,
+      maxCount: 10,
+      maxTotalBytes: 50_000,
+      label: 'PDF exports',
+    }),
+  ).rejects.toThrow(/cumulative PDF exports size limit/u);
 });

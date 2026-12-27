@@ -3,14 +3,25 @@
  * file-kind privacy-snapshot registry for `chat-job` Workspace operations.
  */
 import { forbidden } from '../../cli/delivery-action.js';
+import { getDb } from '../../db/connection.js';
+import { isRecord } from '../../gws-ea/validation.js';
+import type { Session } from '../../types.js';
 import { artifactAudienceForMembers, hasArtifactLinks } from '../gws-ea-artifacts/links.js';
+import { getChat } from '../gws-ea-chats/db.js';
 import { listChatMembers, type ChatMember } from '../gws-ea-chats/roster.js';
 import { checkOutbound } from '../gws-ea-privacy/outbound.js';
 import { assistantOwnAddresses, getGwsEaProfile, loadPrincipalRecognizer } from '../gws-ea-profile/db.js';
 import type { DriveApi, DriveComment } from '../gws-ea-workspace/drive-api.js';
 import { checkLinksOpenable, LinkCheckUnavailableError, LINKS_UNCHECKED } from '../gws-ea-workspace/link-access.js';
 import { googleLinksIn } from '../gws-ea-workspace/links.js';
-import { getJobFolderRow, isActivePermission, type JobFileKind, type JobFolderRow } from './workspace-folders.js';
+import { probeLink, ProbeUnavailableError } from '../gws-ea-workspace/probe.js';
+import {
+  canonicalFileUrl,
+  getJobFolderRow,
+  isActivePermission,
+  type JobFileKind,
+  type JobFolderRow,
+} from './workspace-folders.js';
 
 export type EffectiveAudience =
   | { readonly kind: 'chat' }
@@ -20,6 +31,10 @@ export type EffectiveAudience =
 export interface FilePrivacySnapshot {
   readonly texts: readonly string[];
   readonly revision?: string;
+  /** Published responder URL for Google Forms (returned instead of `/edit` on responder shares). */
+  readonly responderUrl?: string;
+  /** Whether a Google Form is currently published (used to warn on responder shares). */
+  readonly isPublished?: boolean;
 }
 
 export type FilePrivacyReader = (fileId: string) => Promise<FilePrivacySnapshot>;
@@ -61,7 +76,168 @@ export async function readFilePrivacySnapshot(
   return {
     texts: [...content.texts, ...comments.flatMap(commentTexts)],
     ...(content.revision === undefined ? {} : { revision: content.revision }),
+    ...(content.responderUrl === undefined ? {} : { responderUrl: content.responderUrl }),
+    ...(content.isPublished === undefined ? {} : { isPublished: content.isPublished }),
   };
+}
+
+/**
+ * Verifies a job agent may read (or copy as a template) an outside Google Workspace file
+ * that was not created by this job.
+ *
+ * - Always rejects files belonging to another job (cross-job isolation).
+ * - When non-principal chat members are present, requires main-supplied emails and checks
+ *   that every non-principal member can open the file.
+ * - In principal-only chats, affirmatively verifies that the chat's allowed principal email(s)
+ *   or public access can open the file in Drive — never treating an empty non-principal list
+ *   as blanket access to the assistant's Drive.
+ */
+export async function assertOutsideFileReadable(input: {
+  readonly drive: DriveApi;
+  readonly fileId: string;
+  readonly kind: JobFileKind;
+  readonly chatId: string;
+  readonly agentGroupId: string;
+}): Promise<void> {
+  const ownerRow = await getDb().get<{ agent_group_id: string }>(
+    'SELECT agent_group_id FROM gws_ea_job_files WHERE file_id=?',
+    input.fileId,
+  );
+  if (ownerRow && ownerRow.agent_group_id !== input.agentGroupId) {
+    throw forbidden('That file belongs to another job and cannot be opened from this chat.');
+  }
+
+  const members = await listChatMembers(input.chatId);
+  const nonPrincipals = members.filter((member) => member.is_principal !== 1);
+  if (nonPrincipals.length > 0) {
+    const recipients = memberEmails(members);
+    await checkLinksForRecipients([canonicalFileUrl(input.fileId, input.kind)], recipients);
+    return;
+  }
+
+  // Principal-only chat: affirmatively prove the file is readable by the chat's principal or publicly.
+  const folder = await getJobFolderRow(input.agentGroupId);
+  const chat = await getChat(input.chatId);
+  const principal = await loadPrincipalRecognizer();
+  const allowedPrincipalEmails = new Set(
+    (folder && folder.state !== 'legacy' && folder.principal_email !== null
+      ? [folder.principal_email]
+      : chat?.principal_email
+        ? [chat.principal_email]
+        : principal.listed
+    ).map((email) => email.toLowerCase()),
+  );
+  if (allowedPrincipalEmails.size === 0) {
+    throw forbidden('Cannot verify principal access to this outside file; ask main to check Drive permissions.');
+  }
+
+  const file = await input.drive.getFile(input.fileId);
+  if (!file || file.trashed === true) {
+    throw forbidden('That file could not be opened in Google Drive. Ask main if it needs to be shared.');
+  }
+
+  const allowedPermIds = new Set(
+    (await Promise.all([...allowedPrincipalEmails].map((email) => input.drive.permissionId(email)))).filter(
+      (id): id is string => id !== undefined,
+    ),
+  );
+  const matchesPrincipalUser = (user: { readonly emailAddress?: string; readonly permissionId?: string }): boolean =>
+    (user.permissionId !== undefined && allowedPermIds.has(user.permissionId)) ||
+    (user.emailAddress !== undefined && allowedPrincipalEmails.has(user.emailAddress.toLowerCase()));
+
+  if (file.canShare === true) {
+    const permissions = (await input.drive.listPermissions(input.fileId)).filter((permission) =>
+      isActivePermission(permission),
+    );
+    const allowed = permissions.some((permission) => {
+      if (permission.view === 'published') return false;
+      if (permission.type === 'anyone') return true;
+      if (permission.type !== 'user') return false;
+      return (
+        allowedPermIds.has(permission.id) ||
+        (permission.emailAddress !== undefined && allowedPrincipalEmails.has(permission.emailAddress.toLowerCase()))
+      );
+    });
+    if (!allowed) {
+      throw forbidden(
+        'Cannot verify that the principal has access to this outside file in Google Drive. Ask main to share it first.',
+      );
+    }
+    return;
+  }
+
+  if (
+    (file.owners !== undefined && file.owners.some(matchesPrincipalUser)) ||
+    (file.sharingUser !== undefined && matchesPrincipalUser(file.sharingUser))
+  ) {
+    return;
+  }
+
+  try {
+    const probed = await probeLink({
+      url: canonicalFileUrl(input.fileId, input.kind),
+      form: input.kind === 'form',
+    });
+    if (probed === 'opens') return;
+  } catch (error) {
+    if (error instanceof ProbeUnavailableError) throw forbidden(LINKS_UNCHECKED);
+    throw error;
+  }
+
+  throw forbidden(
+    'Cannot verify that the principal has access to this outside file in Google Drive. Ask main to share it first.',
+  );
+}
+
+export const MAX_SESSION_WORKSPACE_EXPORTS = 25;
+export const MAX_SESSION_WORKSPACE_EXPORT_BYTES = 50 * 1024 * 1024;
+
+/**
+ * Shared per-session quota check across staged PDFs and Slide thumbnails.
+ * Call both before downloading (count + existing bytes) and after downloading with `incomingBytes`
+ * so a session can never overshoot the cumulative byte limit by a full export.
+ */
+export async function checkWorkspaceExportQuota(
+  session: Session,
+  options: {
+    readonly kind?: 'pdf' | 'thumbnail';
+    readonly incomingBytes?: number;
+    readonly maxCount?: number;
+    readonly maxTotalBytes?: number;
+    readonly label?: string;
+  } = {},
+): Promise<void> {
+  const maxCount = options.maxCount ?? MAX_SESSION_WORKSPACE_EXPORTS;
+  const maxTotalBytes = options.maxTotalBytes ?? MAX_SESSION_WORKSPACE_EXPORT_BYTES;
+  const label = options.label ?? 'Workspace exports';
+  const rows = await getDb().all<{ result_json: string }>(
+    "SELECT result_json FROM gws_ea_job_file_requests WHERE session_id=? AND action='export_pdf' AND state='done' AND result_json IS NOT NULL",
+    session.id,
+  );
+  let matchingCount = 0;
+  let totalBytes = 0;
+  for (const row of rows) {
+    const parsed: unknown = JSON.parse(row.result_json);
+    if (!isRecord(parsed)) continue;
+    const isThumbnail = typeof parsed.slide_id === 'string';
+    if (
+      options.kind === undefined ||
+      (options.kind === 'thumbnail' && isThumbnail) ||
+      (options.kind === 'pdf' && !isThumbnail)
+    ) {
+      matchingCount += 1;
+    }
+    if (typeof parsed.bytes === 'number' && Number.isFinite(parsed.bytes)) {
+      totalBytes += parsed.bytes;
+    }
+  }
+  if (matchingCount >= maxCount) {
+    throw forbidden(`This session has reached its limit of ${maxCount} ${label}.`);
+  }
+  const incoming = options.incomingBytes ?? 0;
+  if (incoming === 0 ? totalBytes >= maxTotalBytes : totalBytes + incoming > maxTotalBytes) {
+    throw forbidden(`This session has reached its cumulative ${label} size limit.`);
+  }
 }
 
 export function memberEmails(members: readonly ChatMember[], includePrincipal = false): string[] {

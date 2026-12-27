@@ -307,6 +307,9 @@ describe('the Google services agents reach', () => {
   it("holds Drive for the host's own use with the same scope agents' Calendar credential carries", () => {
     expect(HOST_GOOGLE_SERVICES['drive-host']).toEqual({ scopes: [DRIVE] });
     expect(HOST_GOOGLE_SERVICES['calendar-host']).toEqual({ scopes: AGENT_GOOGLE_SERVICES.calendar.scopes });
+    expect(HOST_GOOGLE_SERVICES['sheets-host']).toEqual({ scopes: AGENT_GOOGLE_SERVICES.sheets.scopes });
+    expect(HOST_GOOGLE_SERVICES['forms-host']).toEqual({ scopes: AGENT_GOOGLE_SERVICES.forms.scopes });
+    expect(HOST_GOOGLE_SERVICES['slides-host']).toEqual({ scopes: AGENT_GOOGLE_SERVICES.slides.scopes });
   });
 
   it('gives Chat to the host alone, with the narrowest scopes covering what the assistant does there', () => {

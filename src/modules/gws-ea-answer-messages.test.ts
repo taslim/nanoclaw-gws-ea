@@ -182,6 +182,51 @@ const REVIEWED: Readonly<Record<string, Review>> = {
     kind: 'rendered',
     reason: 'the message gives the staged PDF path inside /workspace/inbox/ and its byte length',
   },
+  'gws-ea-chat-agents/sheets.ts answer: file, sheets, url': {
+    kind: 'rendered',
+    reason: 'the message gives the created spreadsheet id, its canonical URL, and every tab title and sheet_id',
+  },
+  'gws-ea-chat-agents/sheets.ts answer: file, mode, updated_cells, updated_columns, updated_range, updated_rows': {
+    kind: 'rendered',
+    reason:
+      "the message states whether rows were updated or appended, the updated range, row count and cell count; file and mode echo the agent's input",
+  },
+  'gws-ea-chat-agents/sheets.ts answer: applied, file, sheet, sheet_id': {
+    kind: 'rendered',
+    reason: 'the message gives the applied operation count, tab title, and sheet_id',
+  },
+  'gws-ea-chat-agents/sheets.ts answer: ...(resolvedSheetId === undefined ? {} : { sheet_id: resolvedSheetId }), ...(resolvedTitle === undefined ? {} : { title: resolvedTitle }), file, operation':
+    {
+      kind: 'rendered',
+      reason: 'the message states the tab operation, tab title, and sheet_id',
+    },
+  'gws-ea-chat-agents/forms.ts answer: file, responder_url, revision, url': {
+    kind: 'rendered',
+    reason: 'the message gives the created form id, edit URL, responder link when present, and revision',
+  },
+  'gws-ea-chat-agents/forms.ts answer: file, revision': {
+    kind: 'rendered',
+    reason: 'the message confirms the applied edit count on the form id and reports the new revision',
+  },
+  'gws-ea-chat-agents/forms.ts answer: file, is_accepting_responses, is_published, public_responders, responder_url': {
+    kind: 'rendered',
+    reason: 'the message reports the publish state, response acceptance, public responder access, and responder link',
+  },
+  'gws-ea-chat-agents/slides.ts answer: ...(revision === undefined ? {} : { revision }), file, url': {
+    kind: 'rendered',
+    reason: 'the message gives the created presentation id, optional revision, and canonical URL',
+  },
+  'gws-ea-chat-agents/slides.ts answer: ...(nextRevision === undefined ? {} : { revision: nextRevision }), file, operations':
+    {
+      kind: 'rendered',
+      reason: 'the message states the updated presentation id, operation count, and returned revision',
+    },
+  'gws-ea-chat-agents/slides.ts answer: ...(rendered.height === undefined ? {} : { height: rendered.height }), ...(rendered.width === undefined ? {} : { width: rendered.width }), bytes, file, path, sha256, slide_id':
+    {
+      kind: 'rendered',
+      reason:
+        'the message states the slide id, presentation id, staged PNG path inside /workspace/inbox/, byte length, and dimensions',
+    },
   'gws-ea-chats/bridge.ts handoff: chat': {
     kind: 'host-only',
     reason: "the chat id is main's own input; the message confirms the handoff",

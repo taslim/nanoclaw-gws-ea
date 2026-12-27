@@ -34,6 +34,8 @@ export interface DriveFile {
   readonly canShare?: boolean;
   readonly modifiedTime?: string;
   readonly lastModifyingUser?: DriveUser;
+  /** Monotonically increasing server-side version counter returned by Drive v3. */
+  readonly version?: string;
 }
 
 export interface DriveCommentReply {
@@ -92,7 +94,7 @@ export interface DrivePermission {
 export type ShareRole = 'reader' | 'commenter' | 'writer';
 
 export type CreatePermissionInput =
-  | { readonly type?: 'user'; readonly emailAddress: string; readonly role: ShareRole }
+  | { readonly type?: 'user'; readonly emailAddress: string; readonly role: ShareRole; readonly view?: 'published' }
   | { readonly type: 'anyone'; readonly role: ShareRole; readonly view?: 'published' };
 
 /** Google Drive's hard `files.export` payload cap (10 MB). */
@@ -216,6 +218,7 @@ function toFile(value: unknown): DriveFile {
     ...canShare,
     ...textField(value, 'modifiedTime'),
     ...(lastModifyingUser === undefined ? {} : { lastModifyingUser }),
+    ...textField(value, 'version'),
   };
 }
 
@@ -331,7 +334,7 @@ function toComment(value: unknown): DriveComment[] {
 const DRIVE = 'https://www.googleapis.com/drive/v3';
 const DRIVE_V2 = 'https://www.googleapis.com/drive/v2';
 const FILE_FIELDS =
-  'id,name,mimeType,trashed,parents,owners(emailAddress,permissionId),sharingUser(emailAddress,permissionId),sharedWithMeTime,capabilities(canShare),modifiedTime,lastModifyingUser(emailAddress,permissionId)';
+  'id,name,mimeType,trashed,parents,owners(emailAddress,permissionId),sharingUser(emailAddress,permissionId),sharedWithMeTime,capabilities(canShare),modifiedTime,lastModifyingUser(emailAddress,permissionId),version';
 const REPLY_FIELDS = 'id,content,htmlContent,deleted,action,modifiedTime,assigneeEmailAddress,mentionedEmailAddresses';
 const COMMENT_FIELDS = `id,content,htmlContent,quotedFileContent(mimeType,value),replies(${REPLY_FIELDS}),resolved,createdTime,modifiedTime,assigneeEmailAddress,mentionedEmailAddresses`;
 const PERMISSION_FIELDS =
@@ -448,10 +451,21 @@ export function createDriveApi(options: GoogleClientOptions): DriveApi {
         });
         return toPermission(payload);
       }
+      if (input.view === 'published' && input.role !== 'reader') {
+        throw new Error('Published view permissions require role=reader');
+      }
       const payload = await googleJson(
         options,
         fileUrl(fileId, '/permissions', { sendNotificationEmail: 'false', fields: PERMISSION_FIELDS }),
-        { method: 'POST', body: { type: 'user', role: input.role, emailAddress: input.emailAddress } },
+        {
+          method: 'POST',
+          body: {
+            type: 'user',
+            role: input.role,
+            emailAddress: input.emailAddress,
+            ...(input.view === undefined ? {} : { view: input.view }),
+          },
+        },
       );
       return toPermission(payload);
     },

@@ -80,7 +80,7 @@ describe('the Drive client', () => {
     expect(request.url.origin).toBe('https://www.googleapis.com');
     expect(request.url.pathname).toBe('/drive/v3/files/folder-1');
     expect(request.url.searchParams.get('fields')).toBe(
-      'id,name,mimeType,trashed,parents,owners(emailAddress,permissionId),sharingUser(emailAddress,permissionId),sharedWithMeTime,capabilities(canShare),modifiedTime,lastModifyingUser(emailAddress,permissionId)',
+      'id,name,mimeType,trashed,parents,owners(emailAddress,permissionId),sharingUser(emailAddress,permissionId),sharedWithMeTime,capabilities(canShare),modifiedTime,lastModifyingUser(emailAddress,permissionId),version',
     );
     expect(request.url.searchParams.get('supportsAllDrives')).toBe('true');
     expect(request.headers.authorization).toBe('Bearer host-drive-token');
@@ -144,7 +144,7 @@ describe('the Drive client', () => {
     expect(folder.url.searchParams.get('ignoreDefaultVisibility')).toBeNull();
     expect(document.url.searchParams.get('ignoreDefaultVisibility')).toBe('true');
     expect(folder.url.searchParams.get('fields')).toBe(
-      'id,name,mimeType,trashed,parents,owners(emailAddress,permissionId),sharingUser(emailAddress,permissionId),sharedWithMeTime,capabilities(canShare),modifiedTime,lastModifyingUser(emailAddress,permissionId)',
+      'id,name,mimeType,trashed,parents,owners(emailAddress,permissionId),sharingUser(emailAddress,permissionId),sharedWithMeTime,capabilities(canShare),modifiedTime,lastModifyingUser(emailAddress,permissionId),version',
     );
     expect(folder.body).toEqual({ name: 'Morgan Ellery · Juno', mimeType: FOLDER_MIME_TYPE });
     expect(document.body).toEqual({
@@ -232,6 +232,27 @@ describe('the Drive client', () => {
     expect(request.url.pathname).toBe('/drive/v3/files/folder-1/permissions');
     expect(request.url.searchParams.get('sendNotificationEmail')).toBe('false');
     expect(request.body).toEqual({ type: 'user', role: 'writer', emailAddress: 'morgan.fixture@gmail.com' });
+
+    await api.createPermission('form-1', {
+      type: 'user',
+      emailAddress: 'mira@acme.example',
+      role: 'reader',
+      view: 'published',
+    });
+    expect(requests[1].body).toEqual({
+      type: 'user',
+      role: 'reader',
+      emailAddress: 'mira@acme.example',
+      view: 'published',
+    });
+    await expect(
+      api.createPermission('form-1', {
+        type: 'user',
+        emailAddress: 'mira@acme.example',
+        role: 'writer',
+        view: 'published',
+      }),
+    ).rejects.toThrow(/role=reader/u);
   });
 
   it('removes a permission, says when it was already gone, and never reads a refusal as gone', async () => {
