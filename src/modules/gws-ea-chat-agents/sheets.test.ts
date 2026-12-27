@@ -1499,3 +1499,35 @@ it('catches numeric private values hidden by ;;; format, names formula locations
     ),
   ).toContain('formula prefix');
 });
+
+it('grows the initial tab grid before >1000-row creates and refuses recovery when unrelated data exists in row 1', async () => {
+  // Grow grid beyond default 1,000 rows before writing initial data
+  const bigRows = Array.from({ length: 1005 }, (_, i) => [`Item ${i + 1}`, i + 1]);
+  const big = accepted(
+    await request(job, 'sheet_create', {
+      title: 'Big Ledger',
+      headers: ['Item', 'Amount'],
+      rows: bigRows,
+      polish: false,
+    }),
+  );
+  const bigSheet = spreadsheets.get(String(big.file))!;
+  expect(
+    bigSheet.batchRequests.some((req) => {
+      const upd = req.updateSheetProperties as
+        { properties?: { gridProperties?: { rowCount?: number } }; fields?: string } | undefined;
+      return upd?.fields === 'gridProperties.rowCount' && upd.properties?.gridProperties?.rowCount === 1006;
+    }),
+  ).toBe(true);
+  expect(bigSheet.tabs[0]!.rows).toHaveLength(1006);
+
+  // Recovery refuses when row 1 holds unrelated data instead of silently skipping the requested rows
+  failCreateAfterDrivePost = true;
+  const reqFields = { title: 'Recovered Check', headers: ['Name', 'Score'], rows: [['Alice', 10]], polish: false };
+  expect((await request(job, 'sheet_create', reqFields, 'rec-mismatch')).ok).toBe(false);
+  const recoveredId = [...spreadsheets.keys()].find((id) => spreadsheets.get(id)?.title === 'Recovered Check')!;
+  spreadsheets.get(recoveredId)!.tabs[0]!.rows.push(['Principal Note']);
+  loseAnswer(job, 'rec-mismatch');
+  expect(refused(await request(job, 'sheet_create', reqFields, 'rec-mismatch'))).toContain('different data');
+  expect(spreadsheets.get(recoveredId)!.tabs[0]!.rows).toEqual([['Principal Note']]);
+});

@@ -63,6 +63,7 @@ interface FakeSlideElement {
   objectId: string;
   kind: 'shape' | 'table' | 'image';
   text?: string;
+  hasAutoText?: boolean;
   placeholderType?: string;
   tableCells?: (string | null)[][];
   tableMerges?: FakeTableMerge[];
@@ -137,8 +138,18 @@ function ensureTrailingNewline(value: string | undefined): string {
   return value.endsWith('\n') ? value : `${value}\n`;
 }
 
-function googleTextJson(value: string | undefined): { textElements: Record<string, unknown>[] } {
+function googleTextJson(value: string | undefined, hasAutoText = false): { textElements: Record<string, unknown>[] } {
   const content = ensureTrailingNewline(value);
+  if (hasAutoText) {
+    const endIndex = 1 + content.length;
+    return {
+      textElements: [
+        { endIndex, paragraphMarker: {} },
+        { startIndex: 0, endIndex: 1, autoText: { type: 'SLIDE_NUMBER', content: '1' } },
+        { startIndex: 1, endIndex, textRun: { content } },
+      ],
+    };
+  }
   const endIndex = content.length;
   return {
     textElements: [
@@ -177,7 +188,7 @@ function toGooglePresentationJson(pres: FakePresentation): Record<string, unknow
             objectId: el.objectId,
             shape: {
               ...(el.placeholderType ? { placeholder: { type: el.placeholderType } } : {}),
-              text: googleTextJson(el.text),
+              text: googleTextJson(el.text, el.hasAutoText),
             },
           };
         }
@@ -268,13 +279,18 @@ function applyBatchUpdate(pres: FakePresentation, requests: Record<string, unkno
       };
       for (const slide of pres.slides) {
         if (scoped && !scoped.has(slide.objectId)) continue;
-        slide.notesText = swap(slide.notesText);
+        if (!scoped) {
+          slide.notesText = swap(slide.notesText);
+        }
         for (const el of slide.elements) {
           if (el.kind === 'shape') el.text = swap(el.text ?? '\n');
           if (el.kind === 'table' && el.tableCells) {
             el.tableCells = el.tableCells.map((row) => row.map((cell) => (cell === null ? null : swap(cell))));
           }
         }
+      }
+      if (!scoped && pres.masterText !== undefined) {
+        pres.masterText = swap(pres.masterText);
       }
     } else if ('duplicateObject' in req) {
       const d = req.duplicateObject as { objectId: string; objectIds?: Record<string, string> };
@@ -341,8 +357,11 @@ function applyBatchUpdate(pres: FakePresentation, requests: Record<string, unkno
             el.tableCells[d.cellLocation.rowIndex]![d.cellLocation.columnIndex] = '\n';
           } else if (el.kind === 'shape') {
             const cur = ensureTrailingNewline(el.text);
-            if (cur === '\n') throw new GoogleApiError(400, 'Cannot delete text from empty shape (only implicit \\n)');
+            if (cur === '\n' && !el.hasAutoText) {
+              throw new GoogleApiError(400, 'Cannot delete text from empty shape (only implicit \\n)');
+            }
             el.text = '\n';
+            el.hasAutoText = false;
           }
         }
       }
@@ -1786,4 +1805,209 @@ it('keeps thumbnail count separate from PDF export count (M4), checks duplicated
       ),
     ),
   ).toContain('applying replacements is unconfirmed');
+});
+
+it('simulates unscoped replacements on master/layout text for privacy in both slides_edit and slides_create', async () => {
+  await addPrivateValue({ kind: 'address', value: '42 Secret Hollow', label: 'Hollow' });
+
+  // 1) slides_edit: master holds "42 PLACEHOLDER", unscoped replace_all_text substitutes "PLACEHOLDER" -> "Secret Hollow".
+  const owned = accepted(await request(job, 'slides_create', { title: 'Master Privacy Edit Deck' }));
+  const ownedId = String(owned.file);
+  const ownedPres = presentations.get(ownedId)!;
+  ownedPres.masterText = '42 PLACEHOLDER';
+  const batchesBeforeEdit = recordedBatchRequests.length;
+  expect(
+    refused(
+      await request(job, 'slides_edit', {
+        file: ownedId,
+        revision: 'rev-1',
+        operations: [{ op: 'replace_all_text', find: 'PLACEHOLDER', replace: 'Secret Hollow' }],
+      }),
+    ),
+  ).toContain('not written or shared');
+  expect(recordedBatchRequests.length).toBe(batchesBeforeEdit);
+
+  // 2) slides_create from template: master holds "42 PLACEHOLDER", replacements substitute "PLACEHOLDER" -> "Secret Hollow".
+  const miraPermId = await drive.permissionId('mira@example.com');
+  const templateId = drive.shareWithAssistant({
+    name: 'Master Privacy Template',
+    owner: 'principal@example.com',
+    role: 'writer',
+    mimeType: PRESENTATION_MIME_TYPE,
+    access: [{ id: miraPermId!, type: 'user', role: 'reader', emailAddress: 'mira@example.com' }],
+  });
+  presentations.set(templateId, {
+    id: templateId,
+    title: 'Master Privacy Template',
+    revision: 1,
+    masterText: '42 PLACEHOLDER',
+    slides: [{ objectId: 'ms-1', notesText: '\n', elements: [{ objectId: 'me-1', kind: 'shape', text: 'Clean\n' }] }],
+  });
+  const batchesBeforeCreate = recordedBatchRequests.length;
+  expect(
+    refused(
+      await request(job, 'slides_create', {
+        title: 'Master Privacy Copy',
+        template_file: templateId,
+        replacements: { PLACEHOLDER: 'Secret Hollow' },
+      }),
+    ),
+  ).toContain('not written or shared');
+  expect(recordedBatchRequests.length).toBe(batchesBeforeCreate);
+});
+
+it('leaves speaker notes untouched during slide-scoped replace_all_text so subsequent replace_notes_text emits deleteText', async () => {
+  const created = accepted(await request(job, 'slides_create', { title: 'Scoped Notes Deck' }));
+  const fileId = String(created.file);
+  const pres = presentations.get(fileId)!;
+  pres.slides = [
+    {
+      objectId: 's1',
+      notesObjectId: 'n1',
+      notesText: 'TOKEN\n',
+      elements: [{ objectId: 'e1', kind: 'shape', text: 'TOKEN\n' }],
+    },
+  ];
+
+  accepted(
+    await request(job, 'slides_edit', {
+      file: fileId,
+      revision: 'rev-1',
+      operations: [
+        { op: 'replace_all_text', find: 'TOKEN', replace: '', slide_ids: ['s1'] },
+        { op: 'replace_notes_text', slide_id: 's1', text: 'Fresh' },
+      ],
+    }),
+  );
+
+  const batchReqs = recordedBatchRequests.at(-1)!.requests;
+  const deletedIds = batchReqs
+    .filter((r) => 'deleteText' in r)
+    .map((r) => (r.deleteText as { objectId: string }).objectId);
+  expect(deletedIds).toContain('n1');
+  expect(pres.slides[0]!.notesText).toBe('Fresh\n');
+  expect(pres.slides[0]!.elements[0]!.text).toBe('\n');
+});
+
+it('preserves hasNonTextDeletable from explicit hasAutoText after replace_all_text wipes text on an autoText shape', async () => {
+  const created = accepted(await request(job, 'slides_create', { title: 'AutoText Shape Deck' }));
+  const fileId = String(created.file);
+  const pres = presentations.get(fileId)!;
+  pres.slides = [
+    {
+      objectId: 's1',
+      notesObjectId: 'n1',
+      notesText: '\n',
+      elements: [{ objectId: 'shape-auto', kind: 'shape', text: 'TOKEN\n', hasAutoText: true }],
+    },
+  ];
+
+  accepted(
+    await request(job, 'slides_edit', {
+      file: fileId,
+      revision: 'rev-1',
+      operations: [
+        { op: 'replace_all_text', find: 'TOKEN', replace: '' },
+        { op: 'replace_element_text', object_id: 'shape-auto', text: 'Clean Label' },
+      ],
+    }),
+  );
+
+  const batchReqs = recordedBatchRequests.at(-1)!.requests;
+  const deletedIds = batchReqs
+    .filter((r) => 'deleteText' in r)
+    .map((r) => (r.deleteText as { objectId: string }).objectId);
+  expect(deletedIds).toEqual(['shape-auto']);
+  expect(pres.slides[0]!.elements[0]!.hasAutoText).toBe(false);
+  expect(pres.slides[0]!.elements[0]!.text).toBe('Clean Label\n');
+});
+
+it('preserves own "__proto__" keys in slides_create replacements and keeps replacement execution order in the request fingerprint', async () => {
+  const miraPermId = await drive.permissionId('mira@example.com');
+  const templateId = drive.shareWithAssistant({
+    name: 'Key & Order Template',
+    owner: 'principal@example.com',
+    role: 'writer',
+    mimeType: PRESENTATION_MIME_TYPE,
+    access: [{ id: miraPermId!, type: 'user', role: 'reader', emailAddress: 'mira@example.com' }],
+  });
+  presentations.set(templateId, {
+    id: templateId,
+    title: 'Key & Order Template',
+    revision: 1,
+    slides: [
+      {
+        objectId: 'ks-1',
+        notesText: '\n',
+        elements: [{ objectId: 'ke-1', kind: 'shape', text: 'Key=__proto__ Val=A\n' }],
+      },
+    ],
+  });
+
+  // Own JSON key "__proto__" must be preserved and sent as a replaceAllText request (not swallowed by Object.prototype).
+  const protoReplacements = JSON.parse('{"__proto__":"safe"}') as Record<string, string>;
+  const protoCreated = accepted(
+    await request(job, 'slides_create', {
+      title: 'Proto Key Deck',
+      template_file: templateId,
+      replacements: protoReplacements,
+    }),
+  );
+  expect(recordedBatchRequests.at(-1)!.requests).toEqual([
+    {
+      replaceAllText: {
+        containsText: { text: '__proto__', matchCase: true },
+        replaceText: 'safe',
+      },
+    },
+  ]);
+  const protoPres = presentations.get(String(protoCreated.file))!;
+  expect(protoPres.slides[0]!.elements[0]!.text).toBe('Key=safe Val=A\n');
+
+  // Replacement execution order matters ({ A: 'B', B: 'C' } -> "C", while { B: 'C', A: 'B' } -> "B") and MUST NOT share a fingerprint.
+  const ordered = accepted(
+    await request(
+      job,
+      'slides_create',
+      {
+        title: 'Ordered Deck',
+        template_file: templateId,
+        replacements: { A: 'B', B: 'C' },
+      },
+      'create-order-fp-1',
+    ),
+  );
+  expect(presentations.get(String(ordered.file))!.slides[0]!.elements[0]!.text).toBe('Key=__proto__ Val=C\n');
+
+  loseAnswer(job, 'create-order-fp-1');
+  expect(
+    refused(
+      await request(
+        job,
+        'slides_create',
+        {
+          title: 'Ordered Deck',
+          template_file: templateId,
+          replacements: { B: 'C', A: 'B' },
+        },
+        'create-order-fp-1',
+      ),
+    ),
+  ).toContain('already used for different work');
+
+  // Replaying with the exact same replacement order succeeds idempotently.
+  loseAnswer(job, 'create-order-fp-1');
+  const replayed = accepted(
+    await request(
+      job,
+      'slides_create',
+      {
+        title: 'Ordered Deck',
+        template_file: templateId,
+        replacements: { A: 'B', B: 'C' },
+      },
+      'create-order-fp-1',
+    ),
+  );
+  expect(replayed).toEqual(ordered);
 });

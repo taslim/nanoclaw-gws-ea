@@ -1035,7 +1035,7 @@ describe('pure request builders', () => {
     ).toThrow(FormsValidationError);
 
     expect(buildMoveItemRequest(4, 1)).toEqual({
-      moveItem: { originalLocation: { index: 4 }, location: { index: 1 } },
+      moveItem: { originalLocation: { index: 4 }, newLocation: { index: 1 } },
     });
     expect(() => buildMoveItemRequest(2, 2)).toThrow(FormsValidationError);
     expect(() => buildMoveItemRequest(-1, 2)).toThrow(FormsValidationError);

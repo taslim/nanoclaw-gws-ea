@@ -75,12 +75,16 @@ export interface GoogleSlideElementSummary {
   readonly text?: string;
   /** Whether the element has text (or autoText) beyond Google Slides's single implicit trailing newline. */
   readonly hasDeletableText?: boolean;
+  /** Whether the element contains `autoText` (e.g. slide numbers) that survives `replaceAllText`. */
+  readonly hasAutoText?: boolean;
   readonly tableRows?: number;
   readonly tableCols?: number;
   /** Table cell text placed at true `[row][column]` indices; `null` marks slots covered by a merged head cell. */
   readonly tableCells?: readonly (readonly (string | null)[])[];
   /** Per-cell deletable-text flags aligned with `tableCells` (`false` for empty or covered cells). */
   readonly tableCellsHasDeletableText?: readonly (readonly boolean[])[];
+  /** Per-cell `autoText` flags aligned with `tableCells` (`false` for empty or covered cells). */
+  readonly tableCellsHasAutoText?: readonly (readonly boolean[])[];
   /** Covered merged-cell coordinates keyed by `"row,column"` pointing to their head cell `{ row, column }`. */
   readonly coveredCells?: Readonly<Record<string, GoogleSlideTableCellCoords>>;
 }
@@ -94,6 +98,8 @@ export interface GoogleSlidePage {
   readonly speakerNotesText?: string;
   /** Whether the `speakerNotesObjectId` shape holds deletable text (beyond Google's implicit trailing newline). */
   readonly speakerNotesHasDeletableText?: boolean;
+  /** Whether the `speakerNotesObjectId` shape contains `autoText` that survives `replaceAllText`. */
+  readonly speakerNotesHasAutoText?: boolean;
   /** All visible text on the slide (shapes, tables, grouped elements, wordArt). */
   readonly text: string;
   /** Speaker notes text extracted from `slideProperties.notesPage`. */
@@ -110,6 +116,8 @@ export interface GooglePresentation {
   readonly slides: readonly GoogleSlidePage[];
   /** Combined slide + speaker notes text across the presentation. */
   readonly text: string;
+  /** Extracted text bodies from `masters`, `layouts`, and `notesMaster` (subject to unscoped `replaceAllText`). */
+  readonly masterAndLayoutTexts: readonly string[];
   /** All non-body strings across slides, notes, layouts, masters, and notesMaster for full privacy & link coverage. */
   readonly references: readonly string[];
 }
@@ -683,6 +691,7 @@ function readSlidesContent(value: unknown, text: string[], references: string[],
 interface ExtractedTextDetails {
   readonly text: string;
   readonly hasDeletableText: boolean;
+  readonly hasAutoText: boolean;
 }
 
 function extractTextDetails(textContent: unknown, references: string[], seen: Set<string>): ExtractedTextDetails {
@@ -705,7 +714,7 @@ function extractTextDetails(textContent: unknown, references: string[], seen: Se
   }
 
   const hasDeletableText = hasEndIndexOverOne || hasAutoText || text.replace(/\n$/u, '').length > 0;
-  return { text, hasDeletableText };
+  return { text, hasDeletableText, hasAutoText };
 }
 
 interface ParsedTableCell {
@@ -715,6 +724,7 @@ interface ParsedTableCell {
   readonly columnSpan: number;
   readonly text: string;
   readonly hasDeletableText: boolean;
+  readonly hasAutoText: boolean;
 }
 
 function walkPageElements(
@@ -745,7 +755,11 @@ function walkPageElements(
         entry.shape.placeholder.type.length > 0
           ? entry.shape.placeholder.type
           : undefined;
-      const { text: shapeText, hasDeletableText } = extractTextDetails(entry.shape.text, references, seenRefs);
+      const {
+        text: shapeText,
+        hasDeletableText,
+        hasAutoText,
+      } = extractTextDetails(entry.shape.text, references, seenRefs);
       for (const [key, field] of Object.entries(entry.shape)) {
         if (key !== 'text') collectAllStrings(field, references, seenRefs);
       }
@@ -759,6 +773,7 @@ function walkPageElements(
         ...(placeholderType === undefined ? {} : { placeholderType }),
         ...(shapeText.length > 0 ? { text: shapeText } : {}),
         hasDeletableText,
+        hasAutoText,
       });
       continue;
     }
@@ -794,12 +809,20 @@ function walkPageElements(
             typeof cell.columnSpan === 'number' && Number.isInteger(cell.columnSpan) && cell.columnSpan >= 1
               ? cell.columnSpan
               : 1;
-          const { text: cellText, hasDeletableText } = extractTextDetails(cell.text, references, seenRefs);
+          const { text: cellText, hasDeletableText, hasAutoText } = extractTextDetails(cell.text, references, seenRefs);
           if (cellText.length > 0) cellTexts.push(cellText);
           for (const [key, field] of Object.entries(cell)) {
             if (key !== 'text') collectAllStrings(field, references, seenRefs);
           }
-          parsedCells.push({ rowIndex, columnIndex, rowSpan, columnSpan, text: cellText, hasDeletableText });
+          parsedCells.push({
+            rowIndex,
+            columnIndex,
+            rowSpan,
+            columnSpan,
+            text: cellText,
+            hasDeletableText,
+            hasAutoText,
+          });
         }
         for (const [key, field] of Object.entries(row)) {
           if (key !== 'tableCells') collectAllStrings(field, references, seenRefs);
@@ -832,6 +855,9 @@ function walkPageElements(
       const tableCellsHasDeletableText: boolean[][] = Array.from({ length: tableRows }, () =>
         Array.from({ length: tableCols }, () => false),
       );
+      const tableCellsHasAutoText: boolean[][] = Array.from({ length: tableRows }, () =>
+        Array.from({ length: tableCols }, () => false),
+      );
 
       for (const cell of parsedCells) {
         if (cell.rowSpan > 1 || cell.columnSpan > 1) {
@@ -850,6 +876,7 @@ function walkPageElements(
         if (`${cell.rowIndex},${cell.columnIndex}` in coveredCells) continue;
         tableCells[cell.rowIndex]![cell.columnIndex] = cell.text;
         tableCellsHasDeletableText[cell.rowIndex]![cell.columnIndex] = cell.hasDeletableText;
+        tableCellsHasAutoText[cell.rowIndex]![cell.columnIndex] = cell.hasAutoText;
       }
 
       for (const key of Object.keys(coveredCells)) {
@@ -858,6 +885,7 @@ function walkPageElements(
         const cIdx = Number(cStr);
         tableCells[rIdx]![cIdx] = null;
         tableCellsHasDeletableText[rIdx]![cIdx] = false;
+        tableCellsHasAutoText[rIdx]![cIdx] = false;
       }
 
       const tableText = joinTextBlocks(cellTexts);
@@ -871,6 +899,7 @@ function walkPageElements(
         tableCols,
         tableCells,
         tableCellsHasDeletableText,
+        tableCellsHasAutoText,
         ...(hasCoveredCells ? { coveredCells } : {}),
       });
       continue;
@@ -943,6 +972,7 @@ function parseSlidePage(raw: unknown, index: number): GoogleSlidePage {
   let notesObjectId: string | undefined;
   let speakerNotesText: string | undefined;
   let speakerNotesHasDeletableText: boolean | undefined;
+  let speakerNotesHasAutoText: boolean | undefined;
   const notesTextParts: string[] = [];
   const notesElements: GoogleSlideElementSummary[] = [];
   const slideProperties = isRecord(raw.slideProperties) ? raw.slideProperties : undefined;
@@ -963,6 +993,7 @@ function parseSlidePage(raw: unknown, index: number): GoogleSlidePage {
       const notesElement = notesElements.find((element) => element.objectId === notesObjectId);
       speakerNotesText = notesElement?.text ?? '';
       speakerNotesHasDeletableText = notesElement?.hasDeletableText ?? false;
+      speakerNotesHasAutoText = notesElement?.hasAutoText ?? false;
     }
     for (const [key, field] of Object.entries(notesPage)) {
       if (key !== 'pageElements') collectAllStrings(field, slideReferences, seenRefs);
@@ -987,11 +1018,24 @@ function parseSlidePage(raw: unknown, index: number): GoogleSlidePage {
     ...(notesObjectId === undefined ? {} : { notesObjectId }),
     ...(speakerNotesText === undefined ? {} : { speakerNotesText }),
     ...(speakerNotesHasDeletableText === undefined ? {} : { speakerNotesHasDeletableText }),
+    ...(speakerNotesHasAutoText === undefined ? {} : { speakerNotesHasAutoText }),
     text: joinTextBlocks(slideTextParts),
     notesText: joinTextBlocks(notesTextParts),
     elements,
     references: slideReferences,
   };
+}
+
+function extractPageTextBodies(rawPage: unknown, out: string[]): void {
+  if (!isRecord(rawPage) || !Array.isArray(rawPage.pageElements)) return;
+  const textParts: string[] = [];
+  const discardRefs: string[] = [];
+  const discardSeen = new Set<string>();
+  const discardSummaries: GoogleSlideElementSummary[] = [];
+  walkPageElements(rawPage.pageElements, textParts, discardRefs, discardSeen, discardSummaries);
+  for (const part of textParts) {
+    if (part.length > 0) out.push(part);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1158,6 +1202,16 @@ export function createSlidesApi(options: SlidesClientOptions): SlidesApi {
       // Collect every string (including template text runs, links, alt text,
       // titles, descriptions) from masters, layouts, and notesMaster so host
       // privacy and link checks cover 100% of the presentation.
+      const masterAndLayoutTexts: string[] = [];
+      if (Array.isArray(payload.masters)) {
+        for (const master of payload.masters) extractPageTextBodies(master, masterAndLayoutTexts);
+      }
+      if (Array.isArray(payload.layouts)) {
+        for (const layout of payload.layouts) extractPageTextBodies(layout, masterAndLayoutTexts);
+      }
+      if (payload.notesMaster !== undefined) {
+        extractPageTextBodies(payload.notesMaster, masterAndLayoutTexts);
+      }
       if (payload.masters !== undefined) collectAllStrings(payload.masters, allReferences, seenRefs);
       if (payload.layouts !== undefined) collectAllStrings(payload.layouts, allReferences, seenRefs);
       if (payload.notesMaster !== undefined) collectAllStrings(payload.notesMaster, allReferences, seenRefs);
@@ -1170,6 +1224,7 @@ export function createSlidesApi(options: SlidesClientOptions): SlidesApi {
         revisionId: typeof payload.revisionId === 'string' ? payload.revisionId : undefined,
         slides,
         text,
+        masterAndLayoutTexts,
         references: allReferences,
       };
     },

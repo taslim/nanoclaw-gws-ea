@@ -284,6 +284,12 @@ describe('validateSheetCellValue — RAW mode & validateSheetRows batch limits',
       expect(() => validateSheetCellValue(bad), `expected rejection for: ${bad}`).toThrow(SheetsFormulaError);
     }
 
+    // Excel-only / non-Sheets names must not be allowlisted (could be shadowed by a Named Function)
+    for (const bad of ['=AGGREGATE(9, 4, A1:A5)', '=TAKE(A1:A5, 2)', '=DROP(A1:A5, 1)']) {
+      expect(() => validateSheetCellValue(bad), `expected rejection for: ${bad}`).toThrow(SheetsFormulaError);
+      expect(validateSheetCellValue(bad, { valueInputOption: 'RAW' })).toEqual({ links: [] });
+    }
+
     // M8: common local functions are allowed
     for (const good of [
       '=QUERY(A1:D10, "SELECT A, SUM(B) GROUP BY A")',

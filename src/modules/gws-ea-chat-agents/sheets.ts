@@ -891,13 +891,86 @@ const sheetCreate: ActionAnswer = async (content, session, requestId) => {
     if (firstTab !== undefined && (initialRows.length > 0 || polish)) {
       let shouldWriteRows = initialRows.length > 0;
       if (recovered && shouldWriteRows) {
-        const probeRange = `${quoteSheetName(firstTab.title)}!1:1`;
-        const probe = await sheets.readValues(created, probeRange, { maxRows: 1, maxCells: 1 });
+        const probeRange = `${quoteSheetName(firstTab.title)}!1:${initialRows.length}`;
+        const probe = await sheets.readValues(created, probeRange, {
+          valueRenderOption: 'FORMULA',
+          maxRows: initialRows.length,
+          maxCells: Math.max(1, initialRows.length * Math.max(1, colCount)),
+        });
         if (probe.values.length > 0) {
+          const matchesInitial =
+            !probe.truncated &&
+            probe.values.length === initialRows.length &&
+            initialRows.every((expectedRow, rIdx) => {
+              const actualRow = probe.values[rIdx] ?? [];
+              let expectedLen = expectedRow.length;
+              while (
+                expectedLen > 0 &&
+                (expectedRow[expectedLen - 1] === null || expectedRow[expectedLen - 1] === '')
+              ) {
+                expectedLen -= 1;
+              }
+              let actualLen = actualRow.length;
+              while (actualLen > 0 && actualRow[actualLen - 1] === '') {
+                actualLen -= 1;
+              }
+              if (actualLen !== expectedLen) return false;
+              for (let c = 0; c < expectedLen; c += 1) {
+                const expectedCell = expectedRow[c];
+                const expectedText = expectedCell === null || expectedCell === undefined ? '' : String(expectedCell);
+                if ((actualRow[c] ?? '') !== expectedText) return false;
+              }
+              return true;
+            });
+          if (!matchesInitial) {
+            throw forbidden(
+              `Spreadsheet ${created} already holds different data than the requested initial rows; existing data was preserved. Use sheet_read on ${created} to inspect it.`,
+            );
+          }
           shouldWriteRows = false;
         }
       }
       if (shouldWriteRows) {
+        const needRows = initialRows.length > firstTab.gridProperties.rowCount;
+        const needCols = colCount > firstTab.gridProperties.columnCount;
+        if (needRows || needCols) {
+          const fieldsList: string[] = [];
+          const gridProperties: Record<string, number> = {};
+          if (needRows) {
+            gridProperties.rowCount = initialRows.length;
+            fieldsList.push('gridProperties.rowCount');
+          }
+          if (needCols) {
+            gridProperties.columnCount = colCount;
+            fieldsList.push('gridProperties.columnCount');
+          }
+          try {
+            await sheets.batchUpdate(created, [
+              {
+                updateSheetProperties: {
+                  properties: { sheetId: firstTab.sheetId, gridProperties },
+                  fields: fieldsList.join(','),
+                },
+              },
+            ]);
+          } catch (error) {
+            if (
+              error instanceof GoogleApiError &&
+              (error.status === 429 || (error.status >= 400 && error.status < 500))
+            ) {
+              throw forbidden(
+                `Spreadsheet ${created} was created, but Google refused resizing the grid (${error.status}). Use sheet_read on ${created} before repeating.`,
+              );
+            }
+            if (error instanceof GoogleApiError && error.retryable) {
+              throw new Error(
+                `Spreadsheet ${created} was created, but resizing the grid is unconfirmed. Use sheet_read on ${created} before repeating.`,
+                { cause: error },
+              );
+            }
+            throw error;
+          }
+        }
         try {
           await sheets.writeValues(created, `${quoteSheetName(firstTab.title)}!A1`, initialRows, {
             mode: 'update',

@@ -78,6 +78,7 @@ function presentationTexts(presentation: GooglePresentation): string[] {
   return [
     presentation.title,
     ...presentation.slides.flatMap((slide) => [slide.text, slide.notesText]),
+    ...presentation.masterAndLayoutTexts,
     ...presentation.references,
   ];
 }
@@ -171,7 +172,7 @@ function parseReplacements(value: unknown): Record<string, string> {
   if (entries.length > MAX_CREATE_REPLACEMENTS) {
     throw invalidArgs(`replacements must contain at most ${MAX_CREATE_REPLACEMENTS} entries.`);
   }
-  const result: Record<string, string> = {};
+  const result = Object.create(null) as Record<string, string>;
   for (const [key, replacement] of entries) {
     if (key.length === 0) throw invalidArgs('Replacement keys must be non-empty strings.');
     if (typeof replacement !== 'string') {
@@ -503,6 +504,13 @@ function simulateReplacementsOnPresentation(
     if (slideText.length > 0) simulated.push(slideText);
     if (notesText.length > 0) simulated.push(notesText);
   }
+  for (const masterOrLayoutText of presentation.masterAndLayoutTexts) {
+    let textValue = masterOrLayoutText;
+    for (const [find, replace] of entries) {
+      textValue = replaceTextValue(textValue, find, replace, true);
+    }
+    if (textValue.length > 0) simulated.push(textValue);
+  }
   for (const [, replace] of entries) {
     if (replace.length > 0) simulated.push(replace);
   }
@@ -642,11 +650,10 @@ const create: ActionAnswer = async (content, session, requestId) => {
   const replacements = content.replacements === undefined ? undefined : parseReplacements(content.replacements);
   const replacementRequests =
     replacements === undefined ? [] : runSlidesValidation(() => buildReplaceAllTextRequests(replacements));
-  const sortedReplacements =
-    replacements === undefined ? null : Object.entries(replacements).sort(([a], [b]) => a.localeCompare(b));
+  const replacementEntries = replacements === undefined ? null : Object.entries(replacements);
 
   const chat = await requireJob(session);
-  const fingerprint = digest(['slides_create', title, templateFile ?? null, sortedReplacements]);
+  const fingerprint = digest(['slides_create', title, templateFile ?? null, replacementEntries]);
   const previous = await savedRequest(session, requestId, 'create', fingerprint);
   const saved = savedResult(previous);
   if (saved) return saved;
@@ -888,12 +895,12 @@ interface TrackedTextBody {
   hasNonTextDeletable: boolean;
 }
 
-function makeTrackedTextBody(rawText: string, hasDeletableText: boolean): TrackedTextBody {
+function makeTrackedTextBody(rawText: string, hasDeletableText: boolean, hasAutoText: boolean): TrackedTextBody {
   const bodyText = rawText.endsWith('\n') ? rawText.slice(0, -1) : rawText;
   return {
     bodyText,
     hasDeletableText,
-    hasNonTextDeletable: hasDeletableText && bodyText.length === 0,
+    hasNonTextDeletable: hasAutoText,
   };
 }
 
@@ -936,6 +943,7 @@ function compileSlideOperations(
   const notesTextBySlideId = new Map<string, { notesObjectId: string; tracked: TrackedTextBody }>();
   const otherTextsBySlideId = new Map<string, string[]>();
   const duplicatedSlideTexts = new Map<string, string[]>();
+  const masterAndLayoutTexts = [...live.masterAndLayoutTexts];
 
   for (const slide of live.slides) {
     if (slide.notesObjectId !== undefined) {
@@ -944,6 +952,7 @@ function compileSlideOperations(
         tracked: makeTrackedTextBody(
           slide.speakerNotesText ?? slide.notesText,
           slide.speakerNotesHasDeletableText ?? false,
+          slide.speakerNotesHasAutoText ?? false,
         ),
       });
     }
@@ -952,7 +961,11 @@ function compileSlideOperations(
       if (element.kind === 'shape') {
         shapeTextById.set(element.objectId, {
           slideId: slide.objectId,
-          tracked: makeTrackedTextBody(element.text ?? '', element.hasDeletableText ?? false),
+          tracked: makeTrackedTextBody(
+            element.text ?? '',
+            element.hasDeletableText ?? false,
+            element.hasAutoText ?? false,
+          ),
         });
       } else if (element.kind === 'table') {
         const rows = element.tableRows ?? element.tableCells?.length ?? 0;
@@ -962,7 +975,11 @@ function compileSlideOperations(
           Array.from({ length: cols }, (_, c) => {
             const rawCell = element.tableCells?.[r]?.[c];
             if (rawCell === null || `${r},${c}` in coveredCells) return null;
-            return makeTrackedTextBody(rawCell ?? '', element.tableCellsHasDeletableText?.[r]?.[c] ?? false);
+            return makeTrackedTextBody(
+              rawCell ?? '',
+              element.tableCellsHasDeletableText?.[r]?.[c] ?? false,
+              element.tableCellsHasAutoText?.[r]?.[c] ?? false,
+            );
           }),
         );
         tableCellsById.set(element.objectId, { slideId: slide.objectId, rows, cols, cells, coveredCells });
@@ -1038,16 +1055,19 @@ function compileSlideOperations(
             }
           }
         }
-        for (const [slideId, notes] of notesTextBySlideId.entries()) {
-          if (scope.has(slideId)) {
-            applyReplaceAllToTrackedBody(notes.tracked, op.find, op.replace, matchCase);
-          }
-        }
         if (op.slide_ids === undefined) {
+          for (const [slideId, notes] of notesTextBySlideId.entries()) {
+            if (remainingSlideIds.has(slideId)) {
+              applyReplaceAllToTrackedBody(notes.tracked, op.find, op.replace, matchCase);
+            }
+          }
           for (const texts of duplicatedSlideTexts.values()) {
             for (let i = 0; i < texts.length; i += 1) {
               texts[i] = replaceTextValue(texts[i]!, op.find, op.replace, matchCase);
             }
+          }
+          for (let i = 0; i < masterAndLayoutTexts.length; i += 1) {
+            masterAndLayoutTexts[i] = replaceTextValue(masterAndLayoutTexts[i]!, op.find, op.replace, matchCase);
           }
         }
         break;
@@ -1225,6 +1245,9 @@ function compileSlideOperations(
     for (const textValue of texts) {
       if (textValue.length > 0) simulatedTexts.push(textValue);
     }
+  }
+  for (const textValue of masterAndLayoutTexts) {
+    if (textValue.length > 0) simulatedTexts.push(textValue);
   }
 
   const writtenTexts = [...presentationTexts(live), ...simulatedTexts, ...addedTexts];

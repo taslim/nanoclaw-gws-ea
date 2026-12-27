@@ -98,6 +98,7 @@ let failNextMoveBeforeApply: { status: number; message: string } | null = null;
 let failNextBatchUpdate: { status: number; message: string } | null = null;
 let loseBatchUpdateResponse = false;
 let failFetchGroupMembers = false;
+let onBeforeSetPublishSettings: ((form: FakeForm) => void) | null = null;
 let formsMap: Map<string, FakeForm>;
 let formAppProperties: Map<string, Record<string, string>>;
 let formParents: Map<string, string[]>;
@@ -244,9 +245,16 @@ function applyBatchRequests(form: FakeForm, requests: Array<Record<string, unkno
         existing.questionItem.question = curQuestion;
       }
     } else if ('moveItem' in req) {
-      const move = req.moveItem as { originalLocation: { index: number }; location: { index: number } };
+      const move = req.moveItem as {
+        originalLocation: { index: number };
+        newLocation?: { index: number };
+        location?: unknown;
+      };
+      if (move.location !== undefined || !move.newLocation || typeof move.newLocation.index !== 'number') {
+        throw new Error('moveItem must specify newLocation.index and must not send location');
+      }
       const [moved] = form.items.splice(move.originalLocation.index, 1);
-      if (moved) form.items.splice(move.location.index, 0, moved);
+      if (moved) form.items.splice(move.newLocation.index, 0, moved);
     } else if ('deleteItem' in req) {
       const del = req.deleteItem as { location: { index: number } };
       form.items.splice(del.location.index, 1);
@@ -274,6 +282,7 @@ beforeEach(async () => {
   failNextBatchUpdate = null;
   loseBatchUpdateResponse = false;
   failFetchGroupMembers = false;
+  onBeforeSetPublishSettings = null;
   formsMap = new Map();
   formAppProperties = new Map();
   formParents = new Map();
@@ -424,6 +433,11 @@ beforeEach(async () => {
           const formId = decodeURIComponent(publishMatch[1]!);
           const form = formsMap.get(formId);
           if (!form) return Response.json({ error: { message: 'Not found' } }, { status: 404 });
+          if (onBeforeSetPublishSettings !== null) {
+            const hook = onBeforeSetPublishSettings;
+            onBeforeSetPublishSettings = null;
+            hook(form);
+          }
           const ps = (
             body?.publishSettings as { publishState?: { isPublished: boolean; isAcceptingResponses: boolean } }
           )?.publishState;
@@ -1455,6 +1469,116 @@ it('allows unpublishing a publicly leaking form (H2), reports live public_respon
     false,
   );
   failFetchGroupMembers = false;
+
+  // Finding 2: A publicly shared form that gains a chat-cleared private value can be narrowed back to chat-only
+  // while remaining published (public_responders: false revokes anyone/published BEFORE enforceFileSafety).
+  const clearedVal = await addPrivateValue({ kind: 'other', label: 'wifi password', value: 'WiFi-Secret-42' });
+  await getDb().run(
+    'INSERT INTO gws_ea_chat_clearances(messaging_group_id,private_value_id,principal_message_id,cleared_at) VALUES(?,?,?,?)',
+    'event-chat',
+    clearedVal.id,
+    'principal-mark',
+    new Date().toISOString(),
+  );
+  const narrowedForm = accepted(await runAction(job, 'form_create', { title: 'Narrowable Public Form' }));
+  const narrowedFile = String(narrowedForm.file);
+  accepted(
+    await runAction(job, 'form_publish', {
+      file: narrowedFile,
+      is_published: true,
+      is_accepting_responses: true,
+      public_responders: true,
+    }),
+  );
+  // Collaborator adds the chat-cleared value while the form is publicly shared
+  formsMap.get(narrowedFile)!.description = 'Event WiFi: WiFi-Secret-42';
+  const traceBeforeNarrow = fetchTrace.length;
+  const narrowedResult = accepted(
+    await runAction(job, 'form_publish', {
+      file: narrowedFile,
+      is_published: true,
+      is_accepting_responses: true,
+      public_responders: false,
+    }),
+  );
+  expect(narrowedResult).toMatchObject({
+    file: narrowedFile,
+    is_published: true,
+    is_accepting_responses: true,
+    public_responders: false,
+  });
+  expect((await drive.listPermissions(narrowedFile)).some((p) => p.type === 'anyone' && p.view === 'published')).toBe(
+    false,
+  );
+  const narrowTrace = fetchTrace.slice(traceBeforeNarrow);
+  const narrowDeleteIdx = narrowTrace.findIndex(
+    (entry) =>
+      entry.method === 'DELETE' && entry.url.pathname.startsWith(`/drive/v3/files/${narrowedFile}/permissions/`),
+  );
+  const narrowPublishIdx = narrowTrace.findIndex(
+    (entry) => entry.method === 'POST' && entry.url.pathname === `/v1/forms/${narrowedFile}:setPublishSettings`,
+  );
+  expect(narrowDeleteIdx).toBeGreaterThan(-1);
+  expect(narrowPublishIdx).toBeGreaterThan(narrowDeleteIdx);
+});
+
+it('re-checks revision and rolls back form_publish when a collaborator injects private content during the publish window', async () => {
+  await addPrivateValue({ kind: 'address', label: 'home address', value: '123 Hidden Ave' });
+  const created = accepted(await runAction(job, 'form_create', { title: 'Race Condition Form' }));
+  const file = String(created.file);
+  const reqId = 'publish-race-rollback-1';
+
+  // Simulate a collaborator editing a private address into the form between pre-check and setPublishSettings
+  onBeforeSetPublishSettings = (form) => {
+    form.description = 'Meet at 123 Hidden Ave';
+    form.revision += 1;
+  };
+
+  const traceBefore = fetchTrace.length;
+  const result = await runAction(
+    job,
+    'form_publish',
+    {
+      file,
+      is_published: true,
+      is_accepting_responses: true,
+      public_responders: true,
+    },
+    reqId,
+  );
+  expect(refused(result)).toMatch(/not written or shared/iu);
+
+  // Public responder permission was NEVER granted
+  const raceTrace = fetchTrace.slice(traceBefore);
+  expect(
+    raceTrace.some((entry) => entry.method === 'POST' && entry.url.pathname === `/drive/v3/files/${file}/permissions`),
+  ).toBe(false);
+  expect((await drive.listPermissions(file)).some((p) => p.type === 'anyone')).toBe(false);
+
+  // Form was rolled back to unpublished + not accepting responses
+  expect(formsMap.get(file)!.isPublished).toBe(false);
+  expect(formsMap.get(file)!.isAcceptingResponses).toBe(false);
+  const publishCalls = raceTrace.filter(
+    (entry) => entry.method === 'POST' && entry.url.pathname === `/v1/forms/${file}:setPublishSettings`,
+  );
+  expect(publishCalls).toHaveLength(2);
+  expect(publishCalls[1]!.body).toEqual({
+    publishSettings: { publishState: { isPublished: false, isAcceptingResponses: false } },
+    updateMask: 'publishState',
+  });
+
+  // Pending request row was deleted and private history was recorded
+  const pendingRow = await getDb().get(
+    'SELECT * FROM gws_ea_job_file_requests WHERE session_id=? AND request_id=?',
+    job.id,
+    reqId,
+  );
+  expect(pendingRow).toBeUndefined();
+  const fileRow = await getDb().get<{ had_chat_cleared_content: number }>(
+    'SELECT had_chat_cleared_content FROM gws_ea_job_files WHERE file_id=?',
+    file,
+  );
+  expect(fileRow?.had_chat_cleared_content).toBe(1);
 });
 
 it('reads paginated form responses with question title mapping and untrusted framing on owned forms only', async () => {
@@ -1570,6 +1694,99 @@ it('reads paginated form responses with question title mapping and untrusted fra
   expect(budgeted.next_page_token).toBeNull();
   expect(String(budgeted.summary)).toMatch(new RegExp(`Included ${String(budgeted.included)} of 45`, 'u'));
   expect(JSON.stringify(budgeted.responses).length).toBeLessThanOrEqual(60_500);
+
+  // Finding 4: A single oversized 40-answer (>60k char) response is clipped instead of returning included: 0,
+  // preserving next_page_token when all responses on the page fit so later pages remain reachable!
+  const fortyAnswers: Record<string, unknown> = {};
+  for (let i = 0; i < 40; i += 1) {
+    const qid = `q-wide-${i}`;
+    fortyAnswers[qid] = {
+      questionId: qid,
+      textAnswers: { answers: [{ value: `Q${i}-` + 'Z'.repeat(1_900) }] },
+    };
+  }
+  form.responses = [
+    { responseId: 'resp-oversized', answers: fortyAnswers },
+    {
+      responseId: 'resp-after-oversized',
+      answers: {
+        [questionId]: {
+          questionId,
+          textAnswers: { answers: [{ value: 'Reachable second response-' + 'R'.repeat(1_900) }] },
+        },
+      },
+    },
+  ];
+
+  // With max_responses: 2, response 1 is clipped to fit <= 60,000 chars and response 2 triggers budgetTruncated
+  const oversizedMulti = accepted(await runAction(job, 'form_responses', { file, max_responses: 2 }));
+  expect(oversizedMulti.included).toBe(1);
+  expect(oversizedMulti.returned_on_page).toBe(2);
+  expect(oversizedMulti.truncated).toBe(true);
+  expect(oversizedMulti.next_page_token).toBeNull();
+  const multiEntries = oversizedMulti.responses as Array<{
+    response_id: string;
+    answers: Array<{ question_id: string; values: string[] }>;
+    omitted_answers?: number;
+  }>;
+  expect(multiEntries).toHaveLength(1);
+  expect(multiEntries[0]!.response_id).toBe('resp-oversized');
+  expect(multiEntries[0]!.answers.length).toBeGreaterThan(0);
+  expect(multiEntries[0]!.omitted_answers).toBe(40 - multiEntries[0]!.answers.length);
+  expect(JSON.stringify(multiEntries[0]).length).toBeLessThanOrEqual(60_000);
+
+  // With max_responses: 1, all responses on the page (1 of 1) are included -> next_page_token is preserved!
+  const oversizedPage1 = accepted(await runAction(job, 'form_responses', { file, max_responses: 1 }));
+  expect(oversizedPage1.included).toBe(1);
+  expect(oversizedPage1.returned_on_page).toBe(1);
+  expect(oversizedPage1.truncated).toBe(true);
+  expect(oversizedPage1.next_page_token).toBe('1');
+  const page1Entries = oversizedPage1.responses as Array<{
+    response_id: string;
+    answers: Array<{ question_id: string; values: string[] }>;
+    omitted_answers?: number;
+  }>;
+  expect(page1Entries[0]!.omitted_answers).toBeGreaterThan(0);
+  expect(JSON.stringify(page1Entries[0]).length).toBeLessThanOrEqual(60_000);
+
+  // Following next_page_token reaches the second response cleanly
+  const oversizedPage2 = accepted(
+    await runAction(job, 'form_responses', {
+      file,
+      max_responses: 1,
+      page_token: String(oversizedPage1.next_page_token),
+    }),
+  );
+  expect(oversizedPage2).toMatchObject({
+    included: 1,
+    returned_on_page: 1,
+    truncated: false,
+    next_page_token: null,
+  });
+  expect((oversizedPage2.responses as Array<{ response_id: string }>)[0]!.response_id).toBe('resp-after-oversized');
+
+  // Single answer with 40 huge values (>60k chars in one answer) also clips to fit <= 60,000 chars and makes progress
+  form.responses = [
+    {
+      responseId: 'resp-single-huge-answer',
+      answers: {
+        [questionId]: {
+          questionId,
+          textAnswers: {
+            answers: Array.from({ length: 40 }, (_, i) => ({ value: `V${i}-` + 'W'.repeat(1_900) })),
+          },
+        },
+      },
+    },
+  ];
+  const singleHugeAnswer = accepted(await runAction(job, 'form_responses', { file, max_responses: 1 }));
+  expect(singleHugeAnswer.included).toBe(1);
+  expect(singleHugeAnswer.truncated).toBe(true);
+  const singleEntry = (singleHugeAnswer.responses as Array<{ answers: Array<{ values: string[] }> }>)[0]!;
+  expect(singleEntry.answers).toHaveLength(1);
+  expect(singleEntry.answers[0]!.values.length).toBeGreaterThan(0);
+  expect(singleEntry.answers[0]!.values.length).toBeLessThan(40);
+  expect(JSON.stringify(singleEntry).length).toBeLessThanOrEqual(60_000);
 });
 
 it('supports workspace_share responder policy on owned forms (view=published, responderUri, reader-only) and cleanly refuses workspace_export_pdf', async () => {

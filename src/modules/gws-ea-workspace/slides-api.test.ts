@@ -394,6 +394,7 @@ describe('createSlidesApi — read()', () => {
     expect(first.notesObjectId).toBe('speaker-notes-shape-1');
     expect(first.speakerNotesText).toBe('Mention enterprise pipeline.\n');
     expect(first.speakerNotesHasDeletableText).toBe(true);
+    expect(first.speakerNotesHasAutoText).toBe(false);
     expect(first.notesText).toBe('Mention enterprise pipeline.\n');
     // Grouped text appears once, not duplicated across parent/child groups.
     expect(first.text).toBe('Product Strategy\nQuarter\nARR\nQ4\n$12M\nGrouped callout\nLAUNCH');
@@ -404,6 +405,7 @@ describe('createSlidesApi — read()', () => {
         placeholderType: 'TITLE',
         text: 'Product Strategy\n',
         hasDeletableText: true,
+        hasAutoText: false,
       },
       {
         objectId: 'metrics-table',
@@ -419,11 +421,21 @@ describe('createSlidesApi — read()', () => {
           [true, true],
           [true, true],
         ],
+        tableCellsHasAutoText: [
+          [false, false],
+          [false, false],
+        ],
       },
       { objectId: 'chart-img', kind: 'image' },
       { objectId: 'outer-group', kind: 'group', text: 'Grouped callout\n' },
       { objectId: 'inner-group', kind: 'group', text: 'Grouped callout\n' },
-      { objectId: 'grouped-shape', kind: 'shape', text: 'Grouped callout\n', hasDeletableText: true },
+      {
+        objectId: 'grouped-shape',
+        kind: 'shape',
+        text: 'Grouped callout\n',
+        hasDeletableText: true,
+        hasAutoText: false,
+      },
       { objectId: 'banner-wordart', kind: 'other', text: 'LAUNCH' },
     ]);
 
@@ -452,6 +464,11 @@ describe('createSlidesApi — read()', () => {
     expect(presentation.text).toBe(
       'Product Strategy\nQuarter\nARR\nQ4\n$12M\nGrouped callout\nLAUNCH\nMention enterprise pipeline.\nNext Steps',
     );
+    expect(presentation.masterAndLayoutTexts).toEqual([
+      'CONFIDENTIAL ACME MASTER',
+      'Internal Draft Layout',
+      'Speaker Copy Only',
+    ]);
     expect(presentation.references).toEqual(
       expect.arrayContaining([
         'https://example.com/strategy',
@@ -480,6 +497,7 @@ describe('createSlidesApi — read()', () => {
       revisionId: undefined,
       slides: [],
       text: '',
+      masterAndLayoutTexts: [],
       references: [],
     });
 
@@ -596,6 +614,10 @@ describe('createSlidesApi — read()', () => {
         [true, false, true],
         [true, false, true],
       ],
+      tableCellsHasAutoText: [
+        [false, false, false],
+        [false, false, false],
+      ],
       coveredCells: {
         '0,1': { row: 0, column: 0 },
       },
@@ -614,6 +636,10 @@ describe('createSlidesApi — read()', () => {
       tableCellsHasDeletableText: [
         [true, true],
         [false, true],
+      ],
+      tableCellsHasAutoText: [
+        [false, false],
+        [false, false],
       ],
       coveredCells: {
         '1,0': { row: 0, column: 0 },
@@ -677,6 +703,18 @@ describe('createSlidesApi — read()', () => {
                   },
                 },
               },
+              {
+                objectId: 'autotext-and-text',
+                shape: {
+                  text: {
+                    textElements: [
+                      { endIndex: 7, paragraphMarker: {} },
+                      { startIndex: 0, endIndex: 1, autoText: { type: 'SLIDE_NUMBER', content: '1' } },
+                      { startIndex: 1, endIndex: 7, textRun: { content: 'TOKEN\n' } },
+                    ],
+                  },
+                },
+              },
             ],
             slideProperties: {
               notesPage: {
@@ -708,11 +746,19 @@ describe('createSlidesApi — read()', () => {
     const byId = new Map(slide.elements.map((e) => [e.objectId, e]));
 
     expect(byId.get('empty-implicit-nl')?.hasDeletableText).toBe(false);
+    expect(byId.get('empty-implicit-nl')?.hasAutoText).toBe(false);
     expect(byId.get('minimal-implicit-nl')?.hasDeletableText).toBe(false);
+    expect(byId.get('minimal-implicit-nl')?.hasAutoText).toBe(false);
     expect(byId.get('double-newline')?.hasDeletableText).toBe(true);
+    expect(byId.get('double-newline')?.hasAutoText).toBe(false);
     expect(byId.get('autotext-slide-num')?.hasDeletableText).toBe(true);
+    expect(byId.get('autotext-slide-num')?.hasAutoText).toBe(true);
     expect(byId.get('autotext-no-endindex')?.hasDeletableText).toBe(true);
+    expect(byId.get('autotext-no-endindex')?.hasAutoText).toBe(true);
+    expect(byId.get('autotext-and-text')?.hasDeletableText).toBe(true);
+    expect(byId.get('autotext-and-text')?.hasAutoText).toBe(true);
     expect(slide.speakerNotesHasDeletableText).toBe(false);
+    expect(slide.speakerNotesHasAutoText).toBe(false);
   });
 });
 

@@ -607,7 +607,7 @@ export function buildMoveItemRequest(originalLocation: number, newLocation: numb
   return {
     moveItem: {
       originalLocation: { index: originalLocation },
-      location: { index: newLocation },
+      newLocation: { index: newLocation },
     },
   };
 }

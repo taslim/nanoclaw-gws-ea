@@ -597,6 +597,15 @@ async function trashCreatedFormBestEffort(file: string): Promise<void> {
   }
 }
 
+async function rollbackPublishBestEffort(file: string): Promise<void> {
+  try {
+    await forms.setPublishSettings(file, { isPublished: false, isAcceptingResponses: false });
+    // eslint-disable-next-line no-catch-all/no-catch-all -- Best-effort rollback after a post-publish safety refusal must preserve the primary error.
+  } catch {
+    return;
+  }
+}
+
 type FileRequestAction = 'create' | 'edit' | 'share';
 type FileRequestState = 'pending' | 'done' | 'uncertain';
 
@@ -1078,23 +1087,16 @@ const formPublish: ActionAnswer = async (content, session, requestId) => {
     if (done) return done;
 
     const [liveForm, comments] = await Promise.all([forms.read(file), drive.listComments(file)]);
-    const snapshotTexts = [...formSafetyTexts(liveForm), ...comments.flatMap(commentTexts)];
+    const beforeCommentTexts = comments.flatMap(commentTexts);
+    const snapshotTexts = [...formSafetyTexts(liveForm), ...beforeCommentTexts];
     await markIfPriorContentPrivate(file, snapshotTexts);
-    if (isPublished) {
-      const safety = await enforceFileSafety({
-        drive,
-        texts: snapshotTexts,
-        chatId: chat.messaging_group_id,
-        agentGroupId: session.agent_group_id,
-        fileId: file,
-        ...(publicRespondersArg === true ? { addedAudience: { kind: 'anyone' } } : {}),
-      });
-      if (safety.usedChatClearance) await markFileChatClearedHistory(file);
-    }
 
-    if (!pending) await recordRequest(session, requestId, 'edit', fingerprint, file);
-
+    let requestRecorded = pending !== undefined;
     if (publicRespondersArg === false) {
+      if (!requestRecorded) {
+        await recordRequest(session, requestId, 'edit', fingerprint, file);
+        requestRecorded = true;
+      }
       try {
         const activePermissions = (await drive.listPermissions(file)).filter((permission) =>
           isActivePermission(permission),
@@ -1115,6 +1117,28 @@ const formPublish: ActionAnswer = async (content, session, requestId) => {
       }
     }
 
+    if (isPublished) {
+      try {
+        const safety = await enforceFileSafety({
+          drive,
+          texts: snapshotTexts,
+          chatId: chat.messaging_group_id,
+          agentGroupId: session.agent_group_id,
+          fileId: file,
+          ...(publicRespondersArg === true ? { addedAudience: { kind: 'anyone' } } : {}),
+        });
+        if (safety.usedChatClearance) await markFileChatClearedHistory(file);
+      } catch (error) {
+        if (requestRecorded) await deleteUnsettledRequest(session, requestId);
+        throw error;
+      }
+    }
+
+    if (!requestRecorded) {
+      await recordRequest(session, requestId, 'edit', fingerprint, file);
+      requestRecorded = true;
+    }
+
     try {
       await forms.setPublishSettings(file, { isPublished, isAcceptingResponses });
     } catch (error) {
@@ -1128,6 +1152,50 @@ const formPublish: ActionAnswer = async (content, session, requestId) => {
       }
       await deleteUnsettledRequest(session, requestId);
       throw error;
+    }
+
+    let latestResponderUri = liveForm.responderUri;
+    if (isPublished) {
+      let afterForm: GoogleForm;
+      let afterComments: Awaited<ReturnType<typeof drive.listComments>>;
+      try {
+        [afterForm, afterComments] = await Promise.all([forms.read(file), drive.listComments(file)]);
+      } catch (error) {
+        await rollbackPublishBestEffort(file);
+        if (error instanceof GoogleApiError && (error.retryable || isDriveRateLimit(error))) {
+          await markRequestUncertain(session, requestId, file);
+          throw new Error(
+            'The publish update could not be verified after publishing. Check request_status before repeating.',
+            { cause: error },
+          );
+        }
+        await deleteUnsettledRequest(session, requestId);
+        throw error;
+      }
+      latestResponderUri = afterForm.responderUri ?? latestResponderUri;
+      const afterCommentTexts = afterComments.flatMap(commentTexts);
+      const commentsChanged =
+        afterCommentTexts.length !== beforeCommentTexts.length ||
+        afterCommentTexts.some((text, idx) => text !== beforeCommentTexts[idx]);
+      if (afterForm.revisionId !== liveForm.revisionId || commentsChanged) {
+        const afterSnapshotTexts = [...formSafetyTexts(afterForm), ...afterCommentTexts];
+        try {
+          await markIfPriorContentPrivate(file, afterSnapshotTexts);
+          const postSafety = await enforceFileSafety({
+            drive,
+            texts: afterSnapshotTexts,
+            chatId: chat.messaging_group_id,
+            agentGroupId: session.agent_group_id,
+            fileId: file,
+            ...(publicRespondersArg === true ? { addedAudience: { kind: 'anyone' } } : {}),
+          });
+          if (postSafety.usedChatClearance) await markFileChatClearedHistory(file);
+        } catch (error) {
+          await rollbackPublishBestEffort(file);
+          await deleteUnsettledRequest(session, requestId);
+          throw error;
+        }
+      }
     }
 
     if (publicRespondersArg === true && isPublished) {
@@ -1172,7 +1240,7 @@ const formPublish: ActionAnswer = async (content, session, requestId) => {
       hasAnyonePublished = postPermissions.some((permission) => isAnyonePublishedPermission(permission));
     }
 
-    const responderUrl = liveForm.responderUri ?? null;
+    const responderUrl = latestResponderUri ?? null;
     const statusParts = [
       isPublished ? 'published' : 'unpublished',
       isAcceptingResponses ? 'accepting responses' : 'not accepting responses',
@@ -1198,6 +1266,20 @@ const formPublish: ActionAnswer = async (content, session, requestId) => {
   });
 };
 
+interface FormattedAnswer {
+  readonly question_id: string;
+  readonly values: readonly string[];
+}
+
+interface FormattedResponse {
+  readonly response_id: string;
+  readonly create_time?: string;
+  readonly last_submitted_time?: string;
+  readonly respondent_email?: string;
+  readonly answers: readonly FormattedAnswer[];
+  readonly omitted_answers?: number;
+}
+
 function clipResponseValue(value: string): { readonly text: string; readonly clipped: boolean } {
   if (value.length <= MAX_RESPONSE_VALUE_CHARS) {
     return { text: value, clipped: false };
@@ -1205,6 +1287,89 @@ function clipResponseValue(value: string): { readonly text: string; readonly cli
   return {
     text: `${value.slice(0, MAX_RESPONSE_VALUE_CHARS)}${RESPONSE_TRUNCATION_SUFFIX}`,
     clipped: true,
+  };
+}
+
+function clipValueToFit(value: string, fits: (candidate: string) => boolean): string | undefined {
+  if (!fits(RESPONSE_TRUNCATION_SUFFIX)) return undefined;
+  let low = 0;
+  let high = value.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (fits(`${value.slice(0, mid)}${RESPONSE_TRUNCATION_SUFFIX}`)) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return `${value.slice(0, low)}${RESPONSE_TRUNCATION_SUFFIX}`;
+}
+
+function fitSingleOversizedResponse(
+  response: FormattedResponse,
+  budget: number,
+): {
+  readonly response: FormattedResponse;
+  readonly valueClipped: boolean;
+  readonly answersOmitted: boolean;
+} {
+  const buildCandidate = (answers: readonly FormattedAnswer[], omittedCount: number): FormattedResponse => ({
+    response_id: response.response_id,
+    ...(response.create_time === undefined ? {} : { create_time: response.create_time }),
+    ...(response.last_submitted_time === undefined ? {} : { last_submitted_time: response.last_submitted_time }),
+    ...(response.respondent_email === undefined ? {} : { respondent_email: response.respondent_email }),
+    answers,
+    ...(omittedCount > 0 ? { omitted_answers: omittedCount } : {}),
+  });
+
+  const keptAnswers: FormattedAnswer[] = [];
+  let valueClipped = false;
+
+  for (let i = 0; i < response.answers.length; i += 1) {
+    const answer = response.answers[i]!;
+    const remainingAfterThis = response.answers.length - (i + 1);
+    const withFullAnswer = buildCandidate([...keptAnswers, answer], remainingAfterThis);
+    if (JSON.stringify(withFullAnswer).length <= budget) {
+      keptAnswers.push(answer);
+      continue;
+    }
+
+    if (keptAnswers.length === 0) {
+      const keptValues: string[] = [];
+      for (const value of answer.values) {
+        const withFullValue = buildCandidate(
+          [{ question_id: answer.question_id, values: [...keptValues, value] }],
+          remainingAfterThis,
+        );
+        if (JSON.stringify(withFullValue).length <= budget) {
+          keptValues.push(value);
+          continue;
+        }
+        const clipped = clipValueToFit(value, (candidateText) => {
+          const candidate = buildCandidate(
+            [{ question_id: answer.question_id, values: [...keptValues, candidateText] }],
+            remainingAfterThis,
+          );
+          return JSON.stringify(candidate).length <= budget;
+        });
+        if (clipped !== undefined) {
+          keptValues.push(clipped);
+        }
+        valueClipped = true;
+        break;
+      }
+      if (keptValues.length > 0) {
+        keptAnswers.push({ question_id: answer.question_id, values: keptValues });
+      }
+    }
+    break;
+  }
+
+  const omittedCount = response.answers.length - keptAnswers.length;
+  return {
+    response: buildCandidate(keptAnswers, omittedCount),
+    valueClipped,
+    answersOmitted: omittedCount > 0,
   };
 }
 
@@ -1236,21 +1401,10 @@ const formResponses: ActionAnswer = async (content, session) => {
       ...(pageToken === undefined ? {} : { pageToken }),
     });
 
-    interface FormattedAnswer {
-      readonly question_id: string;
-      readonly values: readonly string[];
-    }
-    interface FormattedResponse {
-      readonly response_id: string;
-      readonly create_time?: string;
-      readonly last_submitted_time?: string;
-      readonly respondent_email?: string;
-      readonly answers: readonly FormattedAnswer[];
-    }
-
     const formattedResponses: FormattedResponse[] = [];
     let usedChars = 0;
     let anyValueClipped = false;
+    let anyAnswersOmitted = false;
     let budgetTruncated = false;
 
     for (const response of page.responses) {
@@ -1273,6 +1427,14 @@ const formResponses: ActionAnswer = async (content, session) => {
       };
       const entryChars = JSON.stringify(formatted).length;
       if (usedChars + entryChars > MAX_TOTAL_RESPONSE_CHARS) {
+        if (formattedResponses.length === 0) {
+          const fitted = fitSingleOversizedResponse(formatted, MAX_TOTAL_RESPONSE_CHARS);
+          usedChars += JSON.stringify(fitted.response).length;
+          if (responseValueClipped || fitted.valueClipped) anyValueClipped = true;
+          if (fitted.answersOmitted) anyAnswersOmitted = true;
+          formattedResponses.push(fitted.response);
+          continue;
+        }
         budgetTruncated = true;
         break;
       }
@@ -1283,12 +1445,17 @@ const formResponses: ActionAnswer = async (content, session) => {
 
     const returnedOnPage = page.responses.length;
     const included = formattedResponses.length;
-    const truncated = page.truncated || anyValueClipped || budgetTruncated;
+    const truncated = page.truncated || anyValueClipped || anyAnswersOmitted || budgetTruncated;
     const nextPageToken = budgetTruncated ? null : (page.nextPageToken ?? null);
     const messageParts = [
       budgetTruncated
-        ? `Included ${included} of ${returnedOnPage} form responses on this page (stopped at the ${MAX_TOTAL_RESPONSE_CHARS}-character budget; request a smaller max_responses to avoid skipping remaining responses).`
+        ? included > 0
+          ? `Included ${included} of ${returnedOnPage} form responses on this page (stopped at the ${MAX_TOTAL_RESPONSE_CHARS}-character budget; request a smaller max_responses to avoid skipping remaining responses).`
+          : `Included 0 of ${returnedOnPage} form responses on this page (stopped at the ${MAX_TOTAL_RESPONSE_CHARS}-character budget).`
         : `Returned ${included} form ${included === 1 ? 'response' : 'responses'}.`,
+      ...(anyAnswersOmitted
+        ? [`An oversized response had some answers omitted to fit the ${MAX_TOTAL_RESPONSE_CHARS}-character budget.`]
+        : []),
       ...(anyValueClipped
         ? [`Some answer values exceeded ${MAX_RESPONSE_VALUE_CHARS} characters and were truncated.`]
         : []),
