@@ -174,6 +174,84 @@ export const ALLOWED_SHEET_FUNCTIONS: ReadonlySet<string> = new Set([
   'DAYS',
   'DAYS360',
   'YEARFRAC',
+  // Common local statistical, math, lookup, and query functions
+  'QUERY',
+  'SEQUENCE',
+  'SUBTOTAL',
+  'COUNTUNIQUE',
+  'COUNTUNIQUEIFS',
+  'STDEV.S',
+  'STDEV.P',
+  'VAR.S',
+  'VAR.P',
+  'PERCENTILE.INC',
+  'PERCENTILE.EXC',
+  'QUARTILE.INC',
+  'QUARTILE.EXC',
+  'RANK.EQ',
+  'RANK.AVG',
+  'MODE.SNGL',
+  'MODE.MULT',
+  'CEILING.MATH',
+  'FLOOR.MATH',
+  'AGGREGATE',
+  'SUMSQ',
+  'AVEDEV',
+  'GEOMEAN',
+  'HARMEAN',
+  'SLOPE',
+  'INTERCEPT',
+  'CORREL',
+  'FORECAST',
+  'TREND',
+  'GROWTH',
+  'ACOS',
+  'ASIN',
+  'ATAN',
+  'ATAN2',
+  'COS',
+  'SIN',
+  'TAN',
+  'DEGREES',
+  'RADIANS',
+  'FACT',
+  'COMBIN',
+  'PERMUT',
+  'GCD',
+  'LCM',
+  'EVEN',
+  'ODD',
+  'ROMAN',
+  'ARABIC',
+  'BASE',
+  'DECIMAL',
+  'HEX2DEC',
+  'DEC2HEX',
+  'BIN2DEC',
+  'DEC2BIN',
+  'DOLLAR',
+  'UNICODE',
+  'UNICHAR',
+  'ISODD',
+  'ISEVEN',
+  'ISNONTEXT',
+  'ISREF',
+  'TYPE',
+  'ERROR.TYPE',
+  'XIRR',
+  'XNPV',
+  'MIRR',
+  'SLN',
+  'SYD',
+  'DB',
+  'DDB',
+  'IPMT',
+  'PPMT',
+  'CUMIPMT',
+  'CUMPRINC',
+  'EFFECT',
+  'NOMINAL',
+  'SPARKLINE',
   // Array and lambda transforms
   'UNIQUE',
   'SORT',
@@ -210,6 +288,16 @@ export const ALLOWED_SHEET_FUNCTIONS: ReadonlySet<string> = new Set([
   'NPER',
   // Static HTTP(S) links (validated strictly below)
   'HYPERLINK',
+]);
+
+/** Higher-order functions whose final argument must be an explicit inline `LAMBDA(...)` call. */
+const LAMBDA_CALLBACK_FUNCTIONS: ReadonlySet<string> = new Set([
+  'MAP',
+  'REDUCE',
+  'SCAN',
+  'BYROW',
+  'BYCOL',
+  'MAKEARRAY',
 ]);
 
 export type SheetCellInput = string | number | boolean | null;
@@ -284,12 +372,19 @@ function isWhitespaceChar(ch: string): boolean {
   return /^\s$/u.test(ch);
 }
 
-function isIdentStart(code: number): boolean {
-  return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a) || code === 0x5f;
+function isIdentStartChar(ch: string): boolean {
+  return /^[\p{L}\p{M}_]$/u.test(ch);
 }
 
-function isIdentPart(code: number): boolean {
-  return isIdentStart(code) || (code >= 0x30 && code <= 0x39) || code === 0x2e;
+function isIdentPartChar(ch: string): boolean {
+  return /^[\p{L}\p{M}\p{N}_.]$/u.test(ch);
+}
+
+function readCodePoint(source: string, index: number): { readonly ch: string; readonly width: number } {
+  const cp = source.codePointAt(index);
+  if (cp === undefined) return { ch: '', width: 0 };
+  const width = cp > 0xffff ? 2 : 1;
+  return { ch: source.slice(index, index + width), width };
 }
 
 /**
@@ -379,11 +474,14 @@ function tokenizeFormula(source: string): FormulaToken[] {
       continue;
     }
 
-    if (isIdentStart(code)) {
+    const first = readCodePoint(source, i);
+    if (isIdentStartChar(first.ch)) {
       const start = i;
-      i += 1;
-      while (i < source.length && isIdentPart(source.charCodeAt(i))) {
-        i += 1;
+      i += first.width;
+      while (i < source.length) {
+        const part = readCodePoint(source, i);
+        if (!isIdentPartChar(part.ch)) break;
+        i += part.width;
       }
       tokens.push({ kind: 'ident', value: source.slice(start, i) });
       continue;
@@ -435,6 +533,49 @@ function hasMatchingCloseParen(tokens: readonly FormulaToken[], openIndex: numbe
   return false;
 }
 
+function extractCallArguments(
+  tokens: readonly FormulaToken[],
+  openIndex: number,
+): readonly (readonly FormulaToken[])[] | undefined {
+  const args: FormulaToken[][] = [[]];
+  let depth = 0;
+  for (let i = openIndex; i < tokens.length; i += 1) {
+    const token = tokens[i]!;
+    if (token.kind === 'lparen') {
+      if (depth > 0) args[args.length - 1]!.push(token);
+      depth += 1;
+    } else if (token.kind === 'rparen') {
+      depth -= 1;
+      if (depth === 0) return args;
+      args[args.length - 1]!.push(token);
+    } else if (token.kind === 'sep' && depth === 1) {
+      args.push([]);
+    } else {
+      args[args.length - 1]!.push(token);
+    }
+  }
+  return undefined;
+}
+
+function isDirectLambdaCall(arg: readonly FormulaToken[]): boolean {
+  if (arg.length < 3) return false;
+  const first = arg[0];
+  const second = arg[1];
+  if (first?.kind !== 'ident' || canonicalFunctionName(first.value) !== 'LAMBDA' || second?.kind !== 'lparen') {
+    return false;
+  }
+  let depth = 0;
+  for (let i = 1; i < arg.length; i += 1) {
+    const token = arg[i];
+    if (token?.kind === 'lparen') depth += 1;
+    else if (token?.kind === 'rparen') {
+      depth -= 1;
+      if (depth === 0) return i === arg.length - 1;
+    }
+  }
+  return false;
+}
+
 function validateFormulaTokens(tokens: readonly FormulaToken[], explicitEquals: boolean, links: Set<string>): void {
   for (let i = 0; i < tokens.length; i += 1) {
     const current = tokens[i];
@@ -452,6 +593,19 @@ function validateFormulaTokens(tokens: readonly FormulaToken[], explicitEquals: 
       throw new SheetsFormulaError(
         `Sheets formula function ${fnName} is blocked: only allowlisted local functions are permitted.`,
       );
+    }
+
+    if (LAMBDA_CALLBACK_FUNCTIONS.has(fnName)) {
+      const args = extractCallArguments(tokens, i + 1);
+      if (args === undefined || args.length === 0) {
+        throw new SheetsFormulaError(`${fnName} call is missing a closing parenthesis or LAMBDA callback.`);
+      }
+      const lastArg = args[args.length - 1]!;
+      if (!isDirectLambdaCall(lastArg)) {
+        throw new SheetsFormulaError(
+          `${fnName} requires an explicit inline LAMBDA(...) as its final argument; bare function or named-function references are not allowed.`,
+        );
+      }
     }
 
     if (fnName === 'HYPERLINK') {

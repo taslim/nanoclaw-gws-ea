@@ -53,7 +53,7 @@ import { GoogleApiError } from '../gws-ea-inbox/gmail-api.js';
 import { JOB_DOCUMENT_ACTIONS } from './docs.js';
 import { jobDocumentsMigration, jobFilesMigration } from './docs-migration.js';
 import { ensureJobsRootFolder } from './workspace-folders.js';
-import { assertOutsideFileReadable, registerFilePrivacyReader } from './workspace-policy.js';
+import { assertOutsideFileReadable, checkWorkspaceExportQuota, registerFilePrivacyReader } from './workspace-policy.js';
 
 let drive: FakeDrive;
 let job: Session;
@@ -1025,6 +1025,27 @@ it('enforces affirmative principal access and cross-job isolation on outside-fil
     }),
   ).rejects.toThrow(/principal has access/u);
 
+  // A responder-only (view='published') permission on an outside form does NOT grant full form_read access (M9).
+  const publishedOnlyForm = await drive.createFile({
+    name: 'Responder Only Form',
+    mimeType: 'application/vnd.google-apps.form',
+  });
+  await drive.createPermission(publishedOnlyForm.id, {
+    type: 'user',
+    emailAddress: 'principal@example.com',
+    role: 'reader',
+    view: 'published',
+  });
+  await expect(
+    assertOutsideFileReadable({
+      drive,
+      fileId: publishedOnlyForm.id,
+      kind: 'form',
+      chatId: 'launch',
+      agentGroupId: 'job',
+    }),
+  ).rejects.toThrow(/principal has access/u);
+
   // Sharing it explicitly with the pinned principal permits reading.
   await drive.createPermission(privateToAssistant.id, {
     type: 'user',
@@ -1134,4 +1155,34 @@ it('grants named Form responders view=published reader access with responderUrl 
         p.view === 'published',
     ),
   ).toBe(true);
+});
+
+it('tracks PDF and thumbnail counts independently while enforcing one shared cumulative byte quota', async () => {
+  const now = new Date().toISOString();
+  for (let i = 0; i < 10; i += 1) {
+    await getDb().run(
+      `INSERT INTO gws_ea_job_file_requests(session_id,request_id,action,state,fingerprint,file_id,result_json,created_at)
+       VALUES(?,?,'export_pdf','done',?,?,?,?)`,
+      job.id,
+      `thumb-${i}`,
+      `fp-thumb-${i}`,
+      'deck-1',
+      JSON.stringify({ file: 'deck-1', slide_id: `s-${i}`, bytes: 1024 }),
+      now,
+    );
+  }
+  // 10 thumbnails do NOT exhaust the 10-PDF count limit.
+  await expect(
+    checkWorkspaceExportQuota(job, { kind: 'pdf', maxCount: 10, maxTotalBytes: 50_000, label: 'PDF exports' }),
+  ).resolves.toBeUndefined();
+  // But shared cumulative bytes across thumbnails + incoming PDF still enforce the byte cap!
+  await expect(
+    checkWorkspaceExportQuota(job, {
+      kind: 'pdf',
+      incomingBytes: 45_000,
+      maxCount: 10,
+      maxTotalBytes: 50_000,
+      label: 'PDF exports',
+    }),
+  ).rejects.toThrow(/cumulative PDF exports size limit/u);
 });

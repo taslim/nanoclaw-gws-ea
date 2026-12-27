@@ -1155,10 +1155,19 @@ const workspaceShare: ActionAnswer = async (content, session, requestId) => {
 
     const existingPermissions = await drive.listPermissions(file);
     const formPublishedView = liveOwned.kind === 'form' ? ('published' as const) : undefined;
+    if (liveOwned.kind === 'form' && !snapshot.responderUrl) {
+      throw forbidden(
+        'Google did not return a responder link for this form yet. Publish it with form_publish before sharing.',
+      );
+    }
     const url =
       liveOwned.kind === 'form' && snapshot.responderUrl
         ? snapshot.responderUrl
         : canonicalFileUrl(file, liveOwned.kind);
+    const unpublishedNote =
+      liveOwned.kind === 'form' && snapshot.isPublished === false
+        ? ' Note: this form is still unpublished; run form_publish before responders can submit.'
+        : '';
 
     if (audience === 'anyone') {
       try {
@@ -1185,7 +1194,7 @@ const workspaceShare: ActionAnswer = async (content, session, requestId) => {
         role,
         shared: ['anyone'],
         url,
-        message: `Shared ${file} with anyone with the link (${role}): ${url}`,
+        message: `Shared ${file} with anyone with the link (${role}): ${url}${unpublishedNote}`,
       };
       await recordResult(session, requestId, file, answer);
       return answer;
@@ -1232,12 +1241,13 @@ const workspaceShare: ActionAnswer = async (content, session, requestId) => {
       role,
       shared: granted,
       url,
-      message:
+      message: `${
         audience === 'chat'
           ? granted.length > 0
             ? `Shared ${file} with chat members (${role}): ${granted.join(', ')}. Link: ${url}`
             : `No additional chat members needed sharing on ${file}. Link: ${url}`
-          : `Shared ${file} by email (${role}): ${granted.join(', ')}. Link: ${url}`,
+          : `Shared ${file} by email (${role}): ${granted.join(', ')}. Link: ${url}`
+      }${unpublishedNote}`,
     };
     await recordResult(session, requestId, file, answer);
     return answer;
@@ -1287,6 +1297,7 @@ const workspaceExportPdf: ActionAnswer = async (content, session, requestId) => 
     if (safety.usedChatClearance) await markFileChatClearedHistory(file);
 
     await checkWorkspaceExportQuota(session, {
+      kind: 'pdf',
       maxCount: MAX_SESSION_PDF_EXPORTS,
       maxTotalBytes: MAX_SESSION_PDF_TOTAL_BYTES,
       label: 'PDF exports',
@@ -1313,6 +1324,7 @@ const workspaceExportPdf: ActionAnswer = async (content, session, requestId) => 
     }
 
     await checkWorkspaceExportQuota(session, {
+      kind: 'pdf',
       incomingBytes: bytes.length,
       maxCount: MAX_SESSION_PDF_EXPORTS,
       maxTotalBytes: MAX_SESSION_PDF_TOTAL_BYTES,

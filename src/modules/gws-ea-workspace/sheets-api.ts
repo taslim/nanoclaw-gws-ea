@@ -66,16 +66,23 @@ export interface SheetValueRange {
   readonly truncated: boolean;
 }
 
+export interface SpreadsheetFormulaEntry {
+  readonly formula: string;
+  readonly location: string;
+}
+
 export interface SpreadsheetPrivacySnapshot {
   readonly spreadsheetId: string;
   readonly title: string;
   readonly sheetTitles: readonly string[];
-  /** Every visible value, formula string, title, note, validation option/message, conditional rule, and custom format pattern for host privacy scanning. */
+  /** Every visible value, raw number/boolean, formula string, title, note, validation option/message, conditional rule, custom format pattern, chip email, chart/filter/slicer/protected/named text for host privacy scanning. */
   readonly texts: readonly string[];
-  /** Every cell hyperlink, text-format link, and rich-text link target for host link-access checks. */
+  /** Every cell hyperlink, text-format link, rich-text link, and chip rich-link target for host link-access checks. */
   readonly references: readonly string[];
   /** Every raw formula found across cells, data validations, and conditional format rules. */
   readonly formulas: readonly string[];
+  /** Human-readable locations (e.g. `Sheet1!A2`) paired with raw formulas for actionable refusals. */
+  readonly formulaLocations?: readonly SpreadsheetFormulaEntry[];
 }
 
 export interface SheetWriteResult {
@@ -198,7 +205,7 @@ const HEX_COLOR_RE = /^#([0-9a-fA-F]{6})$/u;
 const METADATA_FIELDS =
   'spreadsheetId,properties(title,locale,timeZone),sheets(properties(sheetId,title,index,gridProperties(rowCount,columnCount,frozenRowCount,frozenColumnCount)))';
 const PRIVACY_FIELDS =
-  'spreadsheetId,properties(title),sheets(properties(title),conditionalFormats(booleanRule(condition(type,values(userEnteredValue))),gradientRule),data(rowData(values(formattedValue,userEnteredValue,effectiveValue,hyperlink,note,dataValidation(condition(type,values(userEnteredValue)),inputMessage),userEnteredFormat(numberFormat(pattern),textFormat(link(uri))),textFormatRuns(format(link(uri)))))))';
+  'spreadsheetId,properties(title),namedRanges(name),sheets(properties(title),charts(spec(title,subtitle,altText)),filterViews(title),slicers(spec(title)),protectedRanges(description),conditionalFormats(booleanRule(condition(type,values(userEnteredValue))),gradientRule),data(startRow,startColumn,rowData(values(formattedValue,userEnteredValue,effectiveValue,hyperlink,note,dataValidation(condition(type,values(userEnteredValue)),inputMessage),userEnteredFormat(numberFormat(pattern),textFormat(link(uri))),textFormatRuns(format(link(uri))),chipRuns(chip(personProperties(email),richLinkProperties(uri)))))))';
 
 // ---------------------------------------------------------------------------
 // Validation & parsing helpers
@@ -907,18 +914,45 @@ function toWriteResult(record: Record<string, unknown>, fallbackRange: string): 
   return { updatedRange, updatedRows, updatedColumns, updatedCells };
 }
 
+function columnIndexToLetters(index: number): string {
+  let n = index + 1;
+  let out = '';
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    out = String.fromCharCode(65 + rem) + out;
+    n = Math.floor((n - 1) / 26);
+  }
+  return out;
+}
+
+function recordFormula(
+  raw: string,
+  location: string,
+  formulas: Set<string>,
+  formulaLocations: SpreadsheetFormulaEntry[],
+): void {
+  const trimmed = raw.trimStart();
+  const normalized = trimmed.startsWith('=') || trimmed.startsWith('+') ? raw : `=${raw}`;
+  if (!formulas.has(normalized)) {
+    formulas.add(normalized);
+    formulaLocations.push({ formula: normalized, location });
+  }
+}
+
 function collectExtendedValueStrings(
   value: unknown,
+  location: string,
   seenInCell: Set<string>,
   texts: string[],
   formulas: Set<string>,
+  formulaLocations: SpreadsheetFormulaEntry[],
 ): void {
   if (!isRecord(value)) return;
   for (const key of ['formulaValue', 'stringValue'] as const) {
     const field = value[key];
     if (typeof field === 'string' && field !== '') {
       if (key === 'formulaValue') {
-        formulas.add(field.trimStart().startsWith('=') ? field : `=${field}`);
+        recordFormula(field, location, formulas, formulaLocations);
       }
       if (!seenInCell.has(field)) {
         seenInCell.add(field);
@@ -926,9 +960,34 @@ function collectExtendedValueStrings(
       }
     }
   }
+  if (typeof value.numberValue === 'number' && Number.isFinite(value.numberValue)) {
+    const numericText = String(value.numberValue);
+    if (!seenInCell.has(numericText)) {
+      seenInCell.add(numericText);
+      texts.push(numericText);
+    }
+  }
+  if (typeof value.boolValue === 'boolean') {
+    const boolText = String(value.boolValue);
+    if (!seenInCell.has(boolText)) {
+      seenInCell.add(boolText);
+      texts.push(boolText);
+    }
+  }
 }
 
-function collectConditionForPrivacy(condition: unknown, texts: string[], formulas: Set<string>): boolean {
+function isConditionFormulaValue(raw: string): boolean {
+  const trimmed = raw.trimStart();
+  return trimmed.startsWith('=') || trimmed.startsWith('+');
+}
+
+function collectConditionForPrivacy(
+  condition: unknown,
+  location: string,
+  texts: string[],
+  formulas: Set<string>,
+  formulaLocations: SpreadsheetFormulaEntry[],
+): boolean {
   if (!isRecord(condition)) return false;
   let hasContent = false;
   const condType = typeof condition.type === 'string' ? condition.type : '';
@@ -937,10 +996,8 @@ function collectConditionForPrivacy(condition: unknown, texts: string[], formula
       if (!isRecord(entry) || typeof entry.userEnteredValue !== 'string' || entry.userEnteredValue === '') continue;
       texts.push(entry.userEnteredValue);
       hasContent = true;
-      if (condType === 'CUSTOM_FORMULA' || entry.userEnteredValue.trimStart().startsWith('=')) {
-        formulas.add(
-          entry.userEnteredValue.trimStart().startsWith('=') ? entry.userEnteredValue : `=${entry.userEnteredValue}`,
-        );
+      if (condType === 'CUSTOM_FORMULA' || isConditionFormulaValue(entry.userEnteredValue)) {
+        recordFormula(entry.userEnteredValue, location, formulas, formulaLocations);
       }
     }
   }
@@ -949,22 +1006,26 @@ function collectConditionForPrivacy(condition: unknown, texts: string[], formula
 
 function collectConditionalFormatsForPrivacy(
   conditionalFormats: unknown,
+  sheetTitle: string,
   texts: string[],
   formulas: Set<string>,
+  formulaLocations: SpreadsheetFormulaEntry[],
 ): void {
   if (!Array.isArray(conditionalFormats)) return;
-  for (const rule of conditionalFormats) {
+  for (let i = 0; i < conditionalFormats.length; i += 1) {
+    const rule = conditionalFormats[i];
     if (!isRecord(rule)) continue;
+    const location = `${sheetTitle} conditional rule #${i + 1}`;
     if (isRecord(rule.booleanRule)) {
-      collectConditionForPrivacy(rule.booleanRule.condition, texts, formulas);
+      collectConditionForPrivacy(rule.booleanRule.condition, location, texts, formulas, formulaLocations);
     }
     if (isRecord(rule.gradientRule)) {
       for (const pointKey of ['minpoint', 'midpoint', 'maxpoint'] as const) {
         const point = rule.gradientRule[pointKey];
         if (isRecord(point) && typeof point.value === 'string' && point.value !== '') {
           texts.push(point.value);
-          if (point.value.trimStart().startsWith('=')) {
-            formulas.add(point.value);
+          if (isConditionFormulaValue(point.value)) {
+            recordFormula(point.value, location, formulas, formulaLocations);
           }
         }
       }
@@ -972,7 +1033,50 @@ function collectConditionalFormatsForPrivacy(
   }
 }
 
-function collectCellForPrivacy(cell: unknown, texts: string[], references: string[], formulas: Set<string>): boolean {
+function collectSheetMetadataTextsForPrivacy(sheet: Record<string, unknown>, texts: string[]): void {
+  if (Array.isArray(sheet.charts)) {
+    for (const chart of sheet.charts) {
+      if (!isRecord(chart) || !isRecord(chart.spec)) continue;
+      for (const key of ['title', 'subtitle', 'altText'] as const) {
+        const val = chart.spec[key];
+        if (typeof val === 'string' && val !== '') texts.push(val);
+      }
+    }
+  }
+  if (Array.isArray(sheet.filterViews)) {
+    for (const view of sheet.filterViews) {
+      if (isRecord(view) && typeof view.title === 'string' && view.title !== '') texts.push(view.title);
+    }
+  }
+  if (Array.isArray(sheet.slicers)) {
+    for (const slicer of sheet.slicers) {
+      if (
+        isRecord(slicer) &&
+        isRecord(slicer.spec) &&
+        typeof slicer.spec.title === 'string' &&
+        slicer.spec.title !== ''
+      ) {
+        texts.push(slicer.spec.title);
+      }
+    }
+  }
+  if (Array.isArray(sheet.protectedRanges)) {
+    for (const range of sheet.protectedRanges) {
+      if (isRecord(range) && typeof range.description === 'string' && range.description !== '') {
+        texts.push(range.description);
+      }
+    }
+  }
+}
+
+function collectCellForPrivacy(
+  cell: unknown,
+  location: string,
+  texts: string[],
+  references: string[],
+  formulas: Set<string>,
+  formulaLocations: SpreadsheetFormulaEntry[],
+): boolean {
   if (!isRecord(cell)) return false;
   let hasContent = false;
   const seenInCell = new Set<string>();
@@ -984,8 +1088,8 @@ function collectCellForPrivacy(cell: unknown, texts: string[], references: strin
   }
 
   const beforeExtended = texts.length;
-  collectExtendedValueStrings(cell.userEnteredValue, seenInCell, texts, formulas);
-  collectExtendedValueStrings(cell.effectiveValue, seenInCell, texts, formulas);
+  collectExtendedValueStrings(cell.userEnteredValue, location, seenInCell, texts, formulas, formulaLocations);
+  collectExtendedValueStrings(cell.effectiveValue, location, seenInCell, texts, formulas, formulaLocations);
   if (texts.length > beforeExtended) hasContent = true;
 
   if (typeof cell.note === 'string' && cell.note !== '') {
@@ -1003,7 +1107,7 @@ function collectCellForPrivacy(cell: unknown, texts: string[], references: strin
       texts.push(cell.dataValidation.inputMessage);
       hasContent = true;
     }
-    if (collectConditionForPrivacy(cell.dataValidation.condition, texts, formulas)) {
+    if (collectConditionForPrivacy(cell.dataValidation.condition, location, texts, formulas, formulaLocations)) {
       hasContent = true;
     }
   }
@@ -1033,6 +1137,28 @@ function collectCellForPrivacy(cell: unknown, texts: string[], references: strin
       if (!isRecord(run) || !isRecord(run.format) || !isRecord(run.format.link)) continue;
       if (typeof run.format.link.uri === 'string' && run.format.link.uri !== '') {
         references.push(run.format.link.uri);
+        hasContent = true;
+      }
+    }
+  }
+
+  if (Array.isArray(cell.chipRuns)) {
+    for (const run of cell.chipRuns) {
+      if (!isRecord(run) || !isRecord(run.chip)) continue;
+      if (
+        isRecord(run.chip.personProperties) &&
+        typeof run.chip.personProperties.email === 'string' &&
+        run.chip.personProperties.email !== ''
+      ) {
+        texts.push(run.chip.personProperties.email);
+        hasContent = true;
+      }
+      if (
+        isRecord(run.chip.richLinkProperties) &&
+        typeof run.chip.richLinkProperties.uri === 'string' &&
+        run.chip.richLinkProperties.uri !== ''
+      ) {
+        references.push(run.chip.richLinkProperties.uri);
         hasContent = true;
       }
     }
@@ -1276,26 +1402,42 @@ export function createSheetsApi(options: SheetsClientOptions): SheetsApi {
       const references: string[] = [];
       const sheetTitles: string[] = [];
       const formulas = new Set<string>();
+      const formulaLocations: SpreadsheetFormulaEntry[] = [];
       if (payload.properties.title !== '') {
         texts.push(payload.properties.title);
+      }
+      if (Array.isArray(payload.namedRanges)) {
+        for (const named of payload.namedRanges) {
+          if (isRecord(named) && typeof named.name === 'string' && named.name !== '') {
+            texts.push(named.name);
+          }
+        }
       }
 
       let nonEmptyCells = 0;
       for (const sheet of payload.sheets) {
         if (!isRecord(sheet)) continue;
         const props = isRecord(sheet.properties) ? sheet.properties : undefined;
+        const sheetTitle = typeof props?.title === 'string' ? props.title : 'Sheet';
         if (typeof props?.title === 'string') {
           sheetTitles.push(props.title);
           if (props.title !== '') texts.push(props.title);
         }
-        collectConditionalFormatsForPrivacy(sheet.conditionalFormats, texts, formulas);
+        collectSheetMetadataTextsForPrivacy(sheet, texts);
+        collectConditionalFormatsForPrivacy(sheet.conditionalFormats, sheetTitle, texts, formulas, formulaLocations);
         if (!Array.isArray(sheet.data)) continue;
         for (const grid of sheet.data) {
           if (!isRecord(grid) || !Array.isArray(grid.rowData)) continue;
-          for (const row of grid.rowData) {
+          const startRow = typeof grid.startRow === 'number' && Number.isInteger(grid.startRow) ? grid.startRow : 0;
+          const startCol =
+            typeof grid.startColumn === 'number' && Number.isInteger(grid.startColumn) ? grid.startColumn : 0;
+          for (let r = 0; r < grid.rowData.length; r += 1) {
+            const row = grid.rowData[r];
             if (!isRecord(row) || !Array.isArray(row.values)) continue;
-            for (const cell of row.values) {
-              if (collectCellForPrivacy(cell, texts, references, formulas)) {
+            for (let c = 0; c < row.values.length; c += 1) {
+              const cell = row.values[c];
+              const location = `${sheetTitle}!${columnIndexToLetters(startCol + c)}${startRow + r + 1}`;
+              if (collectCellForPrivacy(cell, location, texts, references, formulas, formulaLocations)) {
                 nonEmptyCells += 1;
                 if (nonEmptyCells > MAX_PRIVACY_CELLS) {
                   throw new GoogleApiError(502, 'Google Sheets returned a spreadsheet too large to scan for privacy');
@@ -1313,6 +1455,7 @@ export function createSheetsApi(options: SheetsClientOptions): SheetsApi {
         texts,
         references,
         formulas: [...formulas],
+        formulaLocations,
       };
     },
 

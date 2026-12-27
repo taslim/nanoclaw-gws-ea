@@ -122,4 +122,14 @@ it('requires revision and bounded valid operations on slides_edit and never allo
   });
   expect(badOp.isError).toBe(true);
   expect(getUndeliveredMessages()).toHaveLength(0);
+
+  // Schema documents current-order & pre-move insertion_index semantics for reorder_slides.
+  const opsItems = (
+    slidesEdit.tool.inputSchema.properties as {
+      operations: { items: { oneOf: Array<{ properties: Record<string, { const?: string; description?: string }> }> } };
+    }
+  ).operations.items.oneOf;
+  const reorderSchema = opsItems.find((variant) => variant.properties.op?.const === 'reorder_slides');
+  expect(reorderSchema?.properties.slide_ids?.description).toContain('current presentation order');
+  expect(reorderSchema?.properties.insertion_index?.description).toContain('before the move');
 });

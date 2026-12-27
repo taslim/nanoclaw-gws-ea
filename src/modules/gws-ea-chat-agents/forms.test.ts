@@ -45,7 +45,12 @@ import {
 import { refreshChatRoster, setChatMemberEmail } from '../gws-ea-chats/roster.js';
 import { addPrivateValue } from '../gws-ea-privacy/db.js';
 import { addPrincipalAddress } from '../gws-ea-profile/db.js';
-import { FORM_MIME_TYPE, FORM_REQUEST_KEY_PROPERTY } from '../gws-ea-workspace/forms-api.js';
+import {
+  FORM_MIME_TYPE,
+  FORM_REQUEST_KEY_PROPERTY,
+  MAX_FORM_DESCRIPTION_LENGTH,
+  MAX_FORM_TEXT_LENGTH,
+} from '../gws-ea-workspace/forms-api.js';
 import { FakeDrive } from '../gws-ea-workspace/testing/fake-drive.js';
 import { GoogleApiError } from '../gws-ea-inbox/gmail-api.js';
 import { JOB_DOCUMENT_ACTIONS } from './docs.js';
@@ -89,7 +94,10 @@ let nextFormNumber = 0;
 let nextItemNumber = 0;
 let attachDomainDefaultOnCreate = false;
 let loseCreateResponseAfterMove = false;
+let failNextMoveBeforeApply: { status: number; message: string } | null = null;
+let failNextBatchUpdate: { status: number; message: string } | null = null;
 let loseBatchUpdateResponse = false;
+let failFetchGroupMembers = false;
 let formsMap: Map<string, FakeForm>;
 let formAppProperties: Map<string, Record<string, string>>;
 let formParents: Map<string, string[]>;
@@ -109,7 +117,10 @@ registerChannelAdapter('whatsapp', {
     teardown: async () => {},
     isConnected: () => true,
     deliver: async () => undefined,
-    fetchGroupMembers: async (platformId: string) => ({ platformId, name: 'Event Planning', members }),
+    fetchGroupMembers: async (platformId: string) => {
+      if (failFetchGroupMembers) throw new Error('Chat roster refresh unavailable');
+      return { platformId, name: 'Event Planning', members };
+    },
   }),
 });
 
@@ -259,7 +270,10 @@ beforeEach(async () => {
   nextItemNumber = 0;
   attachDomainDefaultOnCreate = false;
   loseCreateResponseAfterMove = false;
+  failNextMoveBeforeApply = null;
+  failNextBatchUpdate = null;
   loseBatchUpdateResponse = false;
+  failFetchGroupMembers = false;
   formsMap = new Map();
   formAppProperties = new Map();
   formParents = new Map();
@@ -385,6 +399,11 @@ beforeEach(async () => {
           const formId = decodeURIComponent(batchMatch[1]!);
           const form = formsMap.get(formId);
           if (!form) return Response.json({ error: { message: 'Not found' } }, { status: 404 });
+          if (failNextBatchUpdate !== null) {
+            const failure = failNextBatchUpdate;
+            failNextBatchUpdate = null;
+            return Response.json({ error: { message: failure.message } }, { status: failure.status });
+          }
           const requiredRev = (body?.writeControl as { requiredRevisionId?: string } | undefined)?.requiredRevisionId;
           if (requiredRev !== undefined && requiredRev !== `frev-${form.revision}`) {
             return Response.json({ error: { message: 'Revision mismatch' } }, { status: 412 });
@@ -485,17 +504,30 @@ beforeEach(async () => {
         if (tail === '' && method === 'PATCH') {
           const addParents = url.searchParams.get('addParents')?.split(',').filter(Boolean) ?? [];
           const removeParents = new Set(url.searchParams.get('removeParents')?.split(',').filter(Boolean) ?? []);
+          const isMovePatch = addParents.length > 0 || removeParents.size > 0 || body?.appProperties !== undefined;
+          if (isMovePatch && failNextMoveBeforeApply !== null) {
+            const failure = failNextMoveBeforeApply;
+            failNextMoveBeforeApply = null;
+            return Response.json({ error: { message: failure.message } }, { status: failure.status });
+          }
           if (formParents.has(fileId)) {
-            const nextParents = [
-              ...(formParents.get(fileId) ?? []).filter((p) => !removeParents.has(p)),
-              ...addParents.filter((p) => !(formParents.get(fileId) ?? []).includes(p)),
-            ];
-            formParents.set(fileId, nextParents);
-            // Mirror folder parent in FakeDrive so inherited folder permissions work accurately.
-            const stored = drive.file(fileId) as { parents: string[]; writersCanShare: boolean } | undefined;
-            if (stored) {
-              stored.parents = nextParents;
-              if (typeof body?.writersCanShare === 'boolean') stored.writersCanShare = body.writersCanShare;
+            if (addParents.length > 0 || removeParents.size > 0) {
+              const nextParents = [
+                ...(formParents.get(fileId) ?? []).filter((p) => !removeParents.has(p)),
+                ...addParents.filter((p) => !(formParents.get(fileId) ?? []).includes(p)),
+              ];
+              formParents.set(fileId, nextParents);
+              const stored = drive.file(fileId) as { parents: string[]; writersCanShare: boolean } | undefined;
+              if (stored) {
+                stored.parents = nextParents;
+              }
+            }
+            const stored = drive.file(fileId) as { writersCanShare: boolean } | undefined;
+            if (stored && typeof body?.writersCanShare === 'boolean') {
+              stored.writersCanShare = body.writersCanShare;
+            }
+            if (body?.trashed === true) {
+              drive.trash(fileId);
             }
           } else {
             await drive.updateFile(fileId, body as { name?: string; trashed?: boolean; writersCanShare?: boolean });
@@ -506,7 +538,7 @@ beforeEach(async () => {
               ...(body.appProperties as Record<string, string>),
             });
           }
-          if (loseCreateResponseAfterMove) {
+          if (isMovePatch && loseCreateResponseAfterMove) {
             loseCreateResponseAfterMove = false;
             return Response.json({ error: { message: 'Temporary Drive outage' } }, { status: 503 });
           }
@@ -566,6 +598,16 @@ it('creates a form in the isolated job folder using split forms-host/drive-host 
   expect(formsCalls.every((entry) => entry.auth === 'Bearer forms-host-token')).toBe(true);
   expect(driveCalls.every((entry) => entry.auth === 'Bearer drive-host-token')).toBe(true);
 
+  // Verify default-visibility domain permission was stripped BEFORE description batchUpdate ran (H3)
+  const deleteDomainIdx = fetchTrace.findIndex(
+    (entry) => entry.method === 'DELETE' && entry.url.pathname === `/drive/v3/files/${file}/permissions/domain-default`,
+  );
+  const setDescIdx = fetchTrace.findIndex(
+    (entry) => entry.method === 'POST' && entry.url.pathname === `/v1/forms/${file}:batchUpdate`,
+  );
+  expect(deleteDomainIdx).toBeGreaterThan(-1);
+  expect(setDescIdx).toBeGreaterThan(deleteDomainIdx);
+
   // Verify moved into isolated job folder, writersCanShare=false, and domain default permission was stripped
   const folderRow = await getDb().get<{ folder_id: string; state: string }>(
     "SELECT folder_id, state FROM gws_ea_job_folders WHERE agent_group_id='job'",
@@ -590,7 +632,7 @@ it('creates a form in the isolated job folder using split forms-host/drive-host 
   expect(formsMap.size).toBe(2);
   expect(formsMap.get('form-2')?.description).toBe('');
 
-  // Replaying with the same requestId recovers the form via findCreated, strips default visibility, and applies description
+  // Replaying with the same requestId recovers the form, strips default visibility, and applies description
   loseAnswer(job, retryId);
   const recovered = accepted(
     await runAction(
@@ -605,7 +647,7 @@ it('creates a form in the isolated job folder using split forms-host/drive-host 
   expect(formsMap.get('form-2')?.description).toBe('Recovered description text');
   expect((await drive.listPermissions('form-2')).some((perm) => perm.type === 'domain')).toBe(false);
 
-  // Recovery refuses cleanly if the recovered form was trashed or removed from the job folder
+  // Recovery refuses cleanly if the recovered form was trashed
   attachDomainDefaultOnCreate = false;
   loseCreateResponseAfterMove = true;
   const trashedRetryId = 'form-create-retry-trashed';
@@ -614,8 +656,127 @@ it('creates a form in the isolated job folder using split forms-host/drive-host 
   drive.trash('form-3');
   loseAnswer(job, trashedRetryId);
   expect(refused(await runAction(job, 'form_create', { title: 'Trashed Poll' }, trashedRetryId))).toMatch(
-    /missing, trashed, or outside this job/iu,
+    /missing or trashed/iu,
   );
+});
+
+it('validates form_create lengths before recording a pending row, defaults documentTitle to title, persists file_id immediately for incomplete-move recovery, enforces safety on recovery, and trashes on definite failure', async () => {
+  // L2: Overlong title / document_title / description rejected BEFORE recordRequest -> zero pending rows
+  for (const [reqId, args] of [
+    ['overlong-title', { title: 'T'.repeat(MAX_FORM_TEXT_LENGTH + 1) }],
+    ['overlong-doc-title', { title: 'Ok', document_title: 'D'.repeat(MAX_FORM_TEXT_LENGTH + 1) }],
+    ['overlong-desc', { title: 'Ok', description: 'X'.repeat(MAX_FORM_DESCRIPTION_LENGTH + 1) }],
+  ] as const) {
+    expect(refused(await runAction(job, 'form_create', args, reqId))).toMatch(/exceeds maximum length/iu);
+    const pendingRow = await getDb().get(
+      'SELECT * FROM gws_ea_job_file_requests WHERE session_id=? AND request_id=?',
+      job.id,
+      reqId,
+    );
+    expect(pendingRow).toBeUndefined();
+  }
+  expect(formsMap.size).toBe(0);
+
+  // L3: Omitting document_title sends documentTitle equal to title
+  const defaultDocTitle = accepted(await runAction(job, 'form_create', { title: 'Default Doc Title' }));
+  const firstCreateCall = fetchTrace.find(
+    (entry) => entry.url.origin === 'https://forms.googleapis.com' && entry.url.pathname === '/v1/forms',
+  );
+  expect(firstCreateCall?.body).toEqual({
+    info: { title: 'Default Doc Title', documentTitle: 'Default Doc Title' },
+  });
+  expect(formsMap.get(String(defaultDocTitle.file))?.documentTitle).toBe('Default Doc Title');
+
+  // H3: Fail moveToFolder BEFORE moving or stamping appProperties (503 retryable):
+  // file_id MUST already be saved on the pending row, and replay MUST finish the incomplete move!
+  attachDomainDefaultOnCreate = true;
+  failNextMoveBeforeApply = { status: 503, message: 'Drive temporarily unavailable' };
+  const incompleteMoveId = 'form-create-incomplete-move';
+  const failedMove = await runAction(
+    job,
+    'form_create',
+    { title: 'Moved On Replay', description: 'Applied after recovery move' },
+    incompleteMoveId,
+  );
+  expect(failedMove.ok).toBe(false);
+  const pendingMoveRow = await getDb().get<{ file_id: string | null; state: string }>(
+    'SELECT file_id, state FROM gws_ea_job_file_requests WHERE session_id=? AND request_id=?',
+    job.id,
+    incompleteMoveId,
+  );
+  expect(pendingMoveRow).toEqual({ file_id: 'form-2', state: 'pending' });
+  expect(formParents.get('form-2')).toEqual(['my-drive-root']);
+  expect(formAppProperties.get('form-2')).toBeUndefined();
+
+  loseAnswer(job, incompleteMoveId);
+  const recoveredMove = accepted(
+    await runAction(
+      job,
+      'form_create',
+      { title: 'Moved On Replay', description: 'Applied after recovery move' },
+      incompleteMoveId,
+    ),
+  );
+  expect(recoveredMove.file).toBe('form-2');
+  const folderRow = await getDb().get<{ folder_id: string }>(
+    "SELECT folder_id FROM gws_ea_job_folders WHERE agent_group_id='job'",
+  );
+  expect(formParents.get('form-2')).toEqual([folderRow!.folder_id]);
+  expect(formsMap.get('form-2')?.description).toBe('Applied after recovery move');
+  expect((await drive.listPermissions('form-2')).some((perm) => perm.type === 'domain')).toBe(false);
+
+  // H3: Definite non-retryable failure during moveToFolder or setDescription best-effort trashes the created form
+  attachDomainDefaultOnCreate = false;
+  failNextMoveBeforeApply = { status: 403, message: 'Forbidden folder move' };
+  const definiteMoveFail = await runAction(job, 'form_create', { title: 'Definite Move Failure' });
+  expect(definiteMoveFail.ok).toBe(false);
+  expect(drive.file('form-3')?.trashed).toBe(true);
+
+  failNextBatchUpdate = { status: 400, message: 'Bad description update' };
+  const definiteDescFail = await runAction(job, 'form_create', {
+    title: 'Definite Desc Failure',
+    description: 'Some text',
+  });
+  expect(definiteDescFail.ok).toBe(false);
+  expect(drive.file('form-4')?.trashed).toBe(true);
+
+  // M4: On recovery, enforceFileSafety runs on the recovered file BEFORE applying description!
+  const clearedSecret = await addPrivateValue({ kind: 'other', label: 'recovery pin', value: '554433' });
+  await getDb().run(
+    'INSERT INTO gws_ea_chat_clearances(messaging_group_id,private_value_id,principal_message_id,cleared_at) VALUES(?,?,?,?)',
+    'event-chat',
+    clearedSecret.id,
+    'principal-mark',
+    new Date().toISOString(),
+  );
+  loseCreateResponseAfterMove = true;
+  const recoverySafetyId = 'form-create-recovery-safety';
+  const failedSafetyCreate = await runAction(
+    job,
+    'form_create',
+    { title: 'Secret Recovery Form', description: 'PIN 554433' },
+    recoverySafetyId,
+  );
+  expect(failedSafetyCreate.ok).toBe(false);
+  expect(formsMap.get('form-5')?.description).toBe('');
+  // Someone externally shares the recovered form before replay -> chat-cleared secret must NOT be written!
+  await drive.createPermission('form-5', {
+    type: 'user',
+    emailAddress: 'vendor@external.example',
+    role: 'reader',
+  });
+  loseAnswer(job, recoverySafetyId);
+  expect(
+    refused(
+      await runAction(
+        job,
+        'form_create',
+        { title: 'Secret Recovery Form', description: 'PIN 554433' },
+        recoverySafetyId,
+      ),
+    ),
+  ).toMatch(/not written or shared/iu);
+  expect(formsMap.get('form-5')?.description).toBe('');
 });
 
 it('blocks form_create when title or description contains an uncleared private value', async () => {
@@ -927,6 +1088,107 @@ it('edits owned forms with revision guard, all 8 question kinds, update/move/del
   expect(formsMap.get(file)!.items).toHaveLength(9);
 });
 
+it('simulates item order across form_edit batches and refuses update_item when item_id does not match simulated index (H1)', async () => {
+  const created = accepted(await runAction(job, 'form_create', { title: 'Order Guard Form' }));
+  const file = String(created.file);
+  const added = accepted(
+    await runAction(job, 'form_edit', {
+      file,
+      revision: String(created.revision),
+      operations: [
+        { op: 'add_question', index: 0, title: 'First', kind: 'text' },
+        { op: 'add_question', index: 1, title: 'Second', kind: 'text' },
+        { op: 'add_question', index: 2, title: 'Third', kind: 'text' },
+      ],
+    }),
+  );
+  const read = accepted(await runAction(job, 'form_read', { file }));
+  const items = read.items as Array<{ item_id: string; title: string }>;
+  const [item0, item1, item2] = items.map((item) => item.item_id);
+  const rev = String(added.revision);
+
+  // (a) Plain index/item_id mismatch: index 0 with item_id of item 1
+  const traceBeforeMismatch = fetchTrace.length;
+  expect(
+    refused(
+      await runAction(job, 'form_edit', {
+        file,
+        revision: rev,
+        operations: [{ op: 'update_item', index: 0, item_id: item1, title: 'Wrong Target' }],
+      }),
+    ),
+  ).toMatch(/does not match/iu);
+  // Refused before batchUpdate was ever sent
+  expect(fetchTrace.slice(traceBeforeMismatch).some((entry) => entry.url.pathname.endsWith(':batchUpdate'))).toBe(
+    false,
+  );
+
+  // (b1) delete_item at index 0 shifts item1 -> 0, item2 -> 1; stale index 1 for item1 is refused!
+  expect(
+    refused(
+      await runAction(job, 'form_edit', {
+        file,
+        revision: rev,
+        operations: [
+          { op: 'delete_item', index: 0 },
+          { op: 'update_item', index: 1, item_id: item1, title: 'Stale Index After Delete' },
+        ],
+      }),
+    ),
+  ).toMatch(/does not match/iu);
+
+  // (b2) move_item(2 -> 0) reorders to [item2, item0, item1]; stale index 0 for item0 is refused!
+  expect(
+    refused(
+      await runAction(job, 'form_edit', {
+        file,
+        revision: rev,
+        operations: [
+          { op: 'move_item', from_index: 2, to_index: 0 },
+          { op: 'update_item', index: 0, item_id: item0, title: 'Stale Index After Move' },
+        ],
+      }),
+    ),
+  ).toMatch(/does not match/iu);
+
+  // (b3) add_question at index 0 shifts item0 -> 1; targeting index 0 with item0 is refused (newly inserted item)!
+  expect(
+    refused(
+      await runAction(job, 'form_edit', {
+        file,
+        revision: rev,
+        operations: [
+          { op: 'add_question', index: 0, title: 'Inserted', kind: 'text' },
+          { op: 'update_item', index: 0, item_id: item0, title: 'Hits Newly Inserted' },
+        ],
+      }),
+    ),
+  ).toMatch(/added earlier in this batch/iu);
+
+  // Matching shifted indices after delete_item + move_item SUCCEEDS!
+  // Start: [item0, item1, item2]
+  // delete_item(0) -> [item1, item2]
+  // move_item(1 -> 0) -> [item2, item1]
+  // update_item(0, item2) and update_item(1, item1) match simulated order!
+  accepted(
+    await runAction(job, 'form_edit', {
+      file,
+      revision: rev,
+      operations: [
+        { op: 'delete_item', index: 0 },
+        { op: 'move_item', from_index: 1, to_index: 0 },
+        { op: 'update_item', index: 0, item_id: item2, title: 'Third Now First' },
+        { op: 'update_item', index: 1, item_id: item1, title: 'Second Now Second' },
+      ],
+    }),
+  );
+  const afterValid = accepted(await runAction(job, 'form_read', { file }));
+  expect((afterValid.items as Array<{ title: string }>).map((item) => item.title)).toEqual([
+    'Third Now First',
+    'Second Now Second',
+  ]);
+});
+
 it('publishes forms with public_responders (anyone/reader/published view), blocks private content on public publish with zero chat-clearance bypass, and replays idempotently', async () => {
   const created = accepted(await runAction(job, 'form_create', { title: 'Public RSVP' }));
   const file = String(created.file);
@@ -1054,21 +1316,145 @@ it('publishes forms with public_responders (anyone/reader/published view), block
   expect(doneRow?.state).toBe('done');
 
   // Share refusal after setPublishSettings succeeds reports clearly that publish settings changed while grant was refused
+  // and does NOT leave the request row stuck as uncertain (L4)
   const policyForm = accepted(await runAction(job, 'form_create', { title: 'Org Policy Form' }));
   const policyFile = String(policyForm.file);
+  const policyReqId = 'publish-policy-refusal-1';
   drive.failNext(
     'createPermission',
     new GoogleApiError(403, 'Org forbids external sharing', { reason: 'sharingPolicy' }),
   );
-  const policyRefusal = await runAction(job, 'form_publish', {
-    file: policyFile,
+  const policyRefusal = await runAction(
+    job,
+    'form_publish',
+    {
+      file: policyFile,
+      is_published: true,
+      is_accepting_responses: true,
+      public_responders: true,
+    },
+    policyReqId,
+  );
+  expect(refused(policyRefusal)).toMatch(
+    /The form publish state was updated, but Google refused making it public to responders/iu,
+  );
+  const policyRow = await getDb().get<{ state: string }>(
+    'SELECT state FROM gws_ea_job_file_requests WHERE session_id=? AND request_id=?',
+    job.id,
+    policyReqId,
+  );
+  expect(policyRow).toBeUndefined();
+});
+
+it('allows unpublishing a publicly leaking form (H2), reports live public_responders when omitted, and revokes direct public responder access when public_responders is false (M1)', async () => {
+  // M1: Publish with public_responders: true, then update accepting state with public_responders OMITTED -> reports true
+  const created = accepted(await runAction(job, 'form_create', { title: 'Revocable Survey' }));
+  const file = String(created.file);
+  accepted(
+    await runAction(job, 'form_publish', {
+      file,
+      is_published: true,
+      is_accepting_responses: true,
+      public_responders: true,
+    }),
+  );
+
+  const omittedUpdate = accepted(
+    await runAction(job, 'form_publish', {
+      file,
+      is_published: true,
+      is_accepting_responses: false,
+    }),
+  );
+  expect(omittedUpdate).toMatchObject({
+    file,
     is_published: true,
-    is_accepting_responses: true,
+    is_accepting_responses: false,
     public_responders: true,
   });
-  expect(refused(policyRefusal)).toMatch(
-    /Publish settings were updated, but Google refused opening responder access/iu,
+
+  // M1: Passing public_responders: false deletes direct anyone/published permission BEFORE setPublishSettings
+  const traceBeforeRevoke = fetchTrace.length;
+  const revoked = accepted(
+    await runAction(job, 'form_publish', {
+      file,
+      is_published: true,
+      is_accepting_responses: true,
+      public_responders: false,
+    }),
   );
+  expect(revoked).toMatchObject({
+    file,
+    is_published: true,
+    is_accepting_responses: true,
+    public_responders: false,
+  });
+  expect((await drive.listPermissions(file)).some((p) => p.type === 'anyone' && p.view === 'published')).toBe(false);
+  const revokeTrace = fetchTrace.slice(traceBeforeRevoke);
+  const deletePermIdx = revokeTrace.findIndex(
+    (entry) => entry.method === 'DELETE' && entry.url.pathname.startsWith(`/drive/v3/files/${file}/permissions/`),
+  );
+  const setPublishIdx = revokeTrace.findIndex(
+    (entry) => entry.method === 'POST' && entry.url.pathname === `/v1/forms/${file}:setPublishSettings`,
+  );
+  expect(deletePermIdx).toBeGreaterThan(-1);
+  expect(setPublishIdx).toBeGreaterThan(deletePermIdx);
+
+  // H2: Public form that contains a private address MUST still be unpublishable even when roster refresh fails!
+  const leaking = accepted(await runAction(job, 'form_create', { title: 'Leaking Public Form' }));
+  const leakingFile = String(leaking.file);
+  accepted(
+    await runAction(job, 'form_publish', {
+      file: leakingFile,
+      is_published: true,
+      is_accepting_responses: true,
+      public_responders: true,
+    }),
+  );
+  await addPrivateValue({ kind: 'address', label: 'home address', value: '99 Private Road' });
+  formsMap.get(leakingFile)!.description = 'Come to 99 Private Road';
+  failFetchGroupMembers = true;
+
+  const unpublished = accepted(
+    await runAction(job, 'form_publish', {
+      file: leakingFile,
+      is_published: false,
+      is_accepting_responses: false,
+    }),
+  );
+  expect(unpublished).toMatchObject({
+    file: leakingFile,
+    is_published: false,
+    is_accepting_responses: false,
+    public_responders: true,
+  });
+  expect(formsMap.get(leakingFile)!.isPublished).toBe(false);
+  expect(formsMap.get(leakingFile)!.isAcceptingResponses).toBe(false);
+  const historyRow = await getDb().get<{ had_chat_cleared_content: number }>(
+    'SELECT had_chat_cleared_content FROM gws_ea_job_files WHERE file_id=?',
+    leakingFile,
+  );
+  expect(historyRow?.had_chat_cleared_content).toBe(1);
+
+  // Can also unpublish + revoke public responder permission at the same time on a leaking form
+  const unpublishedAndRevoked = accepted(
+    await runAction(job, 'form_publish', {
+      file: leakingFile,
+      is_published: false,
+      is_accepting_responses: false,
+      public_responders: false,
+    }),
+  );
+  expect(unpublishedAndRevoked).toMatchObject({
+    file: leakingFile,
+    is_published: false,
+    is_accepting_responses: false,
+    public_responders: false,
+  });
+  expect((await drive.listPermissions(leakingFile)).some((p) => p.type === 'anyone' && p.view === 'published')).toBe(
+    false,
+  );
+  failFetchGroupMembers = false;
 });
 
 it('reads paginated form responses with question title mapping and untrusted framing on owned forms only', async () => {
@@ -1112,6 +1498,9 @@ it('reads paginated form responses with question title mapping and untrusted fra
   const page1 = accepted(await runAction(job, 'form_responses', { file, max_responses: 2 }));
   expect(page1).toMatchObject({
     file,
+    questions: { [questionId]: 'Dietary Notes' },
+    included: 2,
+    returned_on_page: 2,
     total_returned: 2,
     truncated: true,
     next_page_token: '2',
@@ -1123,12 +1512,12 @@ it('reads paginated form responses with question title mapping and untrusted fra
       create_time: '2026-10-05T10:00:00Z',
       last_submitted_time: '2026-10-05T10:01:00Z',
       respondent_email: 'alice@example.com',
-      answers: [{ question_id: questionId, question_title: 'Dietary Notes', values: ['Vegetarian'] }],
+      answers: [{ question_id: questionId, values: ['Vegetarian'] }],
     },
     {
       response_id: 'resp-2',
       create_time: '2026-10-05T11:00:00Z',
-      answers: [{ question_id: questionId, question_title: 'Dietary Notes', values: ['No nuts'] }],
+      answers: [{ question_id: questionId, values: ['No nuts'] }],
     },
   ]);
 
@@ -1136,10 +1525,51 @@ it('reads paginated form responses with question title mapping and untrusted fra
     await runAction(job, 'form_responses', { file, max_responses: 2, page_token: String(page1.next_page_token) }),
   );
   expect(page2).toMatchObject({
+    questions: { [questionId]: 'Dietary Notes' },
+    included: 1,
+    returned_on_page: 1,
     total_returned: 1,
     truncated: false,
     next_page_token: null,
   });
+
+  // M3: Individual answer value > 2,000 chars appends '… [truncated]' and marks truncated: true
+  form.responses = [
+    {
+      responseId: 'resp-long',
+      answers: {
+        [questionId]: { questionId, textAnswers: { answers: [{ value: 'A'.repeat(2_500) }] } },
+      },
+    },
+  ];
+  const clippedPage = accepted(await runAction(job, 'form_responses', { file }));
+  expect(clippedPage).toMatchObject({
+    questions: { [questionId]: 'Dietary Notes' },
+    included: 1,
+    returned_on_page: 1,
+    truncated: true,
+    next_page_token: null,
+  });
+  const clippedVal = (clippedPage.responses as Array<{ answers: Array<{ values: string[] }> }>)[0]!.answers[0]!
+    .values[0]!;
+  expect(clippedVal).toBe(`${'A'.repeat(2_000)}… [truncated]`);
+
+  // M3: Total 60,000-char budget stops early, marks truncated: true, reports included vs returned_on_page, and clears next_page_token
+  form.responses = Array.from({ length: 45 }, (_, idx) => ({
+    responseId: `resp-bulk-${idx + 1}`,
+    answers: {
+      [questionId]: { questionId, textAnswers: { answers: [{ value: `R${idx + 1}-` + 'B'.repeat(1_950) }] } },
+    },
+  }));
+  const budgeted = accepted(await runAction(job, 'form_responses', { file, max_responses: 45 }));
+  expect(budgeted.truncated).toBe(true);
+  expect(budgeted.returned_on_page).toBe(45);
+  expect(Number(budgeted.included)).toBeGreaterThan(0);
+  expect(Number(budgeted.included)).toBeLessThan(45);
+  expect(budgeted.total_returned).toBe(budgeted.included);
+  expect(budgeted.next_page_token).toBeNull();
+  expect(String(budgeted.summary)).toMatch(new RegExp(`Included ${String(budgeted.included)} of 45`, 'u'));
+  expect(JSON.stringify(budgeted.responses).length).toBeLessThanOrEqual(60_500);
 });
 
 it('supports workspace_share responder policy on owned forms (view=published, responderUri, reader-only) and cleanly refuses workspace_export_pdf', async () => {
@@ -1162,7 +1592,7 @@ it('supports workspace_share responder policy on owned forms (view=published, re
     /responder access \(reader only\)/iu,
   );
 
-  // workspace_share for named emails grants reader on view='published' and returns responderUri (not /edit)
+  // workspace_share for named emails grants reader on view='published', returns responderUri, and notes unpublished state
   const sharedEmail = accepted(
     await runAction(job, 'workspace_share', {
       file,
@@ -1178,11 +1608,15 @@ it('supports workspace_share responder policy on owned forms (view=published, re
     shared: ['vendor@external.example'],
     url: expectedResponderUrl,
   });
+  expect(String(sharedEmail.message)).toMatch(/still unpublished/iu);
   expect((await drive.listPermissions(file)).find((p) => p.emailAddress === 'vendor@external.example')).toMatchObject({
     type: 'user',
     role: 'reader',
     view: 'published',
   });
+
+  // Once published, workspace_share omits the unpublished warning (privacy reader reports isPublished: true)
+  accepted(await runAction(job, 'form_publish', { file, is_published: true, is_accepting_responses: true }));
 
   // workspace_share with audience='anyone' grants reader on view='published' and returns responderUri
   const shared = accepted(await runAction(job, 'workspace_share', { file, audience: 'anyone', role: 'reader' }));
@@ -1193,6 +1627,7 @@ it('supports workspace_share responder policy on owned forms (view=published, re
     shared: ['anyone'],
     url: expectedResponderUrl,
   });
+  expect(String(shared.message)).not.toMatch(/still unpublished/iu);
   expect((await drive.listPermissions(file)).find((p) => p.type === 'anyone')).toMatchObject({
     type: 'anyone',
     role: 'reader',

@@ -127,6 +127,21 @@ export interface CreateFormInput {
   readonly requestKey: string;
 }
 
+export interface CreateUnpublishedFormInput {
+  readonly title: string;
+  readonly documentTitle?: string;
+}
+
+export interface CreatedUnpublishedForm {
+  readonly formId: string;
+  readonly revisionId?: string;
+}
+
+export interface MoveFormToFolderInput {
+  readonly folder: string;
+  readonly requestKey: string;
+}
+
 export interface SetFormPublishSettingsInput {
   readonly isPublished: boolean;
   readonly isAcceptingResponses: boolean;
@@ -152,6 +167,13 @@ export interface FormsClientOptions extends GoogleClientOptions {
 
 export interface FormsApi {
   create(input: CreateFormInput): Promise<string>;
+  createUnpublished(input: CreateUnpublishedFormInput): Promise<CreatedUnpublishedForm>;
+  moveToFolder(formId: string, input: MoveFormToFolderInput): Promise<void>;
+  setDescription(
+    formId: string,
+    description: string,
+    options?: { readonly requiredRevisionId?: string },
+  ): Promise<void>;
   /** Recover a create already attempted; an absent match is not authority to create another. */
   findCreated(requestKey: string): Promise<string | undefined>;
   read(formId: string): Promise<GoogleForm>;
@@ -1125,7 +1147,98 @@ export function createFormsApi(options: FormsClientOptions): FormsApi {
     };
   }
 
+  async function createUnpublished(input: CreateUnpublishedFormInput): Promise<CreatedUnpublishedForm> {
+    const title = validateSingleLineText(input.title, 'Form title');
+    const documentTitle =
+      input.documentTitle === undefined ? title : validateSingleLineText(input.documentTitle, 'Document title');
+
+    // Forms API v1 create ONLY accepts info.title and info.documentTitle.
+    // Explicitly pass unpublished=true so newly created forms never inherit domain auto-publish defaults,
+    // and always set documentTitle so the Drive file name is never left untitled.
+    const created = await googleJson(options, `${FORMS_BASE}?unpublished=true`, {
+      method: 'POST',
+      body: {
+        info: {
+          title,
+          documentTitle,
+        },
+      },
+    });
+    if (!isRecord(created) || typeof created.formId !== 'string' || created.formId === '') {
+      throw unreadable('Forms', 'created form');
+    }
+    const revisionId = typeof created.revisionId === 'string' ? created.revisionId : undefined;
+    return {
+      formId: created.formId,
+      ...(revisionId === undefined ? {} : { revisionId }),
+    };
+  }
+
+  async function moveToFolder(formId: string, input: MoveFormToFolderInput): Promise<void> {
+    validateGoogleId(formId, 'Form ID');
+    const folder = validateGoogleId(input.folder, 'Target folder ID');
+    const requestKey = validateRequestKey(input.requestKey);
+
+    // Read existing Drive parents so the form moves cleanly out of My Drive root without duplicate parents.
+    const metaParams = new URLSearchParams({ fields: 'parents', supportsAllDrives: 'true' });
+    const driveMeta = await googleJson(
+      driveOptions,
+      `${DRIVE_FILES}/${encodeURIComponent(formId)}?${metaParams.toString()}`,
+    );
+    if (!isRecord(driveMeta)) throw unreadable('Drive', 'file parents');
+    const existingParents = Array.isArray(driveMeta.parents)
+      ? driveMeta.parents.filter((parent): parent is string => typeof parent === 'string' && parent !== '')
+      : [];
+    const removeParents = existingParents.filter((parent) => parent !== folder);
+    const needsAddParent = !existingParents.includes(folder);
+
+    // Move into the target folder, lock writersCanShare, and stamp the recovery requestKey in Drive appProperties.
+    const patchParams = new URLSearchParams({
+      supportsAllDrives: 'true',
+      fields: 'id,parents',
+    });
+    if (needsAddParent) patchParams.set('addParents', folder);
+    if (removeParents.length > 0) patchParams.set('removeParents', removeParents.join(','));
+    const patched = await googleJson(
+      driveOptions,
+      `${DRIVE_FILES}/${encodeURIComponent(formId)}?${patchParams.toString()}`,
+      {
+        method: 'PATCH',
+        body: {
+          appProperties: { [FORM_REQUEST_KEY_PROPERTY]: requestKey },
+          writersCanShare: false,
+        },
+      },
+    );
+    if (!isRecord(patched) || typeof patched.id !== 'string') {
+      throw unreadable('Drive', 'updated form metadata');
+    }
+    if (!Array.isArray(patched.parents) || patched.parents.length !== 1 || patched.parents[0] !== folder) {
+      throw new GoogleApiError(502, 'Google Drive did not confirm moving the form into the job folder');
+    }
+  }
+
+  async function setDescription(
+    formId: string,
+    description: string,
+    descOptions?: { readonly requiredRevisionId?: string },
+  ): Promise<void> {
+    validateGoogleId(formId, 'Form ID');
+    const validated = validateDescription(description, 'Form description');
+    await runBatchUpdate(
+      formId,
+      [buildUpdateFormInfoRequest({ description: validated })],
+      descOptions?.requiredRevisionId === undefined
+        ? undefined
+        : { requiredRevisionId: descOptions.requiredRevisionId },
+    );
+  }
+
   return {
+    createUnpublished,
+    moveToFolder,
+    setDescription,
+
     async create(input) {
       const title = validateSingleLineText(input.title, 'Form title');
       const documentTitle =
@@ -1135,73 +1248,18 @@ export function createFormsApi(options: FormsClientOptions): FormsApi {
       const folder = validateGoogleId(input.folder, 'Target folder ID');
       const requestKey = validateRequestKey(input.requestKey);
 
-      // Step 1: Forms API v1 create ONLY accepts info.title and info.documentTitle.
-      // Explicitly pass unpublished=true so newly created forms never inherit domain auto-publish defaults.
-      const created = await googleJson(options, `${FORMS_BASE}?unpublished=true`, {
-        method: 'POST',
-        body: {
-          info: {
-            title,
-            ...(documentTitle === undefined ? {} : { documentTitle }),
-          },
-        },
+      const { formId, revisionId } = await createUnpublished({
+        title,
+        ...(documentTitle === undefined ? {} : { documentTitle }),
       });
-      if (!isRecord(created) || typeof created.formId !== 'string' || created.formId === '') {
-        throw unreadable('Forms', 'created form');
-      }
-      const formId = created.formId;
-      const createdRevisionId = typeof created.revisionId === 'string' ? created.revisionId : undefined;
-
-      // Step 2: Read existing Drive parents so the form moves cleanly out of My Drive root without duplicate parents.
-      const metaParams = new URLSearchParams({ fields: 'parents', supportsAllDrives: 'true' });
-      const driveMeta = await googleJson(
-        driveOptions,
-        `${DRIVE_FILES}/${encodeURIComponent(formId)}?${metaParams.toString()}`,
-      );
-      if (!isRecord(driveMeta)) throw unreadable('Drive', 'file parents');
-      const existingParents = Array.isArray(driveMeta.parents)
-        ? driveMeta.parents.filter((parent): parent is string => typeof parent === 'string' && parent !== '')
-        : [];
-      const removeParents = existingParents.filter((parent) => parent !== folder);
-      const needsAddParent = !existingParents.includes(folder);
-
-      // Step 3: Move into the target folder, lock writersCanShare, and stamp the recovery requestKey in Drive appProperties.
-      const patchParams = new URLSearchParams({
-        supportsAllDrives: 'true',
-        fields: 'id,parents',
-      });
-      if (needsAddParent) patchParams.set('addParents', folder);
-      if (removeParents.length > 0) patchParams.set('removeParents', removeParents.join(','));
-      const patched = await googleJson(
-        driveOptions,
-        `${DRIVE_FILES}/${encodeURIComponent(formId)}?${patchParams.toString()}`,
-        {
-          method: 'PATCH',
-          body: {
-            appProperties: { [FORM_REQUEST_KEY_PROPERTY]: requestKey },
-            writersCanShare: false,
-          },
-        },
-      );
-      if (!isRecord(patched) || typeof patched.id !== 'string') {
-        throw unreadable('Drive', 'updated form metadata');
-      }
-      if (
-        !Array.isArray(patched.parents) ||
-        !patched.parents.some((parent) => typeof parent === 'string' && parent === folder)
-      ) {
-        throw new GoogleApiError(502, 'Google Drive did not confirm moving the form into the job folder');
-      }
-
-      // Step 4: Apply initial description via Forms batchUpdate (not accepted by forms.create).
+      await moveToFolder(formId, { folder, requestKey });
       if (description !== undefined && description !== '') {
-        await runBatchUpdate(
+        await setDescription(
           formId,
-          [buildUpdateFormInfoRequest({ description })],
-          createdRevisionId === undefined ? undefined : { requiredRevisionId: createdRevisionId },
+          description,
+          revisionId === undefined ? undefined : { requiredRevisionId: revisionId },
         );
       }
-
       return formId;
     },
 

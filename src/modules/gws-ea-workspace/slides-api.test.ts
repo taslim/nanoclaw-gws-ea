@@ -393,11 +393,18 @@ describe('createSlidesApi — read()', () => {
     expect(first.index).toBe(0);
     expect(first.notesObjectId).toBe('speaker-notes-shape-1');
     expect(first.speakerNotesText).toBe('Mention enterprise pipeline.\n');
+    expect(first.speakerNotesHasDeletableText).toBe(true);
     expect(first.notesText).toBe('Mention enterprise pipeline.\n');
     // Grouped text appears once, not duplicated across parent/child groups.
     expect(first.text).toBe('Product Strategy\nQuarter\nARR\nQ4\n$12M\nGrouped callout\nLAUNCH');
     expect(first.elements).toEqual([
-      { objectId: 'title-shape', kind: 'shape', placeholderType: 'TITLE', text: 'Product Strategy\n' },
+      {
+        objectId: 'title-shape',
+        kind: 'shape',
+        placeholderType: 'TITLE',
+        text: 'Product Strategy\n',
+        hasDeletableText: true,
+      },
       {
         objectId: 'metrics-table',
         kind: 'table',
@@ -408,11 +415,15 @@ describe('createSlidesApi — read()', () => {
           ['Quarter\n', 'ARR\n'],
           ['Q4\n', '$12M\n'],
         ],
+        tableCellsHasDeletableText: [
+          [true, true],
+          [true, true],
+        ],
       },
       { objectId: 'chart-img', kind: 'image' },
       { objectId: 'outer-group', kind: 'group', text: 'Grouped callout\n' },
       { objectId: 'inner-group', kind: 'group', text: 'Grouped callout\n' },
-      { objectId: 'grouped-shape', kind: 'shape', text: 'Grouped callout\n' },
+      { objectId: 'grouped-shape', kind: 'shape', text: 'Grouped callout\n', hasDeletableText: true },
       { objectId: 'banner-wordart', kind: 'other', text: 'LAUNCH' },
     ]);
 
@@ -474,6 +485,234 @@ describe('createSlidesApi — read()', () => {
 
     payload = { title: 'Missing ID' };
     await expect(slides.read('empty-1')).rejects.toMatchObject({ name: 'GoogleApiError', status: 502 });
+  });
+
+  it('places merged table cells at true location indices and marks covered column-span and row-span slots', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () =>
+      Response.json({
+        presentationId: 'pres-merged',
+        title: 'Merged Tables',
+        revisionId: 'rev-1',
+        slides: [
+          {
+            objectId: 'slide-1',
+            pageElements: [
+              {
+                objectId: 'colspan-table',
+                table: {
+                  rows: 2,
+                  columns: 3,
+                  tableRows: [
+                    {
+                      // Sparse row omitting the covered cell at (0, 1).
+                      tableCells: [
+                        {
+                          location: { rowIndex: 0, columnIndex: 0 },
+                          rowSpan: 1,
+                          columnSpan: 2,
+                          text: { textElements: [{ endIndex: 7, textRun: { content: 'Header\n' } }] },
+                        },
+                        {
+                          location: { rowIndex: 0, columnIndex: 2 },
+                          rowSpan: 1,
+                          columnSpan: 1,
+                          text: { textElements: [{ endIndex: 6, textRun: { content: 'Third\n' } }] },
+                        },
+                      ],
+                    },
+                    {
+                      tableCells: [
+                        {
+                          location: { rowIndex: 1, columnIndex: 0 },
+                          text: { textElements: [{ endIndex: 2, textRun: { content: 'A\n' } }] },
+                        },
+                        {
+                          location: { rowIndex: 1, columnIndex: 1 },
+                          text: { textElements: [{ endIndex: 1, textRun: { content: '\n' } }] },
+                        },
+                        {
+                          location: { rowIndex: 1, columnIndex: 2 },
+                          text: { textElements: [{ endIndex: 2, textRun: { content: 'C\n' } }] },
+                        },
+                      ],
+                    },
+                  ],
+                },
+              },
+              {
+                objectId: 'rowspan-table',
+                table: {
+                  rows: 2,
+                  columns: 2,
+                  tableRows: [
+                    {
+                      tableCells: [
+                        {
+                          location: { rowIndex: 0, columnIndex: 0 },
+                          rowSpan: 2,
+                          columnSpan: 1,
+                          text: { textElements: [{ endIndex: 9, textRun: { content: 'Vertical\n' } }] },
+                        },
+                        {
+                          location: { rowIndex: 0, columnIndex: 1 },
+                          text: { textElements: [{ endIndex: 4, textRun: { content: 'Top\n' } }] },
+                        },
+                      ],
+                    },
+                    {
+                      // Includes Google-style placeholder object for covered slot (1, 0).
+                      tableCells: [
+                        { location: { rowIndex: 1, columnIndex: 0 } },
+                        {
+                          location: { rowIndex: 1, columnIndex: 1 },
+                          text: { textElements: [{ endIndex: 7, textRun: { content: 'Bottom\n' } }] },
+                        },
+                      ],
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    );
+
+    const slides = createSlidesApi({ token: async () => 'tok', fetch });
+    const pres = await slides.read('pres-merged');
+    const [colTable, rowTable] = pres.slides[0]!.elements;
+
+    expect(colTable).toEqual({
+      objectId: 'colspan-table',
+      kind: 'table',
+      text: 'Header\nThird\nA\n\nC\n',
+      tableRows: 2,
+      tableCols: 3,
+      tableCells: [
+        ['Header\n', null, 'Third\n'],
+        ['A\n', '\n', 'C\n'],
+      ],
+      tableCellsHasDeletableText: [
+        [true, false, true],
+        [true, false, true],
+      ],
+      coveredCells: {
+        '0,1': { row: 0, column: 0 },
+      },
+    });
+
+    expect(rowTable).toEqual({
+      objectId: 'rowspan-table',
+      kind: 'table',
+      text: 'Vertical\nTop\nBottom\n',
+      tableRows: 2,
+      tableCols: 2,
+      tableCells: [
+        ['Vertical\n', 'Top\n'],
+        [null, 'Bottom\n'],
+      ],
+      tableCellsHasDeletableText: [
+        [true, true],
+        [false, true],
+      ],
+      coveredCells: {
+        '1,0': { row: 0, column: 0 },
+      },
+    });
+  });
+
+  it('tracks hasDeletableText accurately for implicit trailing newlines, blank paragraphs, and autoText elements', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () =>
+      Response.json({
+        presentationId: 'pres-text',
+        title: 'Text Edge Cases',
+        revisionId: 'rev-1',
+        slides: [
+          {
+            objectId: 'slide-1',
+            pageElements: [
+              {
+                objectId: 'empty-implicit-nl',
+                shape: {
+                  text: {
+                    textElements: [
+                      { endIndex: 1, paragraphMarker: {} },
+                      { startIndex: 0, endIndex: 1, textRun: { content: '\n' } },
+                    ],
+                  },
+                },
+              },
+              {
+                objectId: 'minimal-implicit-nl',
+                shape: {
+                  text: { textElements: [{ textRun: { content: '\n' } }] },
+                },
+              },
+              {
+                objectId: 'double-newline',
+                shape: {
+                  text: { textElements: [{ textRun: { content: '\n\n' } }] },
+                },
+              },
+              {
+                objectId: 'autotext-slide-num',
+                shape: {
+                  text: {
+                    textElements: [
+                      { endIndex: 2, paragraphMarker: {} },
+                      { startIndex: 0, endIndex: 1, autoText: { type: 'SLIDE_NUMBER', content: '1' } },
+                      { startIndex: 1, endIndex: 2, textRun: { content: '\n' } },
+                    ],
+                  },
+                },
+              },
+              {
+                objectId: 'autotext-no-endindex',
+                shape: {
+                  text: {
+                    textElements: [
+                      { autoText: { type: 'SLIDE_NUMBER', content: '1' } },
+                      { textRun: { content: '\n' } },
+                    ],
+                  },
+                },
+              },
+            ],
+            slideProperties: {
+              notesPage: {
+                objectId: 'notes-p1',
+                notesProperties: { speakerNotesObjectId: 'empty-notes-shape' },
+                pageElements: [
+                  {
+                    objectId: 'empty-notes-shape',
+                    shape: {
+                      text: {
+                        textElements: [
+                          { endIndex: 1, paragraphMarker: {} },
+                          { startIndex: 0, endIndex: 1, textRun: { content: '\n' } },
+                        ],
+                      },
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        ],
+      }),
+    );
+
+    const slides = createSlidesApi({ token: async () => 'tok', fetch });
+    const pres = await slides.read('pres-text');
+    const slide = pres.slides[0]!;
+    const byId = new Map(slide.elements.map((e) => [e.objectId, e]));
+
+    expect(byId.get('empty-implicit-nl')?.hasDeletableText).toBe(false);
+    expect(byId.get('minimal-implicit-nl')?.hasDeletableText).toBe(false);
+    expect(byId.get('double-newline')?.hasDeletableText).toBe(true);
+    expect(byId.get('autotext-slide-num')?.hasDeletableText).toBe(true);
+    expect(byId.get('autotext-no-endindex')?.hasDeletableText).toBe(true);
+    expect(slide.speakerNotesHasDeletableText).toBe(false);
   });
 });
 
@@ -710,6 +949,33 @@ describe('createSlidesApi — getSlideThumbnail()', () => {
     expect(redirectError).toBeInstanceOf(SlidesValidationError);
     expect((redirectError as Error).message).not.toContain('signed-secret-path-xyz');
     expect((redirectError as Error).message).not.toContain('secret-query-999');
+
+    // Mid-stream read errors (TypeError / TimeoutError) wrap as retryable GoogleApiError(0) without leaking URL query/path.
+    for (const streamFailure of [
+      new TypeError('terminated'),
+      new DOMException('The operation was aborted due to timeout', 'TimeoutError'),
+    ]) {
+      const streamFailFetch = vi.fn<typeof globalThis.fetch>(async (url) => {
+        if (String(url).startsWith('https://slides.googleapis.com/')) {
+          return Response.json({
+            contentUrl: 'https://lh3.googleusercontent.com/secret-thumb-path?sig=secret-sig',
+          });
+        }
+        const stream = new ReadableStream<Uint8Array>({
+          pull() {
+            throw streamFailure;
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'content-type': 'image/png' } });
+      });
+      const apiStreamFail = createSlidesApi({ token: async () => 'tok', fetch: streamFailFetch });
+      const err = await apiStreamFail.getSlideThumbnail('pres-1', 'slide-1').catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(GoogleApiError);
+      expect(err).toMatchObject({ status: 0, retryable: true });
+      expect((err as Error).message).toContain('lh3.googleusercontent.com');
+      expect((err as Error).message).not.toContain('secret-thumb-path');
+      expect((err as Error).message).not.toContain('secret-sig');
+    }
   });
 });
 
@@ -806,27 +1072,26 @@ describe('Pure Slides request builders', () => {
   });
 
   it('builds replaceElementTextRequests safely for empty vs non-empty existing and replacement text', () => {
-    expect(buildReplaceElementTextRequests('shape-1', 'Updated', 10)).toEqual([
+    expect(buildReplaceElementTextRequests('shape-1', 'Updated', true)).toEqual([
       { deleteText: { objectId: 'shape-1', textRange: { type: 'ALL' } } },
       { insertText: { objectId: 'shape-1', insertionIndex: 0, text: 'Updated' } },
     ]);
-    // Must NOT emit deleteText when currentTextLength === 0 (Google Slides rejects deleting empty text).
-    expect(buildReplaceElementTextRequests('shape-1', 'Fresh', 0)).toEqual([
+    // Must NOT emit deleteText when hasDeletableText is false (Google Slides rejects deleting only implicit "\n").
+    expect(buildReplaceElementTextRequests('shape-1', 'Fresh', false)).toEqual([
       { insertText: { objectId: 'shape-1', insertionIndex: 0, text: 'Fresh' } },
     ]);
     // Must NOT emit empty insertText when clearing text.
-    expect(buildReplaceElementTextRequests('shape-1', '', 5)).toEqual([
+    expect(buildReplaceElementTextRequests('shape-1', '', true)).toEqual([
       { deleteText: { objectId: 'shape-1', textRange: { type: 'ALL' } } },
     ]);
     // Empty -> empty emits no-op [].
-    expect(buildReplaceElementTextRequests('shape-1', '', 0)).toEqual([]);
+    expect(buildReplaceElementTextRequests('shape-1', '', false)).toEqual([]);
 
-    expect(() => buildReplaceElementTextRequests('shape-1', 'ok', -1)).toThrow(SlidesValidationError);
-    expect(() => buildReplaceElementTextRequests('shape-1', 'bad\r\n', 0)).toThrow(SlidesValidationError);
+    expect(() => buildReplaceElementTextRequests('shape-1', 'bad\r\n', false)).toThrow(SlidesValidationError);
   });
 
   it('builds replaceTableCellTextRequests with cellLocation and safe empty handling', () => {
-    expect(buildReplaceTableCellTextRequests('table-1', 1, 2, '$14M', 4)).toEqual([
+    expect(buildReplaceTableCellTextRequests('table-1', 1, 2, '$14M', true)).toEqual([
       {
         deleteText: {
           objectId: 'table-1',
@@ -843,7 +1108,7 @@ describe('Pure Slides request builders', () => {
         },
       },
     ]);
-    expect(buildReplaceTableCellTextRequests('table-1', 0, 0, 'Header', 0)).toEqual([
+    expect(buildReplaceTableCellTextRequests('table-1', 0, 0, 'Header', false)).toEqual([
       {
         insertText: {
           objectId: 'table-1',
@@ -853,7 +1118,7 @@ describe('Pure Slides request builders', () => {
         },
       },
     ]);
-    expect(buildReplaceTableCellTextRequests('table-1', 0, 1, '', 3)).toEqual([
+    expect(buildReplaceTableCellTextRequests('table-1', 0, 1, '', true)).toEqual([
       {
         deleteText: {
           objectId: 'table-1',
@@ -862,10 +1127,9 @@ describe('Pure Slides request builders', () => {
         },
       },
     ]);
-    expect(buildReplaceTableCellTextRequests('table-1', 0, 1, '', 0)).toEqual([]);
+    expect(buildReplaceTableCellTextRequests('table-1', 0, 1, '', false)).toEqual([]);
 
-    expect(() => buildReplaceTableCellTextRequests('table-1', -1, 0, 'x', 0)).toThrow(SlidesValidationError);
-    expect(() => buildReplaceTableCellTextRequests('table-1', 0, -1, 'x', 0)).toThrow(SlidesValidationError);
-    expect(() => buildReplaceTableCellTextRequests('table-1', 0, 0, 'x', -1)).toThrow(SlidesValidationError);
+    expect(() => buildReplaceTableCellTextRequests('table-1', -1, 0, 'x', false)).toThrow(SlidesValidationError);
+    expect(() => buildReplaceTableCellTextRequests('table-1', 0, -1, 'x', false)).toThrow(SlidesValidationError);
   });
 });

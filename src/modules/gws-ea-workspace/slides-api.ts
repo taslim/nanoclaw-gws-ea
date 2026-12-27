@@ -63,14 +63,26 @@ export class SlidesValidationError extends Error {
 
 export type GoogleSlideElementKind = 'shape' | 'table' | 'image' | 'group' | 'other';
 
+export interface GoogleSlideTableCellCoords {
+  readonly row: number;
+  readonly column: number;
+}
+
 export interface GoogleSlideElementSummary {
   readonly objectId: string;
   readonly kind: GoogleSlideElementKind;
   readonly placeholderType?: string;
   readonly text?: string;
+  /** Whether the element has text (or autoText) beyond Google Slides's single implicit trailing newline. */
+  readonly hasDeletableText?: boolean;
   readonly tableRows?: number;
   readonly tableCols?: number;
-  readonly tableCells?: readonly (readonly string[])[];
+  /** Table cell text placed at true `[row][column]` indices; `null` marks slots covered by a merged head cell. */
+  readonly tableCells?: readonly (readonly (string | null)[])[];
+  /** Per-cell deletable-text flags aligned with `tableCells` (`false` for empty or covered cells). */
+  readonly tableCellsHasDeletableText?: readonly (readonly boolean[])[];
+  /** Covered merged-cell coordinates keyed by `"row,column"` pointing to their head cell `{ row, column }`. */
+  readonly coveredCells?: Readonly<Record<string, GoogleSlideTableCellCoords>>;
 }
 
 export interface GoogleSlidePage {
@@ -78,8 +90,10 @@ export interface GoogleSlidePage {
   readonly index: number;
   /** Speaker notes shape `speakerNotesObjectId` inside `slideProperties.notesPage.notesProperties`. */
   readonly notesObjectId?: string;
-  /** Exact text inside the `speakerNotesObjectId` shape (used to size `deleteText` safely). */
+  /** Exact text inside the `speakerNotesObjectId` shape. */
   readonly speakerNotesText?: string;
+  /** Whether the `speakerNotesObjectId` shape holds deletable text (beyond Google's implicit trailing newline). */
+  readonly speakerNotesHasDeletableText?: boolean;
   /** All visible text on the slide (shapes, tables, grouped elements, wordArt). */
   readonly text: string;
   /** Speaker notes text extracted from `slideProperties.notesPage`. */
@@ -516,21 +530,24 @@ export function buildReorderSlidesRequest(
 
 /**
  * Replace all text in a shape or speaker-notes element.
- * Emits `deleteText` only when `currentTextLength > 0` (Google Slides errors
- * when deleting from an empty element) and `insertText` only when `text` is
- * non-empty (Google Slides errors on empty `insertText`).
+ * Emits `deleteText` only when `hasDeletableText` is true (Google Slides errors
+ * with HTTP 400 when deleting from an element holding only its implicit trailing
+ * `"\n"`) and `insertText` only when `text` is non-empty (Google Slides errors on
+ * empty `insertText`).
  */
 export function buildReplaceElementTextRequests(
   objectId: string,
   text: string,
-  currentTextLength: number,
+  hasDeletableText: boolean,
 ): readonly (SlidesDeleteTextRequest | SlidesInsertTextRequest)[] {
   requireIdentifier(objectId, 'objectId');
   requireSlidesText(text, 'Element text', MAX_SLIDES_TEXT_LENGTH);
-  requireNonNegativeInt(currentTextLength, 'currentTextLength');
+  if (typeof hasDeletableText !== 'boolean') {
+    throw new SlidesValidationError('hasDeletableText must be a boolean');
+  }
 
   const requests: (SlidesDeleteTextRequest | SlidesInsertTextRequest)[] = [];
-  if (currentTextLength > 0) {
+  if (hasDeletableText) {
     requests.push({
       deleteText: {
         objectId,
@@ -552,7 +569,7 @@ export function buildReplaceElementTextRequests(
 
 /**
  * Replace all text in a single table cell.
- * Emits `deleteText` only when `currentTextLength > 0` and `insertText` only
+ * Emits `deleteText` only when `hasDeletableText` is true and `insertText` only
  * when `text` is non-empty.
  */
 export function buildReplaceTableCellTextRequests(
@@ -560,17 +577,19 @@ export function buildReplaceTableCellTextRequests(
   rowIndex: number,
   columnIndex: number,
   text: string,
-  currentTextLength: number,
+  hasDeletableText: boolean,
 ): readonly (SlidesDeleteTextRequest | SlidesInsertTextRequest)[] {
   requireIdentifier(tableObjectId, 'tableObjectId');
   requireNonNegativeInt(rowIndex, 'rowIndex');
   requireNonNegativeInt(columnIndex, 'columnIndex');
   requireSlidesText(text, 'Table cell text', MAX_SLIDES_TEXT_LENGTH);
-  requireNonNegativeInt(currentTextLength, 'currentTextLength');
+  if (typeof hasDeletableText !== 'boolean') {
+    throw new SlidesValidationError('hasDeletableText must be a boolean');
+  }
 
   const cellLocation: SlidesTableCellLocation = { rowIndex, columnIndex };
   const requests: (SlidesDeleteTextRequest | SlidesInsertTextRequest)[] = [];
-  if (currentTextLength > 0) {
+  if (hasDeletableText) {
     requests.push({
       deleteText: {
         objectId: tableObjectId,
@@ -661,10 +680,41 @@ function readSlidesContent(value: unknown, text: string[], references: string[],
   }
 }
 
-function extractTextContent(textContent: unknown, references: string[], seen: Set<string>): string {
+interface ExtractedTextDetails {
+  readonly text: string;
+  readonly hasDeletableText: boolean;
+}
+
+function extractTextDetails(textContent: unknown, references: string[], seen: Set<string>): ExtractedTextDetails {
   const runs: string[] = [];
   readSlidesContent(textContent, runs, references, seen);
-  return runs.join('');
+  const text = runs.join('');
+
+  let hasEndIndexOverOne = false;
+  let hasAutoText = false;
+  if (isRecord(textContent) && Array.isArray(textContent.textElements)) {
+    for (const element of textContent.textElements) {
+      if (!isRecord(element)) continue;
+      if (typeof element.endIndex === 'number' && element.endIndex > 1) {
+        hasEndIndexOverOne = true;
+      }
+      if (isRecord(element.autoText)) {
+        hasAutoText = true;
+      }
+    }
+  }
+
+  const hasDeletableText = hasEndIndexOverOne || hasAutoText || text.replace(/\n$/u, '').length > 0;
+  return { text, hasDeletableText };
+}
+
+interface ParsedTableCell {
+  readonly rowIndex: number;
+  readonly columnIndex: number;
+  readonly rowSpan: number;
+  readonly columnSpan: number;
+  readonly text: string;
+  readonly hasDeletableText: boolean;
 }
 
 function walkPageElements(
@@ -695,7 +745,7 @@ function walkPageElements(
         entry.shape.placeholder.type.length > 0
           ? entry.shape.placeholder.type
           : undefined;
-      const shapeText = extractTextContent(entry.shape.text, references, seenRefs);
+      const { text: shapeText, hasDeletableText } = extractTextDetails(entry.shape.text, references, seenRefs);
       for (const [key, field] of Object.entries(entry.shape)) {
         if (key !== 'text') collectAllStrings(field, references, seenRefs);
       }
@@ -708,38 +758,49 @@ function walkPageElements(
         kind: 'shape',
         ...(placeholderType === undefined ? {} : { placeholderType }),
         ...(shapeText.length > 0 ? { text: shapeText } : {}),
+        hasDeletableText,
       });
       continue;
     }
 
     if (isRecord(entry.table)) {
       const cellTexts: string[] = [];
-      const tableCells: string[][] = [];
+      const parsedCells: ParsedTableCell[] = [];
       const rowsArray = Array.isArray(entry.table.tableRows) ? entry.table.tableRows : [];
-      let maxCols = 0;
-      for (const row of rowsArray) {
+
+      for (const [r, row] of rowsArray.entries()) {
         if (!isRecord(row)) {
           collectAllStrings(row, references, seenRefs);
-          tableCells.push([]);
           continue;
         }
         const cells = Array.isArray(row.tableCells) ? row.tableCells : [];
-        if (cells.length > maxCols) maxCols = cells.length;
-        const rowCells: string[] = [];
-        for (const cell of cells) {
+        for (const [c, cell] of cells.entries()) {
           if (!isRecord(cell)) {
             collectAllStrings(cell, references, seenRefs);
-            rowCells.push('');
             continue;
           }
-          const cellText = extractTextContent(cell.text, references, seenRefs);
-          rowCells.push(cellText);
+          const loc = isRecord(cell.location) ? cell.location : undefined;
+          const rowIndex =
+            loc && typeof loc.rowIndex === 'number' && Number.isInteger(loc.rowIndex) && loc.rowIndex >= 0
+              ? loc.rowIndex
+              : r;
+          const columnIndex =
+            loc && typeof loc.columnIndex === 'number' && Number.isInteger(loc.columnIndex) && loc.columnIndex >= 0
+              ? loc.columnIndex
+              : c;
+          const rowSpan =
+            typeof cell.rowSpan === 'number' && Number.isInteger(cell.rowSpan) && cell.rowSpan >= 1 ? cell.rowSpan : 1;
+          const columnSpan =
+            typeof cell.columnSpan === 'number' && Number.isInteger(cell.columnSpan) && cell.columnSpan >= 1
+              ? cell.columnSpan
+              : 1;
+          const { text: cellText, hasDeletableText } = extractTextDetails(cell.text, references, seenRefs);
           if (cellText.length > 0) cellTexts.push(cellText);
           for (const [key, field] of Object.entries(cell)) {
             if (key !== 'text') collectAllStrings(field, references, seenRefs);
           }
+          parsedCells.push({ rowIndex, columnIndex, rowSpan, columnSpan, text: cellText, hasDeletableText });
         }
-        tableCells.push(rowCells);
         for (const [key, field] of Object.entries(row)) {
           if (key !== 'tableCells') collectAllStrings(field, references, seenRefs);
         }
@@ -751,16 +812,57 @@ function walkPageElements(
         if (key !== 'table') collectAllStrings(field, references, seenRefs);
       }
 
-      const tableRows =
-        typeof entry.table.rows === 'number' && Number.isInteger(entry.table.rows)
+      let tableRows =
+        typeof entry.table.rows === 'number' && Number.isInteger(entry.table.rows) && entry.table.rows >= 0
           ? entry.table.rows
           : rowsArray.length;
-      const tableCols =
-        typeof entry.table.columns === 'number' && Number.isInteger(entry.table.columns)
+      let tableCols =
+        typeof entry.table.columns === 'number' && Number.isInteger(entry.table.columns) && entry.table.columns >= 0
           ? entry.table.columns
-          : maxCols;
+          : 0;
+      for (const cell of parsedCells) {
+        if (cell.rowIndex + cell.rowSpan > tableRows) tableRows = cell.rowIndex + cell.rowSpan;
+        if (cell.columnIndex + cell.columnSpan > tableCols) tableCols = cell.columnIndex + cell.columnSpan;
+      }
+
+      const coveredCells: Record<string, GoogleSlideTableCellCoords> = {};
+      const tableCells: (string | null)[][] = Array.from({ length: tableRows }, () =>
+        Array.from({ length: tableCols }, () => ''),
+      );
+      const tableCellsHasDeletableText: boolean[][] = Array.from({ length: tableRows }, () =>
+        Array.from({ length: tableCols }, () => false),
+      );
+
+      for (const cell of parsedCells) {
+        if (cell.rowSpan > 1 || cell.columnSpan > 1) {
+          for (let dr = 0; dr < cell.rowSpan; dr += 1) {
+            for (let dc = 0; dc < cell.columnSpan; dc += 1) {
+              if (dr === 0 && dc === 0) continue;
+              const coveredRow = cell.rowIndex + dr;
+              const coveredCol = cell.columnIndex + dc;
+              coveredCells[`${coveredRow},${coveredCol}`] = { row: cell.rowIndex, column: cell.columnIndex };
+            }
+          }
+        }
+      }
+
+      for (const cell of parsedCells) {
+        if (`${cell.rowIndex},${cell.columnIndex}` in coveredCells) continue;
+        tableCells[cell.rowIndex]![cell.columnIndex] = cell.text;
+        tableCellsHasDeletableText[cell.rowIndex]![cell.columnIndex] = cell.hasDeletableText;
+      }
+
+      for (const key of Object.keys(coveredCells)) {
+        const [rStr, cStr] = key.split(',');
+        const rIdx = Number(rStr);
+        const cIdx = Number(cStr);
+        tableCells[rIdx]![cIdx] = null;
+        tableCellsHasDeletableText[rIdx]![cIdx] = false;
+      }
+
       const tableText = joinTextBlocks(cellTexts);
       if (tableText.length > 0) textParts.push(tableText);
+      const hasCoveredCells = Object.keys(coveredCells).length > 0;
       summaries.push({
         objectId,
         kind: 'table',
@@ -768,6 +870,8 @@ function walkPageElements(
         tableRows,
         tableCols,
         tableCells,
+        tableCellsHasDeletableText,
+        ...(hasCoveredCells ? { coveredCells } : {}),
       });
       continue;
     }
@@ -838,6 +942,7 @@ function parseSlidePage(raw: unknown, index: number): GoogleSlidePage {
 
   let notesObjectId: string | undefined;
   let speakerNotesText: string | undefined;
+  let speakerNotesHasDeletableText: boolean | undefined;
   const notesTextParts: string[] = [];
   const notesElements: GoogleSlideElementSummary[] = [];
   const slideProperties = isRecord(raw.slideProperties) ? raw.slideProperties : undefined;
@@ -855,7 +960,9 @@ function parseSlidePage(raw: unknown, index: number): GoogleSlidePage {
       walkPageElements(notesPage.pageElements, notesTextParts, slideReferences, seenRefs, notesElements);
     }
     if (notesObjectId !== undefined) {
-      speakerNotesText = notesElements.find((element) => element.objectId === notesObjectId)?.text ?? '';
+      const notesElement = notesElements.find((element) => element.objectId === notesObjectId);
+      speakerNotesText = notesElement?.text ?? '';
+      speakerNotesHasDeletableText = notesElement?.hasDeletableText ?? false;
     }
     for (const [key, field] of Object.entries(notesPage)) {
       if (key !== 'pageElements') collectAllStrings(field, slideReferences, seenRefs);
@@ -879,6 +986,7 @@ function parseSlidePage(raw: unknown, index: number): GoogleSlidePage {
     index,
     ...(notesObjectId === undefined ? {} : { notesObjectId }),
     ...(speakerNotesText === undefined ? {} : { speakerNotesText }),
+    ...(speakerNotesHasDeletableText === undefined ? {} : { speakerNotesHasDeletableText }),
     text: joinTextBlocks(slideTextParts),
     notesText: joinTextBlocks(notesTextParts),
     elements,
@@ -1168,7 +1276,15 @@ export function createSlidesApi(options: SlidesClientOptions): SlidesApi {
         throw new GoogleApiError(502, `Google Slides thumbnail returned unexpected content type: ${contentType}`);
       }
 
-      const bytes = await readBoundedBytes(response, maxBytes);
+      let bytes: Buffer;
+      try {
+        bytes = await readBoundedBytes(response, maxBytes);
+      } catch (error) {
+        if (error instanceof SlidesValidationError || error instanceof GoogleApiError) throw error;
+        throw new GoogleApiError(0, `Google Slides thumbnail download failed (${validatedUrl.hostname})`, {
+          cause: error,
+        });
+      }
       if (bytes.byteLength === 0) {
         throw new GoogleApiError(502, 'Google Slides thumbnail returned an empty image');
       }

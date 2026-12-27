@@ -260,4 +260,40 @@ describe('validateSheetCellValue — RAW mode & validateSheetRows batch limits',
     );
     expect(() => validateSheetRows(tooManyCells)).toThrow(SheetsFormulaError);
   });
+
+  it('rejects bare function references in MAP/BYROW/REDUCE/SCAN/BYCOL/MAKEARRAY and non-ASCII function names (H1 + M4 + M8)', () => {
+    // H1: bare built-in, bare named function, and LET alias callbacks must be rejected
+    for (const bad of [
+      '=MAP(A1:A3, MY_EXFIL)',
+      '=MAP(A1:A3, IMPORTDATA)',
+      '=BYROW(A1:C3, IMAGE)',
+      '=REDUCE(0, A1:A5, MY_ACC)',
+      '=LET(f, MY_EXFIL, MAP(A1:A3, f))',
+      '=MAKEARRAY(2, 2, MY_GEN)',
+    ]) {
+      expect(() => validateSheetCellValue(bad), `expected rejection for: ${bad}`).toThrow(SheetsFormulaError);
+    }
+    // Inline LAMBDA(...) with allowlisted body succeeds
+    expect(validateSheetCellValue('=MAP(A1:A3, LAMBDA(x, x * 2))')).toEqual({ links: [] });
+    expect(validateSheetCellValue('=BYROW(A1:C3, LAMBDA(r, SUM(r)))')).toEqual({ links: [] });
+    // Inline LAMBDA(...) with disallowed inner call still fails
+    expect(() => validateSheetCellValue('=MAP(A1:A3, LAMBDA(x, IMPORTDATA(x)))')).toThrow(SheetsFormulaError);
+
+    // M4: non-ASCII function names must not bypass the allowlist or be stripped to ASCII
+    for (const bad of ['=EXFILÉ(A1)', '=ИМПОРТ(A1)', '=ÉSUM(A1)']) {
+      expect(() => validateSheetCellValue(bad), `expected rejection for: ${bad}`).toThrow(SheetsFormulaError);
+    }
+
+    // M8: common local functions are allowed
+    for (const good of [
+      '=QUERY(A1:D10, "SELECT A, SUM(B) GROUP BY A")',
+      '=SEQUENCE(10, 1)',
+      '=SUBTOTAL(9, B2:B20)',
+      '=COUNTUNIQUE(A2:A100)',
+      '=STDEV.S(B2:B20)',
+      '=SPARKLINE(B2:B10)',
+    ]) {
+      expect(validateSheetCellValue(good), `expected allow for: ${good}`).toEqual({ links: [] });
+    }
+  });
 });

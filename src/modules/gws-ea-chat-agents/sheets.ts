@@ -44,6 +44,7 @@ import {
   type SheetGridRange,
   type SheetNumberFormatType,
   type SheetsApiRequest,
+  type SpreadsheetFormulaEntry,
 } from '../gws-ea-workspace/sheets-api.js';
 import {
   MAX_SHEET_WRITE_COLS,
@@ -92,15 +93,23 @@ const NUMBER_FORMAT_TYPES: ReadonlySet<SheetNumberFormatType> = new Set([
   'SCIENTIFIC',
 ]);
 
-function assertSafeExistingFormulas(formulas: readonly string[]): string[] {
+function assertSafeExistingFormulas(
+  formulas: readonly string[],
+  locations?: readonly SpreadsheetFormulaEntry[],
+): string[] {
+  const entries: readonly SpreadsheetFormulaEntry[] =
+    locations !== undefined && locations.length > 0
+      ? locations
+      : formulas.map((formula) => ({ formula, location: '' }));
   const links: string[] = [];
-  for (const formula of formulas) {
+  for (const entry of entries) {
     try {
-      const checked = validateSheetCellValue(formula, { valueInputOption: 'USER_ENTERED' });
+      const checked = validateSheetCellValue(entry.formula, { valueInputOption: 'USER_ENTERED' });
       links.push(...checked.links);
     } catch (error) {
       if (error instanceof SheetsFormulaError) {
-        throw forbidden(`The spreadsheet contains a disallowed formula: ${error.message}`);
+        const where = entry.location ? ` at ${entry.location}` : '';
+        throw forbidden(`The spreadsheet contains a disallowed formula${where}: ${error.message}`);
       }
       throw error;
     }
@@ -121,7 +130,7 @@ registerFilePrivacyReader('sheet', async (fileId) => {
   if (beforeMeta.version !== afterMeta.version) {
     throw forbidden('The spreadsheet changed while inspecting its contents; try again.');
   }
-  const formulaLinks = assertSafeExistingFormulas(snapshot.formulas);
+  const formulaLinks = assertSafeExistingFormulas(snapshot.formulas, snapshot.formulaLocations);
   return {
     texts: [...snapshot.texts, ...snapshot.references, ...formulaLinks],
     revision: afterMeta.version,
@@ -685,6 +694,9 @@ function compileFormatOperations(
               `dropdown option ${idx + 1} must be 1 to ${MAX_DROPDOWN_VALUE_CHARS} characters without control characters.`,
             );
           }
+          if (/^\s*[=+@]/u.test(entry)) {
+            throw invalidArgs(`dropdown option ${idx + 1} cannot start with a formula prefix.`);
+          }
           return entry;
         });
         const strict = rawOp.strict === undefined ? true : rawOp.strict;
@@ -747,7 +759,8 @@ const sheetCreate: ActionAnswer = async (content, session, requestId) => {
   const previous = await savedRequest(session, requestId, 'create', fingerprint);
   const saved = savedResult(previous);
   if (saved) return saved;
-  if (!previous) await refreshForWrite(checkTexts, chat.messaging_group_id);
+  // Always refresh membership when safety checks may depend on it, including on replay recovery (M5).
+  await refreshForWrite(checkTexts, chat.messaging_group_id);
 
   return inChatConversation(chat.messaging_group_id, async () => {
     const liveChat = await requireJob(session);
@@ -768,7 +781,15 @@ const sheetCreate: ActionAnswer = async (content, session, requestId) => {
         );
       }
       recovered = true;
-      usedChatClearance = !(await checkOutbound(checkTexts, 'others')).allowed;
+      // Re-run full safety check against the recovered spreadsheet's live ACL before writing any data (M5).
+      const safety = await enforceFileSafety({
+        drive,
+        texts: checkTexts,
+        chatId: liveChat.messaging_group_id,
+        agentGroupId: session.agent_group_id,
+        fileId: file,
+      });
+      usedChatClearance = safety.usedChatClearance;
       await recordOwnedJobFile({
         fileId: file,
         agentGroupId: session.agent_group_id,
@@ -832,6 +853,7 @@ const sheetCreate: ActionAnswer = async (content, session, requestId) => {
         !existingLower.has(firstDesired.toLowerCase())
       ) {
         tabRequests.push(buildTabRequests.renameSheet(firstTab.sheetId, firstDesired));
+        existingLower.delete(firstTab.title.toLowerCase());
         existingLower.add(firstDesired.toLowerCase());
       }
       for (let i = 1; i < sheetNames.length; i += 1) {
@@ -842,8 +864,26 @@ const sheetCreate: ActionAnswer = async (content, session, requestId) => {
         }
       }
       if (tabRequests.length > 0) {
-        await sheets.batchUpdate(created, tabRequests);
-        metadata = await sheets.readMetadata(created);
+        try {
+          await sheets.batchUpdate(created, tabRequests);
+          metadata = await sheets.readMetadata(created);
+        } catch (error) {
+          if (
+            error instanceof GoogleApiError &&
+            (error.status === 429 || (error.status >= 400 && error.status < 500))
+          ) {
+            throw forbidden(
+              `Spreadsheet ${created} was created, but Google refused configuring its tabs (${error.status}). Use sheet_read on ${created} and sheet_tab to finish setup.`,
+            );
+          }
+          if (error instanceof GoogleApiError && error.retryable) {
+            throw new Error(
+              `Spreadsheet ${created} was created, but configuring its tabs is unconfirmed. Use sheet_read on ${created} before repeating.`,
+              { cause: error },
+            );
+          }
+          throw error;
+        }
       }
     }
 
@@ -864,9 +904,17 @@ const sheetCreate: ActionAnswer = async (content, session, requestId) => {
             valueInputOption: 'USER_ENTERED',
           });
         } catch (error) {
+          if (
+            error instanceof GoogleApiError &&
+            (error.status === 429 || (error.status >= 400 && error.status < 500))
+          ) {
+            throw forbidden(
+              `Spreadsheet ${created} was created, but Google refused writing initial rows (${error.status}). Use sheet_read on ${created} and sheet_write to populate it.`,
+            );
+          }
           if (error instanceof GoogleApiError && error.retryable) {
             throw new Error(
-              'The initial spreadsheet data write is unconfirmed. Use sheet_read or check request_status before asking again.',
+              `Spreadsheet ${created} was created, but writing initial rows is unconfirmed. Use sheet_read on ${created} before repeating.`,
               { cause: error },
             );
           }
@@ -880,9 +928,17 @@ const sheetCreate: ActionAnswer = async (content, session, requestId) => {
             buildDefaultHeaderPolishRequests(firstTab.sheetId, colCount, initialRows.length),
           );
         } catch (error) {
+          if (
+            error instanceof GoogleApiError &&
+            (error.status === 429 || (error.status >= 400 && error.status < 500))
+          ) {
+            throw forbidden(
+              `Spreadsheet ${created} was created${shouldWriteRows ? ' and populated' : ''}, but Google refused applying header formatting (${error.status}). Use sheet_format on ${created} to apply formatting.`,
+            );
+          }
           if (error instanceof GoogleApiError && error.retryable) {
             throw new Error(
-              'The initial spreadsheet header formatting is unconfirmed. Use sheet_read or check request_status before asking again.',
+              `Spreadsheet ${created} was created${shouldWriteRows ? ' and populated' : ''}, but header formatting is unconfirmed. Use sheet_read on ${created} before repeating.`,
               { cause: error },
             );
           }
@@ -1030,7 +1086,7 @@ const sheetWrite: ActionAnswer = async (content, session, requestId) => {
   }
 
   const existing = await sheets.readAllForPrivacy(file);
-  const existingFormulaLinks = assertSafeExistingFormulas(existing.formulas);
+  const existingFormulaLinks = assertSafeExistingFormulas(existing.formulas, existing.formulaLocations);
   const priorTexts = [...existing.texts, ...existing.references, ...existingFormulaLinks];
   const newTexts = [...cellStrings(rows), ...formulaLinks];
   const combinedTexts = [...priorTexts, ...newTexts];
@@ -1105,7 +1161,7 @@ const sheetFormat: ActionAnswer = async (content, session, requestId) => {
   const compiled = compileFormatOperations(content.operations, targetTab);
 
   const existing = await sheets.readAllForPrivacy(file);
-  const existingFormulaLinks = assertSafeExistingFormulas(existing.formulas);
+  const existingFormulaLinks = assertSafeExistingFormulas(existing.formulas, existing.formulaLocations);
   const priorTexts = [...existing.texts, ...existing.references, ...existingFormulaLinks];
   const combinedTexts = [...priorTexts, ...compiled.texts];
 
@@ -1249,7 +1305,9 @@ const sheetTab: ActionAnswer = async (content, session, requestId) => {
     });
   }
 
-  const existingFormulaLinks = assertSafeExistingFormulas(existing.formulas);
+  // Allow deleting a tab even if a collaborator introduced a disallowed formula on that tab (M8).
+  const existingFormulaLinks =
+    operation === 'delete' ? [] : assertSafeExistingFormulas(existing.formulas, existing.formulaLocations);
   const priorTexts = [...existing.texts, ...existing.references, ...existingFormulaLinks];
   const addedTitle = operation === 'add' ? title : newTitle;
   const checkTexts = addedTitle === undefined ? priorTexts : [...priorTexts, addedTitle];

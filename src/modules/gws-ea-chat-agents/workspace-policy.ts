@@ -33,6 +33,8 @@ export interface FilePrivacySnapshot {
   readonly revision?: string;
   /** Published responder URL for Google Forms (returned instead of `/edit` on responder shares). */
   readonly responderUrl?: string;
+  /** Whether a Google Form is currently published (used to warn on responder shares). */
+  readonly isPublished?: boolean;
 }
 
 export type FilePrivacyReader = (fileId: string) => Promise<FilePrivacySnapshot>;
@@ -75,6 +77,7 @@ export async function readFilePrivacySnapshot(
     texts: [...content.texts, ...comments.flatMap(commentTexts)],
     ...(content.revision === undefined ? {} : { revision: content.revision }),
     ...(content.responderUrl === undefined ? {} : { responderUrl: content.responderUrl }),
+    ...(content.isPublished === undefined ? {} : { isPublished: content.isPublished }),
   };
 }
 
@@ -147,7 +150,8 @@ export async function assertOutsideFileReadable(input: {
       isActivePermission(permission),
     );
     const allowed = permissions.some((permission) => {
-      if (permission.type === 'anyone' && permission.view !== 'published') return true;
+      if (permission.view === 'published') return false;
+      if (permission.type === 'anyone') return true;
       if (permission.type !== 'user') return false;
       return (
         allowedPermIds.has(permission.id) ||
@@ -196,6 +200,7 @@ export const MAX_SESSION_WORKSPACE_EXPORT_BYTES = 50 * 1024 * 1024;
 export async function checkWorkspaceExportQuota(
   session: Session,
   options: {
+    readonly kind?: 'pdf' | 'thumbnail';
     readonly incomingBytes?: number;
     readonly maxCount?: number;
     readonly maxTotalBytes?: number;
@@ -209,15 +214,25 @@ export async function checkWorkspaceExportQuota(
     "SELECT result_json FROM gws_ea_job_file_requests WHERE session_id=? AND action='export_pdf' AND state='done' AND result_json IS NOT NULL",
     session.id,
   );
-  if (rows.length >= maxCount) {
-    throw forbidden(`This session has reached its limit of ${maxCount} ${label}.`);
-  }
+  let matchingCount = 0;
   let totalBytes = 0;
   for (const row of rows) {
     const parsed: unknown = JSON.parse(row.result_json);
-    if (isRecord(parsed) && typeof parsed.bytes === 'number' && Number.isFinite(parsed.bytes)) {
+    if (!isRecord(parsed)) continue;
+    const isThumbnail = typeof parsed.slide_id === 'string';
+    if (
+      options.kind === undefined ||
+      (options.kind === 'thumbnail' && isThumbnail) ||
+      (options.kind === 'pdf' && !isThumbnail)
+    ) {
+      matchingCount += 1;
+    }
+    if (typeof parsed.bytes === 'number' && Number.isFinite(parsed.bytes)) {
       totalBytes += parsed.bytes;
     }
+  }
+  if (matchingCount >= maxCount) {
+    throw forbidden(`This session has reached its limit of ${maxCount} ${label}.`);
   }
   const incoming = options.incomingBytes ?? 0;
   if (incoming === 0 ? totalBytes >= maxTotalBytes : totalBytes + incoming > maxTotalBytes) {

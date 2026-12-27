@@ -52,12 +52,20 @@ import { PRESENTATION_MIME_TYPE } from '../gws-ea-workspace/slides-api.js';
 import { JOB_DOCUMENT_ACTIONS } from './docs.js';
 import { JOB_SLIDES_ACTIONS } from './slides.js';
 
+interface FakeTableMerge {
+  row: number;
+  column: number;
+  rowSpan?: number;
+  columnSpan?: number;
+}
+
 interface FakeSlideElement {
   objectId: string;
   kind: 'shape' | 'table' | 'image';
   text?: string;
   placeholderType?: string;
-  tableCells?: string[][];
+  tableCells?: (string | null)[][];
+  tableMerges?: FakeTableMerge[];
 }
 
 interface FakeSlide {
@@ -88,6 +96,9 @@ let generatedIds = 0;
 let nextSlideNum = 100;
 let loseNextCreateResponse = false;
 let loseNextBatchResponse = false;
+let failNextBatchStatus: number | undefined;
+let failNextCreateStatus: number | undefined;
+let mutateTemplateBeforeCopy: ((template: FakePresentation) => void) | undefined;
 let mutateSlideOnThumb = false;
 let omitSlideRevision = false;
 let thumbnailPayload: Buffer = PNG_BYTES;
@@ -121,6 +132,38 @@ registerChannelAdapter('whatsapp', {
   }),
 });
 
+function ensureTrailingNewline(value: string | undefined): string {
+  if (value === undefined || value.length === 0) return '\n';
+  return value.endsWith('\n') ? value : `${value}\n`;
+}
+
+function googleTextJson(value: string | undefined): { textElements: Record<string, unknown>[] } {
+  const content = ensureTrailingNewline(value);
+  const endIndex = content.length;
+  return {
+    textElements: [
+      { endIndex, paragraphMarker: {} },
+      { startIndex: 0, endIndex, textRun: { content } },
+    ],
+  };
+}
+
+function tableCoveredMap(merges: readonly FakeTableMerge[] | undefined): Map<string, { row: number; column: number }> {
+  const covered = new Map<string, { row: number; column: number }>();
+  if (!merges) return covered;
+  for (const merge of merges) {
+    const rowSpan = merge.rowSpan ?? 1;
+    const colSpan = merge.columnSpan ?? 1;
+    for (let dr = 0; dr < rowSpan; dr += 1) {
+      for (let dc = 0; dc < colSpan; dc += 1) {
+        if (dr === 0 && dc === 0) continue;
+        covered.set(`${merge.row + dr},${merge.column + dc}`, { row: merge.row, column: merge.column });
+      }
+    }
+  }
+  return covered;
+}
+
 function toGooglePresentationJson(pres: FakePresentation): Record<string, unknown> {
   return {
     presentationId: pres.id,
@@ -134,21 +177,32 @@ function toGooglePresentationJson(pres: FakePresentation): Record<string, unknow
             objectId: el.objectId,
             shape: {
               ...(el.placeholderType ? { placeholder: { type: el.placeholderType } } : {}),
-              ...(el.text && el.text.length > 0 ? { text: { textElements: [{ textRun: { content: el.text } }] } } : {}),
+              text: googleTextJson(el.text),
             },
           };
         }
         if (el.kind === 'table') {
           const cells = el.tableCells ?? [];
+          const merges = el.tableMerges ?? [];
+          const covered = tableCoveredMap(merges);
           return {
             objectId: el.objectId,
             table: {
               rows: cells.length,
               columns: cells[0]?.length ?? 0,
-              tableRows: cells.map((row) => ({
-                tableCells: row.map((cell) => ({
-                  ...(cell.length > 0 ? { text: { textElements: [{ textRun: { content: cell } }] } } : {}),
-                })),
+              tableRows: cells.map((row, r) => ({
+                tableCells: row.flatMap((cell, c) => {
+                  if (covered.has(`${r},${c}`) || cell === null) return [];
+                  const merge = merges.find((m) => m.row === r && m.column === c);
+                  return [
+                    {
+                      location: { rowIndex: r, columnIndex: c },
+                      ...(merge?.rowSpan !== undefined ? { rowSpan: merge.rowSpan } : {}),
+                      ...(merge?.columnSpan !== undefined ? { columnSpan: merge.columnSpan } : {}),
+                      text: googleTextJson(cell),
+                    },
+                  ];
+                }),
               })),
             },
           };
@@ -165,9 +219,7 @@ function toGooglePresentationJson(pres: FakePresentation): Record<string, unknow
                   {
                     objectId: slide.notesObjectId,
                     shape: {
-                      ...(slide.notesText.length > 0
-                        ? { text: { textElements: [{ textRun: { content: slide.notesText } }] } }
-                        : {}),
+                      text: googleTextJson(slide.notesText),
                     },
                   },
                 ],
@@ -184,7 +236,7 @@ function toGooglePresentationJson(pres: FakePresentation): Record<string, unknow
               pageElements: [
                 {
                   objectId: 'master-txt',
-                  shape: { text: { textElements: [{ textRun: { content: pres.masterText } }] } },
+                  shape: { text: googleTextJson(pres.masterText) },
                 },
               ],
             },
@@ -204,17 +256,23 @@ function applyBatchUpdate(pres: FakePresentation, requests: Record<string, unkno
       };
       const scoped = r.pageObjectIds ? new Set(r.pageObjectIds) : undefined;
       const swap = (s: string): string => {
-        if (r.containsText.matchCase) return s.replaceAll(r.containsText.text, () => r.replaceText);
-        const escaped = r.containsText.text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-        return s.replace(new RegExp(escaped, 'giu'), () => r.replaceText);
+        const normalized = ensureTrailingNewline(s);
+        const body = normalized.slice(0, -1);
+        const replaced = r.containsText.matchCase
+          ? body.replaceAll(r.containsText.text, () => r.replaceText)
+          : body.replace(
+              new RegExp(r.containsText.text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'), 'giu'),
+              () => r.replaceText,
+            );
+        return `${replaced}\n`;
       };
       for (const slide of pres.slides) {
         if (scoped && !scoped.has(slide.objectId)) continue;
         slide.notesText = swap(slide.notesText);
         for (const el of slide.elements) {
-          if (el.kind === 'shape' && el.text !== undefined) el.text = swap(el.text);
+          if (el.kind === 'shape') el.text = swap(el.text ?? '\n');
           if (el.kind === 'table' && el.tableCells) {
-            el.tableCells = el.tableCells.map((row) => row.map(swap));
+            el.tableCells = el.tableCells.map((row) => row.map((cell) => (cell === null ? null : swap(cell))));
           }
         }
       }
@@ -233,8 +291,8 @@ function applyBatchUpdate(pres: FakePresentation, requests: Record<string, unkno
       const created: FakeSlide = {
         objectId: c.objectId ?? `slide_new_${++nextSlideNum}`,
         notesObjectId: `notes_shape_${nextSlideNum}`,
-        notesText: '',
-        elements: [{ objectId: `shape_${nextSlideNum}`, kind: 'shape', text: '' }],
+        notesText: '\n',
+        elements: [{ objectId: `shape_${nextSlideNum}`, kind: 'shape', text: '\n' }],
       };
       const idx = c.insertionIndex ?? pres.slides.length;
       pres.slides.splice(idx, 0, created);
@@ -243,10 +301,21 @@ function applyBatchUpdate(pres: FakePresentation, requests: Record<string, unkno
       pres.slides = pres.slides.filter((s) => s.objectId !== d.objectId);
     } else if ('updateSlidesPosition' in req) {
       const u = req.updateSlidesPosition as { slideObjectIds: string[]; insertionIndex: number };
-      const moving = pres.slides.filter((s) => u.slideObjectIds.includes(s.objectId));
-      const staying = pres.slides.filter((s) => !u.slideObjectIds.includes(s.objectId));
-      staying.splice(Math.min(u.insertionIndex, staying.length), 0, ...moving);
-      pres.slides = staying;
+      if (u.insertionIndex < 0 || u.insertionIndex > pres.slides.length) {
+        throw new GoogleApiError(400, `Invalid insertionIndex ${u.insertionIndex} for ${pres.slides.length} slides`);
+      }
+      let prevIdx = -1;
+      for (const slideId of u.slideObjectIds) {
+        const idx = pres.slides.findIndex((s) => s.objectId === slideId);
+        if (idx < 0) throw new GoogleApiError(400, `Unknown slide ${slideId}`);
+        if (idx <= prevIdx) throw new GoogleApiError(400, 'slideObjectIds must be in existing presentation order');
+        prevIdx = idx;
+      }
+      const movingSet = new Set(u.slideObjectIds);
+      const before = pres.slides.slice(0, u.insertionIndex).filter((s) => !movingSet.has(s.objectId));
+      const moving = pres.slides.filter((s) => movingSet.has(s.objectId));
+      const after = pres.slides.slice(u.insertionIndex).filter((s) => !movingSet.has(s.objectId));
+      pres.slides = [...before, ...moving, ...after];
     } else if ('deleteText' in req) {
       const d = req.deleteText as {
         objectId: string;
@@ -254,18 +323,26 @@ function applyBatchUpdate(pres: FakePresentation, requests: Record<string, unkno
       };
       for (const slide of pres.slides) {
         if (slide.notesObjectId === d.objectId) {
-          if (slide.notesText.length === 0) throw new GoogleApiError(400, 'Cannot delete text from empty notes');
-          slide.notesText = '';
+          const cur = ensureTrailingNewline(slide.notesText);
+          if (cur === '\n') throw new GoogleApiError(400, 'Cannot delete text from empty notes (only implicit \\n)');
+          slide.notesText = '\n';
         }
         for (const el of slide.elements) {
           if (el.objectId !== d.objectId) continue;
           if (d.cellLocation && el.tableCells) {
-            const cur = el.tableCells[d.cellLocation.rowIndex]![d.cellLocation.columnIndex]!;
-            if (cur.length === 0) throw new GoogleApiError(400, 'Cannot delete text from empty cell');
-            el.tableCells[d.cellLocation.rowIndex]![d.cellLocation.columnIndex] = '';
+            const covered = tableCoveredMap(el.tableMerges);
+            if (covered.has(`${d.cellLocation.rowIndex},${d.cellLocation.columnIndex}`)) {
+              throw new GoogleApiError(400, 'Cannot delete text in covered merged cell');
+            }
+            const cur = ensureTrailingNewline(
+              el.tableCells[d.cellLocation.rowIndex]![d.cellLocation.columnIndex] ?? '\n',
+            );
+            if (cur === '\n') throw new GoogleApiError(400, 'Cannot delete text from empty cell (only implicit \\n)');
+            el.tableCells[d.cellLocation.rowIndex]![d.cellLocation.columnIndex] = '\n';
           } else if (el.kind === 'shape') {
-            if (!el.text || el.text.length === 0) throw new GoogleApiError(400, 'Cannot delete text from empty shape');
-            el.text = '';
+            const cur = ensureTrailingNewline(el.text);
+            if (cur === '\n') throw new GoogleApiError(400, 'Cannot delete text from empty shape (only implicit \\n)');
+            el.text = '\n';
           }
         }
       }
@@ -276,14 +353,22 @@ function applyBatchUpdate(pres: FakePresentation, requests: Record<string, unkno
         text: string;
       };
       for (const slide of pres.slides) {
-        if (slide.notesObjectId === ins.objectId) slide.notesText = ins.text + slide.notesText;
+        if (slide.notesObjectId === ins.objectId) {
+          slide.notesText = ins.text + ensureTrailingNewline(slide.notesText);
+        }
         for (const el of slide.elements) {
           if (el.objectId !== ins.objectId) continue;
           if (ins.cellLocation && el.tableCells) {
-            el.tableCells[ins.cellLocation.rowIndex]![ins.cellLocation.columnIndex] =
-              ins.text + el.tableCells[ins.cellLocation.rowIndex]![ins.cellLocation.columnIndex]!;
+            const covered = tableCoveredMap(el.tableMerges);
+            if (covered.has(`${ins.cellLocation.rowIndex},${ins.cellLocation.columnIndex}`)) {
+              throw new GoogleApiError(400, 'Cannot insert text in covered merged cell');
+            }
+            const cur = ensureTrailingNewline(
+              el.tableCells[ins.cellLocation.rowIndex]![ins.cellLocation.columnIndex] ?? '\n',
+            );
+            el.tableCells[ins.cellLocation.rowIndex]![ins.cellLocation.columnIndex] = ins.text + cur;
           } else if (el.kind === 'shape') {
-            el.text = ins.text + (el.text ?? '');
+            el.text = ins.text + ensureTrailingNewline(el.text);
           }
         }
       }
@@ -348,6 +433,9 @@ beforeEach(async () => {
   nextSlideNum = 100;
   loseNextCreateResponse = false;
   loseNextBatchResponse = false;
+  failNextBatchStatus = undefined;
+  failNextCreateStatus = undefined;
+  mutateTemplateBeforeCopy = undefined;
   mutateSlideOnThumb = false;
   omitSlideRevision = false;
   thumbnailPayload = PNG_BYTES;
@@ -463,6 +551,11 @@ beforeEach(async () => {
             return Response.json({ error: { message: 'Revision mismatch' } }, { status: 412 });
           }
           const reqs = (body?.requests as Record<string, unknown>[]) ?? [];
+          if (failNextBatchStatus !== undefined) {
+            const status = failNextBatchStatus;
+            failNextBatchStatus = undefined;
+            return Response.json({ error: { message: `Forced batch error ${status}` } }, { status });
+          }
           recordedBatchRequests.push({ fileId: presId, requiredRevisionId: reqRev, requests: reqs });
           try {
             applyBatchUpdate(pres, reqs);
@@ -512,6 +605,11 @@ beforeEach(async () => {
           };
           if (payload.mimeType === PRESENTATION_MIME_TYPE) {
             expect(url.searchParams.get('ignoreDefaultVisibility')).toBe('true');
+            if (failNextCreateStatus !== undefined) {
+              const status = failNextCreateStatus;
+              failNextCreateStatus = undefined;
+              return Response.json({ error: { message: `Forced create error ${status}` } }, { status });
+            }
           }
           const made = await drive.createFile(payload);
           if (made.mimeType === PRESENTATION_MIME_TYPE) {
@@ -524,8 +622,8 @@ beforeEach(async () => {
                 {
                   objectId: 'slide-initial',
                   notesObjectId: 'notes-initial',
-                  notesText: '',
-                  elements: [{ objectId: 'title-initial', kind: 'shape', text: '' }],
+                  notesText: '\n',
+                  elements: [{ objectId: 'title-initial', kind: 'shape', text: '\n' }],
                 },
               ],
             });
@@ -543,8 +641,18 @@ beforeEach(async () => {
           const tail = fileMatch[2] ?? '';
           if (tail === 'copy' && init?.method === 'POST') {
             expect(url.searchParams.get('ignoreDefaultVisibility')).toBe('true');
+            if (failNextCreateStatus !== undefined) {
+              const status = failNextCreateStatus;
+              failNextCreateStatus = undefined;
+              return Response.json({ error: { message: `Forced copy error ${status}` } }, { status });
+            }
             const source = presentations.get(id);
             if (!source) return Response.json({ error: { message: 'Not found' } }, { status: 404 });
+            if (mutateTemplateBeforeCopy) {
+              const mutate = mutateTemplateBeforeCopy;
+              mutateTemplateBeforeCopy = undefined;
+              mutate(source);
+            }
             const payload = body as {
               name: string;
               parents?: string[];
@@ -689,11 +797,11 @@ it('copies an accessible outside template with {{key}} replacements, and refuses
     notes: string;
     elements: Array<{ objectId: string; kind: string; text?: string; tableCells?: string[][] }>;
   }>;
-  expect(slidesList[0]!.notes).toBe('Speaker note for Acme Corp');
-  expect(slidesList[0]!.elements[0]!.text).toBe('Welcome Acme Corp — Q4 2026');
+  expect(slidesList[0]!.notes).toBe('Speaker note for Acme Corp\n');
+  expect(slidesList[0]!.elements[0]!.text).toBe('Welcome Acme Corp — Q4 2026\n');
   expect(slidesList[0]!.elements[1]!.tableCells).toEqual([
-    ['Metric', 'Value'],
-    ['Client', 'Acme Corp'],
+    ['Metric\n', 'Value\n'],
+    ['Client\n', 'Acme Corp\n'],
   ]);
 
   // Refuses an outside template that Mira cannot open.
@@ -878,12 +986,12 @@ it('executes all 8 slides_edit operations with revision guard, last-slide protec
   }>;
   expect(slidesAfter.some((s) => s.slide_id === 's2')).toBe(false);
   const s1After = slidesAfter.find((s) => s.slide_id === 's1')!;
-  expect(s1After.notes).toBe('Updated presenter cues');
-  expect(s1After.elements.find((e) => e.objectId === 'shape-title')?.text).toBe('Q4 Executive Review');
-  expect(s1After.elements.find((e) => e.objectId === 'shape-empty')?.text).toBe('Added subtitle');
+  expect(s1After.notes).toBe('Updated presenter cues\n');
+  expect(s1After.elements.find((e) => e.objectId === 'shape-title')?.text).toBe('Q4 Executive Review\n');
+  expect(s1After.elements.find((e) => e.objectId === 'shape-empty')?.text).toBe('Added subtitle\n');
   expect(s1After.elements.find((e) => e.objectId === 'table-1')?.tableCells).toEqual([
-    ['Quarter', 'ARR'],
-    ['Q4', '$15M'],
+    ['Quarter\n', 'ARR\n'],
+    ['Q4\n', '$15M\n'],
   ]);
 
   // Refuses deleting the last remaining slide (even when deleting all remaining slides in one batch).
@@ -1288,7 +1396,7 @@ it('preserves had_chat_cleared_content when replacements scrub a private templat
   );
   const recoveredRead = accepted(await request(job, 'slides_read', { file: String(recoveredCopy.file) }));
   const recSlides = recoveredRead.slides as Array<{ elements: Array<{ text?: string }> }>;
-  expect(recSlides[0]!.elements[0]!.text).toBe('Hi Mira');
+  expect(recSlides[0]!.elements[0]!.text).toBe('Hi Mira\n');
 
   // Recovery refuses if the recovered Drive file was trashed.
   loseNextCreateResponse = true;
@@ -1328,4 +1436,354 @@ it('enforces shared cumulative byte quota across PDF exports and slide thumbnail
   );
   const afterEntries = fs.existsSync(inboxDir) ? fs.readdirSync(inboxDir) : [];
   expect(afterEntries).toEqual(beforeEntries);
+});
+
+it('handles merged table cells (H1): renders covered slots as null and refuses editing covered cells naming the head cell', async () => {
+  const created = accepted(await request(job, 'slides_create', { title: 'Merged Table Deck' }));
+  const fileId = String(created.file);
+  const pres = presentations.get(fileId)!;
+  pres.slides = [
+    {
+      objectId: 's1',
+      notesObjectId: 'n1',
+      notesText: '\n',
+      elements: [
+        {
+          objectId: 'merged-tbl',
+          kind: 'table',
+          tableCells: [
+            ['Merged Header\n', null, 'Third\n'],
+            ['Vert Head\n', 'Mid\n', 'Right\n'],
+            [null, 'Bottom Mid\n', 'Bottom Right\n'],
+          ],
+          tableMerges: [
+            { row: 0, column: 0, columnSpan: 2 },
+            { row: 1, column: 0, rowSpan: 2 },
+          ],
+        },
+      ],
+    },
+  ];
+
+  const read = accepted(await request(job, 'slides_read', { file: fileId }));
+  const tableEl = (
+    read.slides as Array<{
+      elements: Array<{
+        objectId: string;
+        tableCells?: (string | null)[][];
+        coveredCells?: Record<string, { row: number; column: number }>;
+      }>;
+    }>
+  )[0]!.elements[0]!;
+  expect(tableEl.tableCells).toEqual([
+    ['Merged Header\n', null, 'Third\n'],
+    ['Vert Head\n', 'Mid\n', 'Right\n'],
+    [null, 'Bottom Mid\n', 'Bottom Right\n'],
+  ]);
+  expect(tableEl.coveredCells).toEqual({
+    '0,1': { row: 0, column: 0 },
+    '2,0': { row: 1, column: 0 },
+  });
+
+  // Refuses editing column-span covered cell (0, 1) and names head cell (0, 0).
+  expect(
+    refused(
+      await request(job, 'slides_edit', {
+        file: fileId,
+        revision: 'rev-1',
+        operations: [{ op: 'replace_table_cell_text', table_id: 'merged-tbl', row: 0, column: 1, text: 'Bad' }],
+      }),
+    ),
+  ).toContain('(0, 0)');
+
+  // Refuses editing row-span covered cell (2, 0) and names head cell (1, 0).
+  expect(
+    refused(
+      await request(job, 'slides_edit', {
+        file: fileId,
+        revision: 'rev-1',
+        operations: [{ op: 'replace_table_cell_text', table_id: 'merged-tbl', row: 2, column: 0, text: 'Bad' }],
+      }),
+    ),
+  ).toContain('(1, 0)');
+
+  // Editing head cells (0, 0), (1, 0), and true column 2 cell (0, 2) succeeds cleanly!
+  accepted(
+    await request(job, 'slides_edit', {
+      file: fileId,
+      revision: 'rev-1',
+      operations: [
+        { op: 'replace_table_cell_text', table_id: 'merged-tbl', row: 0, column: 0, text: 'Updated Header' },
+        { op: 'replace_table_cell_text', table_id: 'merged-tbl', row: 0, column: 2, text: 'Updated Third' },
+        { op: 'replace_table_cell_text', table_id: 'merged-tbl', row: 1, column: 0, text: 'Updated Vert' },
+      ],
+    }),
+  );
+  const after = accepted(await request(job, 'slides_read', { file: fileId }));
+  const afterTable = (after.slides as Array<{ elements: Array<{ tableCells?: (string | null)[][] }> }>)[0]!
+    .elements[0]!;
+  expect(afterTable.tableCells).toEqual([
+    ['Updated Header\n', null, 'Updated Third\n'],
+    ['Updated Vert\n', 'Mid\n', 'Right\n'],
+    [null, 'Bottom Mid\n', 'Bottom Right\n'],
+  ]);
+});
+
+it('handles implicit trailing newline safely across clear-then-replace and empty-shape edits in one batch (H2)', async () => {
+  const created = accepted(await request(job, 'slides_create', { title: 'Implicit NL Deck' }));
+  const fileId = String(created.file);
+  const pres = presentations.get(fileId)!;
+  pres.slides = [
+    {
+      objectId: 's1',
+      notesObjectId: 'n1',
+      notesText: '\n',
+      elements: [
+        { objectId: 'shape-filled', kind: 'shape', text: 'Initial Text\n' },
+        { objectId: 'shape-only-nl', kind: 'shape', text: '\n' },
+        { objectId: 'shape-wipe-via-replace', kind: 'shape', text: 'TOKEN\n' },
+      ],
+    },
+  ];
+
+  // Clear shape-filled -> then write new text in the SAME batch (must NOT send a second deleteText on "\n"!).
+  // Edit shape-only-nl directly (must NOT send deleteText!).
+  // Wipe shape-wipe-via-replace via replace_all_text -> then replace_element_text (must NOT send deleteText!).
+  const edited = accepted(
+    await request(job, 'slides_edit', {
+      file: fileId,
+      revision: 'rev-1',
+      operations: [
+        { op: 'replace_element_text', object_id: 'shape-filled', text: '' },
+        { op: 'replace_element_text', object_id: 'shape-filled', text: 'Reborn' },
+        { op: 'replace_element_text', object_id: 'shape-only-nl', text: 'First Value' },
+        { op: 'replace_all_text', find: 'TOKEN', replace: '' },
+        { op: 'replace_element_text', object_id: 'shape-wipe-via-replace', text: 'After Wipe' },
+      ],
+    }),
+  );
+  expect(edited.revision).toBe('rev-2');
+
+  const batchReqs = recordedBatchRequests.at(-1)!.requests;
+  const deletedIds = batchReqs
+    .filter((r) => 'deleteText' in r)
+    .map((r) => (r.deleteText as { objectId: string }).objectId);
+  expect(deletedIds).toEqual(['shape-filled']);
+
+  const read = accepted(await request(job, 'slides_read', { file: fileId }));
+  const els = (read.slides as Array<{ elements: Array<{ objectId: string; text?: string }> }>)[0]!.elements;
+  expect(els.find((e) => e.objectId === 'shape-filled')?.text).toBe('Reborn\n');
+  expect(els.find((e) => e.objectId === 'shape-only-nl')?.text).toBe('First Value\n');
+  expect(els.find((e) => e.objectId === 'shape-wipe-via-replace')?.text).toBe('After Wipe\n');
+});
+
+it('positions duplicate_slide accurately at index 0, middle, and end (M1) and enforces reorder_slides current order (M2)', async () => {
+  const created = accepted(await request(job, 'slides_create', { title: 'Positioning Deck' }));
+  const fileId = String(created.file);
+  const pres = presentations.get(fileId)!;
+  pres.slides = [
+    { objectId: 's0', notesText: '\n', elements: [{ objectId: 'e0', kind: 'shape', text: 'Zero\n' }] },
+    { objectId: 's1', notesText: '\n', elements: [{ objectId: 'e1', kind: 'shape', text: 'One\n' }] },
+    { objectId: 's2', notesText: '\n', elements: [{ objectId: 'e2', kind: 'shape', text: 'Two\n' }] },
+  ];
+
+  // Out-of-order reorder_slides is refused cleanly before hitting Google.
+  const batchesBefore = recordedBatchRequests.length;
+  expect(
+    refused(
+      await request(job, 'slides_edit', {
+        file: fileId,
+        revision: 'rev-1',
+        operations: [{ op: 'reorder_slides', slide_ids: ['s2', 's0'], insertion_index: 0 }],
+      }),
+    ),
+  ).toBe(
+    'slide_ids must appear in their current presentation order; reorder one slide at a time if changing their relative order.',
+  );
+  expect(recordedBatchRequests.length).toBe(batchesBefore);
+
+  // Duplicate s0 to the very end (index 3), duplicate s2 to index 0, and duplicate s1 to middle (index 3) in one batch!
+  // Start: [Zero, One, Two]
+  // 1. duplicate s0 -> index 3 (end):     [Zero, One, Two, Zero]
+  // 2. duplicate s2 -> index 0 (start):   [Two, Zero, One, Two, Zero]
+  // 3. duplicate s1 -> index 3 (middle):  [Two, Zero, One, One, Two, Zero]
+  // 4. reorder_slides [s0, s2] -> pre-move index 6 (end):
+  //    Before move: [Two(dup), Zero(s0), One(s1), One(dup), Two(s2), Zero(dup)]
+  //    Move [s0, s2] to end (pre-move index 6): [Two(dup), One(s1), One(dup), Zero(dup), Zero(s0), Two(s2)]
+  accepted(
+    await request(job, 'slides_edit', {
+      file: fileId,
+      revision: 'rev-1',
+      operations: [
+        { op: 'duplicate_slide', slide_id: 's0', insertion_index: 3 },
+        { op: 'duplicate_slide', slide_id: 's2', insertion_index: 0 },
+        { op: 'duplicate_slide', slide_id: 's1', insertion_index: 3 },
+        { op: 'reorder_slides', slide_ids: ['s0', 's2'], insertion_index: 6 },
+      ],
+    }),
+  );
+
+  const labels = pres.slides.map((s) => s.elements[0]!.text);
+  expect(labels).toEqual(['Two\n', 'One\n', 'One\n', 'Zero\n', 'Zero\n', 'Two\n']);
+  expect(pres.slides.at(-2)!.objectId).toBe('s0');
+  expect(pres.slides.at(-1)!.objectId).toBe('s2');
+
+  // Reorder tracking inside one batch: moving s0 after s2 then requesting ['s0', 's2'] (now out of order) is refused!
+  pres.slides = [
+    { objectId: 's0', notesText: '\n', elements: [{ objectId: 'e0', kind: 'shape', text: 'Zero\n' }] },
+    { objectId: 's1', notesText: '\n', elements: [{ objectId: 'e1', kind: 'shape', text: 'One\n' }] },
+    { objectId: 's2', notesText: '\n', elements: [{ objectId: 'e2', kind: 'shape', text: 'Two\n' }] },
+  ];
+  expect(
+    refused(
+      await request(job, 'slides_edit', {
+        file: fileId,
+        revision: 'rev-2',
+        operations: [
+          { op: 'reorder_slides', slide_ids: ['s0'], insertion_index: 3 },
+          { op: 'reorder_slides', slide_ids: ['s0', 's2'], insertion_index: 0 },
+        ],
+      }),
+    ),
+  ).toContain('current presentation order');
+});
+
+it('re-checks the actual copied template before applying replacements (M3) and cleans pending rows on non-retryable create errors (L6)', async () => {
+  const miraPermId = await drive.permissionId('mira@example.com');
+  const templateId = drive.shareWithAssistant({
+    name: 'Race Template',
+    owner: 'principal@example.com',
+    role: 'writer',
+    mimeType: PRESENTATION_MIME_TYPE,
+    access: [{ id: miraPermId!, type: 'user', role: 'reader', emailAddress: 'mira@example.com' }],
+  });
+  presentations.set(templateId, {
+    id: templateId,
+    title: 'Race Template',
+    revision: 1,
+    slides: [
+      { objectId: 'rt-1', notesText: '\n', elements: [{ objectId: 're-1', kind: 'shape', text: 'Hi {{who}}\n' }] },
+    ],
+  });
+  await addPrivateValue({ kind: 'address', value: '888 Race Secret Ave', label: 'Race Secret' });
+
+  // Simulate a private edit landing on the template right between pre-check read and Drive copy!
+  mutateTemplateBeforeCopy = (tmpl) => {
+    tmpl.slides[0]!.elements[0]!.text = 'Hi {{who}} at 888 Race Secret Ave\n';
+  };
+  const batchesBefore = recordedBatchRequests.length;
+  expect(
+    refused(
+      await request(job, 'slides_create', {
+        title: 'Raced Copy',
+        template_file: templateId,
+        replacements: { '{{who}}': 'Mira' },
+      }),
+    ),
+  ).toContain('not written or shared');
+  // batchUpdate MUST NOT have been called on the tainted copy!
+  expect(recordedBatchRequests.length).toBe(batchesBefore);
+  const copiedFile = [...presentations.values()].find((p) => p.title === 'Raced Copy')!;
+  const copiedRow = await getDb().get<{ had_chat_cleared_content: number }>(
+    'SELECT had_chat_cleared_content FROM gws_ea_job_files WHERE file_id=?',
+    copiedFile.id,
+  );
+  expect(copiedRow?.had_chat_cleared_content).toBe(1);
+
+  // L6: Non-retryable 403/404 create error deletes the pending request row so replay does not falsely report "unconfirmed".
+  failNextCreateStatus = 403;
+  const denied = await request(job, 'slides_create', { title: 'Retry After 403' }, 'create-403-replay');
+  expect(refused(denied)).not.toContain('unconfirmed');
+  const pendingRow = await getDb().get<{ state: string }>(
+    'SELECT state FROM gws_ea_job_file_requests WHERE session_id=? AND request_id=?',
+    job.id,
+    'create-403-replay',
+  );
+  expect(pendingRow).toBeUndefined();
+
+  loseAnswer(job, 'create-403-replay');
+  const succeeded = accepted(await request(job, 'slides_create', { title: 'Retry After 403' }, 'create-403-replay'));
+  expect(succeeded.file).toBeTypeOf('string');
+});
+
+it('keeps thumbnail count separate from PDF export count (M4), checks duplicated slide text for privacy (L1), and handles retryable recovery batchUpdate errors (L5)', async () => {
+  const created = accepted(await request(job, 'slides_create', { title: 'Combined Fixes Deck' }));
+  const fileId = String(created.file);
+
+  // M4: Rendering 25 thumbnails does NOT block workspace_export_pdf (separate counts, shared 50 MB byte cap).
+  for (let i = 0; i < 25; i += 1) {
+    accepted(await request(job, 'slides_thumbnail', { file: fileId, slide_id: 'slide-initial' }));
+  }
+  const pdf = accepted(await request(job, 'workspace_export_pdf', { file: fileId }));
+  expect(String(pdf.path)).toMatch(/preview\.pdf$/u);
+
+  // L1: Duplicated slide text is snapshotted so a private value formed ONLY on the duplicated slide is caught!
+  await addPrivateValue({ kind: 'address', value: '42 Secret Hollow', label: 'Hollow' });
+  const pres = presentations.get(fileId)!;
+  pres.slides = [
+    {
+      objectId: 's1',
+      notesText: '\n',
+      elements: [{ objectId: 'e1', kind: 'shape', text: '42 PLACEHOLDER\n' }],
+    },
+  ];
+  // Duplicate s1 -> scrub s1 -> global replace PLACEHOLDER with 'Secret Hollow' (harmless on its own, private on duplicate!).
+  expect(
+    refused(
+      await request(job, 'slides_edit', {
+        file: fileId,
+        revision: 'rev-1',
+        operations: [
+          { op: 'duplicate_slide', slide_id: 's1' },
+          { op: 'replace_element_text', object_id: 'e1', text: 'Clean Slide One' },
+          { op: 'replace_all_text', find: 'PLACEHOLDER', replace: 'Secret Hollow' },
+        ],
+      }),
+    ),
+  ).toContain('not written or shared');
+
+  // L5: Recovery batchUpdate with a known revision_id wraps retryable 503 as unconfirmed.
+  const miraPermId = await drive.permissionId('mira@example.com');
+  const tmpl = drive.shareWithAssistant({
+    name: 'Recovery Batch Template',
+    owner: 'principal@example.com',
+    role: 'writer',
+    mimeType: PRESENTATION_MIME_TYPE,
+    access: [{ id: miraPermId!, type: 'user', role: 'reader', emailAddress: 'mira@example.com' }],
+  });
+  presentations.set(tmpl, {
+    id: tmpl,
+    title: 'Recovery Batch Template',
+    revision: 1,
+    slides: [
+      { objectId: 'rb-1', notesText: '\n', elements: [{ objectId: 'rbe-1', kind: 'shape', text: 'Hi {{x}}\n' }] },
+    ],
+  });
+
+  // First attempt fails with 503 BEFORE batchUpdate mutates the copy (so revision stays rev-1 and revision_id is saved).
+  failNextBatchStatus = 503;
+  expect(
+    refused(
+      await request(
+        job,
+        'slides_create',
+        { title: 'Recovery Batch Deck', template_file: tmpl, replacements: { '{{x}}': 'World' } },
+        'rec-batch-503',
+      ),
+    ),
+  ).toContain('unconfirmed');
+
+  // Recovery attempt hits another retryable 503 during batchUpdate -> must ALSO return the unconfirmed error!
+  failNextBatchStatus = 503;
+  loseAnswer(job, 'rec-batch-503');
+  expect(
+    refused(
+      await request(
+        job,
+        'slides_create',
+        { title: 'Recovery Batch Deck', template_file: tmpl, replacements: { '{{x}}': 'World' } },
+        'rec-batch-503',
+      ),
+    ),
+  ).toContain('applying replacements is unconfirmed');
 });

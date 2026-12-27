@@ -220,7 +220,11 @@ export const slidesEdit = requestTool({
             properties: {
               op: { const: 'duplicate_slide' },
               slide_id: { type: 'string', minLength: 1 },
-              insertion_index: { type: 'integer', minimum: 0 },
+              insertion_index: {
+                type: 'integer',
+                minimum: 0,
+                description: 'Optional 0-based final index for the duplicated slide (0..slideCount).',
+              },
             },
             required: ['op', 'slide_id'],
           },
@@ -248,8 +252,18 @@ export const slidesEdit = requestTool({
             additionalProperties: false,
             properties: {
               op: { const: 'reorder_slides' },
-              slide_ids: { type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1 },
-              insertion_index: { type: 'integer', minimum: 0 },
+              slide_ids: {
+                type: 'array',
+                items: { type: 'string', minLength: 1 },
+                minItems: 1,
+                description:
+                  'Slide IDs in their current presentation order (move one slide at a time if changing relative order).',
+              },
+              insertion_index: {
+                type: 'integer',
+                minimum: 0,
+                description: '0-based target index evaluated against the presentation order before the move.',
+              },
             },
             required: ['op', 'slide_ids', 'insertion_index'],
           },

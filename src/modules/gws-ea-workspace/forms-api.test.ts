@@ -129,9 +129,50 @@ describe('createFormsApi.create and findCreated', () => {
 
     expect(formId).toBe('form-2');
     expect(requests).toHaveLength(3);
-    expect(requests[0].body).toEqual({ info: { title: 'Quick Poll' } });
+    expect(requests[0].body).toEqual({ info: { title: 'Quick Poll', documentTitle: 'Quick Poll' } });
     expect(requests[2].url.searchParams.get('addParents')).toBeNull();
     expect(requests[2].url.searchParams.get('removeParents')).toBe('old-root');
+  });
+
+  it('exposes granular createUnpublished, moveToFolder, and setDescription helpers', async () => {
+    const { api, requests } = stubGoogle((req) => {
+      if (req.url.origin === 'https://forms.googleapis.com' && req.url.pathname === '/v1/forms') {
+        return { status: 200, body: { formId: 'form-step', revisionId: 'rev-1' } };
+      }
+      if (req.url.origin === 'https://www.googleapis.com' && req.method === 'GET') {
+        return { status: 200, body: { parents: ['root'] } };
+      }
+      if (req.url.origin === 'https://www.googleapis.com' && req.method === 'PATCH') {
+        return { status: 200, body: { id: 'form-step', parents: ['job-folder'] } };
+      }
+      if (req.url.pathname === '/v1/forms/form-step:batchUpdate') {
+        return { status: 200, body: { writeControl: { requiredRevisionId: 'rev-2' }, replies: [{}] } };
+      }
+      return { status: 500 };
+    });
+
+    const created = await api.createUnpublished({ title: 'Granular Form' });
+    expect(created).toEqual({ formId: 'form-step', revisionId: 'rev-1' });
+    expect(requests[0].url.href).toBe('https://forms.googleapis.com/v1/forms?unpublished=true');
+    expect(requests[0].body).toEqual({
+      info: { title: 'Granular Form', documentTitle: 'Granular Form' },
+    });
+
+    await api.moveToFolder(created.formId, { folder: 'job-folder', requestKey: REQUEST_KEY });
+    expect(requests[2].method).toBe('PATCH');
+    expect(requests[2].url.searchParams.get('addParents')).toBe('job-folder');
+    expect(requests[2].url.searchParams.get('removeParents')).toBe('root');
+    expect(requests[2].body).toEqual({
+      appProperties: { [FORM_REQUEST_KEY_PROPERTY]: REQUEST_KEY },
+      writersCanShare: false,
+    });
+
+    await api.setDescription(created.formId, 'Added after move', { requiredRevisionId: created.revisionId });
+    expect(requests[3].url.pathname).toBe('/v1/forms/form-step:batchUpdate');
+    expect(requests[3].body).toEqual({
+      writeControl: { requiredRevisionId: 'rev-1' },
+      requests: [{ updateFormInfo: { info: { description: 'Added after move' }, updateMask: 'description' } }],
+    });
   });
 
   it('validates create inputs before making any network calls', async () => {

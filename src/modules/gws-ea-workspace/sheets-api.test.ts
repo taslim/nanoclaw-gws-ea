@@ -743,4 +743,76 @@ describe('high-level Sheets polish and tab request builders', () => {
     expect(() => buildAutoResizeColumnsRequest(0, 5, 5)).toThrow();
     expect(() => buildHeaderFormatRequest({ sheetId: 0, startRowIndex: 5, endRowIndex: 2 })).toThrow('endRowIndex');
   });
+
+  it('collects hidden numeric/boolean values, chipRuns, chart/filter/slicer/protected/named metadata, and formula locations for privacy (H2 + M7 + M8)', async () => {
+    const api = createSheetsApi({
+      token: async () => 'sheets-tok',
+      fetch: async () =>
+        Response.json({
+          spreadsheetId: 'sheet-priv',
+          properties: { title: 'Tracker' },
+          namedRanges: [{ name: 'SecretNamedRange' }],
+          sheets: [
+            {
+              properties: { title: 'Contacts' },
+              charts: [{ spec: { title: 'Chart Title', subtitle: 'Chart Sub', altText: 'Chart Alt' } }],
+              filterViews: [{ title: 'Filter Secret' }],
+              slicers: [{ spec: { title: 'Slicer Secret' } }],
+              protectedRanges: [{ description: 'Protected Note' }],
+              conditionalFormats: [
+                {
+                  booleanRule: {
+                    condition: { type: 'CUSTOM_FORMULA', values: [{ userEnteredValue: '+MY_BAD_FN(A1)' }] },
+                  },
+                },
+              ],
+              data: [
+                {
+                  startRow: 0,
+                  startColumn: 0,
+                  rowData: [
+                    {
+                      values: [
+                        {
+                          formattedValue: '',
+                          userEnteredValue: { numberValue: 4155550123 },
+                          effectiveValue: { numberValue: 4155550123 },
+                          userEnteredFormat: { numberFormat: { pattern: ';;;' } },
+                        },
+                        {
+                          formattedValue: 'true',
+                          userEnteredValue: { boolValue: true },
+                          chipRuns: [
+                            {
+                              chip: {
+                                personProperties: { email: 'chip.person@example.com' },
+                                richLinkProperties: { uri: 'https://docs.google.com/document/d/chip-doc/edit' },
+                              },
+                            },
+                          ],
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        }),
+    });
+
+    const snap = await api.readAllForPrivacy('sheet-priv');
+    expect(snap.texts).toContain('4155550123');
+    expect(snap.texts).toContain('SecretNamedRange');
+    expect(snap.texts).toContain('Chart Title');
+    expect(snap.texts).toContain('Chart Sub');
+    expect(snap.texts).toContain('Chart Alt');
+    expect(snap.texts).toContain('Filter Secret');
+    expect(snap.texts).toContain('Slicer Secret');
+    expect(snap.texts).toContain('Protected Note');
+    expect(snap.texts).toContain('chip.person@example.com');
+    expect(snap.references).toContain('https://docs.google.com/document/d/chip-doc/edit');
+    expect(snap.formulas).toContain('+MY_BAD_FN(A1)');
+    expect(snap.formulaLocations).toEqual([{ formula: '+MY_BAD_FN(A1)', location: 'Contacts conditional rule #1' }]);
+  });
 });
