@@ -1142,18 +1142,23 @@ export function createSlidesApi(options: SlidesClientOptions): SlidesApi {
         redirect: 'manual',
         signal: AbortSignal.timeout(THUMBNAIL_TIMEOUT_MS),
       }).catch((error: unknown) => {
-        throw new GoogleApiError(0, `Google Slides thumbnail could not be reached (${validatedUrl.pathname})`, {
+        throw new GoogleApiError(0, `Google Slides thumbnail could not be reached (${validatedUrl.hostname})`, {
           cause: error,
         });
       });
 
       if (response.status >= 300 && response.status < 400) {
         await response.body?.cancel();
-        throw new SlidesValidationError('Google Slides thumbnail URL attempted an unexpected redirect');
+        throw new SlidesValidationError(
+          `Google Slides thumbnail host (${validatedUrl.hostname}) attempted an unexpected redirect`,
+        );
       }
       if (!response.ok) {
         await response.body?.cancel();
-        throw new GoogleApiError(response.status, `Google Slides thumbnail download failed (HTTP ${response.status})`);
+        throw new GoogleApiError(
+          response.status,
+          `Google Slides thumbnail download from ${validatedUrl.hostname} failed (HTTP ${response.status})`,
+        );
       }
 
       const rawContentType = response.headers.get('content-type');

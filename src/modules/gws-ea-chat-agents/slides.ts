@@ -18,7 +18,6 @@ import { hasArtifactLinks } from '../gws-ea-artifacts/links.js';
 import { inChatConversation, requireServingChat } from '../gws-ea-chats/bridge.js';
 import type { Chat } from '../gws-ea-chats/db.js';
 import { refreshChatMembership } from '../gws-ea-chats/join.js';
-import { listChatMembers } from '../gws-ea-chats/roster.js';
 import { hostGoogleAccessToken } from '../gws-ea-google/index.js';
 import { GoogleApiError } from '../gws-ea-inbox/gmail-api.js';
 import { checkOutbound } from '../gws-ea-privacy/outbound.js';
@@ -45,16 +44,17 @@ import { getJobAgent } from './jobs.js';
 import {
   canonicalFileUrl,
   ensureJobFolder,
+  getJobFolderRow,
   getOwnedJobFile,
   markFileChatClearedHistory,
   recordOwnedJobFile,
   requireOwnedJobFile,
 } from './workspace-folders.js';
 import {
-  checkLinksForRecipients,
+  assertOutsideFileReadable,
+  checkWorkspaceExportQuota,
   commentTexts,
   enforceFileSafety,
-  memberEmails,
   registerFilePrivacyReader,
 } from './workspace-policy.js';
 
@@ -68,8 +68,6 @@ const slides = createSlidesApi({
 const MAX_TITLE_LENGTH = 500;
 const MAX_CREATE_REPLACEMENTS = 100;
 const MAX_EDIT_OPERATIONS = 30;
-const MAX_SESSION_THUMBNAILS = 25;
-const MAX_SESSION_THUMBNAIL_TOTAL_BYTES = 50 * 1024 * 1024;
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const PREDEFINED_LAYOUT_SET: ReadonlySet<string> = new Set(PREDEFINED_SLIDE_LAYOUTS);
 const THUMBNAIL_SIZE_SET: ReadonlySet<string> = new Set(SLIDE_THUMBNAIL_SIZES);
@@ -523,14 +521,14 @@ const create: ActionAnswer = async (content, session, requestId) => {
   const saved = savedResult(previous);
   if (saved) return saved;
 
-  if (!previous) {
+  if (!previous || replacementRequests.length > 0) {
     if (templateFile !== undefined) {
       const ownedTemplate = await getOwnedJobFile(templateFile, session.agent_group_id);
       if (ownedTemplate && ownedTemplate.kind !== 'slide') {
         throw invalidArgs(`File ${templateFile} is a ${ownedTemplate.kind}, not a slide.`);
       }
       await refreshChatMembership(chat.messaging_group_id);
-    } else {
+    } else if (!previous) {
       await refreshForWrite([title], chat.messaging_group_id);
     }
   }
@@ -553,7 +551,17 @@ const create: ActionAnswer = async (content, session, requestId) => {
           'The earlier presentation creation is unconfirmed. No second presentation was made. Ask main to check Drive before starting a new request.',
         );
       }
+      const folderRow = await getJobFolderRow(session.agent_group_id);
+      const driveMeta = await drive.getFile(file);
+      if (!driveMeta || driveMeta.trashed === true || !folderRow || !driveMeta.parents?.includes(folderRow.folder_id)) {
+        throw forbidden(
+          'The earlier presentation creation could not be verified inside this job’s folder. Ask main to check Drive before starting a new request.',
+        );
+      }
+
       const live = await slides.read(file);
+      const liveRawTexts = presentationTexts(live);
+      const liveHadPrivate = !(await checkOutbound(liveRawTexts, 'others')).allowed;
       if (replacementRequests.length > 0) {
         if (earlier.revision_id !== null) {
           if (live.revisionId !== earlier.revision_id) {
@@ -562,46 +570,108 @@ const create: ActionAnswer = async (content, session, requestId) => {
               agentGroupId: session.agent_group_id,
               kind: 'slide',
               title,
-              hadChatClearedContent: !(await checkOutbound(presentationTexts(live), 'others')).allowed,
+              hadChatClearedContent: liveHadPrivate,
             });
             throw forbidden(
               'The earlier presentation creation with replacements is unconfirmed because the presentation has changed. Use slides_read to check it.',
             );
           }
+          const safety = await enforceFileSafety({
+            drive,
+            texts: [
+              title,
+              ...liveRawTexts,
+              ...(replacements === undefined ? [] : simulateReplacementsOnPresentation(live, replacements)),
+            ],
+            chatId: liveChat.messaging_group_id,
+            agentGroupId: session.agent_group_id,
+            fileId: file,
+            folderRow,
+          });
+          usedChatClearance = safety.usedChatClearance || liveHadPrivate;
+          await recordOwnedJobFile({
+            fileId: file,
+            agentGroupId: session.agent_group_id,
+            kind: 'slide',
+            title,
+            hadChatClearedContent: usedChatClearance,
+          });
           const updated = await slides.batchUpdate(file, replacementRequests, earlier.revision_id);
           revision = updated.revisionId ?? (await slides.read(file)).revisionId;
         } else {
+          // Recovered via findCreated before batchUpdate ever ran: verify revision & safety before applying replacements.
           if (!live.revisionId) {
-            throw forbidden('Google did not supply the revision needed to apply template replacements.');
+            await recordOwnedJobFile({
+              fileId: file,
+              agentGroupId: session.agent_group_id,
+              kind: 'slide',
+              title,
+              hadChatClearedContent: liveHadPrivate,
+            });
+            throw forbidden(
+              'The earlier presentation creation with replacements is unconfirmed because Google did not supply a revision. Use slides_read to check it.',
+            );
           }
+          const safety = await enforceFileSafety({
+            drive,
+            texts: [
+              title,
+              ...liveRawTexts,
+              ...(replacements === undefined ? [] : simulateReplacementsOnPresentation(live, replacements)),
+            ],
+            chatId: liveChat.messaging_group_id,
+            agentGroupId: session.agent_group_id,
+            fileId: file,
+            folderRow,
+          });
+          usedChatClearance = safety.usedChatClearance || liveHadPrivate;
+          await recordOwnedJobFile({
+            fileId: file,
+            agentGroupId: session.agent_group_id,
+            kind: 'slide',
+            title,
+            hadChatClearedContent: usedChatClearance,
+          });
           await updatePendingRequest(session, requestId, file, live.revisionId);
-          const updated = await slides.batchUpdate(file, replacementRequests, live.revisionId);
-          revision = updated.revisionId ?? (await slides.read(file)).revisionId;
+          try {
+            const updated = await slides.batchUpdate(file, replacementRequests, live.revisionId);
+            revision = updated.revisionId ?? (await slides.read(file)).revisionId;
+          } catch (error) {
+            if (error instanceof GoogleApiError && error.retryable) {
+              throw new Error(
+                'The presentation was copied, but applying replacements is unconfirmed. Use slides_read to check it before repeating.',
+                { cause: error },
+              );
+            }
+            throw error;
+          }
         }
       } else {
         revision = live.revisionId;
+        usedChatClearance = !(await checkOutbound([title, ...liveRawTexts], 'others')).allowed;
       }
-      const checkTexts = [
-        title,
-        ...presentationTexts(live),
-        ...(replacements === undefined ? [] : Object.values(replacements)),
-      ];
-      usedChatClearance = !(await checkOutbound(checkTexts, 'others')).allowed;
     } else {
       const parentFolder = await ensureJobFolder(drive, driveOptions, session.agent_group_id, liveChat);
       let checkTexts: string[];
+      let templateHadPrivateContent = false;
       if (templateFile !== undefined) {
         const ownedTemplate = await getOwnedJobFile(templateFile, session.agent_group_id);
         if (ownedTemplate && ownedTemplate.kind !== 'slide') {
           throw invalidArgs(`File ${templateFile} is a ${ownedTemplate.kind}, not a slide.`);
         }
         if (!ownedTemplate) {
-          const recipients = memberEmails(await listChatMembers(liveChat.messaging_group_id));
-          await checkLinksForRecipients([canonicalFileUrl(templateFile, 'slide')], recipients);
+          await assertOutsideFileReadable({
+            drive,
+            fileId: templateFile,
+            kind: 'slide',
+            chatId: liveChat.messaging_group_id,
+            agentGroupId: session.agent_group_id,
+          });
         }
         const templatePres = await slides.read(templateFile);
         const templateRawTexts = presentationTexts(templatePres);
-        if (ownedTemplate) await markIfPriorContentPrivate(templateFile, templateRawTexts);
+        templateHadPrivateContent = !(await checkOutbound(templateRawTexts, 'others')).allowed;
+        if (ownedTemplate && templateHadPrivateContent) await markFileChatClearedHistory(templateFile);
         checkTexts = [
           title,
           ...templateRawTexts,
@@ -619,7 +689,8 @@ const create: ActionAnswer = async (content, session, requestId) => {
         fileId: parentFolder.folder_id,
         folderRow: parentFolder,
       });
-      usedChatClearance = safety.usedChatClearance;
+      // Copying a template preserves its initial revision in Drive history even if replacements scrub it.
+      usedChatClearance = safety.usedChatClearance || templateHadPrivateContent;
 
       await recordRequest(session, requestId, 'create', fingerprint);
       try {
@@ -715,8 +786,13 @@ const read: ActionAnswer = async (content, session) => {
   return inChatConversation(chat.messaging_group_id, async () => {
     await requireJob(session);
     if (!ownedFile) {
-      const recipients = memberEmails(await listChatMembers(chat.messaging_group_id));
-      await checkLinksForRecipients([canonicalFileUrl(file, 'slide')], recipients);
+      await assertOutsideFileReadable({
+        drive,
+        fileId: file,
+        kind: 'slide',
+        chatId: chat.messaging_group_id,
+        agentGroupId: session.agent_group_id,
+      });
     }
     const presentation = await slides.read(file);
     if (ownedFile) {
@@ -1029,29 +1105,6 @@ const edit: ActionAnswer = async (content, session, requestId) => {
   });
 };
 
-async function checkSessionThumbnailQuota(session: Session): Promise<void> {
-  const rows = await getDb().all<{ result_json: string }>(
-    "SELECT result_json FROM gws_ea_job_file_requests WHERE session_id=? AND action='export_pdf' AND state='done' AND result_json IS NOT NULL",
-    session.id,
-  );
-  let count = 0;
-  let totalBytes = 0;
-  for (const row of rows) {
-    const parsed: unknown = JSON.parse(row.result_json);
-    if (!isRecord(parsed) || typeof parsed.slide_id !== 'string') continue;
-    count += 1;
-    if (typeof parsed.bytes === 'number' && Number.isFinite(parsed.bytes)) {
-      totalBytes += parsed.bytes;
-    }
-  }
-  if (count >= MAX_SESSION_THUMBNAILS) {
-    throw forbidden(`This session has reached its limit of ${MAX_SESSION_THUMBNAILS} slide thumbnails.`);
-  }
-  if (totalBytes >= MAX_SESSION_THUMBNAIL_TOTAL_BYTES) {
-    throw forbidden('This session has reached its cumulative slide thumbnail size limit.');
-  }
-}
-
 const thumbnail: ActionAnswer = async (content, session, requestId) => {
   fields(content, ['file', 'slide_id', 'size']);
   const file = fileId(content.file);
@@ -1098,7 +1151,7 @@ const thumbnail: ActionAnswer = async (content, session, requestId) => {
     });
     if (safety.usedChatClearance) await markFileChatClearedHistory(file);
 
-    await checkSessionThumbnailQuota(session);
+    await checkWorkspaceExportQuota(session, { label: 'slide thumbnails' });
     if (!pending) await recordRequest(session, requestId, 'export_pdf', fingerprint, file, before.revisionId);
 
     let rendered;
@@ -1115,6 +1168,11 @@ const thumbnail: ActionAnswer = async (content, session, requestId) => {
     if (rendered.bytes.length < PNG_MAGIC.length || !rendered.bytes.subarray(0, PNG_MAGIC.length).equals(PNG_MAGIC)) {
       throw forbidden('Google Slides did not return a valid PNG thumbnail.');
     }
+
+    await checkWorkspaceExportQuota(session, {
+      incomingBytes: rendered.bytes.length,
+      label: 'slide thumbnails',
+    });
 
     const after = await slides.read(file);
     if (after.revisionId !== before.revisionId) {

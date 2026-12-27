@@ -666,13 +666,50 @@ describe('createSlidesApi — getSlideThumbnail()', () => {
 
     const netFailFetch = vi.fn<typeof globalThis.fetch>(async (url) => {
       if (String(url).startsWith('https://slides.googleapis.com/')) {
-        return Response.json({ contentUrl: 'https://lh3.googleusercontent.com/down' });
+        return Response.json({
+          contentUrl: 'https://lh3.googleusercontent.com/signed-secret-path-xyz?token=secret-query-999',
+        });
       }
       throw new TypeError('socket hang up');
     });
     const apiNet = createSlidesApi({ token: async () => 'tok', fetch: netFailFetch });
-    await expect(apiNet.getSlideThumbnail('pres-1', 'slide-1')).rejects.toBeInstanceOf(GoogleApiError);
-    await expect(apiNet.getSlideThumbnail('pres-1', 'slide-1')).rejects.toMatchObject({ status: 0 });
+    const netError = await apiNet.getSlideThumbnail('pres-1', 'slide-1').catch((err: unknown) => err);
+    expect(netError).toBeInstanceOf(GoogleApiError);
+    expect(netError).toMatchObject({ status: 0 });
+    expect((netError as Error).message).toContain('lh3.googleusercontent.com');
+    expect((netError as Error).message).not.toContain('signed-secret-path-xyz');
+    expect((netError as Error).message).not.toContain('secret-query-999');
+
+    const httpFailFetch = vi.fn<typeof globalThis.fetch>(async (url) => {
+      if (String(url).startsWith('https://slides.googleapis.com/')) {
+        return Response.json({
+          contentUrl: 'https://lh3.googleusercontent.com/signed-secret-path-xyz?token=secret-query-999',
+        });
+      }
+      return new Response('forbidden', { status: 403 });
+    });
+    const apiHttpFail = createSlidesApi({ token: async () => 'tok', fetch: httpFailFetch });
+    const httpError = await apiHttpFail.getSlideThumbnail('pres-1', 'slide-1').catch((err: unknown) => err);
+    expect(httpError).toBeInstanceOf(GoogleApiError);
+    expect(httpError).toMatchObject({ status: 403 });
+    expect((httpError as Error).message).toContain('lh3.googleusercontent.com');
+    expect((httpError as Error).message).toContain('HTTP 403');
+    expect((httpError as Error).message).not.toContain('signed-secret-path-xyz');
+    expect((httpError as Error).message).not.toContain('secret-query-999');
+
+    const redirectSecretFetch = vi.fn<typeof globalThis.fetch>(async (url) => {
+      if (String(url).startsWith('https://slides.googleapis.com/')) {
+        return Response.json({
+          contentUrl: 'https://lh3.googleusercontent.com/signed-secret-path-xyz?token=secret-query-999',
+        });
+      }
+      return new Response(null, { status: 302, headers: { location: 'https://evil.example/leak' } });
+    });
+    const apiRedirect = createSlidesApi({ token: async () => 'tok', fetch: redirectSecretFetch });
+    const redirectError = await apiRedirect.getSlideThumbnail('pres-1', 'slide-1').catch((err: unknown) => err);
+    expect(redirectError).toBeInstanceOf(SlidesValidationError);
+    expect((redirectError as Error).message).not.toContain('signed-secret-path-xyz');
+    expect((redirectError as Error).message).not.toContain('secret-query-999');
   });
 });
 

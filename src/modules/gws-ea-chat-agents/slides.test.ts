@@ -102,6 +102,7 @@ const members = [
   { key: 'whatsapp:22', isPrincipal: false },
   { key: 'whatsapp:11', isPrincipal: true },
 ];
+const soloMembers = [{ key: 'whatsapp:11', isPrincipal: true }];
 
 registerChannelAdapter('whatsapp', {
   factory: () => ({
@@ -112,7 +113,11 @@ registerChannelAdapter('whatsapp', {
     teardown: async () => {},
     isConnected: () => true,
     deliver: async () => undefined,
-    fetchGroupMembers: async (platformId: string) => ({ platformId, name: 'Board Deck', members }),
+    fetchGroupMembers: async (platformId: string) => ({
+      platformId,
+      name: platformId === 'solo@g.us' ? 'Solo Deck' : 'Board Deck',
+      members: platformId === 'solo@g.us' ? soloMembers : members,
+    }),
   }),
 });
 
@@ -1098,4 +1103,229 @@ it('refuses all 4 slides actions from external-chat and refuses mutations or thu
   expect(refused(await request(job, 'slides_thumbnail', { file: outsideDeck, slide_id: 'os-1' }))).toContain(
     'Only files made for this job',
   );
+});
+
+it('refuses principal-only unshared and cross-job outside slides on both slides_read and slides_create(template_file)', async () => {
+  const now = new Date().toISOString();
+  await createAgentGroup({
+    id: 'solo-job',
+    name: 'Solo Job',
+    folder: 'solo-job',
+    agent_provider: null,
+    created_at: now,
+  });
+  await createMessagingGroup({
+    id: 'solo',
+    channel_type: 'whatsapp',
+    instance: 'whatsapp',
+    platform_id: 'solo@g.us',
+    name: 'Solo Deck',
+    is_group: 1,
+    unknown_sender_policy: 'strict',
+    created_at: now,
+  });
+  await getDb().run(
+    "INSERT INTO gws_ea_chats(messaging_group_id,state,serving_agent_group_id,principal_present,placed_nowhere,created_at,updated_at) VALUES('solo','job','solo-job',1,1,?,?)",
+    now,
+    now,
+  );
+  await getDb().run(
+    "INSERT INTO gws_ea_job_agents(agent_group_id,messaging_group_id,state,created_at,updated_at) VALUES('solo-job','solo','active',?,?)",
+    now,
+    now,
+  );
+  await refreshChatRoster('solo', soloMembers);
+  const soloSession = (await resolveSession('solo-job', 'solo', null, 'shared')).session;
+
+  // Assistant-owned presentation that is NOT shared with the principal.
+  const assistantPrivate = await drive.createFile({
+    name: 'Assistant Internal Deck',
+    mimeType: PRESENTATION_MIME_TYPE,
+  });
+  presentations.set(assistantPrivate.id, {
+    id: assistantPrivate.id,
+    title: 'Assistant Internal Deck',
+    revision: 1,
+    slides: [{ objectId: 'as-1', notesText: '', elements: [{ objectId: 'ae-1', kind: 'shape', text: 'Internal' }] }],
+  });
+
+  expect(refused(await request(soloSession, 'slides_read', { file: assistantPrivate.id }))).toContain(
+    'Cannot verify that the principal has access',
+  );
+  expect(
+    refused(
+      await request(soloSession, 'slides_create', {
+        title: 'Copied Unshared',
+        template_file: assistantPrivate.id,
+      }),
+    ),
+  ).toContain('Cannot verify that the principal has access');
+
+  // Slide owned by another job (`job`) is refused from `solo-job` even though principal has writer access on `job`'s folder!
+  const otherJobDeck = accepted(await request(job, 'slides_create', { title: 'Job A Deck' }));
+  const otherJobFileId = String(otherJobDeck.file);
+  expect(refused(await request(soloSession, 'slides_read', { file: otherJobFileId }))).toContain(
+    'belongs to another job',
+  );
+  expect(
+    refused(
+      await request(soloSession, 'slides_create', {
+        title: 'Cross-Job Copy',
+        template_file: otherJobFileId,
+      }),
+    ),
+  ).toContain('belongs to another job');
+});
+
+it('preserves had_chat_cleared_content when replacements scrub a private template, verifies folder on recovery, and handles partial-create recovery honestly', async () => {
+  const secret = await addPrivateValue({ kind: 'address', value: '123 Boardroom Way', label: 'Boardroom' });
+  await getDb().run(
+    'INSERT INTO gws_ea_chat_clearances(messaging_group_id,private_value_id,principal_message_id,cleared_at) VALUES(?,?,?,?)',
+    'launch',
+    secret.id,
+    'm-clear-tmpl',
+    new Date().toISOString(),
+  );
+
+  const miraPermId = await drive.permissionId('mira@example.com');
+  const secretTemplate = drive.shareWithAssistant({
+    name: 'Boardroom Template',
+    owner: 'principal@example.com',
+    role: 'writer',
+    mimeType: PRESENTATION_MIME_TYPE,
+    access: [{ id: miraPermId!, type: 'user', role: 'reader', emailAddress: 'mira@example.com' }],
+  });
+  presentations.set(secretTemplate, {
+    id: secretTemplate,
+    title: 'Boardroom Template',
+    revision: 1,
+    slides: [
+      {
+        objectId: 'st-1',
+        notesText: '',
+        elements: [{ objectId: 'se-1', kind: 'shape', text: 'Venue: 123 Boardroom Way' }],
+      },
+    ],
+  });
+
+  // Even though replacements replace the private address with public text, revision 1 of the copied file
+  // holds the original template text, so had_chat_cleared_content MUST be 1 and external writer share MUST be refused!
+  const scrubbed = accepted(
+    await request(job, 'slides_create', {
+      title: 'Scrubbed Copy',
+      template_file: secretTemplate,
+      replacements: { '123 Boardroom Way': 'Public Convention Center' },
+    }),
+  );
+  const scrubbedId = String(scrubbed.file);
+  const dbRow = await getDb().get<{ had_chat_cleared_content: number }>(
+    'SELECT had_chat_cleared_content FROM gws_ea_job_files WHERE file_id=?',
+    scrubbedId,
+  );
+  expect(dbRow?.had_chat_cleared_content).toBe(1);
+  expect(
+    refused(
+      await request(job, 'workspace_share', {
+        file: scrubbedId,
+        audience: 'emails',
+        emails: ['investor@external.example'],
+        role: 'writer',
+      }),
+    ),
+  ).toContain('version history');
+
+  // Partial-create recovery: copy succeeds, batchUpdate response is lost after landing -> replay refuses as unconfirmed!
+  const cleanTemplate = drive.shareWithAssistant({
+    name: 'Clean Template',
+    owner: 'principal@example.com',
+    role: 'writer',
+    mimeType: PRESENTATION_MIME_TYPE,
+    access: [{ id: miraPermId!, type: 'user', role: 'reader', emailAddress: 'mira@example.com' }],
+  });
+  presentations.set(cleanTemplate, {
+    id: cleanTemplate,
+    title: 'Clean Template',
+    revision: 1,
+    slides: [{ objectId: 'ct-1', notesText: '', elements: [{ objectId: 'ce-1', kind: 'shape', text: 'Hi {{name}}' }] }],
+  });
+
+  loseNextBatchResponse = true;
+  const lostBatch = await request(
+    job,
+    'slides_create',
+    { title: 'Lost Batch Copy', template_file: cleanTemplate, replacements: { '{{name}}': 'Mira' } },
+    'tmpl-lost-batch-1',
+  );
+  expect(refused(lostBatch)).toContain('unconfirmed');
+
+  loseAnswer(job, 'tmpl-lost-batch-1');
+  const replayLostBatch = await request(
+    job,
+    'slides_create',
+    { title: 'Lost Batch Copy', template_file: cleanTemplate, replacements: { '{{name}}': 'Mira' } },
+    'tmpl-lost-batch-1',
+  );
+  expect(refused(replayLostBatch)).toContain('unconfirmed because the presentation has changed');
+
+  // Recovery when createFromTemplate response was lost before batchUpdate ran applies replacements safely!
+  loseNextCreateResponse = true;
+  const lostCopy = await request(
+    job,
+    'slides_create',
+    { title: 'Recovered Copy', template_file: cleanTemplate, replacements: { '{{name}}': 'Mira' } },
+    'tmpl-lost-copy-1',
+  );
+  expect(refused(lostCopy)).toContain('unconfirmed');
+
+  loseAnswer(job, 'tmpl-lost-copy-1');
+  const recoveredCopy = accepted(
+    await request(
+      job,
+      'slides_create',
+      { title: 'Recovered Copy', template_file: cleanTemplate, replacements: { '{{name}}': 'Mira' } },
+      'tmpl-lost-copy-1',
+    ),
+  );
+  const recoveredRead = accepted(await request(job, 'slides_read', { file: String(recoveredCopy.file) }));
+  const recSlides = recoveredRead.slides as Array<{ elements: Array<{ text?: string }> }>;
+  expect(recSlides[0]!.elements[0]!.text).toBe('Hi Mira');
+
+  // Recovery refuses if the recovered Drive file was trashed.
+  loseNextCreateResponse = true;
+  expect(refused(await request(job, 'slides_create', { title: 'Trashed Deck' }, 'create-trashed-1'))).toContain(
+    'unconfirmed',
+  );
+  const trashedPres = [...presentations.values()].find((p) => p.title === 'Trashed Deck')!;
+  drive.trash(trashedPres.id);
+  loseAnswer(job, 'create-trashed-1');
+  expect(refused(await request(job, 'slides_create', { title: 'Trashed Deck' }, 'create-trashed-1'))).toContain(
+    'could not be verified inside this job’s folder',
+  );
+});
+
+it('enforces shared cumulative byte quota across PDF exports and slide thumbnails before staging', async () => {
+  const created = accepted(await request(job, 'slides_create', { title: 'Quota Shared Deck' }));
+  const fileId = String(created.file);
+
+  // Seed an existing PDF export occupying 49.999 MB in this session.
+  const almostFullBytes = 50 * 1024 * 1024 - 10;
+  await getDb().run(
+    `INSERT INTO gws_ea_job_file_requests(session_id,request_id,action,state,fingerprint,file_id,revision_id,result_json,created_at)
+     VALUES(?,?, 'export_pdf', 'done', ?, ?, NULL, ?, ?)`,
+    job.id,
+    'seed-large-pdf',
+    'fp-seed-large-pdf',
+    fileId,
+    JSON.stringify({ file: fileId, path: '/workspace/inbox/a/preview.pdf', bytes: almostFullBytes, sha256: 'abc' }),
+    new Date().toISOString(),
+  );
+
+  // A 16-byte PNG thumbnail would push cumulative bytes over 50 MB -> refused AFTER download and BEFORE staging!
+  const inboxDir = path.join(sessionDir(job.agent_group_id, job.id), 'inbox');
+  const beforeEntries = fs.existsSync(inboxDir) ? fs.readdirSync(inboxDir) : [];
+  expect(refused(await request(job, 'slides_thumbnail', { file: fileId, slide_id: 'slide-initial' }))).toContain(
+    'cumulative slide thumbnails size limit',
+  );
+  const afterEntries = fs.existsSync(inboxDir) ? fs.readdirSync(inboxDir) : [];
+  expect(afterEntries).toEqual(beforeEntries);
 });
