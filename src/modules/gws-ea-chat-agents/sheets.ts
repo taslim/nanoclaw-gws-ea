@@ -892,36 +892,76 @@ const sheetCreate: ActionAnswer = async (content, session, requestId) => {
       let shouldWriteRows = initialRows.length > 0;
       if (recovered && shouldWriteRows) {
         const probeRange = `${quoteSheetName(firstTab.title)}!1:${initialRows.length}`;
-        const probe = await sheets.readValues(created, probeRange, {
-          valueRenderOption: 'FORMULA',
+        const probeOptions = {
           maxRows: initialRows.length,
           maxCells: Math.max(1, initialRows.length * Math.max(1, colCount)),
+        };
+        const probe = await sheets.readValues(created, probeRange, {
+          valueRenderOption: 'FORMULA',
+          ...probeOptions,
         });
-        if (probe.values.length > 0) {
-          const matchesInitial =
-            !probe.truncated &&
-            probe.values.length === initialRows.length &&
-            initialRows.every((expectedRow, rIdx) => {
-              const actualRow = probe.values[rIdx] ?? [];
-              let expectedLen = expectedRow.length;
-              while (
-                expectedLen > 0 &&
-                (expectedRow[expectedLen - 1] === null || expectedRow[expectedLen - 1] === '')
-              ) {
-                expectedLen -= 1;
+        const trimRowEnd = (row: readonly (string | number | boolean | null | undefined)[]): number => {
+          let len = row.length;
+          while (len > 0 && (row[len - 1] === null || row[len - 1] === undefined || row[len - 1] === '')) {
+            len -= 1;
+          }
+          return len;
+        };
+        let expectedRowCount = initialRows.length;
+        while (expectedRowCount > 0 && trimRowEnd(initialRows[expectedRowCount - 1] ?? []) === 0) {
+          expectedRowCount -= 1;
+        }
+        let actualRowCount = probe.values.length;
+        while (actualRowCount > 0 && trimRowEnd(probe.values[actualRowCount - 1] ?? []) === 0) {
+          actualRowCount -= 1;
+        }
+        if (actualRowCount > 0) {
+          let matchesInitial = !probe.truncated && actualRowCount === expectedRowCount;
+          const formattedChecks: Array<{ readonly r: number; readonly c: number; readonly expected: string }> = [];
+          for (let rIdx = 0; matchesInitial && rIdx < expectedRowCount; rIdx += 1) {
+            const expectedRow = initialRows[rIdx] ?? [];
+            const actualRow = probe.values[rIdx] ?? [];
+            const expectedLen = trimRowEnd(expectedRow);
+            const actualLen = trimRowEnd(actualRow);
+            if (actualLen !== expectedLen) {
+              matchesInitial = false;
+              break;
+            }
+            for (let c = 0; c < expectedLen; c += 1) {
+              const expectedCell = expectedRow[c];
+              const expectedText = expectedCell === null || expectedCell === undefined ? '' : String(expectedCell);
+              const actualText = actualRow[c] ?? '';
+              if (typeof expectedCell === 'boolean') {
+                if (actualText.toUpperCase() !== expectedText.toUpperCase()) {
+                  matchesInitial = false;
+                  break;
+                }
+                continue;
               }
-              let actualLen = actualRow.length;
-              while (actualLen > 0 && actualRow[actualLen - 1] === '') {
-                actualLen -= 1;
+              if (actualText === expectedText) continue;
+              if (expectedText.startsWith('=') || actualText.startsWith('=')) {
+                matchesInitial = false;
+                break;
               }
-              if (actualLen !== expectedLen) return false;
-              for (let c = 0; c < expectedLen; c += 1) {
-                const expectedCell = expectedRow[c];
-                const expectedText = expectedCell === null || expectedCell === undefined ? '' : String(expectedCell);
-                if ((actualRow[c] ?? '') !== expectedText) return false;
-              }
-              return true;
+              formattedChecks.push({ r: rIdx, c, expected: expectedText });
+            }
+          }
+          if (matchesInitial && formattedChecks.length > 0) {
+            const formattedProbe = await sheets.readValues(created, probeRange, {
+              valueRenderOption: 'FORMATTED_VALUE',
+              ...probeOptions,
             });
+            if (formattedProbe.truncated) {
+              matchesInitial = false;
+            } else {
+              for (const check of formattedChecks) {
+                if ((formattedProbe.values[check.r]?.[check.c] ?? '') !== check.expected) {
+                  matchesInitial = false;
+                  break;
+                }
+              }
+            }
+          }
           if (!matchesInitial) {
             throw forbidden(
               `Spreadsheet ${created} already holds different data than the requested initial rows; existing data was preserved. Use sheet_read on ${created} to inspect it.`,

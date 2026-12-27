@@ -490,12 +490,19 @@ beforeEach(async () => {
           const sliced = tab.rows.slice(startRow, endRow).map((row) =>
             row.slice(startCol, endCol).map((cell) => {
               if (cell === null) return '';
+              if (typeof cell === 'boolean') return cell ? 'TRUE' : 'FALSE';
               if (renderOption === 'FORMATTED_VALUE' && typeof cell === 'string' && cell.startsWith('=')) {
                 return `EVAL(${cell})`;
+              }
+              if (renderOption === 'FORMULA' && typeof cell === 'string' && /^\$([\d,]+(?:\.\d+)?)$/u.test(cell)) {
+                return cell.slice(1).replaceAll(',', '');
               }
               return String(cell);
             }),
           );
+          while (sliced.length > 0 && sliced[sliced.length - 1]!.every((c) => c === '')) {
+            sliced.pop();
+          }
           return Response.json({ range, majorDimension: 'ROWS', values: sliced });
         }
 
@@ -1530,4 +1537,20 @@ it('grows the initial tab grid before >1000-row creates and refuses recovery whe
   loseAnswer(job, 'rec-mismatch');
   expect(refused(await request(job, 'sheet_create', reqFields, 'rec-mismatch'))).toContain('different data');
   expect(spreadsheets.get(recoveredId)!.tabs[0]!.rows).toEqual([['Principal Note']]);
+
+  // Recovery succeeds when USER_ENTERED values (e.g. "$100.15", booleans) and trailing empty rows match persisted sheet
+  failNextWriteStatus = 'network';
+  const formattedFields = {
+    title: 'Recovered Formatted',
+    headers: ['Item', 'Price', 'Active', 'Total'],
+    rows: [['Venue', '$100.15', true, '=SUM(B2:B2)'], []],
+    polish: false,
+  };
+  expect((await request(job, 'sheet_create', formattedFields, 'rec-formatted')).ok).toBe(false);
+  const formattedId = [...spreadsheets.keys()].find((id) => spreadsheets.get(id)?.title === 'Recovered Formatted')!;
+  const writesBeforeReplay = spreadsheets.get(formattedId)!.writeCount;
+  loseAnswer(job, 'rec-formatted');
+  const recoveredFormatted = accepted(await request(job, 'sheet_create', formattedFields, 'rec-formatted'));
+  expect(recoveredFormatted.file).toBe(formattedId);
+  expect(spreadsheets.get(formattedId)!.writeCount).toBe(writesBeforeReplay);
 });
