@@ -59,7 +59,27 @@ let members = [
   { key: 'whatsapp:22', isPrincipal: false },
   { key: 'whatsapp:11', isPrincipal: true },
 ];
-const documents = new Map<string, { title: string; text: string; revision: number }>();
+interface FakeTab {
+  id: string;
+  title: string;
+  parentTabId?: string;
+  text: string;
+  headerText?: string;
+  bodyLinks?: string[];
+}
+interface FakeDoc {
+  title: string;
+  text: string;
+  revision: number;
+  tabs?: FakeTab[];
+}
+const documents = new Map<string, FakeDoc>();
+const createdMediaTypes = new Map<string, string>();
+const batchUpdates: Array<{
+  readonly fileId: string;
+  readonly revisionId?: string;
+  readonly requests: readonly Record<string, unknown>[];
+}> = [];
 const markers = new Map<string, string>();
 const bodyReads: string[] = [];
 const folderCreates: { readonly id: string; readonly name?: string }[] = [];
@@ -165,6 +185,8 @@ async function outsideFile(): Promise<string> {
 beforeEach(async () => {
   fs.rmSync(ROOT, { recursive: true, force: true });
   documents.clear();
+  createdMediaTypes.clear();
+  batchUpdates.length = 0;
   markers.clear();
   bodyReads.length = 0;
   folderCreates.length = 0;
@@ -253,37 +275,137 @@ beforeEach(async () => {
         if (init?.method !== 'POST') {
           bodyReads.push(id);
           expect(url.searchParams.get('includeTabsContent')).toBe('true');
+          const tabList: FakeTab[] = doc.tabs ?? [{ id: 't.0', title: 'Tab 1', text: doc.text }];
+          const buildTabNode = (tab: FakeTab, index: number): Record<string, unknown> => {
+            const normalized = tab.text.endsWith('\n') ? tab.text : `${tab.text}\n`;
+            const children = tabList.filter((candidate) => candidate.parentTabId === tab.id);
+            return {
+              tabProperties: {
+                tabId: tab.id,
+                title: tab.title,
+                index,
+                ...(tab.parentTabId === undefined ? {} : { parentTabId: tab.parentTabId }),
+              },
+              documentTab: {
+                body: {
+                  content: [
+                    {
+                      startIndex: 1,
+                      endIndex: 1 + normalized.length,
+                      paragraph: {
+                        elements: [
+                          { textRun: { content: tab.text } },
+                          ...(tab.bodyLinks ?? []).map((linkUrl) => ({
+                            textRun: { content: '', textStyle: { link: { url: linkUrl } } },
+                          })),
+                        ],
+                      },
+                    },
+                  ],
+                },
+                ...(tab.headerText === undefined
+                  ? {}
+                  : {
+                      headers: {
+                        h1: {
+                          content: [{ paragraph: { elements: [{ textRun: { content: tab.headerText } }] } }],
+                        },
+                      },
+                    }),
+              },
+              ...(children.length === 0
+                ? {}
+                : { childTabs: children.map((child, childIndex) => buildTabNode(child, childIndex)) }),
+            };
+          };
+          const roots = tabList.filter((tab) => tab.parentTabId === undefined);
           return Response.json({
             documentId: id,
             title: doc.title,
             ...(omitRevision ? {} : { revisionId: `r${doc.revision}` }),
-            tabs: [
-              {
-                documentTab: { body: { content: [{ paragraph: { elements: [{ textRun: { content: doc.text } }] } }] } },
-              },
-            ],
+            tabs: roots.map((tab, index) => buildTabNode(tab, index)),
           });
         }
         const update = body as {
           writeControl?: { requiredRevisionId: string };
-          requests: {
-            insertText?: { text: string };
-            replaceAllText?: { containsText: { text: string; matchCase: boolean }; replaceText: string };
-          }[];
+          requests: Record<string, unknown>[];
         };
         if (update.writeControl && update.writeControl.requiredRevisionId !== `r${doc.revision}`)
           return Response.json({ error: { message: 'Revision changed' } }, { status: 400 });
+        batchUpdates.push({
+          fileId: id,
+          revisionId: update.writeControl?.requiredRevisionId,
+          requests: update.requests,
+        });
+        const replies: Record<string, unknown>[] = [];
         for (const entry of update.requests) {
-          if (entry.insertText) doc.text += entry.insertText.text;
-          if (entry.replaceAllText)
-            doc.text = doc.text.replaceAll(entry.replaceAllText.containsText.text, entry.replaceAllText.replaceText);
+          if (entry.insertText && typeof entry.insertText === 'object') {
+            const req = entry.insertText as { text: string; location?: { tabId?: string } };
+            const target = doc.tabs?.find((t) => t.id === req.location?.tabId);
+            if (target) target.text += req.text;
+            else doc.text += req.text;
+          }
+          if (entry.replaceAllText && typeof entry.replaceAllText === 'object') {
+            const req = entry.replaceAllText as {
+              containsText: { text: string; matchCase: boolean };
+              replaceText: string;
+              tabsCriteria?: { tabIds?: string[] };
+            };
+            const tabIds = req.tabsCriteria?.tabIds;
+            if (tabIds && doc.tabs) {
+              for (const tab of doc.tabs) {
+                if (tabIds.includes(tab.id)) {
+                  tab.text = tab.text.replaceAll(req.containsText.text, () => req.replaceText);
+                }
+              }
+              doc.text = doc.tabs.map((tab) => tab.text).join('');
+            } else {
+              doc.text = doc.text.replaceAll(req.containsText.text, () => req.replaceText);
+              if (doc.tabs) {
+                for (const tab of doc.tabs) {
+                  tab.text = tab.text.replaceAll(req.containsText.text, () => req.replaceText);
+                }
+              }
+            }
+          }
+          if (entry.deleteContentRange && typeof entry.deleteContentRange === 'object') {
+            const req = entry.deleteContentRange as { range?: { tabId?: string } };
+            const target = doc.tabs?.find((t) => t.id === req.range?.tabId);
+            if (target) target.text = '';
+            else doc.text = '';
+          }
+          if (entry.addDocumentTab && typeof entry.addDocumentTab === 'object') {
+            const props = (entry.addDocumentTab as { tabProperties?: { title?: string; parentTabId?: string } })
+              .tabProperties;
+            const list = (doc.tabs ??= [{ id: 't.0', title: 'Tab 1', text: doc.text }]);
+            const newId = `t.${list.length}`;
+            list.push({
+              id: newId,
+              title: props?.title ?? '',
+              ...(props?.parentTabId === undefined ? {} : { parentTabId: props.parentTabId }),
+              text: '',
+            });
+            replies.push({ addDocumentTab: { tabProperties: { tabId: newId, title: props?.title ?? '' } } });
+          }
+          if (entry.updateDocumentTabProperties && typeof entry.updateDocumentTabProperties === 'object') {
+            const props = (entry.updateDocumentTabProperties as { tabProperties?: { tabId?: string; title?: string } })
+              .tabProperties;
+            const target = doc.tabs?.find((t) => t.id === props?.tabId);
+            if (target && props?.title !== undefined) target.title = props.title;
+          }
+          if (entry.deleteTab && typeof entry.deleteTab === 'object') {
+            const tabId = (entry.deleteTab as { tabId?: string }).tabId;
+            if (doc.tabs && tabId) {
+              doc.tabs = doc.tabs.filter((t) => t.id !== tabId && t.parentTabId !== tabId);
+            }
+          }
         }
         doc.revision++;
         if (loseEditResponse) {
           loseEditResponse = false;
           throw new TypeError('Connection lost after applying edit');
         }
-        return Response.json({});
+        return Response.json({ replies, writeControl: { requiredRevisionId: `r${doc.revision}` } });
       }
       if (
         (url.pathname === '/drive/v3/files' || url.pathname === '/upload/drive/v3/files') &&
@@ -317,7 +439,10 @@ beforeEach(async () => {
           }
         }
         if (made.mimeType === 'application/vnd.google-apps.document') {
+          const mediaHeader = boundary ? parts[2].slice(0, parts[2].indexOf('\r\n\r\n')) : '';
+          const mediaType = /Content-Type:\s*([^;\r\n]+)/iu.exec(mediaHeader)?.[1]?.trim() ?? 'text/plain';
           const text = boundary ? parts[2].slice(parts[2].indexOf('\r\n\r\n') + 4, -2) : '';
+          createdMediaTypes.set(made.id, mediaType);
           documents.set(made.id, { title: made.name ?? '', text, revision: 1 });
           const marker = (body as { appProperties?: { nc_job_doc?: string } }).appProperties?.nc_job_doc;
           if (marker) markers.set(marker, made.id);
@@ -531,9 +656,16 @@ it('refuses edit/share on an accessible outside file and every document action f
         }),
       ),
     ).toContain('made for this job');
-  for (const action of ['doc_create', 'doc_read', 'doc_edit', 'doc_share'])
+  for (const action of ['doc_create', 'doc_read', 'doc_edit', 'doc_write', 'doc_tab', 'doc_share'])
     expect(refused(await request(external, action, {}))).toContain('job');
-  expect(JOB_DOCUMENT_ACTIONS.map(([name]) => name)).toEqual(['doc_create', 'doc_read', 'doc_edit', 'doc_share']);
+  expect(JOB_DOCUMENT_ACTIONS.map(([name]) => name)).toEqual([
+    'doc_create',
+    'doc_read',
+    'doc_edit',
+    'doc_write',
+    'doc_tab',
+    'doc_share',
+  ]);
 });
 it('keeps private values behind the existing matcher on writes and new shares, honoring only this chat’s clearance', async () => {
   const hidden = await addPrivateValue({ kind: 'address', value: '123 Secret Lane', label: 'Home' });
@@ -832,3 +964,351 @@ it.each([false, true])(
     expect(drive.writes.filter((call) => call.op === 'createPermission')).toEqual([]);
   },
 );
+
+it('creates formatted documents from GFM Markdown as sanitized HTML and checks decoded entities and links before upload', async () => {
+  await addPrivateValue({ kind: 'address', value: '123 Secret Lane', label: 'Home' });
+  const privateFile = await outsideFile();
+  expect(
+    refused(
+      await request(job, 'doc_create', {
+        title: 'Trip plan',
+        text: 'Meet at &#49;23 Secret Lane',
+        format: 'markdown',
+      }),
+    ),
+  ).toContain('private address');
+  expect(
+    refused(
+      await request(job, 'doc_create', {
+        title: 'Trip plan',
+        text: `[Doc](https://docs.google.com/document/d/${privateFile}/edit)`,
+        format: 'markdown',
+      }),
+    ),
+  ).toContain('main');
+  expect(documents.size).toBe(1);
+
+  const created = accepted(
+    await request(job, 'doc_create', {
+      title: 'Trip plan',
+      text: '# Itinerary\n\n| Day | Plan |\n| --- | --- |\n| Fri | Lake |\n\n<img src="https://evil.example/x.png">',
+      format: 'markdown',
+    }),
+  );
+  const file = String(created.file);
+  expect(createdMediaTypes.get(file)).toBe('text/html');
+  expect(documents.get(file)?.text).toContain('<h1>Itinerary</h1>');
+  expect(documents.get(file)?.text).toContain('<table');
+  expect(documents.get(file)?.text).not.toContain('<img');
+});
+
+it('treats replacement patterns like $& literally, checks tab headers/footers on edit/write, and allows removing leaked content', async () => {
+  const file = await made();
+  await addPrivateValue({ kind: 'address', value: '123 Secret Lane', label: 'Home' });
+  const privateFile = await outsideFile();
+  const privateLink = `https://docs.google.com/document/d/${privateFile}/edit`;
+
+  // 1. Literal `$&` check: with broken replaceAll(find, replacement), `$& Lane` would
+  // expand to `123 Secret Lane` and falsely trip the privacy matcher (or hide a real one).
+  documents.set(file, {
+    title: 'Trip plan',
+    text: '123 Secret',
+    revision: 2,
+    tabs: [
+      { id: 't.0', title: 'Main', text: '123 Secret' },
+      { id: 't.1', title: 'Notes', text: 'Notes' },
+    ],
+  });
+  accepted(
+    await request(job, 'doc_edit', {
+      file,
+      revision: await observedRevision(file),
+      find: '123 Secret',
+      replace: '$& Lane',
+      tab: 't.0',
+    }),
+  );
+  expect(documents.get(file)?.tabs?.[0]?.text).toBe('$& Lane');
+
+  // 2. H1 regression: header text in the edited tab is checked when replaceAllText hits it.
+  documents.set(file, {
+    title: 'Trip plan',
+    text: 'Body text',
+    revision: 4,
+    tabs: [{ id: 't.0', title: 'Main', text: 'Body text', headerText: 'Meet at PLACE' }],
+  });
+  expect(
+    refused(
+      await request(job, 'doc_edit', {
+        file,
+        revision: await observedRevision(file),
+        find: 'PLACE',
+        replace: '123 Secret Lane',
+        tab: 't.0',
+      }),
+    ),
+  ).toContain('private address');
+
+  // H1 regression for doc_write: private text in a tab header is still caught.
+  documents.set(file, {
+    title: 'Trip plan',
+    text: 'Body text',
+    revision: 5,
+    tabs: [{ id: 't.0', title: 'Main', text: 'Body text', headerText: '123 Secret Lane' }],
+  });
+  expect(
+    refused(
+      await request(job, 'doc_write', {
+        file,
+        revision: await observedRevision(file),
+        mode: 'replace',
+        markdown: 'Clean body',
+        tab: 't.0',
+      }),
+    ),
+  ).toContain('private address');
+
+  // 3. M6 regression: replacing a tab body with clean content, renaming a leaky tab title,
+  // or deleting a leaky tab succeeds instead of being blocked by the removed content.
+  documents.set(file, {
+    title: 'Trip plan',
+    text: 'Clean',
+    revision: 6,
+    tabs: [{ id: 't.0', title: 'Overview', text: 'Clean', bodyLinks: [privateLink] }],
+  });
+  accepted(
+    await request(job, 'doc_write', {
+      file,
+      revision: await observedRevision(file),
+      mode: 'replace',
+      markdown: 'Clean replacement without private link',
+    }),
+  );
+
+  documents.set(file, {
+    title: 'Trip plan',
+    text: 'Clean',
+    revision: 8,
+    tabs: [{ id: 't.0', title: '123 Secret Lane', text: 'Clean' }],
+  });
+  accepted(
+    await request(job, 'doc_tab', {
+      file,
+      revision: await observedRevision(file),
+      operation: 'rename',
+      tab: 't.0',
+      title: 'Clean Title',
+    }),
+  );
+  documents.set(file, {
+    title: 'Trip plan',
+    text: 'Clean',
+    revision: 10,
+    tabs: [
+      { id: 't.0', title: 'Clean Title', text: 'Clean' },
+      { id: 't.1', title: 'Leaked', text: '123 Secret Lane' },
+    ],
+  });
+  accepted(
+    await request(job, 'doc_tab', {
+      file,
+      revision: await observedRevision(file),
+      operation: 'delete',
+      tab: 't.1',
+    }),
+  );
+});
+
+it('writes Markdown with native tables via one revision-bound batch, enforces multi-tab targeting, and checks append boundaries', async () => {
+  const file = await made();
+  await addPrivateValue({ kind: 'address', value: '123 Secret Lane', label: 'Home' });
+
+  // Boundary-straddling private value on append is refused.
+  documents.set(file, {
+    title: 'Trip plan',
+    text: '123 Secret ',
+    revision: 2,
+    tabs: [{ id: 't.0', title: 'Tab 1', text: '123 Secret ' }],
+  });
+  expect(
+    refused(
+      await request(job, 'doc_write', {
+        file,
+        revision: await observedRevision(file),
+        mode: 'append',
+        markdown: 'Lane',
+      }),
+    ),
+  ).toContain('private address');
+
+  // Multi-tab document requires explicit tab ID.
+  documents.set(file, {
+    title: 'Trip plan',
+    text: 'Tab 1\nTab 2',
+    revision: 3,
+    tabs: [
+      { id: 't.0', title: 'Overview', text: 'Tab 1' },
+      { id: 't.1', title: 'Budget', text: 'Tab 2' },
+    ],
+  });
+  expect(
+    refused(
+      await request(job, 'doc_write', {
+        file,
+        revision: await observedRevision(file),
+        mode: 'replace',
+        markdown: '# Budget',
+      }),
+    ),
+  ).toContain('multiple tabs');
+
+  // Targeted tab write sends one revision-bound batchUpdate containing insertTable.
+  const rev = await observedRevision(file);
+  const fields = {
+    file,
+    revision: rev,
+    mode: 'replace',
+    tab: 't.1',
+    markdown: '# Budget\n\n| Item | Cost |\n| --- | --- |\n| Cabin | $400 |',
+  };
+  const written = accepted(await request(job, 'doc_write', fields, 'write-budget'));
+  expect(written).toMatchObject({ file, tab: 't.1', mode: 'replace' });
+  const sent = batchUpdates.at(-1);
+  expect(sent?.revisionId).toBe(rev);
+  expect(sent?.requests.some((req) => 'insertTable' in req)).toBe(true);
+  expect(sent?.requests.some((req) => 'updateTableRowStyle' in req)).toBe(true);
+
+  // Lost response replay returns saved result without a second batchUpdate,
+  // even if tabs are later added or removed (M7).
+  const batchCount = batchUpdates.length;
+  documents.get(file)?.tabs?.push({ id: 't.99', title: 'Added later', text: 'Extra' });
+  loseAnswer(job, 'write-budget');
+  expect(accepted(await request(job, 'doc_write', fields, 'write-budget'))).toEqual(written);
+  expect(batchUpdates).toHaveLength(batchCount);
+
+  // Lost Google response during doc_write reports unconfirmed instead of re-applying.
+  loseEditResponse = true;
+  const ambigFields = {
+    file,
+    revision: await observedRevision(file),
+    mode: 'append',
+    tab: 't.1',
+    markdown: '- Added item',
+  };
+  expect(refused(await request(job, 'doc_write', ambigFields, 'ambiguous-write'))).toContain('unconfirmed');
+  loseAnswer(job, 'ambiguous-write');
+  expect(refused(await request(job, 'doc_write', ambigFields, 'ambiguous-write'))).toContain('unconfirmed');
+});
+
+it('adds, renames, and deletes tabs with last-tab, parent-tab, privacy, and replay guards', async () => {
+  const file = await made();
+  await addPrivateValue({ kind: 'address', value: '123 Secret Lane', label: 'Home' });
+
+  // Private value in tab title is refused.
+  expect(
+    refused(
+      await request(job, 'doc_tab', {
+        file,
+        revision: await observedRevision(file),
+        operation: 'add',
+        title: '123 Secret Lane',
+      }),
+    ),
+  ).toContain('private address');
+
+  // Refuses deleting the only tab.
+  expect(
+    refused(
+      await request(job, 'doc_tab', {
+        file,
+        revision: await observedRevision(file),
+        operation: 'delete',
+        tab: 't.0',
+      }),
+    ),
+  ).toContain('only tab');
+
+  // Add parent tab and nested child tab.
+  const addParentFields = {
+    file,
+    revision: await observedRevision(file),
+    operation: 'add',
+    title: 'Logistics',
+  };
+  const addedParent = accepted(await request(job, 'doc_tab', addParentFields, 'add-parent'));
+  expect(addedParent.tab).toBe('t.1');
+
+  // Replay returns saved tab ID without adding another tab.
+  loseAnswer(job, 'add-parent');
+  expect(accepted(await request(job, 'doc_tab', addParentFields, 'add-parent'))).toEqual(addedParent);
+  expect(documents.get(file)?.tabs).toHaveLength(2);
+
+  const addedChild = accepted(
+    await request(job, 'doc_tab', {
+      file,
+      revision: await observedRevision(file),
+      operation: 'add',
+      title: 'Flights',
+      parent_tab: 't.1',
+    }),
+  );
+  expect(addedChild.tab).toBe('t.2');
+
+  // Rename sends a title-only field mask.
+  accepted(
+    await request(job, 'doc_tab', {
+      file,
+      revision: await observedRevision(file),
+      operation: 'rename',
+      tab: 't.2',
+      title: 'Airfare',
+    }),
+  );
+  expect(batchUpdates.at(-1)?.requests).toEqual([
+    { updateDocumentTabProperties: { fields: 'title', tabProperties: { tabId: 't.2', title: 'Airfare' } } },
+  ]);
+
+  // Refuses deleting a parent tab while it still has children.
+  expect(
+    refused(
+      await request(job, 'doc_tab', {
+        file,
+        revision: await observedRevision(file),
+        operation: 'delete',
+        tab: 't.1',
+      }),
+    ),
+  ).toContain('child tabs');
+
+  // Deleting child first succeeds, then deleting parent succeeds.
+  accepted(
+    await request(job, 'doc_tab', {
+      file,
+      revision: await observedRevision(file),
+      operation: 'delete',
+      tab: 't.2',
+    }),
+  );
+  accepted(
+    await request(job, 'doc_tab', {
+      file,
+      revision: await observedRevision(file),
+      operation: 'delete',
+      tab: 't.1',
+    }),
+  );
+  const readAfter = accepted(await request(job, 'doc_read', { file }));
+  expect(readAfter.tabs).toEqual([{ id: 't.0', title: 'Tab 1', index: 0, text: 'Friday at the lake.' }]);
+
+  // Lost Google response during doc_tab reports unconfirmed instead of adding a duplicate tab.
+  loseEditResponse = true;
+  const ambigTab = {
+    file,
+    revision: await observedRevision(file),
+    operation: 'add',
+    title: 'Extra',
+  };
+  expect(refused(await request(job, 'doc_tab', ambigTab, 'ambiguous-tab'))).toContain('unconfirmed');
+  loseAnswer(job, 'ambiguous-tab');
+  expect(refused(await request(job, 'doc_tab', ambigTab, 'ambiguous-tab'))).toContain('unconfirmed');
+});

@@ -3,12 +3,12 @@
  * than picked, so a hand-made list never keeps the assistant from ordinary
  * work in its files. The token, not this list, is the boundary.
  *
- * gog v0.43.0 takes exact command paths (`GOG_ENABLE_COMMANDS_EXACT`, where a
+ * gog v0.52.0 takes exact command paths (`GOG_ENABLE_COMMANDS_EXACT`, where a
  * parent does not enable its children), so the list names each one:
  *
  * - every runnable command under `drive`, `docs`, `sheets`, `slides` and
  *   `forms`, and `batch`'s six, which stage and submit those products'
- *   request batches. Source: gogcli v0.43.0's `docs/commands.generated.md`,
+ *   request batches. Source: gogcli v0.52.0's `docs/commands.generated.md`,
  *   which `gog schema --json` generates. Each usage line that is not a
  *   `<command>` group gives its words up to the first argument or flag, with
  *   aliases dropped, as `commandPath` in `internal/cmd/enabled_commands.go`
@@ -101,6 +101,7 @@ export const WORKSPACE_GOG_COMMANDS: readonly string[] = [
   'docs.delete-tab',
   'docs.edit',
   'docs.export',
+  'docs.fetch',
   'docs.find-range',
   'docs.find-replace',
   'docs.footer.create',
@@ -115,6 +116,7 @@ export const WORKSPACE_GOG_COMMANDS: readonly string[] = [
   'docs.info',
   'docs.insert',
   'docs.insert-date-chip',
+  'docs.insert-dropdown',
   'docs.insert-file-chip',
   'docs.insert-footnote',
   'docs.insert-horizontal-rule',
@@ -123,6 +125,7 @@ export const WORKSPACE_GOG_COMMANDS: readonly string[] = [
   'docs.insert-person',
   'docs.insert-section-break',
   'docs.insert-table',
+  'docs.list-dropdowns',
   'docs.list-tabs',
   'docs.named-range.create',
   'docs.named-range.delete',
@@ -136,7 +139,9 @@ export const WORKSPACE_GOG_COMMANDS: readonly string[] = [
   'docs.section-columns',
   'docs.sed',
   'docs.structure',
+  'docs.suggestions.insert',
   'docs.suggestions.list',
+  'docs.sync',
   'docs.table-column-width',
   'docs.table-column.delete',
   'docs.table-column.insert',
@@ -191,6 +196,7 @@ export const WORKSPACE_GOG_COMMANDS: readonly string[] = [
   'sheets.format',
   'sheets.freeze',
   'sheets.get',
+  'sheets.import',
   'sheets.insert',
   'sheets.links.get',
   'sheets.links.set',
@@ -205,6 +211,7 @@ export const WORKSPACE_GOG_COMMANDS: readonly string[] = [
   'sheets.number-format',
   'sheets.raw',
   'sheets.read-format',
+  'sheets.reconcile',
   'sheets.rename-tab',
   'sheets.reorder-tab',
   'sheets.resize-columns',
@@ -218,6 +225,7 @@ export const WORKSPACE_GOG_COMMANDS: readonly string[] = [
   'sheets.unmerge',
   'sheets.update',
   'sheets.update-note',
+  'sheets.upsert',
   'sheets.validation.clear',
   'sheets.validation.get',
   'sheets.validation.set',
