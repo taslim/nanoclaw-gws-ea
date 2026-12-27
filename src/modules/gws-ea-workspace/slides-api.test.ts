@@ -45,13 +45,48 @@ describe('createSlidesApi — Drive creation & recovery', () => {
     expect(url.origin).toBe('https://www.googleapis.com');
     expect(url.pathname).toBe('/drive/v3/files/tmpl-42/copy');
     expect(url.searchParams.get('supportsAllDrives')).toBe('true');
+    expect(url.searchParams.get('ignoreDefaultVisibility')).toBe('true');
     expect(url.searchParams.get('fields')).toBe('id,name,mimeType');
     expect(new Headers(init?.headers).get('authorization')).toBe('Bearer host-slides-token');
     expect(JSON.parse(String(init?.body))).toEqual({
       name: 'Q4 Board Deck',
       parents: ['folder-99'],
+      writersCanShare: false,
       appProperties: { gws_ea_job_request: REQUEST_KEY },
     });
+  });
+
+  it('uses driveToken for Drive v3 requests and token for Slides v1 requests when both are provided', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async (input) => {
+      const url = new URL(String(input));
+      if (url.origin === 'https://www.googleapis.com') {
+        if (url.pathname.endsWith('/copy') || url.pathname === '/drive/v3/files') {
+          if (url.searchParams.has('q')) return Response.json({ files: [{ id: 'pres-dual-1' }] });
+          return Response.json({ id: 'pres-dual-1', name: 'Dual', mimeType: PRESENTATION_MIME_TYPE });
+        }
+      }
+      return Response.json({ presentationId: 'pres-dual-1', title: 'Dual', revisionId: 'rev-1', slides: [] });
+    });
+    const slides = createSlidesApi({
+      token: async () => 'slides-only-token',
+      driveToken: async () => 'drive-only-token',
+      fetch,
+    });
+
+    await slides.createFromTemplate({
+      templateFileId: 'tmpl-1',
+      title: 'Dual',
+      folder: 'folder-1',
+      requestKey: REQUEST_KEY,
+    });
+    await slides.createBlank({ title: 'Dual', folder: 'folder-1', requestKey: REQUEST_KEY });
+    await slides.findCreated(REQUEST_KEY);
+    await slides.read('pres-dual-1');
+
+    expect(new Headers(fetch.mock.calls[0][1]?.headers).get('authorization')).toBe('Bearer drive-only-token');
+    expect(new Headers(fetch.mock.calls[1][1]?.headers).get('authorization')).toBe('Bearer drive-only-token');
+    expect(new Headers(fetch.mock.calls[2][1]?.headers).get('authorization')).toBe('Bearer drive-only-token');
+    expect(new Headers(fetch.mock.calls[3][1]?.headers).get('authorization')).toBe('Bearer slides-only-token');
   });
 
   it('rejects createFromTemplate when the copied file is not a Google Slides presentation', async () => {
@@ -94,10 +129,12 @@ describe('createSlidesApi — Drive creation & recovery', () => {
     expect(init?.method).toBe('POST');
     expect(url.pathname).toBe('/drive/v3/files');
     expect(url.searchParams.get('supportsAllDrives')).toBe('true');
+    expect(url.searchParams.get('ignoreDefaultVisibility')).toBe('true');
     expect(JSON.parse(String(init?.body))).toEqual({
       name: 'Weekly Sync',
       mimeType: PRESENTATION_MIME_TYPE,
       parents: ['folder-7'],
+      writersCanShare: false,
       appProperties: { gws_ea_job_request: REQUEST_KEY },
     });
   });
@@ -355,12 +392,23 @@ describe('createSlidesApi — read()', () => {
     expect(first.objectId).toBe('slide-1');
     expect(first.index).toBe(0);
     expect(first.notesObjectId).toBe('speaker-notes-shape-1');
+    expect(first.speakerNotesText).toBe('Mention enterprise pipeline.\n');
     expect(first.notesText).toBe('Mention enterprise pipeline.\n');
     // Grouped text appears once, not duplicated across parent/child groups.
     expect(first.text).toBe('Product Strategy\nQuarter\nARR\nQ4\n$12M\nGrouped callout\nLAUNCH');
     expect(first.elements).toEqual([
       { objectId: 'title-shape', kind: 'shape', placeholderType: 'TITLE', text: 'Product Strategy\n' },
-      { objectId: 'metrics-table', kind: 'table', text: 'Quarter\nARR\nQ4\n$12M\n', tableRows: 2, tableCols: 2 },
+      {
+        objectId: 'metrics-table',
+        kind: 'table',
+        text: 'Quarter\nARR\nQ4\n$12M\n',
+        tableRows: 2,
+        tableCols: 2,
+        tableCells: [
+          ['Quarter\n', 'ARR\n'],
+          ['Q4\n', '$12M\n'],
+        ],
+      },
       { objectId: 'chart-img', kind: 'image' },
       { objectId: 'outer-group', kind: 'group', text: 'Grouped callout\n' },
       { objectId: 'inner-group', kind: 'group', text: 'Grouped callout\n' },
@@ -644,6 +692,14 @@ describe('Pure Slides request builders', () => {
           containsText: { text: 'Q3', matchCase: true },
           replaceText: 'Q4',
           pageObjectIds: ['slide-1'],
+        },
+      },
+    ]);
+    expect(buildReplaceAllTextRequests({ draft: 'Final' }, undefined, false)).toEqual([
+      {
+        replaceAllText: {
+          containsText: { text: 'draft', matchCase: false },
+          replaceText: 'Final',
         },
       },
     ]);

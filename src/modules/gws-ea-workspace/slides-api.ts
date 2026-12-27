@@ -70,6 +70,7 @@ export interface GoogleSlideElementSummary {
   readonly text?: string;
   readonly tableRows?: number;
   readonly tableCols?: number;
+  readonly tableCells?: readonly (readonly string[])[];
 }
 
 export interface GoogleSlidePage {
@@ -77,6 +78,8 @@ export interface GoogleSlidePage {
   readonly index: number;
   /** Speaker notes shape `speakerNotesObjectId` inside `slideProperties.notesPage.notesProperties`. */
   readonly notesObjectId?: string;
+  /** Exact text inside the `speakerNotesObjectId` shape (used to size `deleteText` safely). */
+  readonly speakerNotesText?: string;
   /** All visible text on the slide (shapes, tables, grouped elements, wordArt). */
   readonly text: string;
   /** Speaker notes text extracted from `slideProperties.notesPage`. */
@@ -119,7 +122,7 @@ export interface SlidesReplaceAllTextRequest {
   readonly replaceAllText: {
     readonly containsText: {
       readonly text: string;
-      readonly matchCase: true;
+      readonly matchCase: boolean;
     };
     readonly replaceText: string;
     readonly pageObjectIds?: readonly string[];
@@ -209,6 +212,11 @@ export interface CreateSlideOptions {
   readonly insertionIndex?: number;
   readonly predefinedLayout?: PredefinedSlideLayout;
   readonly objectId?: string;
+}
+
+export interface SlidesClientOptions extends GoogleClientOptions {
+  /** Token carrying Drive scope for `www.googleapis.com/drive/v3` requests; defaults to `token`. */
+  readonly driveToken?: () => Promise<string>;
 }
 
 export interface SlidesApi {
@@ -369,6 +377,7 @@ function assertSafeBatchRequests(requests: readonly SlidesApiRequest[]): void {
 export function buildReplaceAllTextRequests(
   replacements: Readonly<Record<string, string>>,
   pageObjectIds?: readonly string[],
+  matchCase = true,
 ): readonly SlidesReplaceAllTextRequest[] {
   const entries = Object.entries(replacements);
   if (entries.length > MAX_BATCH_REQUESTS) {
@@ -392,7 +401,7 @@ export function buildReplaceAllTextRequests(
     requireSlidesText(replace, 'Replacement text', MAX_SLIDES_TEXT_LENGTH);
     requests.push({
       replaceAllText: {
-        containsText: { text: find, matchCase: true },
+        containsText: { text: find, matchCase },
         replaceText: replace,
         ...(validatedPageIds === undefined ? {} : { pageObjectIds: validatedPageIds }),
       },
@@ -705,26 +714,32 @@ function walkPageElements(
 
     if (isRecord(entry.table)) {
       const cellTexts: string[] = [];
+      const tableCells: string[][] = [];
       const rowsArray = Array.isArray(entry.table.tableRows) ? entry.table.tableRows : [];
       let maxCols = 0;
       for (const row of rowsArray) {
         if (!isRecord(row)) {
           collectAllStrings(row, references, seenRefs);
+          tableCells.push([]);
           continue;
         }
         const cells = Array.isArray(row.tableCells) ? row.tableCells : [];
         if (cells.length > maxCols) maxCols = cells.length;
+        const rowCells: string[] = [];
         for (const cell of cells) {
           if (!isRecord(cell)) {
             collectAllStrings(cell, references, seenRefs);
+            rowCells.push('');
             continue;
           }
           const cellText = extractTextContent(cell.text, references, seenRefs);
+          rowCells.push(cellText);
           if (cellText.length > 0) cellTexts.push(cellText);
           for (const [key, field] of Object.entries(cell)) {
             if (key !== 'text') collectAllStrings(field, references, seenRefs);
           }
         }
+        tableCells.push(rowCells);
         for (const [key, field] of Object.entries(row)) {
           if (key !== 'tableCells') collectAllStrings(field, references, seenRefs);
         }
@@ -752,6 +767,7 @@ function walkPageElements(
         ...(tableText.length > 0 ? { text: tableText } : {}),
         tableRows,
         tableCols,
+        tableCells,
       });
       continue;
     }
@@ -821,7 +837,9 @@ function parseSlidePage(raw: unknown, index: number): GoogleSlidePage {
   }
 
   let notesObjectId: string | undefined;
+  let speakerNotesText: string | undefined;
   const notesTextParts: string[] = [];
+  const notesElements: GoogleSlideElementSummary[] = [];
   const slideProperties = isRecord(raw.slideProperties) ? raw.slideProperties : undefined;
   const notesPage = slideProperties && isRecord(slideProperties.notesPage) ? slideProperties.notesPage : undefined;
 
@@ -834,7 +852,10 @@ function parseSlidePage(raw: unknown, index: number): GoogleSlidePage {
       notesObjectId = notesPage.notesProperties.speakerNotesObjectId;
     }
     if (Array.isArray(notesPage.pageElements)) {
-      walkPageElements(notesPage.pageElements, notesTextParts, slideReferences, seenRefs, []);
+      walkPageElements(notesPage.pageElements, notesTextParts, slideReferences, seenRefs, notesElements);
+    }
+    if (notesObjectId !== undefined) {
+      speakerNotesText = notesElements.find((element) => element.objectId === notesObjectId)?.text ?? '';
     }
     for (const [key, field] of Object.entries(notesPage)) {
       if (key !== 'pageElements') collectAllStrings(field, slideReferences, seenRefs);
@@ -857,6 +878,7 @@ function parseSlidePage(raw: unknown, index: number): GoogleSlidePage {
     objectId: raw.objectId,
     index,
     ...(notesObjectId === undefined ? {} : { notesObjectId }),
+    ...(speakerNotesText === undefined ? {} : { speakerNotesText }),
     text: joinTextBlocks(slideTextParts),
     notesText: joinTextBlocks(notesTextParts),
     elements,
@@ -906,8 +928,11 @@ async function readBoundedBytes(response: Response, maxBytes: number): Promise<B
 // Host client factory
 // ---------------------------------------------------------------------------
 
-export function createSlidesApi(options: GoogleClientOptions): SlidesApi {
-  const fetchImpl = options.fetch ?? globalThis.fetch;
+export function createSlidesApi(options: SlidesClientOptions): SlidesApi {
+  const driveOptions: GoogleClientOptions = {
+    ...options,
+    token: options.driveToken ?? options.token,
+  };
 
   return {
     async createFromTemplate(input) {
@@ -918,16 +943,18 @@ export function createSlidesApi(options: GoogleClientOptions): SlidesApi {
 
       const search = new URLSearchParams({
         supportsAllDrives: 'true',
+        ignoreDefaultVisibility: 'true',
         fields: 'id,name,mimeType',
       });
       const payload = await googleJson(
-        options,
+        driveOptions,
         `${DRIVE_API}/files/${encodeURIComponent(templateFileId)}/copy?${search.toString()}`,
         {
           method: 'POST',
           body: {
             name: title,
             parents: [folder],
+            writersCanShare: false,
             appProperties: { [JOB_REQUEST_APP_PROPERTY]: requestKey },
           },
         },
@@ -951,14 +978,16 @@ export function createSlidesApi(options: GoogleClientOptions): SlidesApi {
 
       const search = new URLSearchParams({
         supportsAllDrives: 'true',
+        ignoreDefaultVisibility: 'true',
         fields: 'id,name,mimeType',
       });
-      const payload = await googleJson(options, `${DRIVE_API}/files?${search.toString()}`, {
+      const payload = await googleJson(driveOptions, `${DRIVE_API}/files?${search.toString()}`, {
         method: 'POST',
         body: {
           name: title,
           mimeType: PRESENTATION_MIME_TYPE,
           parents: [folder],
+          writersCanShare: false,
           appProperties: { [JOB_REQUEST_APP_PROPERTY]: requestKey },
         },
       });
@@ -980,7 +1009,7 @@ export function createSlidesApi(options: GoogleClientOptions): SlidesApi {
         supportsAllDrives: 'true',
         includeItemsFromAllDrives: 'true',
       });
-      const payload = await googleJson(options, `${DRIVE_API}/files?${query.toString()}`);
+      const payload = await googleJson(driveOptions, `${DRIVE_API}/files?${query.toString()}`);
       if (!isRecord(payload) || !Array.isArray(payload.files)) {
         throw new GoogleApiError(502, 'Google Drive returned an unreadable presentation search');
       }
@@ -1107,6 +1136,7 @@ export function createSlidesApi(options: GoogleClientOptions): SlidesApi {
 
       // Never send the OAuth Bearer token to the thumbnail CDN URL, and refuse
       // redirects so the request cannot leave the validated Google image host.
+      const fetchImpl = options.fetch ?? globalThis.fetch;
       const response = await fetchImpl(validatedUrl.href, {
         method: 'GET',
         redirect: 'manual',
