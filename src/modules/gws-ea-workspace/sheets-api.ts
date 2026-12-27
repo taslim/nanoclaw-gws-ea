@@ -926,7 +926,14 @@ function validateInitialSheetNames(sheets: readonly string[]): void {
 // The client
 // ---------------------------------------------------------------------------
 
-export function createSheetsApi(options: GoogleClientOptions): SheetsApi {
+export interface SheetsClientOptions extends GoogleClientOptions {
+  /** Separate OAuth token for Drive v3 calls (`create` and `findCreated`); defaults to `token`. */
+  readonly driveToken?: () => Promise<string>;
+}
+
+export function createSheetsApi(options: SheetsClientOptions): SheetsApi {
+  const driveOptions: GoogleClientOptions =
+    options.driveToken === undefined ? options : { ...options, token: options.driveToken };
   const spreadsheetUrl = (spreadsheetId: string) => `${SHEETS_BASE}/${encodeURIComponent(spreadsheetId)}`;
 
   async function readMetadata(spreadsheetId: string): Promise<GoogleSpreadsheetMetadata> {
@@ -986,13 +993,18 @@ export function createSheetsApi(options: GoogleClientOptions): SheetsApi {
         validateInitialSheetNames(input.sheets);
       }
 
-      const search = new URLSearchParams({ supportsAllDrives: 'true', fields: 'id' });
-      const payload = await googleJson(options, `${DRIVE_FILES}?${search.toString()}`, {
+      const search = new URLSearchParams({
+        supportsAllDrives: 'true',
+        fields: 'id',
+        ignoreDefaultVisibility: 'true',
+      });
+      const payload = await googleJson(driveOptions, `${DRIVE_FILES}?${search.toString()}`, {
         method: 'POST',
         body: {
           name: input.title,
           mimeType: SPREADSHEET_MIME_TYPE,
           parents: [input.folder],
+          writersCanShare: false,
           appProperties: { gws_ea_job_request: input.requestKey },
         },
       });
@@ -1035,7 +1047,7 @@ export function createSheetsApi(options: GoogleClientOptions): SheetsApi {
         fields: 'files(id),nextPageToken,incompleteSearch',
         pageSize: '2',
       });
-      const payload = await googleJson(options, `${DRIVE_FILES}?${query.toString()}`);
+      const payload = await googleJson(driveOptions, `${DRIVE_FILES}?${query.toString()}`);
       if (!isRecord(payload) || !Array.isArray(payload.files)) {
         throw new GoogleApiError(502, 'Google Drive returned an unreadable spreadsheet search');
       }

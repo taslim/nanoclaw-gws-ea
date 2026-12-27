@@ -137,6 +137,7 @@ const POLICY: Policy = {
     'gws-ea-meetings/principal-events.ts': 'main',
     'gws-ea-chats/context.ts': 'external-chat',
     'gws-ea-chat-agents/docs.ts': 'job',
+    'gws-ea-chat-agents/sheets.ts': 'job',
     'gws-ea-chat-agents/workspace-folders.ts': 'job',
     // The answers and notes of main's app tools; their cards name no tool.
     'gws-ea-connections/actions.ts': 'main',
@@ -165,6 +166,9 @@ const POLICY: Policy = {
     },
     'gws-ea-workspace/docs-api.ts': {
       nc_job_doc: 'the Drive app-property key used to find a document after an uncertain create',
+    },
+    'gws-ea-workspace/sheets-api.ts': {
+      gws_ea_job_request: 'the Drive app-property key used to find a spreadsheet after an uncertain create',
     },
     'gws-ea-browser/authentication-submit.ts': {
       not_inserted: 'a status in the script the host runs in the page, which only the host reads',

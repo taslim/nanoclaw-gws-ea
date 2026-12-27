@@ -111,6 +111,7 @@ export const HOST_GOOGLE_SERVICES = {
   gmail: { scopes: ['https://www.googleapis.com/auth/gmail.modify'] },
   'calendar-host': { scopes: AGENT_GOOGLE_SERVICES.calendar.scopes },
   'drive-host': { scopes: AGENT_GOOGLE_SERVICES.drive.scopes },
+  'sheets-host': { scopes: AGENT_GOOGLE_SERVICES.sheets.scopes },
   chat: {
     scopes: [
       'https://www.googleapis.com/auth/chat.messages',

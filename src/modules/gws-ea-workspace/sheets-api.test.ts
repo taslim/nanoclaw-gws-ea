@@ -32,15 +32,56 @@ describe('createSheetsApi — create and findCreated', () => {
     expect(fetch).toHaveBeenCalledTimes(1);
 
     const [url, init] = fetch.mock.calls[0];
-    expect(String(url)).toBe('https://www.googleapis.com/drive/v3/files?supportsAllDrives=true&fields=id');
+    expect(String(url)).toBe(
+      'https://www.googleapis.com/drive/v3/files?supportsAllDrives=true&fields=id&ignoreDefaultVisibility=true',
+    );
     expect(init?.method).toBe('POST');
     expect(new Headers(init?.headers).get('authorization')).toBe('Bearer host-token');
     expect(JSON.parse(String(init?.body))).toEqual({
       name: 'Q1 Budget',
       mimeType: SPREADSHEET_MIME_TYPE,
       parents: ['folder-9'],
+      writersCanShare: false,
       appProperties: { gws_ea_job_request: REQUEST_KEY },
     });
+  });
+
+  it('uses driveToken for Drive v3 calls and token for Sheets v4 calls when both are supplied', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async (url) => {
+      const target = String(url);
+      if (target.startsWith('https://www.googleapis.com/drive/v3/files')) {
+        return target.includes('q=')
+          ? Response.json({ files: [{ id: 'sheet-dual' }] })
+          : Response.json({ id: 'sheet-dual' });
+      }
+      if (target.endsWith(':batchUpdate')) {
+        return Response.json({ spreadsheetId: 'sheet-dual', replies: [{}] });
+      }
+      return Response.json({
+        spreadsheetId: 'sheet-dual',
+        properties: { title: 'Dual Token' },
+        sheets: [
+          {
+            properties: { sheetId: 0, title: 'Sheet1', index: 0, gridProperties: { rowCount: 1000, columnCount: 26 } },
+          },
+        ],
+      });
+    });
+
+    const sheets = createSheetsApi({
+      token: async () => 'sheets-only-token',
+      driveToken: async () => 'drive-only-token',
+      fetch,
+    });
+    expect(
+      await sheets.create({ title: 'Dual Token', sheets: ['Overview'], folder: 'folder-9', requestKey: REQUEST_KEY }),
+    ).toBe('sheet-dual');
+    expect(await sheets.findCreated(REQUEST_KEY)).toBe('sheet-dual');
+
+    expect(new Headers(fetch.mock.calls[0][1]?.headers).get('authorization')).toBe('Bearer drive-only-token');
+    expect(new Headers(fetch.mock.calls[1][1]?.headers).get('authorization')).toBe('Bearer sheets-only-token');
+    expect(new Headers(fetch.mock.calls[2][1]?.headers).get('authorization')).toBe('Bearer sheets-only-token');
+    expect(new Headers(fetch.mock.calls[3][1]?.headers).get('authorization')).toBe('Bearer drive-only-token');
   });
 
   it('renames the default tab and adds extra tabs via Sheets batchUpdate when custom sheets are requested', async () => {
