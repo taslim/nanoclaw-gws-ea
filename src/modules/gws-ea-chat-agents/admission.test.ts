@@ -47,7 +47,10 @@ import {
 import { getRequiredProjectDocSections } from '../../project-doc-sections.js';
 import { composeGroupProjectDoc } from '../../project-doc-compose.js';
 import { initGroupFilesystem } from '../../group-init.js';
+import { getProviderHostContract } from '../../provider-contracts/index.js';
+import { realizeProviderSpawnSurfaces } from '../../provider-contracts/realize.js';
 import { resolveSystemSession } from '../../session-manager.js';
+import { groupSkillsOverlayDir } from '../../templates/create-agent.js';
 import '../gws-ea-profile/index.js';
 import { hasBrowserAccess } from '../gws-ea-browser/access.js';
 import '../gws-ea-browser/guidance.js';
@@ -556,4 +559,69 @@ it('retires one job through native browser cancellation without revoking an unre
   await configureDelegation([first.agent_group_id, second.agent_group_id]);
   expect(await hasBrowserAccess(first.agent_group_id)).toBe(false);
   expect(await hasBrowserAccess(second.agent_group_id)).toBe(true);
+});
+
+it('admits an active job agent after spawn-time shared skill links are realized, while still refusing plugin skills and tampered links', async () => {
+  const external = await ensureExternalChatGroup();
+  const job = await createJobAgent('trip');
+  await activateJobAgent(job.agent_group_id);
+  const group = await getAgentGroup(job.agent_group_id);
+  const stored = await getContainerConfig(job.agent_group_id);
+  const contract = getProviderHostContract('claude');
+  if (!group || !stored || !contract) throw new Error('No job group or Claude contract');
+
+  await initGroupFilesystem(group, { provider: 'claude' });
+  const session = (await resolveSystemSession(job.agent_group_id, 'system:test:job')).session;
+  const groupDir = path.join(ROOT, 'groups', group.folder);
+  const sessionDir = path.join(ROOT, 'data', 'v2-sessions', job.agent_group_id, session.id);
+  await realizeProviderSpawnSurfaces(
+    'claude',
+    contract,
+    job.agent_group_id,
+    groupDir,
+    sessionDir,
+    ['whatsapp-formatting'],
+    {
+      legacyOverlay: async () => ({}),
+      composeProjectDocument: async (spec) => {
+        await composeGroupProjectDoc(group, groupDir, spec, ['whatsapp-formatting']);
+      },
+    },
+  );
+
+  const overlayDir = groupSkillsOverlayDir(job.agent_group_id);
+  expect(fs.readlinkSync(path.join(overlayDir, 'whatsapp-formatting'))).toBe('/app/skills/whatsapp-formatting');
+  await expect(admit(job.agent_group_id)).resolves.toBeUndefined();
+  expect(await chatAgentHealth(job.agent_group_id)).toEqual([]);
+
+  // A real directory (stamped plugin skill), even with the approved shared-skill name, is refused.
+  fs.unlinkSync(path.join(overlayDir, 'whatsapp-formatting'));
+  fs.mkdirSync(path.join(overlayDir, 'whatsapp-formatting'));
+  await expect(admit(job.agent_group_id)).rejects.toThrow('stamped plugins carry skills');
+  fs.rmSync(path.join(overlayDir, 'whatsapp-formatting'), { recursive: true, force: true });
+
+  // A tampered symlink target for an approved skill name is refused.
+  fs.symlinkSync('/app/skills/agent-browser', path.join(overlayDir, 'whatsapp-formatting'));
+  await expect(admit(job.agent_group_id)).rejects.toThrow('stamped plugins carry skills');
+  fs.unlinkSync(path.join(overlayDir, 'whatsapp-formatting'));
+
+  // An unapproved shared skill symlink is refused.
+  fs.symlinkSync('/app/skills/agent-browser', path.join(overlayDir, 'agent-browser'));
+  await expect(admit(job.agent_group_id)).rejects.toThrow('stamped plugins carry skills');
+  fs.unlinkSync(path.join(overlayDir, 'agent-browser'));
+
+  // A symlinked `.claude-shared/skills` directory itself is refused.
+  const decoy = path.join(ROOT, 'decoy-skills');
+  fs.mkdirSync(decoy, { recursive: true });
+  fs.rmdirSync(overlayDir);
+  fs.symlinkSync(decoy, overlayDir);
+  await expect(admit(job.agent_group_id)).rejects.toThrow('stamped plugins carry skills');
+  fs.unlinkSync(overlayDir);
+  fs.mkdirSync(overlayDir);
+
+  // Session-sealed external-chat must never carry any group-level overlay skill symlink.
+  const externalOverlay = groupSkillsOverlayDir(external);
+  fs.mkdirSync(externalOverlay, { recursive: true });
+  fs.symlinkSync('/app/skills/whatsapp-formatting', path.join(externalOverlay, 'whatsapp-formatting'));
+  await expect(admit(external)).rejects.toThrow('stamped plugins carry skills');
 });

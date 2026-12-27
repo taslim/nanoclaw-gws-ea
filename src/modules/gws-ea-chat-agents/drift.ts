@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { AnchoredDir } from '../../anchored-dir.js';
 import { getGroupCapabilities, parseStoredCapabilities } from '../../capabilities.js';
 import { GROUPS_DIR } from '../../config.js';
 import { parseSkillSelection } from '../../container-config.js';
@@ -46,6 +47,49 @@ function directories(directory: string): string[] {
     .map((entry) => entry.name);
 }
 
+function errorCode(error: unknown): string | undefined {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  if (code) return code;
+  const cause = (error as { cause?: NodeJS.ErrnoException } | null)?.cause;
+  return cause?.code;
+}
+
+/**
+ * A job agent keeps group-scoped provider state, so spawn-time `syncSharedSkillLinks`
+ * writes the approved `CHAT_SHARED_SKILLS` symlinks (`/app/skills/<name>`) into the
+ * same `.claude-shared/skills` directory that holds stamped plugin skills. Reject any
+ * real directory, unapproved symlink, tampered target, or symlinked ancestor; for
+ * session-sealed `external-chat`, the group-level directory must remain empty.
+ */
+function hasUnexpectedOverlaySkills(groupId: string, kind: 'external-chat' | 'job'): boolean {
+  const overlay = groupSkillsOverlayDir(groupId);
+  const root = path.dirname(path.dirname(overlay));
+  let dir: AnchoredDir | null;
+  try {
+    dir = AnchoredDir.open(root, ['.claude-shared', 'skills']);
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === 'ELOOP' || code === 'ENOTDIR') return true;
+    throw error;
+  }
+  if (!dir) return false;
+  try {
+    for (const name of dir.entries()) {
+      const stat = dir.lstat(name);
+      if (!stat.isDirectory() && !stat.isSymbolicLink()) continue;
+      const approvedSharedLink =
+        kind === 'job' &&
+        stat.isSymbolicLink() &&
+        CHAT_SHARED_SKILLS.includes(name) &&
+        dir.readlink(name) === `/app/skills/${name}`;
+      if (!approvedSharedLink) return true;
+    }
+    return false;
+  } finally {
+    dir.close();
+  }
+}
+
 /** Both stored shape and effective policy grants constrain a chat container. */
 export async function chatAgentDrift(
   groupId: string,
@@ -79,7 +123,7 @@ export async function chatAgentDrift(
   const plugin = kind === 'external-chat' ? EXTERNAL_CHAT_PLUGIN : JOB_CHAT_PLUGIN;
   if (directories(path.join(GROUPS_DIR, group.folder, 'plugins')).some((name) => name !== plugin))
     problems.push('it carries another stamped plugin');
-  if (directories(groupSkillsOverlayDir(groupId)).length > 0) problems.push('its stamped plugins carry skills');
+  if (hasUnexpectedOverlaySkills(groupId, kind)) problems.push('its stamped plugins carry skills');
   if (kind === 'external-chat') {
     const provider = resolveProviderName(sessionProvider, config.provider);
     const contract = getProviderHostContract(provider);
