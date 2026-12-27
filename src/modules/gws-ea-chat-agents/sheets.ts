@@ -896,6 +896,7 @@ const sheetCreate: ActionAnswer = async (content, session, requestId) => {
           maxRows: initialRows.length,
           maxCells: Math.max(1, initialRows.length * Math.max(1, colCount)),
         };
+        const beforeProbeMeta = await drive.getFile(created);
         const probe = await sheets.readValues(created, probeRange, {
           valueRenderOption: 'FORMULA',
           ...probeOptions,
@@ -906,6 +907,27 @@ const sheetCreate: ActionAnswer = async (content, session, requestId) => {
             len -= 1;
           }
           return len;
+        };
+        const matchesConvertedNumber = (expected: string, actualFormulaText: string): boolean => {
+          const actualNum = Number(actualFormulaText);
+          if (!Number.isFinite(actualNum)) return true;
+          const trimmed = expected.trim();
+          const currencyMatch = /^([+-]?)\s*\$\s*([\d,]+(?:\.\d+)?)$/u.exec(trimmed);
+          if (currencyMatch) {
+            const parsed = Number(`${currencyMatch[1] ?? ''}${currencyMatch[2]!.replaceAll(',', '')}`);
+            return Number.isFinite(parsed) && Math.abs(actualNum - parsed) < 1e-9;
+          }
+          const percentMatch = /^([+-]?[\d,]+(?:\.\d+)?)\s*%$/u.exec(trimmed);
+          if (percentMatch) {
+            const parsed = Number(percentMatch[1]!.replaceAll(',', '')) / 100;
+            return Number.isFinite(parsed) && Math.abs(actualNum - parsed) < 1e-9;
+          }
+          const groupedNumMatch = /^[+-]?[\d,]+(?:\.\d+)?$/u.exec(trimmed);
+          if (groupedNumMatch) {
+            const parsed = Number(trimmed.replaceAll(',', ''));
+            return Number.isFinite(parsed) && Math.abs(actualNum - parsed) < 1e-9;
+          }
+          return true;
         };
         let expectedRowCount = initialRows.length;
         while (expectedRowCount > 0 && trimRowEnd(initialRows[expectedRowCount - 1] ?? []) === 0) {
@@ -939,7 +961,12 @@ const sheetCreate: ActionAnswer = async (content, session, requestId) => {
                 continue;
               }
               if (actualText === expectedText) continue;
-              if (expectedText.startsWith('=') || actualText.startsWith('=')) {
+              if (
+                typeof expectedCell !== 'string' ||
+                expectedText.startsWith('=') ||
+                actualText.startsWith('=') ||
+                !matchesConvertedNumber(expectedText, actualText)
+              ) {
                 matchesInitial = false;
                 break;
               }
@@ -947,17 +974,30 @@ const sheetCreate: ActionAnswer = async (content, session, requestId) => {
             }
           }
           if (matchesInitial && formattedChecks.length > 0) {
-            const formattedProbe = await sheets.readValues(created, probeRange, {
-              valueRenderOption: 'FORMATTED_VALUE',
-              ...probeOptions,
-            });
-            if (formattedProbe.truncated) {
+            if (beforeProbeMeta?.version === undefined) {
               matchesInitial = false;
             } else {
-              for (const check of formattedChecks) {
-                if ((formattedProbe.values[check.r]?.[check.c] ?? '') !== check.expected) {
-                  matchesInitial = false;
-                  break;
+              const formattedProbe = await sheets.readValues(created, probeRange, {
+                valueRenderOption: 'FORMATTED_VALUE',
+                ...probeOptions,
+              });
+              const afterProbeMeta = await drive.getFile(created);
+              let formattedRowCount = formattedProbe.values.length;
+              while (formattedRowCount > 0 && trimRowEnd(formattedProbe.values[formattedRowCount - 1] ?? []) === 0) {
+                formattedRowCount -= 1;
+              }
+              if (
+                formattedProbe.truncated ||
+                afterProbeMeta?.version !== beforeProbeMeta.version ||
+                formattedRowCount !== expectedRowCount
+              ) {
+                matchesInitial = false;
+              } else {
+                for (const check of formattedChecks) {
+                  if ((formattedProbe.values[check.r]?.[check.c] ?? '') !== check.expected) {
+                    matchesInitial = false;
+                    break;
+                  }
                 }
               }
             }

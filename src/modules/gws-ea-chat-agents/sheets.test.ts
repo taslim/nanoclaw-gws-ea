@@ -1553,4 +1553,13 @@ it('grows the initial tab grid before >1000-row creates and refuses recovery whe
   const recoveredFormatted = accepted(await request(job, 'sheet_create', formattedFields, 'rec-formatted'));
   expect(recoveredFormatted.file).toBe(formattedId);
   expect(spreadsheets.get(formattedId)!.writeCount).toBe(writesBeforeReplay);
+
+  // Recovery still refuses when a numeric value differs (e.g. 12.4 stored where 12 was requested)
+  failCreateAfterDrivePost = true;
+  const numericFields = { title: 'Recovered Numeric', headers: ['Count'], rows: [[12]], polish: false };
+  expect((await request(job, 'sheet_create', numericFields, 'rec-num-mismatch')).ok).toBe(false);
+  const numId = [...spreadsheets.keys()].find((id) => spreadsheets.get(id)?.title === 'Recovered Numeric')!;
+  spreadsheets.get(numId)!.tabs[0]!.rows.push(['Count'], [12.4]);
+  loseAnswer(job, 'rec-num-mismatch');
+  expect(refused(await request(job, 'sheet_create', numericFields, 'rec-num-mismatch'))).toContain('different data');
 });
