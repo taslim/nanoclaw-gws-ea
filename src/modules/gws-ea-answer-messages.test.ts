@@ -212,6 +212,21 @@ const REVIEWED: Readonly<Record<string, Review>> = {
     kind: 'rendered',
     reason: 'the message reports the publish state, response acceptance, public responder access, and responder link',
   },
+  'gws-ea-chat-agents/slides.ts answer: ...(revision === undefined ? {} : { revision }), file, url': {
+    kind: 'rendered',
+    reason: 'the message gives the created presentation id, optional revision, and canonical URL',
+  },
+  'gws-ea-chat-agents/slides.ts answer: ...(nextRevision === undefined ? {} : { revision: nextRevision }), file, operations':
+    {
+      kind: 'rendered',
+      reason: 'the message states the updated presentation id, operation count, and returned revision',
+    },
+  'gws-ea-chat-agents/slides.ts answer: ...(rendered.height === undefined ? {} : { height: rendered.height }), ...(rendered.width === undefined ? {} : { width: rendered.width }), bytes, file, path, sha256, slide_id':
+    {
+      kind: 'rendered',
+      reason:
+        'the message states the slide id, presentation id, staged PNG path inside /workspace/inbox/, byte length, and dimensions',
+    },
   'gws-ea-chats/bridge.ts handoff: chat': {
     kind: 'host-only',
     reason: "the chat id is main's own input; the message confirms the handoff",

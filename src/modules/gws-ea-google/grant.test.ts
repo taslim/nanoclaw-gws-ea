@@ -309,6 +309,7 @@ describe('the Google services agents reach', () => {
     expect(HOST_GOOGLE_SERVICES['calendar-host']).toEqual({ scopes: AGENT_GOOGLE_SERVICES.calendar.scopes });
     expect(HOST_GOOGLE_SERVICES['sheets-host']).toEqual({ scopes: AGENT_GOOGLE_SERVICES.sheets.scopes });
     expect(HOST_GOOGLE_SERVICES['forms-host']).toEqual({ scopes: AGENT_GOOGLE_SERVICES.forms.scopes });
+    expect(HOST_GOOGLE_SERVICES['slides-host']).toEqual({ scopes: AGENT_GOOGLE_SERVICES.slides.scopes });
   });
 
   it('gives Chat to the host alone, with the narrowest scopes covering what the assistant does there', () => {

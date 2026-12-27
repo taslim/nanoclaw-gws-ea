@@ -139,6 +139,7 @@ const POLICY: Policy = {
     'gws-ea-chat-agents/docs.ts': 'job',
     'gws-ea-chat-agents/sheets.ts': 'job',
     'gws-ea-chat-agents/forms.ts': 'job',
+    'gws-ea-chat-agents/slides.ts': 'job',
     'gws-ea-chat-agents/workspace-folders.ts': 'job',
     // The answers and notes of main's app tools; their cards name no tool.
     'gws-ea-connections/actions.ts': 'main',
