@@ -11,6 +11,7 @@
 import { hasControlCharacters, isRecord } from '../../gws-ea/validation.js';
 import { GoogleApiError, googleJson, type GoogleClientOptions } from '../gws-ea-inbox/gmail-api.js';
 import {
+  SheetsFormulaError,
   validateSheetCellValue,
   validateSheetRows,
   type SheetCellInput,
@@ -69,10 +70,12 @@ export interface SpreadsheetPrivacySnapshot {
   readonly spreadsheetId: string;
   readonly title: string;
   readonly sheetTitles: readonly string[];
-  /** Every visible value, formula string, title, and note for host privacy scanning. */
+  /** Every visible value, formula string, title, note, validation option/message, conditional rule, and custom format pattern for host privacy scanning. */
   readonly texts: readonly string[];
-  /** Every cell hyperlink and rich-text link target for host link-access checks. */
+  /** Every cell hyperlink, text-format link, and rich-text link target for host link-access checks. */
   readonly references: readonly string[];
+  /** Every raw formula found across cells, data validations, and conditional format rules. */
+  readonly formulas: readonly string[];
 }
 
 export interface SheetWriteResult {
@@ -145,6 +148,11 @@ export type SheetConditionalRule =
   | { readonly type: 'BLANK' | 'NOT_BLANK' }
   | { readonly type: 'CUSTOM_FORMULA'; readonly formula: string };
 
+export interface ValidatedConditionalRule {
+  readonly texts: readonly string[];
+  readonly links: readonly string[];
+}
+
 export interface ConditionalFormatOptions {
   readonly textColor?: string | SheetColor;
   readonly bold?: boolean;
@@ -190,7 +198,7 @@ const HEX_COLOR_RE = /^#([0-9a-fA-F]{6})$/u;
 const METADATA_FIELDS =
   'spreadsheetId,properties(title,locale,timeZone),sheets(properties(sheetId,title,index,gridProperties(rowCount,columnCount,frozenRowCount,frozenColumnCount)))';
 const PRIVACY_FIELDS =
-  'spreadsheetId,properties(title),sheets(properties(title),data(rowData(values(formattedValue,userEnteredValue,effectiveValue,hyperlink,note,textFormatRuns(format(link(uri)))))))';
+  'spreadsheetId,properties(title),sheets(properties(title),conditionalFormats(booleanRule(condition(type,values(userEnteredValue))),gradientRule),data(rowData(values(formattedValue,userEnteredValue,effectiveValue,hyperlink,note,dataValidation(condition(type,values(userEnteredValue)),inputMessage),userEnteredFormat(numberFormat(pattern),textFormat(link(uri))),textFormatRuns(format(link(uri)))))))';
 
 // ---------------------------------------------------------------------------
 // Validation & parsing helpers
@@ -665,9 +673,56 @@ export function buildValidationDropdownRequest(
   };
 }
 
+/**
+ * Validates a conditional-format rule (blocking formulas in non-`CUSTOM_FORMULA`
+ * rules and enforcing the formula allowlist + static HYPERLINK rules on
+ * `CUSTOM_FORMULA`) and returns every privacy-relevant string and extracted URL.
+ */
+export function validateConditionalFormatRule(rule: SheetConditionalRule): ValidatedConditionalRule {
+  switch (rule.type) {
+    case 'BLANK':
+    case 'NOT_BLANK':
+      return { texts: [], links: [] };
+    case 'NUMBER_GREATER':
+    case 'NUMBER_GREATER_THAN_EQ':
+    case 'NUMBER_LESS':
+    case 'NUMBER_LESS_THAN_EQ':
+    case 'NUMBER_EQ':
+    case 'NUMBER_NOT_EQ':
+      if (!Number.isFinite(rule.value)) throw new Error('Conditional format number must be finite');
+      return { texts: [String(rule.value)], links: [] };
+    case 'NUMBER_BETWEEN':
+    case 'NUMBER_NOT_BETWEEN':
+      if (!Number.isFinite(rule.min) || !Number.isFinite(rule.max)) {
+        throw new Error('Conditional format bounds must be finite numbers');
+      }
+      return { texts: [String(rule.min), String(rule.max)], links: [] };
+    case 'TEXT_CONTAINS':
+    case 'TEXT_NOT_CONTAINS':
+    case 'TEXT_STARTS_WITH':
+    case 'TEXT_ENDS_WITH':
+    case 'TEXT_EQ': {
+      if (hasControlCharacters(rule.value)) {
+        throw new Error('Conditional format text cannot contain control characters');
+      }
+      if (rule.value.trimStart().startsWith('=')) {
+        throw new SheetsFormulaError(`Conditional format ${rule.type} value cannot be a formula.`);
+      }
+      const checked = validateSheetCellValue(rule.value, { valueInputOption: 'USER_ENTERED' });
+      return { texts: rule.value === '' ? [] : [rule.value], links: checked.links };
+    }
+    case 'CUSTOM_FORMULA': {
+      const formula = rule.formula.trimStart().startsWith('=') ? rule.formula : `=${rule.formula}`;
+      const checked = validateSheetCellValue(formula, { valueInputOption: 'USER_ENTERED' });
+      return { texts: [formula], links: checked.links };
+    }
+  }
+}
+
 function buildConditionValues(
   rule: SheetConditionalRule,
 ): readonly { readonly userEnteredValue: string }[] | undefined {
+  validateConditionalFormatRule(rule);
   switch (rule.type) {
     case 'BLANK':
     case 'NOT_BLANK':
@@ -678,26 +733,18 @@ function buildConditionValues(
     case 'NUMBER_LESS_THAN_EQ':
     case 'NUMBER_EQ':
     case 'NUMBER_NOT_EQ':
-      if (!Number.isFinite(rule.value)) throw new Error('Conditional format number must be finite');
       return [{ userEnteredValue: String(rule.value) }];
     case 'NUMBER_BETWEEN':
     case 'NUMBER_NOT_BETWEEN':
-      if (!Number.isFinite(rule.min) || !Number.isFinite(rule.max)) {
-        throw new Error('Conditional format bounds must be finite numbers');
-      }
       return [{ userEnteredValue: String(rule.min) }, { userEnteredValue: String(rule.max) }];
     case 'TEXT_CONTAINS':
     case 'TEXT_NOT_CONTAINS':
     case 'TEXT_STARTS_WITH':
     case 'TEXT_ENDS_WITH':
     case 'TEXT_EQ':
-      if (hasControlCharacters(rule.value)) {
-        throw new Error('Conditional format text cannot contain control characters');
-      }
       return [{ userEnteredValue: rule.value }];
     case 'CUSTOM_FORMULA': {
       const formula = rule.formula.trimStart().startsWith('=') ? rule.formula : `=${rule.formula}`;
-      validateSheetCellValue(formula, { valueInputOption: 'USER_ENTERED' });
       return [{ userEnteredValue: formula }];
     }
   }
@@ -860,18 +907,72 @@ function toWriteResult(record: Record<string, unknown>, fallbackRange: string): 
   return { updatedRange, updatedRows, updatedColumns, updatedCells };
 }
 
-function collectExtendedValueStrings(value: unknown, seenInCell: Set<string>, texts: string[]): void {
+function collectExtendedValueStrings(
+  value: unknown,
+  seenInCell: Set<string>,
+  texts: string[],
+  formulas: Set<string>,
+): void {
   if (!isRecord(value)) return;
   for (const key of ['formulaValue', 'stringValue'] as const) {
     const field = value[key];
-    if (typeof field === 'string' && field !== '' && !seenInCell.has(field)) {
-      seenInCell.add(field);
-      texts.push(field);
+    if (typeof field === 'string' && field !== '') {
+      if (key === 'formulaValue') {
+        formulas.add(field.trimStart().startsWith('=') ? field : `=${field}`);
+      }
+      if (!seenInCell.has(field)) {
+        seenInCell.add(field);
+        texts.push(field);
+      }
     }
   }
 }
 
-function collectCellForPrivacy(cell: unknown, texts: string[], references: string[]): boolean {
+function collectConditionForPrivacy(condition: unknown, texts: string[], formulas: Set<string>): boolean {
+  if (!isRecord(condition)) return false;
+  let hasContent = false;
+  const condType = typeof condition.type === 'string' ? condition.type : '';
+  if (Array.isArray(condition.values)) {
+    for (const entry of condition.values) {
+      if (!isRecord(entry) || typeof entry.userEnteredValue !== 'string' || entry.userEnteredValue === '') continue;
+      texts.push(entry.userEnteredValue);
+      hasContent = true;
+      if (condType === 'CUSTOM_FORMULA' || entry.userEnteredValue.trimStart().startsWith('=')) {
+        formulas.add(
+          entry.userEnteredValue.trimStart().startsWith('=') ? entry.userEnteredValue : `=${entry.userEnteredValue}`,
+        );
+      }
+    }
+  }
+  return hasContent;
+}
+
+function collectConditionalFormatsForPrivacy(
+  conditionalFormats: unknown,
+  texts: string[],
+  formulas: Set<string>,
+): void {
+  if (!Array.isArray(conditionalFormats)) return;
+  for (const rule of conditionalFormats) {
+    if (!isRecord(rule)) continue;
+    if (isRecord(rule.booleanRule)) {
+      collectConditionForPrivacy(rule.booleanRule.condition, texts, formulas);
+    }
+    if (isRecord(rule.gradientRule)) {
+      for (const pointKey of ['minpoint', 'midpoint', 'maxpoint'] as const) {
+        const point = rule.gradientRule[pointKey];
+        if (isRecord(point) && typeof point.value === 'string' && point.value !== '') {
+          texts.push(point.value);
+          if (point.value.trimStart().startsWith('=')) {
+            formulas.add(point.value);
+          }
+        }
+      }
+    }
+  }
+}
+
+function collectCellForPrivacy(cell: unknown, texts: string[], references: string[], formulas: Set<string>): boolean {
   if (!isRecord(cell)) return false;
   let hasContent = false;
   const seenInCell = new Set<string>();
@@ -883,8 +984,8 @@ function collectCellForPrivacy(cell: unknown, texts: string[], references: strin
   }
 
   const beforeExtended = texts.length;
-  collectExtendedValueStrings(cell.userEnteredValue, seenInCell, texts);
-  collectExtendedValueStrings(cell.effectiveValue, seenInCell, texts);
+  collectExtendedValueStrings(cell.userEnteredValue, seenInCell, texts, formulas);
+  collectExtendedValueStrings(cell.effectiveValue, seenInCell, texts, formulas);
   if (texts.length > beforeExtended) hasContent = true;
 
   if (typeof cell.note === 'string' && cell.note !== '') {
@@ -895,6 +996,36 @@ function collectCellForPrivacy(cell: unknown, texts: string[], references: strin
   if (typeof cell.hyperlink === 'string' && cell.hyperlink !== '') {
     references.push(cell.hyperlink);
     hasContent = true;
+  }
+
+  if (isRecord(cell.dataValidation)) {
+    if (typeof cell.dataValidation.inputMessage === 'string' && cell.dataValidation.inputMessage !== '') {
+      texts.push(cell.dataValidation.inputMessage);
+      hasContent = true;
+    }
+    if (collectConditionForPrivacy(cell.dataValidation.condition, texts, formulas)) {
+      hasContent = true;
+    }
+  }
+
+  if (isRecord(cell.userEnteredFormat)) {
+    if (
+      isRecord(cell.userEnteredFormat.numberFormat) &&
+      typeof cell.userEnteredFormat.numberFormat.pattern === 'string' &&
+      cell.userEnteredFormat.numberFormat.pattern !== ''
+    ) {
+      texts.push(cell.userEnteredFormat.numberFormat.pattern);
+      hasContent = true;
+    }
+    if (
+      isRecord(cell.userEnteredFormat.textFormat) &&
+      isRecord(cell.userEnteredFormat.textFormat.link) &&
+      typeof cell.userEnteredFormat.textFormat.link.uri === 'string' &&
+      cell.userEnteredFormat.textFormat.link.uri !== ''
+    ) {
+      references.push(cell.userEnteredFormat.textFormat.link.uri);
+      hasContent = true;
+    }
   }
 
   if (Array.isArray(cell.textFormatRuns)) {
@@ -1144,6 +1275,7 @@ export function createSheetsApi(options: SheetsClientOptions): SheetsApi {
       const texts: string[] = [];
       const references: string[] = [];
       const sheetTitles: string[] = [];
+      const formulas = new Set<string>();
       if (payload.properties.title !== '') {
         texts.push(payload.properties.title);
       }
@@ -1156,13 +1288,14 @@ export function createSheetsApi(options: SheetsClientOptions): SheetsApi {
           sheetTitles.push(props.title);
           if (props.title !== '') texts.push(props.title);
         }
+        collectConditionalFormatsForPrivacy(sheet.conditionalFormats, texts, formulas);
         if (!Array.isArray(sheet.data)) continue;
         for (const grid of sheet.data) {
           if (!isRecord(grid) || !Array.isArray(grid.rowData)) continue;
           for (const row of grid.rowData) {
             if (!isRecord(row) || !Array.isArray(row.values)) continue;
             for (const cell of row.values) {
-              if (collectCellForPrivacy(cell, texts, references)) {
+              if (collectCellForPrivacy(cell, texts, references, formulas)) {
                 nonEmptyCells += 1;
                 if (nonEmptyCells > MAX_PRIVACY_CELLS) {
                   throw new GoogleApiError(502, 'Google Sheets returned a spreadsheet too large to scan for privacy');
@@ -1179,6 +1312,7 @@ export function createSheetsApi(options: SheetsClientOptions): SheetsApi {
         sheetTitles,
         texts,
         references,
+        formulas: [...formulas],
       };
     },
 

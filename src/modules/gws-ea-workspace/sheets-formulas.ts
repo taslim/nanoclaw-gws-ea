@@ -1,6 +1,6 @@
 /**
  * Defense-in-depth cell value and formula validator for host-mediated Google
- * Sheets writes.
+ * Sheets writes and privacy inspection.
  *
  * Security boundaries:
  * - Rejects non-finite numbers (`NaN`, `Infinity`, `-Infinity`), oversized
@@ -12,9 +12,11 @@
  *   literals (`""` escaping) and single-quoted sheet names (`'Sheet'!`), while
  *   still catching nested calls, array literals, whitespace/comments between an
  *   identifier and `(`, case-insensitivity, and `_xlfn.`/`_xlws.` prefixes.
- * - Blocks all external-fetch / exfiltration functions (`IMPORTRANGE`,
- *   `IMPORTDATA`, `IMPORTHTML`, `IMPORTXML`, `IMPORTFEED`, `IMAGE`,
- *   `WEBSERVICE`, `FILTERXML`, `RTD`, `CALL`, `REGISTER.ID`).
+ * - Enforces an explicit positive allowlist (`ALLOWED_SHEET_FUNCTIONS`) of safe
+ *   local Google Sheets calculation, aggregation, logic, lookup, text, date,
+ *   array, and financial functions (deliberately excluding `INDIRECT`,
+ *   `IMPORT*`, `IMAGE`, `WEBSERVICE`, `GOOGLEFINANCE`, and any custom Named
+ *   Function that could wrap an exfiltration primitive).
  * - Allows `HYPERLINK(url, [label])` only when the first argument is a static
  *   double-quoted string literal that parses as an absolute `http:` or `https:`
  *   URL without embedded credentials, and returns every normalized URL in
@@ -26,18 +28,188 @@ export const MAX_SHEET_WRITE_ROWS = 5_000;
 export const MAX_SHEET_WRITE_COLS = 100;
 export const MAX_SHEET_WRITE_CELLS = 25_000;
 
-export const BLOCKED_SHEET_FUNCTIONS: ReadonlySet<string> = new Set([
-  'IMPORTRANGE',
-  'IMPORTDATA',
-  'IMPORTHTML',
-  'IMPORTXML',
-  'IMPORTFEED',
-  'IMAGE',
-  'WEBSERVICE',
-  'FILTERXML',
-  'RTD',
-  'CALL',
-  'REGISTER.ID',
+/**
+ * Positive allowlist of safe local Google Sheets functions. Any function name
+ * outside this set (including `IMPORTRANGE`, `IMPORTDATA`, `IMAGE`, `INDIRECT`,
+ * `GOOGLEFINANCE`, and user-defined Named Functions) is rejected.
+ */
+export const ALLOWED_SHEET_FUNCTIONS: ReadonlySet<string> = new Set([
+  // Aggregation, math, and statistics
+  'SUM',
+  'SUMIF',
+  'SUMIFS',
+  'SUMPRODUCT',
+  'AVERAGE',
+  'AVERAGEIF',
+  'AVERAGEIFS',
+  'COUNT',
+  'COUNTA',
+  'COUNTBLANK',
+  'COUNTIF',
+  'COUNTIFS',
+  'MIN',
+  'MINIFS',
+  'MAX',
+  'MAXIFS',
+  'MEDIAN',
+  'MODE',
+  'STDEV',
+  'STDEVP',
+  'VAR',
+  'VARP',
+  'PERCENTILE',
+  'QUARTILE',
+  'RANK',
+  'LARGE',
+  'SMALL',
+  'ROUND',
+  'ROUNDUP',
+  'ROUNDDOWN',
+  'MROUND',
+  'FLOOR',
+  'CEILING',
+  'INT',
+  'TRUNC',
+  'ABS',
+  'SIGN',
+  'MOD',
+  'SQRT',
+  'POWER',
+  'EXP',
+  'LN',
+  'LOG',
+  'LOG10',
+  'PRODUCT',
+  'QUOTIENT',
+  'PI',
+  // Logic and type inspection
+  'IF',
+  'IFS',
+  'IFERROR',
+  'IFNA',
+  'SWITCH',
+  'CHOOSE',
+  'AND',
+  'OR',
+  'NOT',
+  'XOR',
+  'TRUE',
+  'FALSE',
+  'ISBLANK',
+  'ISERR',
+  'ISERROR',
+  'ISNA',
+  'ISNUMBER',
+  'ISTEXT',
+  'ISLOGICAL',
+  'ISFORMULA',
+  'N',
+  'T',
+  // Local lookup and reference (INDIRECT intentionally excluded)
+  'VLOOKUP',
+  'HLOOKUP',
+  'XLOOKUP',
+  'XMATCH',
+  'INDEX',
+  'MATCH',
+  'OFFSET',
+  'LOOKUP',
+  'ROW',
+  'COLUMN',
+  'ROWS',
+  'COLUMNS',
+  // Text processing
+  'CONCAT',
+  'CONCATENATE',
+  'TEXTJOIN',
+  'JOIN',
+  'SPLIT',
+  'LEFT',
+  'RIGHT',
+  'MID',
+  'LEN',
+  'TRIM',
+  'CLEAN',
+  'LOWER',
+  'UPPER',
+  'PROPER',
+  'SUBSTITUTE',
+  'REPLACE',
+  'FIND',
+  'SEARCH',
+  'EXACT',
+  'REPT',
+  'TEXT',
+  'VALUE',
+  'TO_TEXT',
+  'FIXED',
+  'CHAR',
+  'CODE',
+  'REGEXMATCH',
+  'REGEXEXTRACT',
+  'REGEXREPLACE',
+  // Date and time
+  'DATE',
+  'DATEVALUE',
+  'TIME',
+  'TIMEVALUE',
+  'YEAR',
+  'MONTH',
+  'DAY',
+  'HOUR',
+  'MINUTE',
+  'SECOND',
+  'TODAY',
+  'NOW',
+  'WEEKDAY',
+  'WEEKNUM',
+  'ISOWEEKNUM',
+  'WORKDAY',
+  'WORKDAY.INTL',
+  'NETWORKDAYS',
+  'NETWORKDAYS.INTL',
+  'EDATE',
+  'EOMONTH',
+  'DATEDIF',
+  'DAYS',
+  'DAYS360',
+  'YEARFRAC',
+  // Array and lambda transforms
+  'UNIQUE',
+  'SORT',
+  'SORTN',
+  'FILTER',
+  'TRANSPOSE',
+  'ARRAYFORMULA',
+  'FLATTEN',
+  'TOCOL',
+  'TOROW',
+  'VSTACK',
+  'HSTACK',
+  'WRAPROWS',
+  'WRAPCOLS',
+  'CHOOSECOLS',
+  'CHOOSEROWS',
+  'TAKE',
+  'DROP',
+  'LET',
+  'LAMBDA',
+  'MAP',
+  'REDUCE',
+  'SCAN',
+  'BYROW',
+  'BYCOL',
+  'MAKEARRAY',
+  // Financial
+  'PMT',
+  'FV',
+  'PV',
+  'NPV',
+  'IRR',
+  'RATE',
+  'NPER',
+  // Static HTTP(S) links (validated strictly below)
+  'HYPERLINK',
 ]);
 
 export type SheetCellInput = string | number | boolean | null;
@@ -263,15 +435,23 @@ function hasMatchingCloseParen(tokens: readonly FormulaToken[], openIndex: numbe
   return false;
 }
 
-function validateFormulaTokens(tokens: readonly FormulaToken[], links: Set<string>): void {
+function validateFormulaTokens(tokens: readonly FormulaToken[], explicitEquals: boolean, links: Set<string>): void {
   for (let i = 0; i < tokens.length; i += 1) {
     const current = tokens[i];
     const next = tokens[i + 1];
     if (current?.kind !== 'ident' || next?.kind !== 'lparen') continue;
 
+    // For non-`=` strings (e.g. bullet prose like `- Buy milk (organic)`), two
+    // adjacent bare words have no operator and cannot invoke a Sheets function.
+    // Explicit `=` formulas always check every identifier call unconditionally.
+    const prev = i > 0 ? tokens[i - 1] : undefined;
+    if (!explicitEquals && prev?.kind === 'ident') continue;
+
     const fnName = canonicalFunctionName(current.value);
-    if (BLOCKED_SHEET_FUNCTIONS.has(fnName)) {
-      throw new SheetsFormulaError(`Sheets formula function ${fnName} is blocked because it can fetch external URLs.`);
+    if (!ALLOWED_SHEET_FUNCTIONS.has(fnName)) {
+      throw new SheetsFormulaError(
+        `Sheets formula function ${fnName} is blocked: only allowlisted local functions are permitted.`,
+      );
     }
 
     if (fnName === 'HYPERLINK') {
@@ -339,9 +519,10 @@ export function validateSheetCellValue(
   }
 
   const links = new Set<string>();
+  const explicitEquals = trimmedStart[0] === '=';
   const body = trimmedStart.slice(1);
   const tokens = tokenizeFormula(body);
-  validateFormulaTokens(tokens, links);
+  validateFormulaTokens(tokens, explicitEquals, links);
   return { links: [...links] };
 }
 

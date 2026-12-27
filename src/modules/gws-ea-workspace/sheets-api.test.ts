@@ -17,6 +17,7 @@ import {
   createSheetsApi,
   hexToSheetColor,
   parseA1Range,
+  validateConditionalFormatRule,
 } from './sheets-api.js';
 import { SheetsFormulaError } from './sheets-formulas.js';
 
@@ -269,7 +270,7 @@ describe('createSheetsApi — readMetadata, readValues, readAllForPrivacy', () =
     });
   });
 
-  it('reads title, tab titles, formatted values, hidden formulas, notes, hyperlinks, and rich-text links for privacy', async () => {
+  it('reads title, tab titles, formatted values, hidden formulas, notes, hyperlinks, rich-text links, data validations, conditional formats, and custom number formats for privacy', async () => {
     const fetch = vi.fn<typeof globalThis.fetch>(async () =>
       Response.json({
         spreadsheetId: 'sheet-9',
@@ -277,6 +278,30 @@ describe('createSheetsApi — readMetadata, readValues, readAllForPrivacy', () =
         sheets: [
           {
             properties: { title: 'Q4 Private' },
+            conditionalFormats: [
+              {
+                booleanRule: {
+                  condition: {
+                    type: 'TEXT_CONTAINS',
+                    values: [{ userEnteredValue: 'Secret CF Keyword' }],
+                  },
+                },
+              },
+              {
+                booleanRule: {
+                  condition: {
+                    type: 'CUSTOM_FORMULA',
+                    values: [{ userEnteredValue: '=SUM(A1:A5)>10' }],
+                  },
+                },
+              },
+              {
+                gradientRule: {
+                  minpoint: { value: '10' },
+                  maxpoint: { value: '=MAX(A1:A5)' },
+                },
+              },
+            ],
             data: [
               {
                 rowData: [
@@ -289,11 +314,22 @@ describe('createSheetsApi — readMetadata, readValues, readAllForPrivacy', () =
                         },
                         hyperlink: 'https://docs.google.com/document/d/secret-doc',
                         note: 'Confidential review note',
+                        dataValidation: {
+                          inputMessage: 'Help text secret',
+                          condition: {
+                            type: 'ONE_OF_LIST',
+                            values: [{ userEnteredValue: 'Dropdown Secret Choice' }],
+                          },
+                        },
                       },
                       {
                         formattedValue: 'Public label',
                         userEnteredValue: { formulaValue: '=IF(FALSE, "Hidden SSN 123", "Public label")' },
                         effectiveValue: { stringValue: 'Public label' },
+                        userEnteredFormat: {
+                          numberFormat: { pattern: '"Custom Pattern Secret"0' },
+                          textFormat: { link: { uri: 'https://docs.google.com/spreadsheets/d/format-link/edit' } },
+                        },
                         textFormatRuns: [
                           { format: { link: { uri: 'https://drive.google.com/file/d/linked-file/view' } } },
                         ],
@@ -310,6 +346,12 @@ describe('createSheetsApi — readMetadata, readValues, readAllForPrivacy', () =
 
     const sheets = createSheetsApi({ token: async () => 'host-token', fetch });
     const snapshot = await sheets.readAllForPrivacy('sheet-9');
+    const requestedFields = new URL(String(fetch.mock.calls[0][0])).searchParams.get('fields') ?? '';
+    expect(requestedFields).toContain('dataValidation');
+    expect(requestedFields).toContain('conditionalFormats');
+    expect(requestedFields).toContain('numberFormat(pattern)');
+    expect(requestedFields).toContain('textFormat(link(uri))');
+
     expect(snapshot.spreadsheetId).toBe('sheet-9');
     expect(snapshot.title).toBe('Board Deck Numbers');
     expect(snapshot.sheetTitles).toEqual(['Q4 Private']);
@@ -319,9 +361,20 @@ describe('createSheetsApi — readMetadata, readValues, readAllForPrivacy', () =
     expect(snapshot.texts).toContain('=HYPERLINK("https://docs.google.com/document/d/secret-doc", "Click here")');
     expect(snapshot.texts).toContain('Confidential review note');
     expect(snapshot.texts).toContain('=IF(FALSE, "Hidden SSN 123", "Public label")');
+    expect(snapshot.texts).toContain('Secret CF Keyword');
+    expect(snapshot.texts).toContain('Help text secret');
+    expect(snapshot.texts).toContain('Dropdown Secret Choice');
+    expect(snapshot.texts).toContain('"Custom Pattern Secret"0');
     expect(snapshot.references).toEqual([
       'https://docs.google.com/document/d/secret-doc',
+      'https://docs.google.com/spreadsheets/d/format-link/edit',
       'https://drive.google.com/file/d/linked-file/view',
+    ]);
+    expect(snapshot.formulas).toEqual([
+      '=SUM(A1:A5)>10',
+      '=MAX(A1:A5)',
+      '=HYPERLINK("https://docs.google.com/document/d/secret-doc", "Click here")',
+      '=IF(FALSE, "Hidden SSN 123", "Public label")',
     ]);
   });
 
@@ -647,7 +700,7 @@ describe('high-level Sheets polish and tab request builders', () => {
       },
     });
 
-    // Rejects blocked formulas even inside conditional format custom rules
+    // Rejects blocked formulas and Named Functions inside conditional format custom rules, and rejects formulas inside TEXT_* rules
     expect(() =>
       buildConditionalFormatRequest(
         range,
@@ -655,6 +708,21 @@ describe('high-level Sheets polish and tab request builders', () => {
         '#FEE2E2',
       ),
     ).toThrow(SheetsFormulaError);
+    expect(() =>
+      buildConditionalFormatRequest(range, { type: 'CUSTOM_FORMULA', formula: '=MY_NAMED_FN(A1)' }, '#FEE2E2'),
+    ).toThrow(SheetsFormulaError);
+    expect(() =>
+      buildConditionalFormatRequest(range, { type: 'TEXT_CONTAINS', value: '=SUM(A1:A5)' }, '#FEE2E2'),
+    ).toThrow(SheetsFormulaError);
+    expect(
+      validateConditionalFormatRule({
+        type: 'CUSTOM_FORMULA',
+        formula: '=HYPERLINK("https://docs.google.com/document/d/doc-1", "Ref")',
+      }),
+    ).toEqual({
+      texts: ['=HYPERLINK("https://docs.google.com/document/d/doc-1", "Ref")'],
+      links: ['https://docs.google.com/document/d/doc-1'],
+    });
 
     expect(buildTabRequests.addSheet({ title: 'Archive', index: 2, rowCount: 200, columnCount: 10 })).toEqual({
       addSheet: { properties: { title: 'Archive', index: 2, gridProperties: { rowCount: 200, columnCount: 10 } } },

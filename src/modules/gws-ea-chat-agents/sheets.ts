@@ -17,7 +17,6 @@ import { hasArtifactLinks } from '../gws-ea-artifacts/links.js';
 import { inChatConversation, requireServingChat } from '../gws-ea-chats/bridge.js';
 import type { Chat } from '../gws-ea-chats/db.js';
 import { refreshChatMembership } from '../gws-ea-chats/join.js';
-import { listChatMembers } from '../gws-ea-chats/roster.js';
 import { hostGoogleAccessToken } from '../gws-ea-google/index.js';
 import { GoogleApiError } from '../gws-ea-inbox/gmail-api.js';
 import { checkOutbound } from '../gws-ea-privacy/outbound.js';
@@ -39,6 +38,7 @@ import {
   buildValidationDropdownRequest,
   createSheetsApi,
   parseA1Range,
+  validateConditionalFormatRule,
   type GoogleSheetTab,
   type SheetConditionalRule,
   type SheetGridRange,
@@ -62,12 +62,7 @@ import {
   recordOwnedJobFile,
   requireOwnedJobFile,
 } from './workspace-folders.js';
-import {
-  checkLinksForRecipients,
-  enforceFileSafety,
-  memberEmails,
-  registerFilePrivacyReader,
-} from './workspace-policy.js';
+import { assertOutsideFileReadable, enforceFileSafety, registerFilePrivacyReader } from './workspace-policy.js';
 
 const driveOptions = { token: () => hostGoogleAccessToken('drive-host') };
 const drive = createDriveApi(driveOptions);
@@ -97,11 +92,39 @@ const NUMBER_FORMAT_TYPES: ReadonlySet<SheetNumberFormatType> = new Set([
   'SCIENTIFIC',
 ]);
 
+function assertSafeExistingFormulas(formulas: readonly string[]): string[] {
+  const links: string[] = [];
+  for (const formula of formulas) {
+    try {
+      const checked = validateSheetCellValue(formula, { valueInputOption: 'USER_ENTERED' });
+      links.push(...checked.links);
+    } catch (error) {
+      if (error instanceof SheetsFormulaError) {
+        throw forbidden(`The spreadsheet contains a disallowed formula: ${error.message}`);
+      }
+      throw error;
+    }
+  }
+  return links;
+}
+
 registerFilePrivacyReader('sheet', async (fileId) => {
-  const [snapshot, driveFile] = await Promise.all([sheets.readAllForPrivacy(fileId), drive.getFile(fileId)]);
+  const beforeMeta = await drive.getFile(fileId);
+  if (beforeMeta?.version === undefined) {
+    throw forbidden('Google Drive did not supply the version needed to verify this spreadsheet.');
+  }
+  const snapshot = await sheets.readAllForPrivacy(fileId);
+  const afterMeta = await drive.getFile(fileId);
+  if (afterMeta?.version === undefined) {
+    throw forbidden('Google Drive did not supply the version needed to verify this spreadsheet.');
+  }
+  if (beforeMeta.version !== afterMeta.version) {
+    throw forbidden('The spreadsheet changed while inspecting its contents; try again.');
+  }
+  const formulaLinks = assertSafeExistingFormulas(snapshot.formulas);
   return {
-    texts: [...snapshot.texts, ...snapshot.references],
-    ...(driveFile?.modifiedTime === undefined ? {} : { revision: driveFile.modifiedTime }),
+    texts: [...snapshot.texts, ...snapshot.references, ...formulaLinks],
+    revision: afterMeta.version,
   };
 });
 
@@ -240,15 +263,6 @@ function parseInitialSheetNames(value: unknown): string[] {
 function validateFormulaRows(rows: readonly (readonly SheetCellInput[])[], input: SheetValueInputOption): string[] {
   try {
     return [...validateSheetRows(rows, { valueInputOption: input }).links];
-  } catch (error) {
-    if (error instanceof SheetsFormulaError) throw invalidArgs(error.message);
-    throw error;
-  }
-}
-
-function validateFormulaExpression(formula: string): string[] {
-  try {
-    return [...validateSheetCellValue(formula, { valueInputOption: 'USER_ENTERED' }).links];
   } catch (error) {
     if (error instanceof SheetsFormulaError) throw invalidArgs(error.message);
     throw error;
@@ -465,6 +479,21 @@ async function settleMutationError(session: Session, requestId: string, error: u
   }
 }
 
+function validateRuleOrThrow(rule: SheetConditionalRule): {
+  readonly rule: SheetConditionalRule;
+  readonly texts: readonly string[];
+} {
+  try {
+    const validated = validateConditionalFormatRule(rule);
+    return { rule, texts: [...validated.texts, ...validated.links] };
+  } catch (error) {
+    if (error instanceof SheetsFormulaError || error instanceof Error) {
+      throw invalidArgs(error.message);
+    }
+    throw error;
+  }
+}
+
 function parseConditionalRule(raw: unknown): {
   readonly rule: SheetConditionalRule;
   readonly texts: readonly string[];
@@ -483,7 +512,7 @@ function parseConditionalRule(raw: unknown): {
       if (typeof raw.value !== 'number' || !Number.isFinite(raw.value)) {
         throw invalidArgs(`conditional_format rule ${raw.type} requires a finite numeric value.`);
       }
-      return { rule: { type: raw.type, value: raw.value }, texts: [String(raw.value)] };
+      return validateRuleOrThrow({ type: raw.type, value: raw.value });
     }
     case 'NUMBER_BETWEEN':
     case 'NUMBER_NOT_BETWEEN': {
@@ -499,7 +528,7 @@ function parseConditionalRule(raw: unknown): {
       if (raw.min > raw.max) {
         throw invalidArgs(`conditional_format rule ${raw.type} requires min <= max.`);
       }
-      return { rule: { type: raw.type, min: raw.min, max: raw.max }, texts: [String(raw.min), String(raw.max)] };
+      return validateRuleOrThrow({ type: raw.type, min: raw.min, max: raw.max });
     }
     case 'TEXT_CONTAINS':
     case 'TEXT_NOT_CONTAINS':
@@ -510,19 +539,18 @@ function parseConditionalRule(raw: unknown): {
       if (typeof raw.value !== 'string' || hasControlCharacters(raw.value)) {
         throw invalidArgs(`conditional_format rule ${raw.type} requires text without control characters.`);
       }
-      return { rule: { type: raw.type, value: raw.value }, texts: raw.value === '' ? [] : [raw.value] };
+      return validateRuleOrThrow({ type: raw.type, value: raw.value });
     }
     case 'BLANK':
     case 'NOT_BLANK': {
       objectFields(raw, ['type'], 'conditional_format rule');
-      return { rule: { type: raw.type }, texts: [] };
+      return validateRuleOrThrow({ type: raw.type });
     }
     case 'CUSTOM_FORMULA': {
       objectFields(raw, ['type', 'formula'], 'conditional_format rule');
       const formulaText = text(raw.formula, 'formula');
       const normalized = formulaText.trimStart().startsWith('=') ? formulaText : `=${formulaText}`;
-      const links = validateFormulaExpression(normalized);
-      return { rule: { type: 'CUSTOM_FORMULA', formula: normalized }, texts: [normalized, ...links] };
+      return validateRuleOrThrow({ type: 'CUSTOM_FORMULA', formula: normalized });
     }
     default:
       throw invalidArgs(`Unsupported conditional_format rule type: ${raw.type}.`);
@@ -908,8 +936,13 @@ const sheetRead: ActionAnswer = async (content, session) => {
   return inChatConversation(chat.messaging_group_id, async () => {
     await requireJob(session);
     if (!ownedFile) {
-      const recipients = memberEmails(await listChatMembers(chat.messaging_group_id));
-      await checkLinksForRecipients([canonicalFileUrl(file, 'sheet')], recipients);
+      await assertOutsideFileReadable({
+        drive,
+        fileId: file,
+        kind: 'sheet',
+        chatId: chat.messaging_group_id,
+        agentGroupId: session.agent_group_id,
+      });
     }
 
     const metadata = await sheets.readMetadata(file);
@@ -997,7 +1030,8 @@ const sheetWrite: ActionAnswer = async (content, session, requestId) => {
   }
 
   const existing = await sheets.readAllForPrivacy(file);
-  const priorTexts = [...existing.texts, ...existing.references];
+  const existingFormulaLinks = assertSafeExistingFormulas(existing.formulas);
+  const priorTexts = [...existing.texts, ...existing.references, ...existingFormulaLinks];
   const newTexts = [...cellStrings(rows), ...formulaLinks];
   const combinedTexts = [...priorTexts, ...newTexts];
 
@@ -1071,7 +1105,8 @@ const sheetFormat: ActionAnswer = async (content, session, requestId) => {
   const compiled = compileFormatOperations(content.operations, targetTab);
 
   const existing = await sheets.readAllForPrivacy(file);
-  const priorTexts = [...existing.texts, ...existing.references];
+  const existingFormulaLinks = assertSafeExistingFormulas(existing.formulas);
+  const priorTexts = [...existing.texts, ...existing.references, ...existingFormulaLinks];
   const combinedTexts = [...priorTexts, ...compiled.texts];
 
   await refreshForWrite(combinedTexts, chat.messaging_group_id);
@@ -1214,7 +1249,8 @@ const sheetTab: ActionAnswer = async (content, session, requestId) => {
     });
   }
 
-  const priorTexts = [...existing.texts, ...existing.references];
+  const existingFormulaLinks = assertSafeExistingFormulas(existing.formulas);
+  const priorTexts = [...existing.texts, ...existing.references, ...existingFormulaLinks];
   const addedTitle = operation === 'add' ? title : newTitle;
   const checkTexts = addedTitle === undefined ? priorTexts : [...priorTexts, addedTitle];
   if (operation !== 'delete') {
