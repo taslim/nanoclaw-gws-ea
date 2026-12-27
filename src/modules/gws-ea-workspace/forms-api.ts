@@ -949,9 +949,11 @@ function parseForm(payload: unknown): GoogleForm {
     }
   }
 
-  // Collect every URL embedded in human text PLUS every string across the entire raw payload
-  // not already in `texts`, so host privacy and link checks (`checkOutbound` + `checkLinks`)
-  // cover 100% of the form even for nested URIs or unrecognized future Google fields.
+  // Collect every URL embedded in human text PLUS every string across the raw payload
+  // not already in `texts`, excluding Google's own top-level `responderUri` metadata
+  // field so callers running outbound link checks on an unpublished/restricted form
+  // never self-block on the form's own responder link. Any URL written inside `info`
+  // or `items` remains in `texts` and `references`.
   const textSet = new Set(texts);
   const referenceSet = new Set<string>();
   for (const text of texts) {
@@ -960,7 +962,10 @@ function parseForm(payload: unknown): GoogleForm {
     }
   }
   const allPayloadStrings: string[] = [];
-  collectAllStrings(payload, allPayloadStrings);
+  for (const [key, value] of Object.entries(payload)) {
+    if (key === 'responderUri') continue;
+    collectAllStrings(value, allPayloadStrings);
+  }
   for (const value of allPayloadStrings) {
     if (!textSet.has(value)) {
       referenceSet.add(value);
@@ -1131,7 +1136,8 @@ export function createFormsApi(options: FormsClientOptions): FormsApi {
       const requestKey = validateRequestKey(input.requestKey);
 
       // Step 1: Forms API v1 create ONLY accepts info.title and info.documentTitle.
-      const created = await googleJson(options, FORMS_BASE, {
+      // Explicitly pass unpublished=true so newly created forms never inherit domain auto-publish defaults.
+      const created = await googleJson(options, `${FORMS_BASE}?unpublished=true`, {
         method: 'POST',
         body: {
           info: {

@@ -17,7 +17,6 @@ import { hasArtifactLinks } from '../gws-ea-artifacts/links.js';
 import { inChatConversation, requireServingChat } from '../gws-ea-chats/bridge.js';
 import type { Chat } from '../gws-ea-chats/db.js';
 import { refreshChatMembership } from '../gws-ea-chats/join.js';
-import { listChatMembers } from '../gws-ea-chats/roster.js';
 import { hostGoogleAccessToken } from '../gws-ea-google/index.js';
 import { GoogleApiError } from '../gws-ea-inbox/gmail-api.js';
 import { checkOutbound } from '../gws-ea-privacy/outbound.js';
@@ -51,10 +50,9 @@ import {
   requireOwnedJobFile,
 } from './workspace-folders.js';
 import {
-  checkLinksForRecipients,
+  assertOutsideFileReadable,
   commentTexts,
   enforceFileSafety,
-  memberEmails,
   registerFilePrivacyReader,
 } from './workspace-policy.js';
 
@@ -81,17 +79,8 @@ const QUESTION_KINDS: ReadonlySet<GoogleFormQuestionKind> = new Set([
   'time',
 ]);
 
-/**
- * Collects every privacy- and link-relevant string from a form while omitting
- * Google's top-level `responderUri` metadata field (which names this form
- * itself and would otherwise fail signed-out link checks before public
- * publishing). Any URL written into the form's title, description, or items
- * remains in `form.texts` and is still checked.
- */
 function formSafetyTexts(form: GoogleForm): string[] {
-  const references =
-    form.responderUri === undefined ? form.references : form.references.filter((ref) => ref !== form.responderUri);
-  return [form.title, form.description ?? '', ...form.texts, ...references];
+  return [form.title, form.description ?? '', ...form.texts, ...form.references];
 }
 
 registerFilePrivacyReader('form', async (fileId) => {
@@ -99,6 +88,7 @@ registerFilePrivacyReader('form', async (fileId) => {
   return {
     texts: formSafetyTexts(form),
     ...(form.revisionId ? { revision: form.revisionId } : {}),
+    ...(form.responderUri ? { responderUrl: form.responderUri } : {}),
   };
 });
 
@@ -590,6 +580,15 @@ async function recordResult(
   );
 }
 
+async function markRequestUncertain(session: Session, id: string, file: string | null = null): Promise<void> {
+  await getDb().run(
+    "UPDATE gws_ea_job_file_requests SET state='uncertain', file_id=COALESCE(?, file_id) WHERE session_id=? AND request_id=? AND state='pending'",
+    file,
+    session.id,
+    id,
+  );
+}
+
 const formCreate: ActionAnswer = async (content, session, requestId) => {
   fields(content, ['title', 'description', 'document_title']);
   const title = singleLineText(content.title, 'title');
@@ -626,6 +625,13 @@ const formCreate: ActionAnswer = async (content, session, requestId) => {
           'The earlier form creation is unconfirmed. No second form was made. Ask main to check Drive before starting a new request.',
         );
       }
+      const parentFolder = await ensureJobFolder(drive, driveOptions, session.agent_group_id, liveChat);
+      const driveMeta = await drive.getFile(file);
+      if (!driveMeta || driveMeta.trashed === true || !driveMeta.parents?.includes(parentFolder.folder_id)) {
+        throw forbidden(
+          'The earlier form creation is unconfirmed because the form is missing, trashed, or outside this job’s folder. Ask main to check Drive before starting a new request.',
+        );
+      }
       usedChatClearance = !(await checkOutbound(checkTexts, 'others')).allowed;
     } else {
       const parentFolder = await ensureJobFolder(drive, driveOptions, session.agent_group_id, liveChat);
@@ -660,7 +666,29 @@ const formCreate: ActionAnswer = async (content, session, requestId) => {
 
     const created = file;
     await stripDefaultVisibilityPermissions(created);
-    const liveForm = await forms.read(created);
+    let liveForm = await forms.read(created);
+    if (earlier && description !== undefined && description !== '' && liveForm.description !== description) {
+      if (liveForm.description === '' && liveForm.items.length === 0 && liveForm.revisionId !== undefined) {
+        try {
+          await forms.batchUpdate(created, [buildUpdateFormInfoRequest({ description })], {
+            requiredRevisionId: liveForm.revisionId,
+          });
+        } catch (error) {
+          if (error instanceof GoogleApiError && error.retryable) {
+            throw new Error(
+              'The recovered form exists, but applying its initial description is unconfirmed. Check request_status before asking again.',
+              { cause: error },
+            );
+          }
+          throw error;
+        }
+        liveForm = await forms.read(created);
+      } else {
+        throw forbidden(
+          'The earlier form creation is unconfirmed because its description does not match the request. Use form_read to inspect it before continuing.',
+        );
+      }
+    }
     const url = canonicalFileUrl(created, 'form');
     const responderUrl = liveForm.responderUri ?? null;
     const revision = liveForm.revisionId ?? null;
@@ -704,8 +732,13 @@ const formRead: ActionAnswer = async (content, session) => {
   return inChatConversation(chat.messaging_group_id, async () => {
     await requireJob(session);
     if (!ownedFile) {
-      const recipients = memberEmails(await listChatMembers(chat.messaging_group_id));
-      await checkLinksForRecipients([canonicalFileUrl(file, 'form')], recipients);
+      await assertOutsideFileReadable({
+        drive,
+        fileId: file,
+        kind: 'form',
+        chatId: chat.messaging_group_id,
+        agentGroupId: session.agent_group_id,
+      });
     }
     const form = await forms.read(file);
     if (ownedFile) {
@@ -887,35 +920,41 @@ const formPublish: ActionAnswer = async (content, session, requestId) => {
     } catch (error) {
       if (error instanceof FormsValidationError) throw invalidArgs(error.message);
       if (error instanceof GoogleApiError && error.retryable) {
+        await markRequestUncertain(session, requestId, file);
         throw new Error('The publish update is unconfirmed. Check request_status before repeating.', { cause: error });
       }
       throw error;
     }
 
     if (publicResponders && isPublished) {
-      const activePermissions = (await drive.listPermissions(file)).filter((permission) =>
-        isActivePermission(permission),
-      );
-      const existingPublished = activePermissions.find(
-        (permission) =>
-          permission.type === 'anyone' &&
-          permission.view === 'published' &&
-          (DRIVE_ROLE_RANK[permission.role] ?? 0) >= (DRIVE_ROLE_RANK.reader ?? 1),
-      );
-      if (!existingPublished) {
-        try {
+      try {
+        const activePermissions = (await drive.listPermissions(file)).filter((permission) =>
+          isActivePermission(permission),
+        );
+        const existingPublished = activePermissions.find(
+          (permission) =>
+            permission.type === 'anyone' &&
+            permission.view === 'published' &&
+            (DRIVE_ROLE_RANK[permission.role] ?? 0) >= (DRIVE_ROLE_RANK.reader ?? 1),
+        );
+        if (!existingPublished) {
           await drive.createPermission(file, { type: 'anyone', role: 'reader', view: 'published' });
-        } catch (error) {
-          if (isShareRefusal(error)) {
-            throw forbidden(`Google refused opening responder access to anyone with the link: ${error.message}`);
-          }
-          if (error instanceof GoogleApiError && error.retryable) {
-            throw new Error('The public responder share is unconfirmed. Check request_status before repeating.', {
-              cause: error,
-            });
-          }
-          throw error;
         }
+      } catch (error) {
+        if (isShareRefusal(error)) {
+          await markRequestUncertain(session, requestId, file);
+          throw forbidden(
+            `Publish settings were updated, but Google refused opening responder access to anyone with the link: ${error.message}`,
+          );
+        }
+        if (error instanceof GoogleApiError && error.retryable) {
+          await markRequestUncertain(session, requestId, file);
+          throw new Error(
+            'Publish settings were updated, but granting public responder access is unconfirmed. Use form_read or request_status before repeating.',
+            { cause: error },
+          );
+        }
+        throw error;
       }
     }
 

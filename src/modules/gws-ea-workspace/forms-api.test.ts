@@ -73,9 +73,9 @@ describe('createFormsApi.create and findCreated', () => {
     expect(formId).toBe('form-1');
     expect(requests).toHaveLength(4);
 
-    // 1. Forms create: ONLY info.title and info.documentTitle (never description or parents)
+    // 1. Forms create: ONLY info.title and info.documentTitle, with explicit unpublished=true
     expect(requests[0].method).toBe('POST');
-    expect(requests[0].url.href).toBe('https://forms.googleapis.com/v1/forms');
+    expect(requests[0].url.href).toBe('https://forms.googleapis.com/v1/forms?unpublished=true');
     expect(requests[0].headers.authorization).toBe('Bearer host-forms-token');
     expect(requests[0].body).toEqual({
       info: { title: 'Team Offsite RSVP', documentTitle: 'Offsite RSVP Form' },
@@ -511,11 +511,12 @@ describe('createFormsApi.read', () => {
       expect(form.texts).toContain(expectedText);
     }
 
-    // Link & hidden-field coverage: every embedded URL, media URI, responderUri, and unknown nested string is in `references`
+    // Link & hidden-field coverage: every embedded URL, media URI, and unknown nested string is in `references`,
+    // while top-level `responderUri` metadata is kept on `form.responderUri` and excluded from `references`.
+    expect(form.references).not.toContain('https://docs.google.com/forms/d/e/1FAIpQLTest/viewform');
     for (const expectedRef of [
       'https://docs.google.com/document/d/guide-1/edit',
       'https://example.com/terms',
-      'https://docs.google.com/forms/d/e/1FAIpQLTest/viewform',
       'sheet-99',
       'https://example.com/us-policy',
       'https://lh3.googleusercontent.com/region-map',
