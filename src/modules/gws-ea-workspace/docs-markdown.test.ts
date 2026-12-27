@@ -434,6 +434,24 @@ describe('Markdown edge cases and Docs API regression checks', () => {
     expect(requests).toContainEqual({
       deleteParagraphBullets: { range: { startIndex: 14, endIndex: 20, tabId: 't.0' } },
     });
+
+    // A list item starting directly with a nested list keeps its own bullet so
+    // the nested list and trailing continuation paragraph do not attach to the previous item.
+    const nestedFirst = parseMarkdownForDocs(['- First', '- - Child', '', '  After', '- Next'].join('\n'));
+    expect(renderMarkdownHtml(nestedFirst)).toContain(
+      '<ul><li>First</li><li><ul><li>Child</li></ul><p>After</p></li><li>Next</li></ul>',
+    );
+    const nestedFirstReqs = compileDocsBatchRequests(nestedFirst, {
+      tabId: 't.0',
+      mode: 'replace',
+      bodyEndIndex: 2,
+      trailingParagraphEmpty: true,
+    });
+    expect(
+      nestedFirstReqs.some(
+        (r) => 'insertText' in r && (r.insertText as { text: string }).text === 'First\n\n\tChild\nAfter\nNext',
+      ),
+    ).toBe(true);
   });
 
   it('preserves list boundaries when adjacent nested ordered lists restart', () => {

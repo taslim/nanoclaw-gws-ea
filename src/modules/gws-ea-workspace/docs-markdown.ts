@@ -376,9 +376,7 @@ function collectListItems(list: List, depth: number, context: ParseContext, out:
           collectPhrasingRuns(block.children, {}, 'softbreak', context, itemRuns);
           break;
         case 'list':
-          flushRuns(false);
-          emittedPrimary = true;
-          emittedAny = true;
+          flushRuns(!emittedPrimary);
           collectListItems(block, depth + 1, context, out);
           break;
         case 'code': {
