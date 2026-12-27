@@ -27,7 +27,7 @@ import './destination-policy.js';
 import './directory.js';
 import { CHAT_BRIDGE_ACTIONS, flushChatHandoffs, inChatConversation } from './bridge.js';
 import { writeChatContext } from './context.js';
-import { chatHandoffMigration } from './handoff-migration.js';
+import { chatHandoffMigration, chatPrincipalEmailMigration } from './handoff-migration.js';
 import { registerChatLifecycleTask } from './lifecycle-tasks.js';
 import { chatToolsMigration } from './tools-migration.js';
 import { EXPECT_REPLY_ACTION, consumeExpectedChatReply, expireExpectedChatReplies } from './expect.js';
@@ -50,6 +50,7 @@ export { sweepChatLifecycle } from './lifecycle.js';
 
 registerMigration(chatsMigration);
 registerMigration(chatHandoffMigration);
+registerMigration(chatPrincipalEmailMigration);
 registerMigration(chatToolsMigration);
 registerMigration(chatMoveMigration);
 registerMigration(chatContextMigration);

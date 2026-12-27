@@ -560,4 +560,27 @@ describe("the host's own check", () => {
     expect(hostGoogleAccessToken).toHaveBeenCalledTimes(3);
     expect(requests).toEqual([]);
   });
+
+  it('checks every Google link under publicAudience even when recipients is empty', async () => {
+    const drive = new FakeDrive(JUNO);
+    const privateDoc = await drive.createFile({ name: 'Private', mimeType: 'application/vnd.google-apps.document' });
+    const publicDoc = await drive.createFile({ name: 'Public', mimeType: 'application/vnd.google-apps.document' });
+    await drive.createPermission(publicDoc.id, { type: 'anyone', role: 'reader' });
+    const access = createLinkAccess({
+      drive,
+      probe: async () => 'sign-in',
+      principalAddresses: async () => principalRecognizer([MORGAN]),
+    });
+    expect(
+      await access.check({ texts: [docUrl(privateDoc.id)], recipients: [], publicAudience: true, writer: 'job' }),
+    ).toMatchObject({
+      allowed: false,
+      reason: expect.stringContaining('anyone with the link'),
+    });
+    expect(
+      await access.check({ texts: [docUrl(publicDoc.id)], recipients: [], publicAudience: true, writer: 'job' }),
+    ).toEqual({
+      allowed: true,
+    });
+  });
 });

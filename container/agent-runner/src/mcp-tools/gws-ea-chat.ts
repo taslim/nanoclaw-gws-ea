@@ -60,6 +60,11 @@ export const chatHandoff = requestTool({
       type: 'string',
       description: 'The id of a principal calendar the assistant can write to, for this chat’s bookings.',
     },
+    principal_email: {
+      type: 'string',
+      description:
+        'Which of the principal’s configured email addresses owns this chat’s isolated job folder (required when the principal has multiple addresses).',
+    },
     people: {
       type: 'array',
       items: {

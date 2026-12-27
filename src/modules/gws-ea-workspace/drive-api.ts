@@ -36,6 +36,16 @@ export interface DriveFile {
   readonly lastModifyingUser?: DriveUser;
 }
 
+export interface DriveCommentReply {
+  readonly id?: string;
+  readonly content?: string;
+  readonly htmlContent?: string;
+  readonly action?: string;
+  readonly modifiedTime?: string;
+  readonly assigneeEmailAddress?: string;
+  readonly mentionedEmailAddresses?: readonly string[];
+}
+
 /** Drive never says who wrote a comment by address, so the host never names them. */
 export interface DriveComment {
   readonly id: string;
@@ -45,8 +55,9 @@ export interface DriveComment {
   /** The original text quoted by the comment, which can differ from the current document. */
   readonly quotedFileContent?: { readonly mimeType?: string; readonly value?: string };
   /** Non-deleted replies, whose contents become readable with a new file share too. */
-  readonly replies?: readonly { readonly content?: string; readonly htmlContent?: string }[];
+  readonly replies?: readonly DriveCommentReply[];
   readonly resolved?: boolean;
+  readonly createdTime?: string;
   /** When it or any of its replies last changed. */
   readonly modifiedTime?: string;
   /** Who it is assigned to, as an action item. */
@@ -80,6 +91,13 @@ export interface DrivePermission {
 
 export type ShareRole = 'reader' | 'commenter' | 'writer';
 
+export type CreatePermissionInput =
+  | { readonly type?: 'user'; readonly emailAddress: string; readonly role: ShareRole }
+  | { readonly type: 'anyone'; readonly role: ShareRole; readonly view?: 'published' };
+
+/** Google Drive's hard `files.export` payload cap (10 MB). */
+export const MAX_DRIVE_EXPORT_BYTES = 10 * 1024 * 1024;
+
 /** Someone's request for access to a file, waiting for an approver. */
 export interface DriveAccessProposal {
   readonly proposalId: string;
@@ -101,15 +119,19 @@ export interface DriveApi {
     readonly name: string;
     readonly mimeType: string;
     readonly parents?: readonly string[];
+    readonly writersCanShare?: boolean;
+    readonly ignoreDefaultVisibility?: boolean;
   }): Promise<DriveFile>;
-  updateFile(fileId: string, changes: { readonly name?: string; readonly trashed?: boolean }): Promise<DriveFile>;
-  /** Everyone with access to a file, access inherited from a folder above it included. */
+  updateFile(
+    fileId: string,
+    changes: { readonly name?: string; readonly trashed?: boolean; readonly writersCanShare?: boolean },
+  ): Promise<DriveFile>;
+  /** Everyone with access to a file, access inherited from a folder above it and published views included. */
   listPermissions(fileId: string): Promise<DrivePermission[]>;
   /** Shares without Google emailing them; a share Google will not make throws a share refusal (`isShareRefusal`). */
-  createPermission(
-    fileId: string,
-    input: { readonly emailAddress: string; readonly role: ShareRole },
-  ): Promise<DrivePermission>;
+  createPermission(fileId: string, input: CreatePermissionInput): Promise<DrivePermission>;
+  /** Update an existing permission's role. */
+  updatePermission(fileId: string, permissionId: string, input: { readonly role: ShareRole }): Promise<DrivePermission>;
   /** False when the permission was already gone. */
   deletePermission(fileId: string, permissionId: string): Promise<boolean>;
   /** The permission id Drive gives an address's account (Drive v2), so an alias matches its account's grant. */
@@ -118,6 +140,14 @@ export interface DriveApi {
   listAccessProposals(fileId: string): Promise<DriveAccessProposal[]>;
   /** Resolved or not; never deleted ones. */
   listComments(fileId: string): Promise<DriveComment[]>;
+  /** Post a reply (and/or resolve/reopen action) on an existing comment thread. */
+  createCommentReply(
+    fileId: string,
+    commentId: string,
+    input: { readonly content?: string; readonly action?: 'resolve' | 'reopen' },
+  ): Promise<DriveCommentReply>;
+  /** Export a Google Workspace file (Docs/Sheets/Slides) into a bounded binary payload. */
+  exportFile(fileId: string, mimeType: string, options?: { readonly maxBytes?: number }): Promise<Buffer>;
 }
 
 /** Drive's 403 reasons that only ask the caller to slow down. */
@@ -139,7 +169,7 @@ export function isDriveRateLimit(error: unknown): boolean {
  * Asking again changes nothing until the address does. A rate limit, a
  * server error, an expired token or no answer at all is worth asking again.
  */
-export function isShareRefusal(error: unknown): boolean {
+export function isShareRefusal(error: unknown): error is GoogleApiError {
   if (!(error instanceof GoogleApiError)) return false;
   return error.status === 400 || (error.status === 403 && !isDriveRateLimit(error));
 }
@@ -201,14 +231,14 @@ function toDetail(value: unknown): DrivePermissionDetail[] {
   ];
 }
 
-function toPermission(value: unknown): DrivePermission | undefined {
+function toPermission(value: unknown): DrivePermission {
   if (
     !isRecord(value) ||
     typeof value.id !== 'string' ||
     typeof value.type !== 'string' ||
     typeof value.role !== 'string'
   ) {
-    return undefined;
+    throw unreadable('permission');
   }
   return {
     id: value.id,
@@ -243,6 +273,22 @@ function toProposal(value: unknown): DriveAccessProposal[] {
   ];
 }
 
+function toCommentReply(value: unknown): DriveCommentReply | undefined {
+  if (!isRecord(value) || value.deleted === true) return undefined;
+  const mentioned = Array.isArray(value.mentionedEmailAddresses)
+    ? value.mentionedEmailAddresses.filter((address): address is string => typeof address === 'string')
+    : undefined;
+  return {
+    ...textField(value, 'id'),
+    ...textField(value, 'content'),
+    ...textField(value, 'htmlContent'),
+    ...textField(value, 'action'),
+    ...textField(value, 'modifiedTime'),
+    ...textField(value, 'assigneeEmailAddress'),
+    ...(mentioned === undefined ? {} : { mentionedEmailAddresses: mentioned }),
+  };
+}
+
 function toComment(value: unknown): DriveComment[] {
   if (!isRecord(value) || typeof value.id !== 'string') return [];
   const mentioned = Array.isArray(value.mentionedEmailAddresses)
@@ -263,14 +309,14 @@ function toComment(value: unknown): DriveComment[] {
         : {}),
       ...(Array.isArray(value.replies)
         ? {
-            replies: value.replies.flatMap((reply) =>
-              isRecord(reply) && reply.deleted !== true
-                ? [{ ...textField(reply, 'content'), ...textField(reply, 'htmlContent') }]
-                : [],
-            ),
+            replies: value.replies.flatMap((reply) => {
+              const parsed = toCommentReply(reply);
+              return parsed === undefined ? [] : [parsed];
+            }),
           }
         : {}),
       ...booleanField(value, 'resolved'),
+      ...textField(value, 'createdTime'),
       ...textField(value, 'modifiedTime'),
       ...textField(value, 'assigneeEmailAddress'),
       ...(mentioned === undefined ? {} : { mentionedEmailAddresses: mentioned }),
@@ -286,8 +332,8 @@ const DRIVE = 'https://www.googleapis.com/drive/v3';
 const DRIVE_V2 = 'https://www.googleapis.com/drive/v2';
 const FILE_FIELDS =
   'id,name,mimeType,trashed,parents,owners(emailAddress,permissionId),sharingUser(emailAddress,permissionId),sharedWithMeTime,capabilities(canShare),modifiedTime,lastModifyingUser(emailAddress,permissionId)';
-const COMMENT_FIELDS =
-  'id,content,htmlContent,quotedFileContent(mimeType,value),replies(content,htmlContent,deleted),resolved,modifiedTime,assigneeEmailAddress,mentionedEmailAddresses';
+const REPLY_FIELDS = 'id,content,htmlContent,deleted,action,modifiedTime,assigneeEmailAddress,mentionedEmailAddresses';
+const COMMENT_FIELDS = `id,content,htmlContent,quotedFileContent(mimeType,value),replies(${REPLY_FIELDS}),resolved,createdTime,modifiedTime,assigneeEmailAddress,mentionedEmailAddresses`;
 const PERMISSION_FIELDS =
   'id,type,role,emailAddress,domain,deleted,expirationTime,view,permissionDetails(permissionType,role,inherited,inheritedFrom)';
 /** Pages, of up to 100 items each, read before a listing is refused as too long. */
@@ -339,7 +385,11 @@ export function createDriveApi(options: GoogleClientOptions): DriveApi {
     },
 
     async createFile(input) {
-      const search = new URLSearchParams({ supportsAllDrives: 'true', fields: FILE_FIELDS });
+      const search = new URLSearchParams({
+        supportsAllDrives: 'true',
+        fields: FILE_FIELDS,
+        ...(input.ignoreDefaultVisibility ? { ignoreDefaultVisibility: 'true' } : {}),
+      });
       const payload = await googleJson(options, `${DRIVE}/files?${search.toString()}`, {
         method: 'POST',
         body: {
@@ -347,6 +397,7 @@ export function createDriveApi(options: GoogleClientOptions): DriveApi {
           name: input.name,
           mimeType: input.mimeType,
           ...(input.parents === undefined ? {} : { parents: [...input.parents] }),
+          ...(input.writersCanShare === undefined ? {} : { writersCanShare: input.writersCanShare }),
         },
       });
       return toFile(payload);
@@ -358,6 +409,7 @@ export function createDriveApi(options: GoogleClientOptions): DriveApi {
         body: {
           ...(changes.name === undefined ? {} : { name: changes.name }),
           ...(changes.trashed === undefined ? {} : { trashed: changes.trashed }),
+          ...(changes.writersCanShare === undefined ? {} : { writersCanShare: changes.writersCanShare }),
         },
       });
       return toFile(payload);
@@ -369,27 +421,48 @@ export function createDriveApi(options: GoogleClientOptions): DriveApi {
         (pageToken) =>
           fileUrl(fileId, '/permissions', {
             fields: `nextPageToken,permissions(${PERMISSION_FIELDS})`,
+            includePermissionsForView: 'published',
             pageSize: '100',
             ...(pageToken === undefined ? {} : { pageToken }),
           }),
         'permissions',
-        (value) => {
-          const permission = toPermission(value);
-          return permission === undefined ? [] : [permission];
-        },
+        (value) => [toPermission(value)],
         'access list',
       );
     },
 
     async createPermission(fileId, input) {
+      if (input.type === 'anyone') {
+        if (input.view === 'published' && input.role !== 'reader') {
+          throw new Error('Published view permissions require role=reader');
+        }
+        // Google Drive rejects `sendNotificationEmail` on non-user/group permissions.
+        const payload = await googleJson(options, fileUrl(fileId, '/permissions', { fields: PERMISSION_FIELDS }), {
+          method: 'POST',
+          body: {
+            type: 'anyone',
+            role: input.role,
+            allowFileDiscovery: false,
+            ...(input.view === undefined ? {} : { view: input.view }),
+          },
+        });
+        return toPermission(payload);
+      }
       const payload = await googleJson(
         options,
         fileUrl(fileId, '/permissions', { sendNotificationEmail: 'false', fields: PERMISSION_FIELDS }),
         { method: 'POST', body: { type: 'user', role: input.role, emailAddress: input.emailAddress } },
       );
-      const permission = toPermission(payload);
-      if (permission === undefined) throw unreadable('permission');
-      return permission;
+      return toPermission(payload);
+    },
+
+    async updatePermission(fileId, permissionId, input) {
+      const payload = await googleJson(
+        options,
+        fileUrl(fileId, `/permissions/${encodeURIComponent(permissionId)}`, { fields: PERMISSION_FIELDS }),
+        { method: 'PATCH', body: { role: input.role } },
+      );
+      return toPermission(payload);
     },
 
     async deletePermission(fileId, permissionId) {
@@ -441,6 +514,118 @@ export function createDriveApi(options: GoogleClientOptions): DriveApi {
         toComment,
         'list of comments',
       );
+    },
+
+    async createCommentReply(fileId, commentId, input) {
+      const payload = await googleJson(
+        options,
+        fileUrl(fileId, `/comments/${encodeURIComponent(commentId)}/replies`, { fields: REPLY_FIELDS }),
+        {
+          method: 'POST',
+          body: {
+            ...(input.content === undefined ? {} : { content: input.content }),
+            ...(input.action === undefined ? {} : { action: input.action }),
+          },
+        },
+      );
+      const parsed = toCommentReply(payload);
+      if (parsed === undefined || parsed.id === undefined) throw unreadable('comment reply');
+      return parsed;
+    },
+
+    async exportFile(fileId, mimeType, exportOptions) {
+      const maxBytes = exportOptions?.maxBytes ?? MAX_DRIVE_EXPORT_BYTES;
+      const token = await options.token();
+      const doFetch = options.fetch ?? fetch;
+      const url = `${DRIVE}/files/${encodeURIComponent(fileId)}/export?${new URLSearchParams({ mimeType }).toString()}`;
+      let response: Response;
+      try {
+        response = await doFetch(url, {
+          method: 'GET',
+          headers: { authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(30_000),
+        });
+      } catch (error) {
+        if (error instanceof TypeError || (error instanceof DOMException && error.name === 'TimeoutError')) {
+          throw new GoogleApiError(0, 'Google Drive export could not be reached', { cause: error });
+        }
+        throw error;
+      }
+      if (!response.ok) {
+        let message = response.statusText || `HTTP ${response.status}`;
+        let reason: string | undefined;
+        try {
+          const parsed: unknown = await response.json();
+          if (isRecord(parsed) && isRecord(parsed.error)) {
+            if (typeof parsed.error.message === 'string') message = parsed.error.message;
+            if (Array.isArray(parsed.error.errors) && isRecord(parsed.error.errors[0])) {
+              const firstReason = parsed.error.errors[0].reason;
+              if (typeof firstReason === 'string') reason = firstReason;
+            }
+          }
+        } catch (error) {
+          if (!(error instanceof SyntaxError) && !(error instanceof TypeError)) throw error;
+        }
+        throw new GoogleApiError(
+          response.status,
+          `Google refused /drive/v3/files/${fileId}/export: ${message}`,
+          reason === undefined ? undefined : { reason },
+        );
+      }
+      const contentLengthHeader = response.headers.get('content-length');
+      if (contentLengthHeader !== null) {
+        const declared = Number(contentLengthHeader);
+        if (Number.isFinite(declared) && declared > maxBytes) {
+          throw new GoogleApiError(413, `Exported file exceeds the ${maxBytes}-byte limit.`);
+        }
+      }
+      if (!response.body) {
+        let bytes: Buffer;
+        try {
+          bytes = Buffer.from(await response.arrayBuffer());
+        } catch (error) {
+          if (error instanceof TypeError || (error instanceof DOMException && error.name === 'TimeoutError')) {
+            throw new GoogleApiError(0, 'Google Drive export timed out while reading body', { cause: error });
+          }
+          throw error;
+        }
+        if (bytes.length > maxBytes) {
+          throw new GoogleApiError(403, `Exported file exceeds the ${maxBytes}-byte limit.`, {
+            reason: 'exportSizeLimitExceeded',
+          });
+        }
+        return bytes;
+      }
+      const reader = response.body.getReader();
+      const chunks: Buffer[] = [];
+      let total = 0;
+      try {
+        for (;;) {
+          let step: Awaited<ReturnType<typeof reader.read>>;
+          try {
+            step = await reader.read();
+          } catch (error) {
+            if (error instanceof TypeError || (error instanceof DOMException && error.name === 'TimeoutError')) {
+              throw new GoogleApiError(0, 'Google Drive export timed out while reading body', { cause: error });
+            }
+            throw error;
+          }
+          if (step.done) break;
+          if (step.value) {
+            total += step.value.byteLength;
+            if (total > maxBytes) {
+              await reader.cancel();
+              throw new GoogleApiError(403, `Exported file exceeds the ${maxBytes}-byte limit.`, {
+                reason: 'exportSizeLimitExceeded',
+              });
+            }
+            chunks.push(Buffer.from(step.value));
+          }
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      return Buffer.concat(chunks, total);
     },
   };
 }

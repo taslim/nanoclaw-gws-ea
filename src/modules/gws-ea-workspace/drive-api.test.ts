@@ -136,10 +136,13 @@ describe('the Drive client', () => {
       name: 'Trip plan',
       mimeType: 'application/vnd.google-apps.document',
       parents: ['folder-2'],
+      ignoreDefaultVisibility: true,
     });
     const [folder, document] = requests;
     expect(folder.method).toBe('POST');
     expect(folder.url.pathname).toBe('/drive/v3/files');
+    expect(folder.url.searchParams.get('ignoreDefaultVisibility')).toBeNull();
+    expect(document.url.searchParams.get('ignoreDefaultVisibility')).toBe('true');
     expect(folder.url.searchParams.get('fields')).toBe(
       'id,name,mimeType,trashed,parents,owners(emailAddress,permissionId),sharingUser(emailAddress,permissionId),sharedWithMeTime,capabilities(canShare),modifiedTime,lastModifyingUser(emailAddress,permissionId)',
     );
@@ -164,7 +167,7 @@ describe('the Drive client', () => {
     ]);
   });
 
-  it("reads a file's whole access list across pages, inherited access included", async () => {
+  it("reads a file's whole access list across pages, inherited and published access included, and fails closed on malformed entries", async () => {
     const owner = { id: '0800', type: 'user', role: 'owner', emailAddress: 'juno@northwind.example' };
     const inherited = {
       id: '0812',
@@ -176,15 +179,44 @@ describe('the Drive client', () => {
     const { api, requests } = stubGoogle((request) =>
       request.url.searchParams.get('pageToken') === null
         ? { status: 200, body: { permissions: [owner], nextPageToken: 'p2' } }
-        : { status: 200, body: { permissions: [inherited, { type: 'user' }] } },
+        : { status: 200, body: { permissions: [inherited] } },
     );
     expect(await api.listPermissions('doc-1')).toEqual([owner, inherited]);
     expect(requests).toHaveLength(2);
     expect(requests[0].url.pathname).toBe('/drive/v3/files/doc-1/permissions');
+    expect(requests[0].url.searchParams.get('includePermissionsForView')).toBe('published');
     expect(requests[0].url.searchParams.get('fields')).toBe(
       'nextPageToken,permissions(id,type,role,emailAddress,domain,deleted,expirationTime,view,permissionDetails(permissionType,role,inherited,inheritedFrom))',
     );
     expect(requests[1].url.searchParams.get('pageToken')).toBe('p2');
+
+    const malformed = stubGoogle(() => ({ status: 200, body: { permissions: [owner, { type: 'user' }] } }));
+    await expect(malformed.api.listPermissions('doc-1')).rejects.toMatchObject({ status: 502 });
+  });
+
+  it('creates anyone permissions with allowFileDiscovery=false and without sendNotificationEmail, and updates roles', async () => {
+    const { api, requests } = stubGoogle((request) => {
+      if (request.method === 'PATCH') {
+        return { status: 200, body: { id: 'anyoneWithLink', type: 'anyone', role: 'writer' } };
+      }
+      return { status: 200, body: { id: 'anyoneWithLink', type: 'anyone', role: 'reader' } };
+    });
+    expect(await api.createPermission('doc-1', { type: 'anyone', role: 'reader' })).toEqual({
+      id: 'anyoneWithLink',
+      type: 'anyone',
+      role: 'reader',
+    });
+    expect(requests[0].url.searchParams.get('sendNotificationEmail')).toBeNull();
+    expect(requests[0].body).toEqual({ type: 'anyone', role: 'reader', allowFileDiscovery: false });
+
+    expect(await api.updatePermission('doc-1', 'anyoneWithLink', { role: 'writer' })).toEqual({
+      id: 'anyoneWithLink',
+      type: 'anyone',
+      role: 'writer',
+    });
+    expect(requests[1].method).toBe('PATCH');
+    expect(requests[1].url.pathname).toBe('/drive/v3/files/doc-1/permissions/anyoneWithLink');
+    expect(requests[1].body).toEqual({ role: 'writer' });
   });
 
   it('shares with one person by address, never emailing them, and reads back the permission Drive made', async () => {
@@ -287,10 +319,37 @@ describe('the Drive client', () => {
       '/drive/v3/files/doc-1/comments',
     ]);
     expect(requests[0].url.searchParams.get('fields')).toBe(
-      'nextPageToken,comments(id,content,htmlContent,quotedFileContent(mimeType,value),replies(content,htmlContent,deleted),resolved,modifiedTime,assigneeEmailAddress,mentionedEmailAddresses)',
+      'nextPageToken,comments(id,content,htmlContent,quotedFileContent(mimeType,value),replies(id,content,htmlContent,deleted,action,modifiedTime,assigneeEmailAddress,mentionedEmailAddresses),resolved,createdTime,modifiedTime,assigneeEmailAddress,mentionedEmailAddresses)',
     );
     expect(requests[0].url.searchParams.get('includeDeleted')).toBeNull();
     expect(requests[1].url.searchParams.get('pageToken')).toBe('p2');
+  });
+
+  it('creates comment replies and resolve actions, and exports PDFs with a strict byte cap', async () => {
+    const { api, requests } = stubGoogle(() => ({
+      status: 200,
+      body: { id: 'reply-1', content: 'Updated.', action: 'resolve', modifiedTime: '2026-10-10T09:00:00.000Z' },
+    }));
+    expect(await api.createCommentReply('doc-1', 'c-1', { content: 'Updated.', action: 'resolve' })).toEqual({
+      id: 'reply-1',
+      content: 'Updated.',
+      action: 'resolve',
+      modifiedTime: '2026-10-10T09:00:00.000Z',
+    });
+    expect(requests[0].method).toBe('POST');
+    expect(requests[0].url.pathname).toBe('/drive/v3/files/doc-1/comments/c-1/replies');
+    expect(requests[0].body).toEqual({ content: 'Updated.', action: 'resolve' });
+
+    const pdfApi = createDriveApi({
+      token: async () => 'tok',
+      fetch: async () => new Response(Buffer.from('%PDF-1.4\nbody'), { status: 200 }),
+    });
+    const bytes = await pdfApi.exportFile('doc-1', 'application/pdf', { maxBytes: 1024 });
+    expect(bytes.toString('utf8')).toBe('%PDF-1.4\nbody');
+    await expect(pdfApi.exportFile('doc-1', 'application/pdf', { maxBytes: 4 })).rejects.toMatchObject({
+      status: 403,
+      reason: 'exportSizeLimitExceeded',
+    });
   });
 
   it('refuses an unreadable answer rather than guessing', async () => {

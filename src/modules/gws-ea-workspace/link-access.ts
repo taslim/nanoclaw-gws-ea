@@ -82,6 +82,13 @@ export interface LinkCheckRequest {
   readonly unknownRecipients?: boolean;
   /** Native chat membership, independent of supplied emails; private artifact links require the principal alone. */
   readonly nonPrincipalChatMembers?: boolean;
+  /**
+   * True when the target audience is public (`anyone`, domain, or unresolved group):
+   * every Google link must be publicly openable (`anyone` grant or signed-out probe)
+   * and every artifact link must be an active public share (never bypassed even when
+   * `recipients` is empty).
+   */
+  readonly publicAudience?: boolean;
   readonly writer: LinkWriter;
 }
 
@@ -391,11 +398,57 @@ export function createLinkAccess(options: LinkAccessOptions): LinkAccess {
     return decided.map((outcome) => outcome ?? unconfirmed);
   }
 
+  async function publicOutcomeFor(link: GoogleLink): Promise<Outcome> {
+    if (link.kind !== 'file') {
+      const verdict = await visit({ url: link.probeUrl, form: link.kind === 'form' });
+      return verdict === UNAVAILABLE || verdict === 'opens'
+        ? verdict
+        : link.kind === 'form'
+          ? { kind: 'form', verdict }
+          : { kind: 'published' };
+    }
+    const read = await readFile(link.fileId);
+    if (read === UNAVAILABLE) return UNAVAILABLE;
+    const at = now().getTime();
+    const permissions = read === NO_DRIVE ? undefined : read.permissions?.filter((p) => counts(p, at));
+    if (permissions?.some((permission) => permission.type === 'anyone')) return 'opens';
+    const file = read === NO_DRIVE ? undefined : read.file;
+    if (file?.trashed === true) return { kind: 'trashed' };
+    if (permissions !== undefined) return { kind: 'not-shared', group: false };
+    const verdict = await visit({ url: fileProbeUrl(link, file?.mimeType), form: false });
+    if (verdict === UNAVAILABLE || verdict === 'opens') return verdict;
+    return read === NO_DRIVE
+      ? { kind: 'no-drive' }
+      : file === undefined
+        ? { kind: 'unseen' }
+        : { kind: 'view-only', owners: (file.owners ?? []).flatMap((owner) => owner.emailAddress ?? []) };
+  }
+
   return {
     async check(request) {
       const links = googleLinksIn(request.texts);
       if (links.length === 0) return { allowed: true };
       const principal = await principalAddresses();
+      if (request.publicAudience === true) {
+        const outcomes = await inTurn(links, READS_AT_ONCE, (link) => publicOutcomeFor(link));
+        const refused: Refused[] = [];
+        let unavailable = false;
+        links.forEach((link, linkIndex) => {
+          const outcome = outcomes[linkIndex];
+          if (outcome === UNAVAILABLE) unavailable = true;
+          else if (outcome !== undefined && outcome !== 'opens' && outcome !== 'forwardable') {
+            refused.push({ link, recipient: 'anyone with the link', why: outcome });
+          }
+        });
+        if (refused.length > 0) {
+          return {
+            allowed: false,
+            reason: request.writer === 'main' ? reasonForMain(refused, principal) : reasonForOtherWriters(refused),
+          };
+        }
+        if (unavailable) throw new LinkCheckUnavailableError();
+        return { allowed: true };
+      }
       // Told apart as written, as the privacy check reads the same recipients.
       const recipients = [...new Set(request.recipients.filter((address) => !principal.has(address)).map(normalized))];
       if (recipients.length === 0) return { allowed: true };
@@ -573,9 +626,9 @@ let shared: LinkAccess | undefined;
 export async function checkLinksOpenable(request: LinkCheckRequest): Promise<LinkCheck> {
   const artifacts = await checkArtifactLinksOpenable({
     texts: request.texts,
-    recipients: request.artifactRecipients ?? request.recipients,
-    unknownRecipients: request.unknownRecipients,
-    nonPrincipalChatMembers: request.nonPrincipalChatMembers,
+    recipients: request.publicAudience ? [] : (request.artifactRecipients ?? request.recipients),
+    unknownRecipients: request.publicAudience ? true : request.unknownRecipients,
+    nonPrincipalChatMembers: request.publicAudience ? true : request.nonPrincipalChatMembers,
   });
   if (!artifacts.allowed) return artifacts;
   shared ??= createLinkAccess({

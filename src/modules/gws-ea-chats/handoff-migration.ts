@@ -26,3 +26,13 @@ export const chatHandoffMigration: ModuleMigration = {
     `);
   },
 };
+
+export const chatPrincipalEmailMigration: ModuleMigration = {
+  version: 1,
+  name: 'module:gws-ea-chats:principal-email',
+  async up(db) {
+    await db.exec(`
+      ALTER TABLE gws_ea_chats ADD COLUMN principal_email TEXT;
+    `);
+  },
+};

@@ -241,6 +241,7 @@ export function createDocsApi(options: GoogleClientOptions): DocsApi {
         name: input.title,
         mimeType: DOCUMENT_MIME_TYPE,
         parents: [input.folder],
+        writersCanShare: false,
         appProperties: { nc_job_doc: input.requestKey },
       };
       const mediaType = input.format === 'html' ? 'text/html' : 'text/plain';
@@ -249,7 +250,7 @@ export function createDocsApi(options: GoogleClientOptions): DocsApi {
       );
       const payload = await googleJson(
         options,
-        'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id',
+        'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id&ignoreDefaultVisibility=true',
         {
           method: 'POST',
           content: { type: `multipart/related; boundary=${boundary}`, data },

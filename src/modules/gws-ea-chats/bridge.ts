@@ -46,7 +46,7 @@ import { checkLinksOpenable, LinkCheckUnavailableError, LINKS_UNCHECKED } from '
 import { googleLinksIn, fileProbeUrl } from '../gws-ea-workspace/links.js';
 import { probeLink, ProbeUnavailableError } from '../gws-ea-workspace/probe.js';
 import { writeChatContext } from './context.js';
-import { chatIsActive, getChat, type Chat } from './db.js';
+import { chatIsActive, getChat, setChatPrincipalEmail, type Chat } from './db.js';
 import {
   chatIsPlaced,
   chatMatterIds,
@@ -381,11 +381,33 @@ export async function bookableCalendar(value: unknown): Promise<string> {
   return entry.id;
 }
 const handoff: ActionAnswer = async (content, session, requestId) => {
-  assertFields(content, ['chat', 'message', 'matter', 'files', 'calendar', 'people', 'principal_message', 'job']);
+  assertFields(content, [
+    'chat',
+    'message',
+    'matter',
+    'files',
+    'calendar',
+    'people',
+    'principal_email',
+    'principal_message',
+    'job',
+  ]);
   const chatId = targetId(content);
   const message = textOf(content.message, 'message', MAX_MESSAGE);
   if (content.job !== undefined && typeof content.job !== 'boolean') throw invalidArgs('job must be true or false.');
   const people = peopleOf(content.people);
+  let principalEmail: string | undefined;
+  if (content.principal_email !== undefined) {
+    if (typeof content.principal_email !== 'string') throw invalidArgs('principal_email must be an email address.');
+    const normalized = normalizePrincipalEmail(content.principal_email);
+    if (!normalized) throw invalidArgs('principal_email must be a valid email address.');
+    const principal = await loadPrincipalRecognizer();
+    const matched = principal.listed.find((address) => address.toLowerCase() === normalized);
+    if (!matched) {
+      throw invalidArgs('principal_email must be one of the principal’s configured email addresses.');
+    }
+    principalEmail = matched;
+  }
   const targetGroup = await getMessagingGroup(chatId);
   if (targetGroup?.channel_type === 'whatsapp') {
     const adapter = getChannelAdapterExact(targetGroup.instance ?? targetGroup.channel_type);
@@ -426,6 +448,27 @@ const handoff: ActionAnswer = async (content, session, requestId) => {
     if (!check.allowed && principalMessage === undefined) throw forbidden(`Nothing was handed over: ${check.reason}`);
     await checkHandoffLinks(texts, members, people);
     const calendar = content.calendar === undefined ? undefined : await bookableCalendar(content.calendar);
+    if (principalEmail !== undefined && chat.state === 'job' && (await getDb().hasTable('gws_ea_job_folders'))) {
+      const pinnedFolder = await getDb().get<{
+        principal_email: string | null;
+        principal_permission_id: string | null;
+        state: string;
+      }>(
+        'SELECT principal_email, principal_permission_id, state FROM gws_ea_job_folders WHERE agent_group_id=?',
+        chat.serving_agent_group_id,
+      );
+      if (
+        pinnedFolder &&
+        pinnedFolder.state !== 'legacy' &&
+        pinnedFolder.principal_permission_id !== null &&
+        pinnedFolder.principal_email !== null &&
+        pinnedFolder.principal_email.toLowerCase() !== principalEmail.toLowerCase()
+      ) {
+        throw forbidden(
+          `This job’s Drive folder is already granted to ${pinnedFolder.principal_email}; principal_email cannot be switched to ${principalEmail}.`,
+        );
+      }
+    }
     const move =
       content.job === true && chat.state !== 'moving' && chat.state !== 'job' ? await prepareChatMove(chat) : undefined;
     await getDb().transaction(async () => {
@@ -439,6 +482,7 @@ const handoff: ActionAnswer = async (content, session, requestId) => {
         await setLinkHandler({ kind: 'chat', reference: chatId }, chat.serving_agent_group_id);
       }
       if (calendar !== undefined) await setChatCalendar(chatId, calendar);
+      if (principalEmail !== undefined) await setChatPrincipalEmail(chatId, principalEmail);
       for (const person of people) await setChatMemberEmail(chatId, person.member, person.email, 'main');
       await recordChatHandoff(
         {

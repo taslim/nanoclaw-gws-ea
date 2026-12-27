@@ -27,7 +27,7 @@ import { getJobAgent, listJobAgents } from './jobs.js';
 import { chatAgentsMigration } from './migration.js';
 import { retireJobAgent } from './retire.js';
 import { JOB_DOCUMENT_ACTIONS } from './docs.js';
-import { jobDocumentsMigration } from './docs-migration.js';
+import { jobDocumentsMigration, jobFilesMigration } from './docs-migration.js';
 import { getChat } from '../gws-ea-chats/db.js';
 
 export { ensureExternalChatGroup } from './external-chat.js';
@@ -49,6 +49,7 @@ export {
 
 registerMigration(chatAgentsMigration);
 registerMigration(jobDocumentsMigration);
+registerMigration(jobFilesMigration);
 for (const [action, handler, guard] of JOB_DOCUMENT_ACTIONS) registerDeliveryAction(action, handler, guard);
 
 async function kind(group: string): Promise<'external-chat' | 'job' | undefined> {

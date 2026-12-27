@@ -15,6 +15,7 @@ import { getRegisteredMigrations, runMigrations, type Migration } from '../../db
 import '../index.js';
 
 const HOME_FOLDER = 'module:gws-ea-workspace:home-folder';
+const JOBS_ROOT = 'module:gws-ea-workspace:jobs-root';
 const AT = '2026-10-09T09:00:00.000Z';
 
 /** The banned constructs of `src/db/migrations/portability.test.ts`, which covers built-in migrations only. */
@@ -64,12 +65,12 @@ function schemaOf(db: DbDriver): SchemaEntry[] {
 }
 
 describe('the workspace migrations', () => {
-  it("are one, for the home folder, after the modules it loads behind and before the inbox's", () => {
-    expect(workspaceMigrations().map((migration) => migration.name)).toEqual([HOME_FOLDER]);
+  it("are for the home folder and jobs root, after the modules they load behind and before the inbox's", () => {
+    expect(workspaceMigrations().map((migration) => migration.name)).toEqual([HOME_FOLDER, JOBS_ROOT]);
     const names = getRegisteredMigrations().map((migration) => migration.name);
     const earlier = names.filter((name) => /^module:gws-ea-(profile|privacy|people|notices):/u.test(name));
     for (const name of earlier) expect(names.indexOf(name)).toBeLessThan(names.indexOf(HOME_FOLDER));
-    expect(names.indexOf(HOME_FOLDER)).toBeLessThan(names.indexOf('module:gws-ea-inbox:create-inbox'));
+    expect(names.indexOf(JOBS_ROOT)).toBeLessThan(names.indexOf('module:gws-ea-inbox:create-inbox'));
   });
 
   it('are portable: async, and free of every banned construct', () => {
@@ -92,7 +93,14 @@ describe('the workspace migrations', () => {
   it('start with one empty folder row and no grants', async () => {
     const db = await freshInstall();
     expect(await db.all('SELECT * FROM gws_ea_workspace_folder')).toEqual([
-      { singleton: 1, folder_id: null, told_folder_id: null, address_list: null, updated_at: null },
+      {
+        singleton: 1,
+        folder_id: null,
+        told_folder_id: null,
+        address_list: null,
+        updated_at: null,
+        jobs_root_folder_id: null,
+      },
     ]);
     expect(await db.all('SELECT * FROM gws_ea_workspace_grants')).toEqual([]);
   });

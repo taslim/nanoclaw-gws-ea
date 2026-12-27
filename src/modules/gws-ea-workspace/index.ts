@@ -28,9 +28,10 @@ import { knownMainAgentGroupId } from '../gws-ea-profile/db.js';
 import { writeNoteForMain } from '../gws-ea-profile/main-note.js';
 import { createDriveApi } from './drive-api.js';
 import { createHomeFolder, type HomeFolder } from './home-folder.js';
-import { gwsEaWorkspaceHomeFolderMigration } from './migration.js';
+import { gwsEaWorkspaceHomeFolderMigration, gwsEaWorkspaceJobsRootMigration } from './migration.js';
 
 registerMigration(gwsEaWorkspaceHomeFolderMigration);
+registerMigration(gwsEaWorkspaceJobsRootMigration);
 
 export const HOME_FOLDER_ENV = 'GWS_EA_HOME_FOLDER_ID';
 

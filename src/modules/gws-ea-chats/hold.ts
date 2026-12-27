@@ -123,7 +123,7 @@ async function closeChat(chatId: string, state: 'declined' | 'detached'): Promis
     if (await db.hasTable('gws_ea_chat_handoffs')) {
       await db.run('DELETE FROM gws_ea_chat_handoffs WHERE messaging_group_id = ?', chatId);
       await db.run(
-        'UPDATE gws_ea_chats SET calendar_id = NULL, placed_nowhere = 0 WHERE messaging_group_id = ?',
+        'UPDATE gws_ea_chats SET calendar_id = NULL, principal_email = NULL, placed_nowhere = 0 WHERE messaging_group_id = ?',
         chatId,
       );
     }
