@@ -74,6 +74,7 @@ interface FakeForm {
   isPublished: boolean;
   isAcceptingResponses: boolean;
   revision: number;
+  omitRevisionId?: boolean;
   items: FakeFormItem[];
   responses: Array<Record<string, unknown>>;
 }
@@ -99,6 +100,7 @@ let failNextBatchUpdate: { status: number; message: string } | null = null;
 let loseBatchUpdateResponse = false;
 let failFetchGroupMembers = false;
 let onBeforeSetPublishSettings: ((form: FakeForm) => void) | null = null;
+let failUnpublishWith: { status: number; message: string } | null = null;
 let formsMap: Map<string, FakeForm>;
 let formAppProperties: Map<string, Record<string, string>>;
 let formParents: Map<string, string[]>;
@@ -167,7 +169,7 @@ function refused(frame: ResponseFrame): string {
 function serializeForm(form: FakeForm): Record<string, unknown> {
   return {
     formId: form.formId,
-    revisionId: `frev-${form.revision}`,
+    ...(form.omitRevisionId === true ? {} : { revisionId: `frev-${form.revision}` }),
     responderUri: form.responderUri,
     ...(form.linkedSheetId === undefined ? {} : { linkedSheetId: form.linkedSheetId }),
     info: {
@@ -283,6 +285,7 @@ beforeEach(async () => {
   loseBatchUpdateResponse = false;
   failFetchGroupMembers = false;
   onBeforeSetPublishSettings = null;
+  failUnpublishWith = null;
   formsMap = new Map();
   formAppProperties = new Map();
   formParents = new Map();
@@ -441,6 +444,11 @@ beforeEach(async () => {
           const ps = (
             body?.publishSettings as { publishState?: { isPublished: boolean; isAcceptingResponses: boolean } }
           )?.publishState;
+          if (ps?.isPublished === false && failUnpublishWith !== null) {
+            const failure = failUnpublishWith;
+            failUnpublishWith = null;
+            return Response.json({ error: { message: failure.message } }, { status: failure.status });
+          }
           if (ps) {
             form.isPublished = ps.isPublished;
             form.isAcceptingResponses = ps.isAcceptingResponses;
@@ -1579,6 +1587,65 @@ it('re-checks revision and rolls back form_publish when a collaborator injects p
     file,
   );
   expect(fileRow?.had_chat_cleared_content).toBe(1);
+});
+
+it('re-checks post-publish content when revisionId is omitted and reports uncertain state when rollback fails', async () => {
+  await addPrivateValue({ kind: 'address', label: 'home address', value: '456 Secret Ct' });
+
+  // Case 1: Both reads omit revisionId — post-publish safety check must still run and roll back.
+  const noRevCreated = accepted(await runAction(job, 'form_create', { title: 'Omitted Revision Form' }));
+  const noRevFile = String(noRevCreated.file);
+  formsMap.get(noRevFile)!.omitRevisionId = true;
+  onBeforeSetPublishSettings = (form) => {
+    form.description = 'Meet at 456 Secret Ct';
+  };
+  const noRevRes = await runAction(
+    job,
+    'form_publish',
+    {
+      file: noRevFile,
+      is_published: true,
+      is_accepting_responses: true,
+      public_responders: true,
+    },
+    'publish-no-rev-check',
+  );
+  expect(refused(noRevRes)).toMatch(/not written or shared/iu);
+  expect(formsMap.get(noRevFile)!.isPublished).toBe(false);
+  expect((await drive.listPermissions(noRevFile)).some((p) => p.type === 'anyone')).toBe(false);
+
+  // Case 2: Post-publish safety fails AND rollback to unpublished fails — must report uncertain state.
+  const rollbackFailCreated = accepted(await runAction(job, 'form_create', { title: 'Rollback Fail Form' }));
+  const rollbackFailFile = String(rollbackFailCreated.file);
+  const rollbackReqId = 'publish-rollback-fail-1';
+  onBeforeSetPublishSettings = (form) => {
+    form.description = 'Meet at 456 Secret Ct';
+    form.revision += 1;
+  };
+  failUnpublishWith = { status: 503, message: 'Service unavailable' };
+
+  const rollbackFailRes = await runAction(
+    job,
+    'form_publish',
+    {
+      file: rollbackFailFile,
+      is_published: true,
+      is_accepting_responses: true,
+      public_responders: true,
+    },
+    rollbackReqId,
+  );
+  expect(refused(rollbackFailRes)).toMatch(/rollback to unpublished failed; the form may still be published/iu);
+  // Public responder permission was still never granted
+  expect((await drive.listPermissions(rollbackFailFile)).some((p) => p.type === 'anyone')).toBe(false);
+  // Form remains published in fake Google because unpublish failed, and request row is marked uncertain
+  expect(formsMap.get(rollbackFailFile)!.isPublished).toBe(true);
+  const uncertainRow = await getDb().get<{ state: string }>(
+    'SELECT state FROM gws_ea_job_file_requests WHERE session_id=? AND request_id=?',
+    job.id,
+    rollbackReqId,
+  );
+  expect(uncertainRow?.state).toBe('uncertain');
 });
 
 it('reads paginated form responses with question title mapping and untrusted framing on owned forms only', async () => {

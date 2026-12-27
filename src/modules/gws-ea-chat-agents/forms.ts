@@ -597,12 +597,13 @@ async function trashCreatedFormBestEffort(file: string): Promise<void> {
   }
 }
 
-async function rollbackPublishBestEffort(file: string): Promise<void> {
+async function rollbackPublishBestEffort(file: string): Promise<boolean> {
   try {
     await forms.setPublishSettings(file, { isPublished: false, isAcceptingResponses: false });
-    // eslint-disable-next-line no-catch-all/no-catch-all -- Best-effort rollback after a post-publish safety refusal must preserve the primary error.
+    return true;
+    // eslint-disable-next-line no-catch-all/no-catch-all -- Rollback failure is surfaced explicitly as an uncertain publication state.
   } catch {
-    return;
+    return false;
   }
 }
 
@@ -1161,7 +1162,14 @@ const formPublish: ActionAnswer = async (content, session, requestId) => {
       try {
         [afterForm, afterComments] = await Promise.all([forms.read(file), drive.listComments(file)]);
       } catch (error) {
-        await rollbackPublishBestEffort(file);
+        const rolledBack = await rollbackPublishBestEffort(file);
+        if (!rolledBack) {
+          await markRequestUncertain(session, requestId, file);
+          throw new Error(
+            'The form could not be verified after publishing, and automatic rollback to unpublished failed; the form may still be published. Use form_read or form_publish with is_published: false to verify and contain it.',
+            { cause: error },
+          );
+        }
         if (error instanceof GoogleApiError && (error.retryable || isDriveRateLimit(error))) {
           await markRequestUncertain(session, requestId, file);
           throw new Error(
@@ -1177,7 +1185,12 @@ const formPublish: ActionAnswer = async (content, session, requestId) => {
       const commentsChanged =
         afterCommentTexts.length !== beforeCommentTexts.length ||
         afterCommentTexts.some((text, idx) => text !== beforeCommentTexts[idx]);
-      if (afterForm.revisionId !== liveForm.revisionId || commentsChanged) {
+      const revisionMissing =
+        afterForm.revisionId === undefined ||
+        afterForm.revisionId === '' ||
+        liveForm.revisionId === undefined ||
+        liveForm.revisionId === '';
+      if (revisionMissing || afterForm.revisionId !== liveForm.revisionId || commentsChanged) {
         const afterSnapshotTexts = [...formSafetyTexts(afterForm), ...afterCommentTexts];
         try {
           await markIfPriorContentPrivate(file, afterSnapshotTexts);
@@ -1191,7 +1204,14 @@ const formPublish: ActionAnswer = async (content, session, requestId) => {
           });
           if (postSafety.usedChatClearance) await markFileChatClearedHistory(file);
         } catch (error) {
-          await rollbackPublishBestEffort(file);
+          const rolledBack = await rollbackPublishBestEffort(file);
+          if (!rolledBack) {
+            await markRequestUncertain(session, requestId, file);
+            throw new Error(
+              'The form changed during publishing and failed the privacy check, and automatic rollback to unpublished failed; the form may still be published. Use form_read or form_publish with is_published: false to verify and contain it.',
+              { cause: error },
+            );
+          }
           await deleteUnsettledRequest(session, requestId);
           throw error;
         }
