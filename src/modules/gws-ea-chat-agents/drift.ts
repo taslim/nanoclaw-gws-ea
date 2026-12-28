@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { AnchoredDir } from '../../anchored-dir.js';
-import { getGroupCapabilities, parseStoredCapabilities } from '../../capabilities.js';
+import { getGroupCapabilities, MCP_SERVERS_CAPABILITY, parseStoredCapabilities } from '../../capabilities.js';
 import { GROUPS_DIR } from '../../config.js';
 import { parseSkillSelection } from '../../container-config.js';
 import { getAgentGroup } from '../../db/agent-groups.js';
@@ -13,6 +14,7 @@ import { hasBrowserAccess } from '../gws-ea-browser/access.js';
 import { sealedGatewayDrift } from '../gws-ea-sealed-gateway/gateway.js';
 import { mayObtainPrincipalPage, PRINCIPAL_PAGES_CAPABILITY } from '../gws-ea-web/page-link.js';
 import { CHAT_AGENT } from './gateway.js';
+import { expectedJobMcpServers, listJobOperatorSecretIds } from './operator-grants.js';
 import {
   CHAT_SHARED_SKILLS,
   EXTERNAL_CHAT_CAPABILITIES,
@@ -101,20 +103,47 @@ export async function chatAgentDrift(
   if (!group || !config) return ['its agent group or container configuration is missing'];
   const baseline = kind === 'external-chat' ? EXTERNAL_CHAT_CAPABILITIES : JOB_CHAT_CAPABILITIES;
   const problems: string[] = [];
+  const expectedMcpServers = kind === 'job' ? await expectedJobMcpServers(groupId) : {};
+  const hasMcpGrants = kind === 'job' && Object.keys(expectedMcpServers).length > 0;
+  const extraSecretIds = kind === 'job' ? await listJobOperatorSecretIds(groupId) : [];
+
   const stored = parseStoredCapabilities(config.capabilities, group.name);
   const granted = kind === 'job' && stored !== 'all' && stored.includes('browser-delegate');
-  const storedBaseline = [...baseline, ...(granted ? ['browser-delegate'] : [])];
+  const storedBaseline = [
+    ...baseline,
+    ...(granted ? ['browser-delegate'] : []),
+    ...(hasMcpGrants ? [MCP_SERVERS_CAPABILITY] : []),
+  ];
   if (stored === 'all' || !sameKeys(stored, storedBaseline))
     problems.push('its stored capabilities differ from the release');
   const expected = [
     ...baseline,
     ...(kind === 'job' && (await hasBrowserAccess(groupId)) ? ['browser-delegate', 'browser-purchase-outcome'] : []),
     ...(kind === 'job' && (await mayObtainPrincipalPage(groupId)) ? [PRINCIPAL_PAGES_CAPABILITY] : []),
+    ...(hasMcpGrants ? [MCP_SERVERS_CAPABILITY] : []),
   ];
   if (!sameKeys([...(await getGroupCapabilities(groupId))], expected))
     problems.push('its effective capabilities differ from its authorized grants');
   if (config.cli_scope !== 'disabled') problems.push('its CLI is not disabled');
-  if (carries(config.mcp_servers, 'object')) problems.push('it carries MCP servers');
+  if (!hasMcpGrants) {
+    if (carries(config.mcp_servers, 'object')) problems.push('it carries MCP servers');
+  } else {
+    let parsedServers: unknown;
+    try {
+      parsedServers = JSON.parse(config.mcp_servers);
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      parsedServers = undefined;
+    }
+    if (
+      typeof parsedServers !== 'object' ||
+      parsedServers === null ||
+      Array.isArray(parsedServers) ||
+      !isDeepStrictEqual(parsedServers, expectedMcpServers)
+    ) {
+      problems.push('its MCP servers differ from its authorized operator grants');
+    }
+  }
   if (carries(config.packages_apt, 'array') || carries(config.packages_npm, 'array'))
     problems.push('it carries extra packages');
   if (carries(config.additional_mounts, 'array')) problems.push('it carries extra mounts');
@@ -133,6 +162,8 @@ export async function chatAgentDrift(
     )
       problems.push(`its provider ${provider} does not isolate session state`);
   }
-  problems.push(...(await sealedGatewayDrift(groupId, CHAT_AGENT)));
+  problems.push(
+    ...(await sealedGatewayDrift(groupId, CHAT_AGENT, extraSecretIds.length > 0 ? { extraSecretIds } : undefined)),
+  );
   return problems;
 }

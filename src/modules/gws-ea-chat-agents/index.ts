@@ -20,11 +20,18 @@ import { registerGuidance } from '../gws-ea-profile/guidance.js';
 import { escapeMarkdownInline } from '../gws-ea-profile/markdown.js';
 import { chatAgentDrift } from './drift.js';
 import { ensureExternalChatGroup, reconcileChatShape } from './external-chat.js';
-import { reconcileSealedGateway } from '../gws-ea-sealed-gateway/gateway.js';
-import { CHAT_AGENT, retiredChatGatewayDrift } from './gateway.js';
+import { retiredChatGatewayDrift } from './gateway.js';
 import { safeErrorMessage } from '../../gws-ea/redact.js';
 import { getJobAgent, listJobAgents } from './jobs.js';
 import { chatAgentsMigration } from './migration.js';
+import { jobOperatorGrantsMigration } from './operator-grants-migration.js';
+import {
+  listJobOperatorMcpGrants,
+  listJobOperatorSecretIds,
+  listJobsNeedingGatewayRepair,
+  markJobGatewayRepairNeeded,
+  reconcileJobGateway,
+} from './operator-grants.js';
 import { retireJobAgent } from './retire.js';
 import { JOB_DOCUMENT_ACTIONS } from './docs.js';
 import { JOB_SHEET_ACTIONS } from './sheets.js';
@@ -44,6 +51,20 @@ export {
 } from './jobs.js';
 export { retireJobAgent } from './retire.js';
 export {
+  getJobOperatorGrants,
+  grantJobOperatorMcpServer,
+  grantJobOperatorSecret,
+  listJobOperatorMcpGrants,
+  listJobOperatorSecretIds,
+  reconcileJobGateway,
+  revokeAllJobOperatorSecrets,
+  revokeJobOperatorMcpServer,
+  revokeJobOperatorSecret,
+  type GrantJobMcpInput,
+  type JobOperatorGrants,
+  type JobOperatorMcpGrant,
+} from './operator-grants.js';
+export {
   EXTERNAL_CHAT_CAPABILITIES,
   JOB_CHAT_CAPABILITIES,
   CHAT_TOOLS_CAPABILITY,
@@ -53,6 +74,7 @@ export {
 registerMigration(chatAgentsMigration);
 registerMigration(jobDocumentsMigration);
 registerMigration(jobFilesMigration);
+registerMigration(jobOperatorGrantsMigration);
 for (const [action, handler, guard] of [
   ...JOB_DOCUMENT_ACTIONS,
   ...JOB_SHEET_ACTIONS,
@@ -66,6 +88,25 @@ async function kind(group: string): Promise<'external-chat' | 'job' | undefined>
   return (await getJobAgent(group)) ? 'job' : undefined;
 }
 
+const gatewaySync = retriedWork('Job agent gateway grants not synced');
+
+async function syncOneJobGateway(agentGroupId: string): Promise<void> {
+  try {
+    await reconcileJobGateway(agentGroupId);
+    gatewaySync.over(agentGroupId);
+    // eslint-disable-next-line no-catch-all/no-catch-all -- isolate one job's gateway failure so peer jobs and host startup continue; admission stays closed until synced.
+  } catch (error) {
+    await markJobGatewayRepairNeeded(agentGroupId);
+    failedUnlessGatewayClosed(gatewaySync, agentGroupId, { agentGroupId, error });
+  }
+}
+
+export async function reconcilePendingJobGateways(): Promise<void> {
+  for (const agentGroupId of await listJobsNeedingGatewayRepair()) {
+    await syncOneJobGateway(agentGroupId);
+  }
+}
+
 export async function reconcileChatAgents(): Promise<void> {
   const external = await ensureExternalChatGroup();
   await reconcileChatShape(external, 'external-chat');
@@ -74,13 +115,13 @@ export async function reconcileChatAgents(): Promise<void> {
     if (job.state === 'retired' || job.state === 'retiring') continue;
     await reconcileChatShape(job.agent_group_id, 'job');
     if (job.state === 'creating' && (await getChat(job.messaging_group_id))?.state === 'moving') continue;
-    await reconcileSealedGateway(job.agent_group_id, CHAT_AGENT);
+    await syncOneJobGateway(job.agent_group_id);
   }
 }
 
 const retirement = retriedWork('Job agent not retired');
 
-/** Each chat lifecycle sweep re-runs this, so a retirement that failed or met a held instance lock resumes. */
+/** Each chat lifecycle sweep re-runs this, so a retirement or gateway repair that failed resumes. */
 export async function resumeRetiringJobAgents(): Promise<void> {
   for (const job of await listJobAgents()) {
     if (job.state === 'retired') continue;
@@ -96,6 +137,7 @@ export async function resumeRetiringJobAgents(): Promise<void> {
     try {
       await retireJobAgent(job.agent_group_id);
       retirement.over(job.agent_group_id);
+      gatewaySync.over(job.agent_group_id);
       // eslint-disable-next-line no-catch-all/no-catch-all -- retiring jobs retain their pending state; one failed cleanup must not starve its peers.
     } catch (error) {
       if (error instanceof GwsEaError && error.code === 'instance_busy')
@@ -103,6 +145,7 @@ export async function resumeRetiringJobAgents(): Promise<void> {
       else failedUnlessGatewayClosed(retirement, job.agent_group_id, { agentGroupId: job.agent_group_id, error });
     }
   }
+  await reconcilePendingJobGateways();
 }
 
 // As with external-email, creating the chat agents needs no published main: a new
@@ -184,10 +227,29 @@ register({
           : { status: 'degraded' as const, reason: 'External-chat has not been created.' }),
       },
       jobs: await Promise.all(
-        (await listJobAgents()).map(async (job) => ({
-          ...job,
-          health: await health(job.agent_group_id, job.state === 'retired'),
-        })),
+        (await listJobAgents()).map(async (job) => {
+          try {
+            const [jobHealth, mcpGrants, secretIds] = await Promise.all([
+              health(job.agent_group_id, job.state === 'retired'),
+              job.state === 'retired' ? Promise.resolve([]) : listJobOperatorMcpGrants(job.agent_group_id),
+              job.state === 'retired' ? Promise.resolve([]) : listJobOperatorSecretIds(job.agent_group_id),
+            ]);
+            return {
+              ...job,
+              health: jobHealth,
+              operator_mcp_servers: mcpGrants.map((grant) => grant.server_name),
+              operator_secret_count: secretIds.length,
+            };
+            // eslint-disable-next-line no-catch-all/no-catch-all -- Each unavailable observation belongs to this job, not the whole report.
+          } catch (error) {
+            return {
+              ...job,
+              health: { status: 'unknown' as const, reason: safeErrorMessage(error) },
+              operator_mcp_servers: [] as string[],
+              operator_secret_count: 0,
+            };
+          }
+        }),
       ),
     };
   },

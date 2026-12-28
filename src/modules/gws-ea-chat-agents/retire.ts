@@ -6,6 +6,7 @@ import { writeDestinations } from '../agent-to-agent/write-destinations.js';
 import { reconcileBrowserGroup } from '../gws-ea-browser/reconcile.js';
 import { retireChatGateway } from './gateway.js';
 import { getJobAgent } from './jobs.js';
+import { clearJobOperatorGrants, withJobGatewayLock } from './operator-grants.js';
 
 async function revokeBrowser(): Promise<void> {
   // The durable retiring state closes the grant before edges and errands reconcile.
@@ -22,7 +23,10 @@ export async function retireJobAgent(group: string): Promise<void> {
     group,
   );
   await revokeBrowser();
-  await retireChatGateway(group);
+  await withJobGatewayLock(group, async () => {
+    await clearJobOperatorGrants(group);
+    await retireChatGateway(group);
+  });
   const peers = await getDb().transaction(async () => {
     const row = await getJobAgent(group);
     const saved: unknown = JSON.parse(row?.retirement_peer_ids_json ?? '[]');

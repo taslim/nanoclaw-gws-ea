@@ -1133,6 +1133,16 @@ describe('status', () => {
                 messaging_group_id: 'chat-d',
                 state: 'active',
                 health: { status: 'ok', reason: null },
+                operator_mcp_servers: ['github'],
+                operator_secret_count: 1,
+              },
+              {
+                agent_group_id: 'job-e',
+                messaging_group_id: 'chat-e',
+                state: 'active',
+                health: { status: 'degraded', reason: '1 granted gateway secret is missing' },
+                operator_mcp_servers: ['github'],
+                operator_secret_count: 1,
               },
             ],
           };
@@ -1147,12 +1157,19 @@ describe('status', () => {
     expect(observed.status.probes.external_chat).toMatchObject({ status: 'ok', agent_group_id: 'ag-external-chat' });
     expect(observed.status.probes.job_agents).toMatchObject({
       status: 'degraded',
-      count: 4,
+      count: 5,
       jobs: [
-        { agent_group_id: 'job-a', status: 'degraded' },
-        { agent_group_id: 'job-b', status: 'unknown' },
-        { agent_group_id: 'job-c', status: 'unknown' },
-        { agent_group_id: 'job-d', status: 'ok' },
+        { agent_group_id: 'job-a', status: 'degraded', operator_mcp_servers: [], operator_secret_count: 0 },
+        { agent_group_id: 'job-b', status: 'unknown', operator_mcp_servers: [], operator_secret_count: 0 },
+        { agent_group_id: 'job-c', status: 'unknown', operator_mcp_servers: [], operator_secret_count: 0 },
+        { agent_group_id: 'job-d', status: 'ok', operator_mcp_servers: ['github'], operator_secret_count: 1 },
+        {
+          agent_group_id: 'job-e',
+          status: 'degraded',
+          reason: '1 granted gateway secret is missing',
+          operator_mcp_servers: ['github'],
+          operator_secret_count: 1,
+        },
       ],
     });
     expect(observed.status.probes.external_email).toMatchObject({ status: 'ok' });

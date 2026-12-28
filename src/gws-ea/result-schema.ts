@@ -102,6 +102,8 @@ const probes = object({
           agent_group_id: nullable(text),
           messaging_group_id: nullable(text),
           state: nullable(text),
+          operator_mcp_servers: array(text),
+          operator_secret_count: count,
         }),
       ),
     ),
