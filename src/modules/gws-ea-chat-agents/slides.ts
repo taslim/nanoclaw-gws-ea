@@ -659,7 +659,7 @@ const create: ActionAnswer = async (content, session, requestId) => {
 
   if (!previous || replacementRequests.length > 0) {
     if (templateFile !== undefined) {
-      await requireJobWorkspaceFile(drive, templateFile, session.agent_group_id, 'slide');
+      if (!previous) await requireJobWorkspaceFile(drive, templateFile, session.agent_group_id, 'slide');
       await refreshChatMembership(chat.messaging_group_id);
     } else if (!previous) {
       await refreshForWrite([title], chat.messaging_group_id);

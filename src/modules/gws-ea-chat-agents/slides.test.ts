@@ -1790,7 +1790,7 @@ it('keeps thumbnail count separate from PDF export count (M4), checks duplicated
       { objectId: 'rb-1', notesText: '\n', elements: [{ objectId: 'rbe-1', kind: 'shape', text: 'Hi {{x}}\n' }] },
     ],
   });
-  accepted(await request(job, 'workspace_link_file', { file: tmpl }));
+  const tmplLink = accepted(await request(job, 'workspace_link_file', { file: tmpl }));
 
   // First attempt fails with 503 BEFORE batchUpdate mutates the copy (so revision stays rev-1 and revision_id is saved).
   failNextBatchStatus = 503;
@@ -1818,6 +1818,19 @@ it('keeps thumbnail count separate from PDF export count (M4), checks duplicated
       ),
     ),
   ).toContain('applying replacements is unconfirmed');
+
+  // Even if the original template shortcut is removed before recovery completes, replay still finishes the existing copy!
+  drive.trash(String(tmplLink.shortcut_id));
+  loseAnswer(job, 'rec-batch-503');
+  const recoveredCopy = accepted(
+    await request(
+      job,
+      'slides_create',
+      { title: 'Recovery Batch Deck', template_file: tmpl, replacements: { '{{x}}': 'World' } },
+      'rec-batch-503',
+    ),
+  );
+  expect(presentations.get(String(recoveredCopy.file))?.slides[0]?.elements[0]?.text).toBe('Hi World\n');
 });
 
 it('simulates unscoped replacements on master/layout text for privacy in both slides_edit and slides_create', async () => {
