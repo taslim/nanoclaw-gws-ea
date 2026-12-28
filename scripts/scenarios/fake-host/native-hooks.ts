@@ -61,7 +61,10 @@ export function nativeScenarioHooks(
   const agent = fs.realpathSync(path.join(directory, 'agent'));
   const fixture = path.join(directory, 'fixture.json');
   const planning = planningAgentsEnabled(new Set(composition.capabilities)) ? createPlanningRuntime(agent) : undefined;
-  const production = createPreToolUseHook(resolveClaudeCapabilityPolicy(new Set(composition.capabilities)), planning);
+  const production = createPreToolUseHook(resolveClaudeCapabilityPolicy(new Set(composition.capabilities)), {
+    planning,
+    workspaceRoot: agent,
+  });
   const policies: PlannerPolicy[] = [];
   const admitted = new Map<string, PreToolUseHookInput>();
   const callKey = (input: Pick<PreToolUseHookInput, 'agent_id' | 'tool_use_id'>) =>

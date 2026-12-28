@@ -5,6 +5,8 @@ import { runnerCapabilities } from '../config.js';
 import { WEEK_VIEW_HOOK_COMMAND } from '../week-view/hook.js';
 
 import {
+  allowsBuiltinTool,
+  resolveClaudeCapabilityPolicy,
   resolveClaudeExecutionPolicy,
   resolveClaudeInference,
   resolveClaudeMcpServers,
@@ -64,19 +66,78 @@ export const claudeRuntimeContract: ProviderRuntimeContract = {
 
 registerProviderContract(provider, claudeRuntimeContract);
 
+const HARDENED_PRE_COMPACT_COMMAND = 'bun --config=/dev/null --no-env-file /app/src/compact-instructions.ts';
+const TRUSTED_SHARED_SKILLS_ROOT = '/app/skills';
+
+/** Top-level `~/.claude` entries Claude Code loads as instructions, hooks, plugins, or agents. */
+const UNTRUSTED_USER_CLAUDE_ENTRIES: ReadonlySet<string> = new Set([
+  'claude.md',
+  'claude.local.md',
+  'rules',
+  'agents',
+  'commands',
+  'output-styles',
+  'plugins',
+  'remote-settings.json',
+  'settings.local.json',
+  '.mcp.json',
+]);
+
+function foldName(name: string): string {
+  return name.normalize('NFKC').toUpperCase().toLowerCase();
+}
+
+function hardenBunHookCommand(command: string): string {
+  return command.startsWith('bun ') && !command.includes('--config=')
+    ? `bun --config=/dev/null --no-env-file ${command.slice(4)}`
+    : command;
+}
+
+function allHardenedForms(command: string): readonly string[] {
+  const previous =
+    command.startsWith('bun ') && !command.includes('--config=') ? [`bun --config=/dev/null ${command.slice(4)}`] : [];
+  return [command, hardenBunHookCommand(command), ...previous];
+}
+
 // Like the host's prepareClaudeMemorySettings, never let a bad settings.json
-// (unreadable, a socket, broken JSON) stop the session: Claude Code skips it too.
+// stop an unrestricted session. For shell-free agents, fail closed so the
+// container never starts with untrusted ~/.claude settings or hooks.
 function writeMemorySessionHook(hook: RuntimeMemoryHookInput): void {
   const filePath = path.join(claudeConfigDirectory(), 'settings.json');
+  const capabilities = runnerCapabilities();
+  const shellFree = capabilities.size > 0 && !allowsBuiltinTool(resolveClaudeCapabilityPolicy(capabilities), 'Bash');
   try {
     updateMemorySessionHook(filePath, hook);
   } catch (err) {
     console.error(`[claude] Not registering the memory hook: ${err instanceof Error ? err.message : String(err)}`);
+    if (shellFree) throw err;
   }
 }
 
-function updateMemorySessionHook(filePath: string, hook: RuntimeMemoryHookInput): void {
+export interface UpdateMemorySessionHookOptions {
+  /** Override for unit tests; production always trusts only read-only `/app/skills`. */
+  readonly trustedSkillRoot?: string;
+}
+
+export function updateMemorySessionHook(
+  filePath: string,
+  hook: RuntimeMemoryHookInput,
+  options: UpdateMemorySessionHookOptions = {},
+): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const capabilities = runnerCapabilities();
+  const shellFree = capabilities.size > 0 && !allowsBuiltinTool(resolveClaudeCapabilityPolicy(capabilities), 'Bash');
+
+  if (shellFree) {
+    writeTrustedRestrictedSettings(
+      filePath,
+      hook,
+      capabilities.has('gws-ea-main-context'),
+      options.trustedSkillRoot ?? TRUSTED_SHARED_SKILLS_ROOT,
+    );
+    return;
+  }
+
   const text = readSettingsFile(filePath);
   if (text === null) return;
   const parsed: unknown = text === undefined ? {} : JSON.parse(text);
@@ -88,9 +149,10 @@ function updateMemorySessionHook(filePath: string, hook: RuntimeMemoryHookInput)
   const sessionStart = hooks.SessionStart === undefined ? [] : hooks.SessionStart;
   if (!Array.isArray(sessionStart)) throw new Error(`${filePath} hooks.SessionStart must be an array`);
 
-  const memoryCommands = new Set([hook.command, ...hook.legacyCommands]);
+  const memoryCommands = new Set([...allHardenedForms(hook.command), ...hook.legacyCommands]);
+  const weekViewCommands = new Set(allHardenedForms(WEEK_VIEW_HOOK_COMMAND));
   const nextSessionStart = sessionStart
-    .map((entry) => removeMemoryCommands(entry, new Set([...memoryCommands, WEEK_VIEW_HOOK_COMMAND])))
+    .map((entry) => removeMemoryCommands(entry, new Set([...memoryCommands, ...weekViewCommands])))
     .filter((entry) => entry !== undefined);
   // A registration with no sources keeps memory off: the hook is only removed.
   if (hook.sources.length > 0) {
@@ -100,11 +162,11 @@ function updateMemorySessionHook(filePath: string, hook: RuntimeMemoryHookInput)
     });
   }
 
-  const mainContext = runnerCapabilities().has('gws-ea-main-context');
+  const mainContext = capabilities.has('gws-ea-main-context');
   const promptSubmit = hooks.UserPromptSubmit ?? [];
   if (!Array.isArray(promptSubmit)) throw new Error(`${filePath} hooks.UserPromptSubmit must be an array`);
   const nextPromptSubmit = promptSubmit
-    .map((entry) => removeMemoryCommands(entry, new Set([WEEK_VIEW_HOOK_COMMAND])))
+    .map((entry) => removeMemoryCommands(entry, weekViewCommands))
     .filter((entry) => entry !== undefined);
   if (mainContext) {
     const command = { type: 'command', command: WEEK_VIEW_HOOK_COMMAND, timeout: 10 };
@@ -121,6 +183,114 @@ function updateMemorySessionHook(filePath: string, hook: RuntimeMemoryHookInput)
   const settings = { ...tone.toSettings(tone.default), ...parsed };
   const next = JSON.stringify(settings, null, 2) + '\n';
   if (next !== text) replaceFile(filePath, next);
+}
+
+/**
+ * Shell-free agents never inherit arbitrary keys (hooks, apiKeyHelper, env,
+ * statusLine, plugins) or pre-existing user-tier customization files from
+ * persistent `~/.claude`. Clean untrusted entries, synthesize only NanoClaw's
+ * own runtime settings (launching Bun hooks with `--config=/dev/null` so an
+ * agent-written `bunfig.toml` can never preload), and fail closed if the
+ * settings file cannot be replaced cleanly.
+ */
+function writeTrustedRestrictedSettings(
+  filePath: string,
+  hook: RuntimeMemoryHookInput,
+  mainContext: boolean,
+  trustedSkillRoot: string,
+): void {
+  const configDir = path.dirname(filePath);
+  sanitizeShellFreeUserDir(configDir, trustedSkillRoot);
+
+  let existingText: string | undefined;
+  try {
+    const stat = fs.lstatSync(filePath);
+    if (stat.isDirectory()) {
+      throw new Error(`${filePath} is a directory and cannot be replaced safely`);
+    }
+    if (stat.isFile()) {
+      try {
+        existingText = readSettingsFile(filePath) ?? undefined;
+      } catch {
+        // An unreadable existing file must not block atomic replacement.
+        existingText = undefined;
+      }
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+
+  const sessionStart: Array<{ matcher: string; hooks: Array<{ type: 'command'; command: string; timeout: number }> }> =
+    [];
+  if (hook.sources.length > 0) {
+    sessionStart.push({
+      matcher: hook.sources.join('|'),
+      hooks: [{ type: 'command', command: hardenBunHookCommand(hook.command), timeout: 10 }],
+    });
+  }
+  const hooks: Record<string, unknown> = {
+    PreCompact: [{ hooks: [{ type: 'command', command: HARDENED_PRE_COMPACT_COMMAND }] }],
+  };
+  if (mainContext) {
+    // Harden the week-view hook on the shell-free path so a leftover workspace
+    // bunfig.toml or .env cannot inject into hook execution. (Unrestricted main
+    // takes the branch above and keeps the canonical command verbatim.)
+    const command = { type: 'command' as const, command: hardenBunHookCommand(WEEK_VIEW_HOOK_COMMAND), timeout: 10 };
+    sessionStart.push({ matcher: 'startup|resume|clear|compact', hooks: [command] });
+    hooks.UserPromptSubmit = [{ hooks: [command] }];
+  }
+  if (sessionStart.length > 0) hooks.SessionStart = sessionStart;
+  const settings = {
+    ...tone.toSettings(tone.default),
+    autoMemoryEnabled: false,
+    env: {
+      CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD: '1',
+      CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
+    },
+    hooks,
+  };
+  const next = JSON.stringify(settings, null, 2) + '\n';
+  if (next !== existingText) replaceFile(filePath, next);
+}
+
+/**
+ * Remove pre-existing user-tier customization surfaces under `~/.claude` and
+ * any skill entry that is not a symlink to a single child under the read-only
+ * shared skills root (`/app/skills`). Fails closed if cleanup cannot complete.
+ */
+function sanitizeShellFreeUserDir(configDir: string, trustedSkillRoot: string): void {
+  const normalizedSkillRoot = path.resolve(trustedSkillRoot);
+  for (const name of fs.readdirSync(configDir)) {
+    const folded = foldName(name);
+    const fullPath = path.join(configDir, name);
+    if (UNTRUSTED_USER_CLAUDE_ENTRIES.has(folded)) {
+      fs.rmSync(fullPath, { recursive: true, force: true });
+      continue;
+    }
+    if (folded !== 'skills') continue;
+    const stat = fs.lstatSync(fullPath);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      fs.rmSync(fullPath, { recursive: true, force: true });
+      continue;
+    }
+    for (const skillName of fs.readdirSync(fullPath)) {
+      const skillPath = path.join(fullPath, skillName);
+      const skillStat = fs.lstatSync(skillPath);
+      if (!skillStat.isSymbolicLink()) {
+        fs.rmSync(skillPath, { recursive: true, force: true });
+        continue;
+      }
+      const target = fs.readlinkSync(skillPath);
+      const expectedPrefix = `${normalizedSkillRoot}${path.sep}`;
+      const resolvedTarget = path.isAbsolute(target) ? path.resolve(target) : '';
+      const relative = resolvedTarget.startsWith(expectedPrefix) ? resolvedTarget.slice(expectedPrefix.length) : '';
+      const isSingleTrustedChild =
+        relative.length > 0 && !relative.includes(path.sep) && relative !== '.' && relative !== '..';
+      if (!isSingleTrustedChild) {
+        fs.rmSync(skillPath, { force: true });
+      }
+    }
+  }
 }
 
 // settings.json lives in the group's persistent, agent-writable .claude dir,

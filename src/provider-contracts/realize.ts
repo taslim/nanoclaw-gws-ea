@@ -107,9 +107,14 @@ export interface ProviderSpawnRealization {
   contribution: import('../providers/provider-container-registry.js').ProviderContainerContribution;
 }
 
+export interface RealizeProviderSpawnOptions {
+  /** True when the group lacks `shell`, so untrusted user-tier Claude customization files are pruned before spawn. */
+  readonly shellFree?: boolean;
+}
+
 /** Realize every-spawn provider surfaces in the order derived from their resources. */
 export async function realizeProviderSpawnSurfaces(
-  _provider: string,
+  provider: string,
   contract: ProviderHostContract,
   agentGroupId: string,
   groupDir: string,
@@ -119,6 +124,7 @@ export async function realizeProviderSpawnSurfaces(
     legacyOverlay: () => Promise<import('../providers/provider-container-registry.js').ProviderContainerContribution>;
     composeProjectDocument: (spec: ProjectDocSpec) => Promise<void>;
   },
+  options: RealizeProviderSpawnOptions = {},
 ): Promise<ProviderSpawnRealization> {
   const volumes = new Map(contract.stateVolumes.map((volume) => [volume.id, volume]));
   const paths = new Map<string, string>();
@@ -131,6 +137,15 @@ export async function realizeProviderSpawnSurfaces(
   for (const volume of contract.stateVolumes) {
     const hostPath = providerStateVolumePath(volume, agentGroupId, sessionDirectory);
     ensureDirectoryWithinRoot(providerStateVolumeRoot(volume, agentGroupId, sessionDirectory), hostPath);
+  }
+
+  if (options.shellFree && provider === 'claude') {
+    const claudeHome = volumes.get('claude-home');
+    if (claudeHome) {
+      const root = providerStateVolumeRoot(claudeHome, agentGroupId, sessionDirectory);
+      const hostPath = providerStateVolumePath(claudeHome, agentGroupId, sessionDirectory);
+      sanitizeShellFreeClaudeState(root, segmentsWithinRoot(root, hostPath), selectedSkills);
+    }
   }
 
   for (const file of contract.files) {
@@ -346,6 +361,107 @@ function skillBackingAnchorRoot(
   const volume = volumes.get(location.volumeId);
   if (!volume) throw new Error(`Provider skill backing references unknown volume '${location.volumeId}'`);
   return providerStateVolumeRoot(volume, agentGroupId, sessionDirectory);
+}
+
+const MAX_CLEANUP_DEPTH = 64;
+const UNTRUSTED_CLAUDE_HOME_ENTRIES: ReadonlySet<string> = new Set([
+  'claude.md',
+  'claude.local.md',
+  'rules',
+  'agents',
+  'commands',
+  'output-styles',
+  'plugins',
+  'remote-settings.json',
+  'settings.local.json',
+  '.mcp.json',
+]);
+
+function foldEntryName(name: string): string {
+  return name.normalize('NFKC').toUpperCase().toLowerCase();
+}
+
+function removeAnchoredEntry(dir: AnchoredDir, name: string, depth: number): void {
+  if (depth > MAX_CLEANUP_DEPTH) throw new Error('Directory tree too deep to clean safely');
+  let stat: fs.Stats;
+  try {
+    stat = dir.lstat(name);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw err;
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    dir.unlink(name);
+    return;
+  }
+  const child = dir.openDir(name);
+  if (child) {
+    try {
+      for (const entry of child.entries()) removeAnchoredEntry(child, entry, depth + 1);
+    } finally {
+      child.close();
+    }
+  }
+  dir.rmdir(name);
+}
+
+/**
+ * Before spawning a shell-free Claude container, prune user-tier customization
+ * files (`CLAUDE.md`, `rules/`, `agents/`, `commands/`, `output-styles/`,
+ * `plugins/`, `settings.local.json`, `.mcp.json`) and any entry under `skills/`
+ * that is not a symlink to `/app/skills/<selected>` so pre-existing writable
+ * state cannot execute hooks or inject instructions. Every operation stays
+ * anchored by descriptor so a container-planted symlink is never followed.
+ */
+export function sanitizeShellFreeClaudeState(
+  anchorRoot: string,
+  claudeSegments: readonly string[],
+  selectedSkills: readonly string[],
+): void {
+  const claudeDir = AnchoredDir.open(anchorRoot, claudeSegments, true);
+  if (!claudeDir) return;
+  try {
+    const desired = new Set(selectedSkills);
+    for (const name of claudeDir.entries()) {
+      const folded = foldEntryName(name);
+      if (UNTRUSTED_CLAUDE_HOME_ENTRIES.has(folded)) {
+        removeAnchoredEntry(claudeDir, name, 0);
+        continue;
+      }
+      if (folded !== 'skills') continue;
+      let stat: fs.Stats;
+      try {
+        stat = claudeDir.lstat(name);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw err;
+      }
+      if (stat.isSymbolicLink() || !stat.isDirectory()) {
+        removeAnchoredEntry(claudeDir, name, 0);
+        continue;
+      }
+      const skillsDir = claudeDir.openDir(name);
+      if (!skillsDir) continue;
+      try {
+        for (const skill of skillsDir.entries()) {
+          let skillStat: fs.Stats;
+          try {
+            skillStat = skillsDir.lstat(skill);
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+            throw err;
+          }
+          const validSharedLink =
+            skillStat.isSymbolicLink() && desired.has(skill) && skillsDir.readlink(skill) === `/app/skills/${skill}`;
+          if (!validSharedLink) removeAnchoredEntry(skillsDir, skill, 0);
+        }
+      } finally {
+        skillsDir.close();
+      }
+    }
+  } finally {
+    claudeDir.close();
+  }
 }
 
 /**

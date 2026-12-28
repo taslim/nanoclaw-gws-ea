@@ -78,7 +78,7 @@ describe('spec realization', () => {
     expect(args.slice(args.indexOf('nanoclaw-agent:spike-p0'))).toEqual([
       'nanoclaw-agent:spike-p0',
       '-c',
-      'exec bun run /app/src/index.ts',
+      'cd /app && exec bun --config=/dev/null run /app/src/index.ts',
     ]);
   });
 

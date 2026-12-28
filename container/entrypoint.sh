@@ -13,4 +13,4 @@ set -e
 
 cat > /tmp/input.json
 
-exec bun run /app/src/index.ts < /tmp/input.json
+cd /app && exec bun --config=/dev/null run /app/src/index.ts < /tmp/input.json

@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 
 import { query as sdkQuery, type HookCallback, type PreCompactHookInput } from '@anthropic-ai/claude-agent-sdk';
 
@@ -48,6 +50,7 @@ import {
   saveRefusalRecovery,
   type PendingRefusalRecovery,
 } from './claude-refusal.js';
+import { checkRestrictedWritePath, isFileWriteBuiltinTool } from './claude-write-guard.js';
 import { registerProvider } from './provider-registry.js';
 import type {
   AgentProvider,
@@ -176,8 +179,10 @@ const SUBAGENT_DENIED_TOOLS: ReadonlySet<string> = new Set(
   ),
 );
 
-function allowsTool(policy: ClaudeCapabilityPolicy, toolName: string): boolean {
-  return toolName.startsWith('mcp__') ? allowsMcpTool(policy, toolName) : allowsBuiltinTool(policy, toolName);
+function allowsTool(policy: ClaudeCapabilityPolicy, toolName: string, allowedMcpPrefixes?: readonly string[]): boolean {
+  return toolName.startsWith('mcp__')
+    ? allowsMcpTool(policy, toolName, allowedMcpPrefixes)
+    : allowsBuiltinTool(policy, toolName);
 }
 
 /** Calls already in the tool log, until the batch they belong to ends. */
@@ -188,19 +193,32 @@ function logCall(call: { tool_use_id: string; tool_name: string }, outcome: Tool
   loggedCalls.add(call.tool_use_id);
 }
 
+export interface PreToolUseHookOptions {
+  planning?: PlanningRuntime;
+  allowedMcpPrefixes?: readonly string[];
+  workspaceRoot?: string;
+}
+
 /**
  * PreToolUse hook factory — the one place every tool deny is decided, built
  * per provider because the group's capabilities shape it:
  *   - a built-in that NanoClaw replaces (SDK_DISALLOWED_TOOLS) is blocked if
  *     it slips through, instead of letting the agent hang;
  *   - a tool outside the group's capabilities is denied: a built-in no held
- *     key grants, or an MCP server other than NanoClaw's own without
- *     `mcp-servers` (the SDK's `tools` option does not govern MCP servers);
+ *     key grants, or an MCP server outside the configured prefixes;
+ *   - for shell-free agents, file-write built-ins (Write, Edit, NotebookEdit)
+ *     are confined to non-hidden, non-reserved paths inside the agent workspace;
  *   - a subagent never puts anything in front of a person.
  * Anything allowed is recorded as in flight, with its declared timeout, so
  * the host sweep can widen its stuck tolerance while Bash runs a long script.
  */
-export function createPreToolUseHook(policy: ClaudeCapabilityPolicy, planning?: PlanningRuntime): HookCallback {
+export function createPreToolUseHook(
+  policy: ClaudeCapabilityPolicy,
+  options: PreToolUseHookOptions = {},
+): HookCallback {
+  const { planning, allowedMcpPrefixes, workspaceRoot } = options;
+  const restrictWrites = !allowsBuiltinTool(policy, 'Bash');
+
   return async (input) => {
     if (input.hook_event_name !== 'PreToolUse') return { continue: true };
     const planningDecision = planning?.preToolUse(input);
@@ -211,7 +229,7 @@ export function createPreToolUseHook(policy: ClaudeCapabilityPolicy, planning?: 
       logCall(input, 'denied');
       return planningDecision;
     }
-    const i = input as { tool_name?: string; tool_input?: Record<string, unknown>; agent_id?: string };
+    const i = input as { tool_name?: string; tool_input?: Record<string, unknown>; agent_id?: string; cwd?: string };
     const toolName = i.tool_name ?? '';
     if (SDK_DISALLOWED_TOOLS.includes(toolName)) {
       logCall(input, 'denied');
@@ -220,7 +238,7 @@ export function createPreToolUseHook(policy: ClaudeCapabilityPolicy, planning?: 
         stopReason: `Tool '${toolName}' is not available in this environment — use the nanoclaw equivalent.`,
       } as unknown as ReturnType<HookCallback>;
     }
-    if (!allowsTool(policy, toolName)) {
+    if (!allowsTool(policy, toolName, allowedMcpPrefixes)) {
       logCall(input, 'denied');
       return {
         hookSpecificOutput: {
@@ -229,6 +247,20 @@ export function createPreToolUseHook(policy: ClaudeCapabilityPolicy, planning?: 
           permissionDecisionReason: `Tool '${toolName}' is not available to this agent. Work with the tools you have.`,
         },
       };
+    }
+    if (restrictWrites && isFileWriteBuiltinTool(toolName)) {
+      const root = workspaceRoot ?? (typeof i.cwd === 'string' && i.cwd.length > 0 ? i.cwd : '/workspace/agent');
+      const writeDecision = checkRestrictedWritePath(toolName, i.tool_input, root);
+      if (!writeDecision.allowed) {
+        logCall(input, 'denied');
+        return {
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: writeDecision.reason ?? `Write path is not allowed for '${toolName}'.`,
+          },
+        };
+      }
     }
     // The SDK sets agent_id only on calls made inside a subagent. A subagent
     // works for the agent that started it and reports back through its result;
@@ -274,12 +306,13 @@ const postToolUseHook: HookCallback = async (input) => {
  * Claude Code turns away a call to an unknown or withheld tool, or one with
  * invalid input, before any other hook runs, so only its batch reports it.
  */
-function createRejectedCallsHook(policy: ClaudeCapabilityPolicy): HookCallback {
+function createRejectedCallsHook(policy: ClaudeCapabilityPolicy, allowedMcpPrefixes?: readonly string[]): HookCallback {
   return async (input) => {
     if (input.hook_event_name !== 'PostToolBatch') return { continue: true };
     for (const call of input.tool_calls) {
       if (!loggedCalls.has(call.tool_use_id)) {
-        const offered = !SDK_DISALLOWED_TOOLS.includes(call.tool_name) && allowsTool(policy, call.tool_name);
+        const offered =
+          !SDK_DISALLOWED_TOOLS.includes(call.tool_name) && allowsTool(policy, call.tool_name, allowedMcpPrefixes);
         logCall(call, offered ? 'failed' : 'denied');
       }
       loggedCalls.delete(call.tool_use_id);
@@ -370,6 +403,40 @@ const CLAUDE_CODE_AUTO_COMPACT_WINDOW = process.env.CLAUDE_CODE_AUTO_COMPACT_WIN
  */
 const STALE_SESSION_RE = /no conversation found|ENOENT.*\.jsonl|session.*not found/i;
 
+/**
+ * Read the host-composed project document (`CLAUDE.md`) directly when the
+ * `'project'` setting source is withheld for a shell-free agent. Opens with
+ * O_NOFOLLOW|O_NONBLOCK and verifies a regular file. `ENOENT` logs a warning
+ * and returns `undefined` (for test workspaces without a composed doc); any
+ * other failure (symlink, FIFO, directory, permission error) throws so a
+ * shell-free agent never silently starts without its standing instructions.
+ */
+function readProjectDocument(cwd: string): string | undefined {
+  const docPath = path.join(cwd, 'CLAUDE.md');
+  let fd: number;
+  try {
+    fd = fs.openSync(docPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      log(`Project document missing at ${docPath}; starting without CLAUDE.md`);
+      return undefined;
+    }
+    const reason = err instanceof Error ? err.message : String(err);
+    log(`Refusing to start without readable project document at ${docPath}: ${reason}`);
+    throw new Error(`Project document at ${docPath} cannot be read safely: ${reason}`);
+  }
+  try {
+    if (!fs.fstatSync(fd).isFile()) {
+      log(`Refusing to start: project document at ${docPath} is not a regular file`);
+      throw new Error(`Project document at ${docPath} is not a regular file`);
+    }
+    const text = fs.readFileSync(fd, 'utf-8').trim();
+    return text.length > 0 ? text : undefined;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export class ClaudeProvider implements AgentProvider {
   private assistantName?: string;
   private mcp: ReturnType<typeof resolveClaudeMcpServers>;
@@ -379,7 +446,6 @@ export class ClaudeProvider implements AgentProvider {
   private additionalDirectories?: string[];
   private memorySessionHook?: MemorySessionHookRegistration;
   private capabilities: ClaudeCapabilityPolicy;
-  private preToolUseHook: HookCallback;
   /** A sealed session keeps its own transcript and archives none into the group's conversations/ (memory/sealed.ts). */
   private sealed: boolean;
   /** Set when a turn ended on a safeguard refusal; consumed by the next query (#4625). */
@@ -401,9 +467,8 @@ export class ClaudeProvider implements AgentProvider {
       CLAUDE_CODE_AUTO_COMPACT_WINDOW,
     };
     // The group's capabilities, as the host resolved them into container.json.
-    // Fixed for the life of the container, so the policy and hook are built once.
+    // Fixed for the life of the container, so the policy is built once.
     this.capabilities = resolveClaudeCapabilityPolicy(runnerCapabilities());
-    this.preToolUseHook = createPreToolUseHook(this.capabilities);
     this.sealed = sessionsSealed(runnerCapabilities());
   }
 
@@ -446,7 +511,17 @@ export class ClaudeProvider implements AgentProvider {
 
     const instructions = input.systemContext?.instructions;
     const toolOptions = resolveClaudeToolOptions(this.capabilities, this.mcp, this.executionPolicy.disallowedTools);
+    // Restricted agents withhold the 'project' setting source so workspace
+    // .claude/settings.json, apiKeyHelper, hooks and skills never load; read
+    // the host-composed read-only CLAUDE.md directly instead.
+    const projectDocument = toolOptions.settingSources.includes('project') ? undefined : readProjectDocument(input.cwd);
+    const systemPromptAppend = [projectDocument, instructions].filter(Boolean).join('\n\n') || undefined;
     const planning = planningAgentsEnabled(runnerCapabilities()) ? createPlanningRuntime(input.cwd) : undefined;
+    const preToolUseHook = createPreToolUseHook(this.capabilities, {
+      planning,
+      allowedMcpPrefixes: toolOptions.allowedMcpPrefixes,
+      workspaceRoot: input.cwd,
+    });
 
     // A refused turn poisons the session: resume just before it, or start fresh.
     let resume = input.continuation;
@@ -494,8 +569,8 @@ export class ClaudeProvider implements AgentProvider {
         // session's first request and resends that record on every resume, so
         // a resumed agent would keep its old name and destination list until
         // compaction. snapshot: false renders it fresh each time.
-        systemPrompt: instructions
-          ? { type: 'preset' as const, preset: 'claude_code' as const, append: instructions, snapshot: false }
+        systemPrompt: systemPromptAppend
+          ? { type: 'preset' as const, preset: 'claude_code' as const, append: systemPromptAppend, snapshot: false }
           : undefined,
         ...(toolOptions.tools ? { tools: toolOptions.tools } : {}),
         allowedTools: toolOptions.allowedTools,
@@ -511,15 +586,15 @@ export class ClaudeProvider implements AgentProvider {
         effort: this.inference.effort as any,
         permissionMode: this.executionPolicy.permissionMode,
         allowDangerouslySkipPermissions: this.executionPolicy.allowDangerouslySkipPermissions,
-        settingSources: ['project', 'user', 'local'],
+        settingSources: toolOptions.settingSources,
         // Flag-level settings: `fastMode` only when the install turns it on,
-        // then the execution policy's fixed keys, spread last so per-group
-        // input can never override them. Both are Settings members rather
-        // than query options, which is why they ride `settings`.
+        // then the execution policy's fixed keys and capability-driven locks,
+        // spread last so per-group input can never override them.
         settings: {
           ...this.inference.settings,
           ...(this.sealed ? { cleanupPeriodDays: SEALED_TRANSCRIPT_DAYS } : {}),
           ...this.executionPolicy.settings,
+          ...toolOptions.settings,
         },
         mcpServers: toolOptions.mcpServers,
         ...(planning ? { agents: PLANNING_AGENTS } : {}),
@@ -527,14 +602,16 @@ export class ClaudeProvider implements AgentProvider {
         hooks: {
           PreToolUse: [
             {
-              hooks: [planning ? createPreToolUseHook(this.capabilities, planning) : this.preToolUseHook],
+              hooks: [preToolUseHook],
               onFailure: 'block',
             },
           ],
           ...(planning ? { SubagentStart: [{ hooks: [planning.start] }] } : {}),
           PostToolUse: [{ hooks: [postToolUseHook] }],
           PostToolUseFailure: [{ hooks: [postToolUseHook] }],
-          PostToolBatch: [{ hooks: [acknowledgeHook, createRejectedCallsHook(this.capabilities)] }],
+          PostToolBatch: [
+            { hooks: [acknowledgeHook, createRejectedCallsHook(this.capabilities, toolOptions.allowedMcpPrefixes)] },
+          ],
           ...(this.sealed ? {} : { PreCompact: [{ hooks: [createPreCompactHook(this.assistantName)] }] }),
         },
       },

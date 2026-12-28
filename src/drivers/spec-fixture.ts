@@ -36,7 +36,7 @@ export function fixtureSpec(overrides: Partial<SessionSpec> = {}): SessionSpec {
         image: 'nanoclaw-agent:spike-p0',
         env: { TZ: 'UTC', HTTPS_PROXY: 'http://127.0.0.1:15001' },
         command: ['bash', '-c'],
-        args: ['exec bun run /app/src/index.ts'],
+        args: ['cd /app && exec bun --config=/dev/null run /app/src/index.ts'],
         labels: { 'session-channel': 'channel-abc' },
         mounts: [
           {

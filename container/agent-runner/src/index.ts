@@ -43,6 +43,7 @@ import { createProvider } from './providers/factory.js';
 import { getProviderRuntimeContract, requireProviderName } from './providers/provider-registry.js';
 import { resolvePluginServer } from './plugin-mcp.js';
 import { registerProviderMemorySessionHook } from './provider-contracts/realize.js';
+import { allowsBuiltinTool, resolveClaudeCapabilityPolicy } from './providers/claude-config.js';
 import type { McpServerConfig } from './providers/types.js';
 import { runPollLoop } from './poll-loop.js';
 
@@ -113,14 +114,18 @@ async function main(): Promise<void> {
   }
 
   // MCP server path — bun runs TS directly; no tsc build step in-image.
+  // Launch from read-only /app with --config=/dev/null so an agent-written
+  // bunfig.toml in /workspace/agent can never preload into the trusted server.
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
   const mcpServerPath = path.join(__dirname, 'mcp-tools', 'index.ts');
+  const shellFree = !allowsBuiltinTool(resolveClaudeCapabilityPolicy(config.capabilities), 'Bash');
 
   // Build MCP servers config: nanoclaw built-in + any from container.json
   const mcpServers: Record<string, McpServerConfig> = {
     nanoclaw: {
       command: 'bun',
-      args: ['run', mcpServerPath],
+      args: ['--config=/dev/null', '--no-env-file', 'run', mcpServerPath],
+      cwd: '/app',
       env: {},
     },
   };
@@ -128,7 +133,10 @@ async function main(): Promise<void> {
   for (const [name, serverConfig] of Object.entries(config.mcpServers)) {
     // Plugin-shipped servers get ${PLUGIN_ROOT}/${PLUGIN_DATA} expansion and
     // the two injected env vars; everything else passes through untouched.
-    mcpServers[name] = resolvePluginServer(serverConfig);
+    // Shell-free stdio servers without an explicit cwd start in read-only /app
+    // so they cannot import agent-written files from /workspace/agent.
+    const resolved = resolvePluginServer(serverConfig);
+    mcpServers[name] = shellFree && resolved.type !== 'http' && !resolved.cwd ? { ...resolved, cwd: '/app' } : resolved;
     log(
       serverConfig.type === 'http'
         ? `Additional MCP server: ${name} (HTTP)`
