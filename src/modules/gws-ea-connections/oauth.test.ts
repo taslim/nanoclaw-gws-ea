@@ -707,4 +707,49 @@ describe('GitHub catalog oauthProfile', () => {
     expect(form.get('client_id')).toBe('Iv1.githubclient');
     expect(form.get('client_secret')).toBe('github-secret-sentinel');
   });
+
+  it('requires iss when GitHub live metadata advertises S256 and iss support', async () => {
+    const github = catalogEntry('github');
+    if (!github?.oauthProfile) throw new Error('github oauthProfile missing');
+    const profileOptions: ConnectionOAuthOptions = { ...options, oauthProfile: github.oauthProfile };
+    const GITHUB_MCP = 'https://api.githubcopilot.com/mcp/';
+    const GITHUB_REDIRECT = appRedirectUri(ASSISTANT, 'api.githubcopilot.com');
+    const client: ClientRegistration = {
+      clientId: 'Iv1.githubclient',
+      clientSecret: 'github-secret-sentinel',
+      tokenEndpointAuthMethod: 'client_secret_post',
+    };
+
+    serve((request): FakeReply | undefined => {
+      if (request.host === 'github.com' && request.path === '/.well-known/oauth-authorization-server/login/oauth') {
+        return {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            issuer: 'https://github.com/login/oauth',
+            authorization_endpoint: 'https://github.com/login/oauth/authorize',
+            token_endpoint: 'https://github.com/login/oauth/access_token',
+            response_types_supported: ['code'],
+            code_challenge_methods_supported: ['S256'],
+            authorization_response_iss_parameter_supported: true,
+          }),
+        };
+      }
+      return undefined;
+    });
+
+    await expect(
+      completeAuthorization(
+        new URLSearchParams({ code: 'gh-code-no-iss', state: 'state-gh-2' }),
+        {
+          verifier: 'v'.repeat(48),
+          issuer: 'https://github.com/login/oauth',
+          redirectUri: GITHUB_REDIRECT,
+          resource: GITHUB_MCP,
+        },
+        client,
+        profileOptions,
+      ),
+    ).rejects.toMatchObject({ code: 'issuer_mismatch' });
+  });
 });

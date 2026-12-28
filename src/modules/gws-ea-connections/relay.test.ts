@@ -2451,6 +2451,57 @@ describe('catalog rules at the relay', () => {
       });
       expect(outcome).toMatchObject({ status: 'unknown' });
       expect((await store.get(app.id)).status).toBe('needs_reconnecting');
+
+      // Reconnecting establishes generation 2; a stale generation-1 refusal does not affect generation 2.
+      const latest = await store.get(app.id);
+      rejectWith401 = false;
+      fake.accessTokens.add('ghp_gen2_sentinel');
+      const reconnected = await store.connect(latest.id, latest.version, { kind: 'token', token: 'ghp_gen2_sentinel' });
+      expect(reconnected.generation).toBe(2);
+      expect(await store.markRefused(app.id, 1)).toBe(false);
+      expect((await store.get(app.id)).status).toBe('connected');
+    });
+
+    it('marks a non-renewable OAuth app as needs_reconnecting on terminal 401 during pinApp', async () => {
+      endpoints.use((request) => {
+        if (request.host === 'api.githubcopilot.com' && request.path === '/mcp/') {
+          return { status: 401, headers: { 'content-type': 'text/plain' }, body: 'Bad credentials' };
+        }
+        return undefined;
+      });
+      const created = await store.create({
+        name: 'GitHub',
+        url: GITHUB_URL,
+        auth: 'oauth',
+        issuer: 'https://github.com/login/oauth',
+        catalogId: 'github',
+      });
+      const withClient = await store.setClient(created.id, created.version, {
+        issuer: 'https://github.com/login/oauth',
+        client: { clientId: 'Iv1.gh', clientSecret: 'gh-secret', tokenEndpointAuthMethod: 'client_secret_post' },
+        entered: false,
+      });
+      const pending = await store.startSignIn(withClient.id, withClient.version, {
+        principalId: 'gchat:morgan',
+        verifier: 'v'.repeat(48),
+        issuer: 'https://github.com/login/oauth',
+        redirectUri: 'https://ea.example.test/connections/callback/api.githubcopilot.com',
+        resource: GITHUB_URL,
+      });
+      const claim = await store.claimSignIn(pending.state, {
+        host: 'api.githubcopilot.com',
+        principalId: 'gchat:morgan',
+      });
+      if (!claim) throw new Error('Expected sign-in claim');
+      await store.completeSignIn(claim, {
+        kind: 'oauth',
+        accessToken: 'gho_revoked_sentinel',
+        accessIssuedAt: new Date(START).toISOString(),
+        accessExpiresAt: null,
+      });
+
+      await expect(relay.pinApp(created.id)).rejects.toThrow();
+      expect((await store.get(created.id)).status).toBe('needs_reconnecting');
     });
   });
 });

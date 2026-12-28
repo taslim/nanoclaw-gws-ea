@@ -370,28 +370,67 @@ describe('other catalog approval contracts', () => {
     expect(
       catalogCard(
         'github',
+        'issue_write',
+        {
+          method: 'update',
+          owner: 'haanta',
+          repo: 'tracker',
+          issue_number: 12,
+          state: 'closed',
+          state_reason: 'completed',
+          labels: [],
+        },
+        [],
+        now,
+      ),
+    ).toEqual({
+      kind: 'full',
+      title: 'Update GitHub issue #12?',
+      lines: [
+        'Repository · "haanta/tracker"',
+        'Issue · #12',
+        'State · "closed"',
+        'Reason · "completed"',
+        'Labels · none',
+      ],
+    });
+    expect(
+      catalogCard(
+        'github',
         'merge_pull_request',
-        { owner: 'haanta', repo: 'tracker', pullNumber: 7, merge_method: 'squash' },
+        { owner: 'haanta', repo: 'tracker', pullNumber: 7, merge_method: 'squash', expectedHeadSha: 'abc123' },
         [],
         now,
       ),
     ).toEqual({
       kind: 'full',
       title: 'Merge GitHub pull request #7?',
-      lines: ['Repository · "haanta/tracker"', 'Pull request · #7', 'Method · "squash"'],
+      lines: ['Repository · "haanta/tracker"', 'Pull request · #7', 'Method · "squash"', 'Head SHA · "abc123"'],
     });
     expect(
       catalogCard(
         'github',
         'projects_write',
-        { method: 'update_project_item', owner: 'haanta', project_number: 3, item_id: 'PVTI_1' },
+        {
+          method: 'update_project_item',
+          owner: 'haanta',
+          project_number: 3,
+          item_id: 98765,
+          updated_field: { id: 42, value: 'In Progress' },
+        },
         [],
         now,
       ),
     ).toEqual({
       kind: 'full',
       title: 'Update GitHub project #3?',
-      lines: ['Owner · "haanta"', 'Action · "update_project_item"', 'Project · #3', 'Item · "PVTI_1"'],
+      lines: [
+        'Owner · "haanta"',
+        'Action · "update_project_item"',
+        'Project · #3',
+        'Item · "98765"',
+        'Field · "42" = "In Progress"',
+      ],
     });
     // push_files carries arbitrary file contents, so it falls back to the full-argument review page rather than summarizing paths only.
     expect(
@@ -426,7 +465,7 @@ describe('other catalog approval contracts', () => {
           method: 'update_project_item',
           owner: 'haanta',
           project_number: 3,
-          updated_field: { id: 'f1', value: 'Done' },
+          updated_field: { id: 'f1', value: { nested: true } },
         },
         [],
         now,

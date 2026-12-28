@@ -159,7 +159,13 @@ function dependencies(overrides: Partial<ConnectionsRefresherDependencies> = {})
 }
 
 beforeAll(async () => {
-  endpoints = await startFakeEndpoints(['app.ledgerly.example.test', 'mcp.ledger.example.test', 'notes.example.test']);
+  endpoints = await startFakeEndpoints([
+    'app.ledgerly.example.test',
+    'mcp.ledger.example.test',
+    'notes.example.test',
+    'api.githubcopilot.com',
+    'github.com',
+  ]);
 });
 afterAll(async () => {
   await endpoints.close();
@@ -1021,4 +1027,100 @@ it("reports main's apps for as long as every tick fails to apply them", async ()
   unreadable = false;
   await refresher.tick();
   expect(failure()).toBeUndefined();
+});
+
+describe('GitHub HTTP-200 token error codes during refresh', () => {
+  const GITHUB_URL = 'https://api.githubcopilot.com/mcp/';
+  const GITHUB_ISSUER = 'https://github.com/login/oauth';
+
+  it.each(['bad_refresh_token', 'incorrect_client_credentials'] as const)(
+    'marks GitHub Needs reconnecting when token refresh returns HTTP 200 %s',
+    async (githubError) => {
+      endpoints.use((request): FakeReply | undefined => {
+        if (request.host === 'api.githubcopilot.com' && request.path === '/mcp/') {
+          return {
+            status: 401,
+            headers: {
+              'www-authenticate':
+                'Bearer resource_metadata="https://api.githubcopilot.com/.well-known/oauth-protected-resource/mcp/"',
+            },
+            body: '',
+          };
+        }
+        if (request.host === 'api.githubcopilot.com' && request.path === '/.well-known/oauth-protected-resource/mcp/') {
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              resource: GITHUB_URL,
+              authorization_servers: [GITHUB_ISSUER],
+            }),
+          };
+        }
+        if (request.host === 'github.com' && request.path === '/.well-known/oauth-authorization-server/login/oauth') {
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              issuer: GITHUB_ISSUER,
+              authorization_endpoint: 'https://github.com/login/oauth/authorize',
+              token_endpoint: 'https://github.com/login/oauth/access_token',
+              response_types_supported: ['code'],
+              code_challenge_methods_supported: ['S256'],
+            }),
+          };
+        }
+        if (request.host === 'github.com' && request.path === '/login/oauth/access_token') {
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ error: githubError, error_description: 'The token or credentials are invalid.' }),
+          };
+        }
+        return undefined;
+      });
+
+      const created = await store.create({
+        name: 'GitHub',
+        url: GITHUB_URL,
+        auth: 'oauth',
+        issuer: GITHUB_ISSUER,
+        catalogId: 'github',
+      });
+      const withClient = await store.setClient(created.id, created.version, {
+        issuer: GITHUB_ISSUER,
+        client: {
+          clientId: 'Iv1.gh-client',
+          clientSecret: CLIENT_SECRET,
+          tokenEndpointAuthMethod: 'client_secret_post',
+        },
+        entered: false,
+      });
+      const pending = await store.startSignIn(withClient.id, withClient.version, {
+        principalId: PRINCIPAL,
+        verifier: 'v'.repeat(48),
+        issuer: GITHUB_ISSUER,
+        redirectUri: appRedirectUri(ASSISTANT, 'api.githubcopilot.com'),
+        resource: GITHUB_URL,
+      });
+      const claim = await store.claimSignIn(pending.state, {
+        host: 'api.githubcopilot.com',
+        principalId: PRINCIPAL,
+      });
+      if (!claim) throw new Error('Expected claim');
+      await store.completeSignIn(claim, {
+        kind: 'oauth',
+        refreshToken: 'ghr_dead_refresh_sentinel',
+        accessToken: 'ghu_expiring_access_sentinel',
+        accessIssuedAt: new Date(START - 55 * MINUTE).toISOString(),
+        accessExpiresAt: new Date(START + 5 * MINUTE).toISOString(),
+      });
+
+      const refresher = createConnectionsRefresher(dependencies());
+      await refresher.tick();
+
+      expect((await store.get(created.id)).status).toBe('needs_reconnecting');
+      expect(refused).toEqual([{ appId: created.id, generation: 1 }]);
+    },
+  );
 });

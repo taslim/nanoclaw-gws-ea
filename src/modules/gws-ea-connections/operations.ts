@@ -17,6 +17,7 @@ import {
   catalogRemoteHeaders,
   isClientCredential,
   isRemoteEntry,
+  normalizeCanonicalCatalogUrl,
   operatorClient,
   operatorDisabled,
   operatorEnabled,
@@ -517,13 +518,14 @@ export class ConnectionOperations {
   ): Promise<AddOutcome> {
     const admission = await admitAppUrl(url, this.admission);
     if (!admission.admitted) return { status: 'refused', reason: admission.reason };
+    const appUrl = normalizeCanonicalCatalogUrl(admission.url);
     const entry = canonicalCatalogEntryFor({
       catalogId: catalogId ?? null,
       transport: 'remote',
       host: admission.host,
-      url: admission.url,
+      url: appUrl,
     });
-    const probe = await probeApp(admission.url, this.probeOptionsFor(entry));
+    const probe = await probeApp(appUrl, this.probeOptionsFor(entry));
     if (probe.status !== 'ok') {
       // A dual-auth catalog entry (e.g. GitHub) still supports pasted PATs even if OAuth metadata discovery fails.
       if (!entry?.supportsPastedToken || probe.status === 'unreachable') {
@@ -560,8 +562,8 @@ export class ConnectionOperations {
       try {
         app = await this.store.create(
           initialAuth === 'oauth' && method.kind === 'oauth'
-            ? { name, url: admission.url, auth: 'oauth', issuer: method.issuer, ...catalog }
-            : { name, url: admission.url, auth: initialAuth === 'oauth' ? 'token' : initialAuth, ...catalog },
+            ? { name, url: appUrl, auth: 'oauth', issuer: method.issuer, ...catalog }
+            : { name, url: appUrl, auth: initialAuth === 'oauth' ? 'token' : initialAuth, ...catalog },
         );
         break;
       } catch (error) {
@@ -858,8 +860,7 @@ export class ConnectionOperations {
    * Disconnects every operator-backed app of the entry once the operator has turned it off on this host, and notes
    * main for each. An app signed in with a client the principal entered, or with a pasted token on a dual-auth entry
    * (e.g. GitHub PAT), is theirs, so the operator's turn-off leaves its grant alone while still cancelling any pending
-   * operator OAuth sign-ins and clearing stored operator client credentials. While the entry is still offered, or the
-   * policy cannot be read, nothing is retired.
+   * operator OAuth sign-ins. While the entry is still offered, or the policy cannot be read, nothing is retired.
    */
   async retireCatalogEntry(entryId: RetirableCatalogEntry): Promise<CatalogRetireReply> {
     const entry = catalogEntry(entryId);

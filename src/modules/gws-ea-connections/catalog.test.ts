@@ -10,6 +10,7 @@ import {
   catalogRemoteHeaders,
   catalogRulesMatch,
   isToolOfferedByCatalog,
+  normalizeCanonicalCatalogUrl,
   operatorEnabled,
   operatorOAuthAvailable,
   readCatalogPolicy,
@@ -292,6 +293,12 @@ describe('GitHub catalog entry', () => {
         host: 'api.githubcopilot.com',
       })?.id,
     ).toBe('github');
+    expect(normalizeCanonicalCatalogUrl('https://api.githubcopilot.com/mcp')).toBe(
+      'https://api.githubcopilot.com/mcp/',
+    );
+    expect(normalizeCanonicalCatalogUrl('https://api.githubcopilot.com/other')).toBe(
+      'https://api.githubcopilot.com/other',
+    );
   });
 
   it('parses optional github operator OAuth policy while preserving backwards compatibility with older files', async () => {

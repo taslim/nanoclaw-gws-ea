@@ -1793,7 +1793,7 @@ describe('the catalog on the page', () => {
           name: 'GitHub',
           goodFor: 'Reading and updating GitHub repositories, issues, pull requests and projects',
           requirements:
-            'Paste a classic personal access token (repo and project scopes) for a bot account or user Projects, or sign in with GitHub if your operator enabled OAuth.',
+            'Paste a classic personal access token (repo and project scopes; add read:org for teams) for a bot account or user Projects, or sign in with GitHub if your operator enabled OAuth.',
           signIn: 'sign_in_page',
         },
         {
@@ -2088,6 +2088,22 @@ describe('the catalog on the page', () => {
       expect(connected.status).toBe(200);
       expect((await onlyApp()).status).toBe('connected');
       expect((await onlyApp()).auth).toBe('token');
+    });
+
+    it('normalizes a manually entered slashless GitHub MCP address to the canonical endpoint', async () => {
+      const fake = new FakeMcpApp({
+        appUrl: GITHUB_URL,
+        issuer: 'https://github.com/login/oauth',
+        tools: [],
+      });
+      serve(fake.handle);
+
+      const added = await post('/connections/add', { url: 'https://api.githubcopilot.com/mcp', name: 'GitHub' });
+      expect(added.status).toBe(200);
+      const app = await onlyApp();
+      expect(app.url).toBe(GITHUB_URL);
+      const page = await request(`/connections/app/${app.id}`);
+      expect(page.body).toContain('Personal access token');
     });
   });
 });

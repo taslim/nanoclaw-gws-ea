@@ -216,21 +216,37 @@ function malformedOrRefused(error: unknown): boolean {
   );
 }
 
+function mapOAuthErrorCode(
+  code: string,
+  fallback: ConnectionOAuthCode,
+  profile: CatalogOAuthProfile | undefined,
+): ConnectionOAuthCode {
+  if (code === 'temporarily_unavailable' || code === 'too_many_requests') return 'unreachable';
+  if (code === 'invalid_grant' || profile?.tokenErrorCodes?.grantRefused?.includes(code)) return 'grant_refused';
+  if (
+    code === 'invalid_client' ||
+    code === 'unauthorized_client' ||
+    code === 'invalid_client_metadata' ||
+    profile?.tokenErrorCodes?.clientRefused?.includes(code)
+  ) {
+    return 'client_refused';
+  }
+  return fallback;
+}
+
 /** Only the code survives: the error's message may quote the server. */
-function failure(error: unknown, watch: Watched | undefined, fallback: ConnectionOAuthCode): ConnectionOAuthError {
+function failure(
+  error: unknown,
+  watch: Watched | undefined,
+  fallback: ConnectionOAuthCode,
+  profile?: CatalogOAuthProfile,
+): ConnectionOAuthError {
   if (error instanceof ConnectionOAuthError) return error;
   if (error instanceof EgressError)
     return new ConnectionOAuthError(error.code === 'refused' ? fallback : 'unreachable');
   if (watch?.transient()) return new ConnectionOAuthError('unreachable');
   const code = oauthErrorCode(error);
-  if (code !== undefined) {
-    if (code === 'temporarily_unavailable' || code === 'too_many_requests')
-      return new ConnectionOAuthError('unreachable');
-    if (code === 'invalid_grant') return new ConnectionOAuthError('grant_refused');
-    if (code === 'invalid_client' || code === 'unauthorized_client' || code === 'invalid_client_metadata')
-      return new ConnectionOAuthError('client_refused');
-    return new ConnectionOAuthError(fallback);
-  }
+  if (code !== undefined) return new ConnectionOAuthError(mapOAuthErrorCode(code, fallback, profile));
   if (malformedOrRefused(error)) return new ConnectionOAuthError(fallback);
   throw error;
 }
@@ -239,11 +255,12 @@ async function guarded<T>(
   fallback: ConnectionOAuthCode,
   watch: Watched | undefined,
   run: () => Promise<T>,
+  profile?: CatalogOAuthProfile,
 ): Promise<T> {
   try {
     return await run();
   } catch (error) {
-    throw failure(error, watch, fallback);
+    throw failure(error, watch, fallback, profile);
   }
 }
 
@@ -523,11 +540,27 @@ export async function prepareAuthorization(
 }
 
 function tokenFetchFor(base: PublicFetch, profile: CatalogOAuthProfile | undefined): PublicFetch {
-  if (!profile?.tokenAcceptJson) return base;
-  return (input, init) => {
+  if (!profile?.tokenAcceptJson && !profile?.tokenErrorCodes) return base;
+  return async (input, init) => {
     const headers = new Headers(init?.headers);
-    headers.set('accept', 'application/json');
-    return base(input, { ...init, headers });
+    if (profile.tokenAcceptJson) headers.set('accept', 'application/json');
+    const response = await base(input, { ...init, headers });
+    // Providers like GitHub return OAuth token errors (e.g. `bad_refresh_token`, `incorrect_client_credentials`)
+    // in a JSON body with HTTP 200; classify them before the SDK treats them as generic schema parse failures.
+    if (profile.tokenErrorCodes && response.status >= 200 && response.status < 500 && response.status !== 429) {
+      let bodyText: string;
+      try {
+        bodyText = await response.clone().text();
+        // eslint-disable-next-line no-catch-all/no-catch-all -- unreadable clone body falls through to the SDK's own parser
+      } catch {
+        return response;
+      }
+      const code = registrationErrorCode(bodyText);
+      if (code !== undefined) {
+        throw new ConnectionOAuthError(mapOAuthErrorCode(code, 'failed', profile));
+      }
+    }
+    return response;
   };
 }
 
@@ -589,16 +622,20 @@ export async function completeAuthorization(
   if (iss === undefined && server.issParameterSupported) return fail('issuer_mismatch');
   const information = sdkClient(client);
   const watch = watched(tokenFetchFor((options.fetches ?? connectionFetches()).token, options.oauthProfile));
-  const tokens = await guarded('failed', watch, () =>
-    exchangeAuthorization(server.issuer, {
-      metadata: sdkMetadata(server),
-      clientInformation: information,
-      authorizationCode: code,
-      codeVerifier: pending.verifier,
-      redirectUri: pending.redirectUri,
-      resource: pending.resource,
-      fetchFn: watch.fetch,
-    }),
+  const tokens = await guarded(
+    'failed',
+    watch,
+    () =>
+      exchangeAuthorization(server.issuer, {
+        metadata: sdkMetadata(server),
+        clientInformation: information,
+        authorizationCode: code,
+        codeVerifier: pending.verifier,
+        redirectUri: pending.redirectUri,
+        resource: pending.resource,
+        fetchFn: watch.fetch,
+      }),
+    options.oauthProfile,
   );
   return issued(tokens, undefined, (options.now ?? Date.now)(), options.oauthProfile);
 }
@@ -620,14 +657,18 @@ export async function refreshAccess(
   const information = sdkClient(grant.client);
   const watch = watched(tokenFetchFor((options.fetches ?? connectionFetches()).token, options.oauthProfile));
   options.signal?.throwIfAborted();
-  const tokens = await guarded('failed', watch, () =>
-    refreshAuthorization(server.issuer, {
-      metadata: sdkMetadata(server),
-      clientInformation: information,
-      refreshToken: grant.refreshToken,
-      resource: resource?.resource ?? app.url,
-      fetchFn: watch.fetch,
-    }),
+  const tokens = await guarded(
+    'failed',
+    watch,
+    () =>
+      refreshAuthorization(server.issuer, {
+        metadata: sdkMetadata(server),
+        clientInformation: information,
+        refreshToken: grant.refreshToken,
+        resource: resource?.resource ?? app.url,
+        fetchFn: watch.fetch,
+      }),
+    options.oauthProfile,
   );
   return issued(tokens, grant.refreshToken, (options.now ?? Date.now)(), options.oauthProfile);
 }

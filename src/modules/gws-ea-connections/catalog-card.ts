@@ -283,14 +283,47 @@ function optionalDisplayText(value: unknown): string | undefined | null {
 
 function optionalDisplayTextList(value: unknown): readonly string[] | undefined | null {
   if (value === undefined) return undefined;
-  if (!Array.isArray(value) || value.length === 0 || !value.every(displayText)) return null;
+  if (!Array.isArray(value) || !value.every(displayText)) return null;
   return value;
+}
+
+function optionalItemId(value: unknown): string | undefined | null {
+  if (value === undefined) return undefined;
+  if (positiveInt(value)) return String(value);
+  return displayText(value) ? value : null;
+}
+
+function optionalUpdatedField(value: unknown): string | undefined | null {
+  if (value === undefined) return undefined;
+  if (!isRecord(value) || !hasOnly(value, ['id', 'value'])) return null;
+  const id = optionalItemId(value.id);
+  const fieldValue =
+    typeof value.value === 'number' && Number.isFinite(value.value)
+      ? String(value.value)
+      : displayText(value.value)
+        ? quoteForCard(value.value)
+        : null;
+  if (id === undefined || id === null || fieldValue === null) return null;
+  return `${quoteForCard(id)} = ${fieldValue}`;
 }
 
 function github(tool: string, args: Record<string, unknown>): CatalogCard {
   switch (tool) {
     case 'issue_write': {
-      if (!hasOnly(args, ['method', 'owner', 'repo', 'issue_number', 'title', 'body', 'state', 'labels', 'assignees']))
+      if (
+        !hasOnly(args, [
+          'method',
+          'owner',
+          'repo',
+          'issue_number',
+          'title',
+          'body',
+          'state',
+          'state_reason',
+          'labels',
+          'assignees',
+        ])
+      )
         return changed;
       const repoLine = githubRepoLine(args);
       const { method, issue_number } = args;
@@ -298,9 +331,18 @@ function github(tool: string, args: Record<string, unknown>): CatalogCard {
       const title = optionalDisplayText(args.title);
       const body = optionalDisplayText(args.body);
       const state = optionalDisplayText(args.state);
+      const stateReason = optionalDisplayText(args.state_reason);
       const labels = optionalDisplayTextList(args.labels);
       const assignees = optionalDisplayTextList(args.assignees);
-      if (title === null || body === null || state === null || labels === null || assignees === null) return changed;
+      if (
+        title === null ||
+        body === null ||
+        state === null ||
+        stateReason === null ||
+        labels === null ||
+        assignees === null
+      )
+        return changed;
       if (issue_number !== undefined && !positiveInt(issue_number)) return changed;
       if (method === 'create' && title === undefined) return changed;
       if (method === 'update' && issue_number === undefined) return changed;
@@ -308,9 +350,13 @@ function github(tool: string, args: Record<string, unknown>): CatalogCard {
       if (issue_number !== undefined) lines.push(`Issue · #${issue_number}`);
       if (title !== undefined) lines.push(`Title · ${quoteForCard(title)}`);
       if (state !== undefined) lines.push(`State · ${quoteForCard(state)}`);
-      if (labels !== undefined) lines.push(`Labels · ${labels.map((label) => quoteForCard(label)).join(', ')}`);
+      if (stateReason !== undefined) lines.push(`Reason · ${quoteForCard(stateReason)}`);
+      if (labels !== undefined)
+        lines.push(`Labels · ${labels.length > 0 ? labels.map((label) => quoteForCard(label)).join(', ') : 'none'}`);
       if (assignees !== undefined)
-        lines.push(`Assignees · ${assignees.map((assignee) => quoteForCard(assignee)).join(', ')}`);
+        lines.push(
+          `Assignees · ${assignees.length > 0 ? assignees.map((assignee) => quoteForCard(assignee)).join(', ') : 'none'}`,
+        );
       if (body !== undefined) lines.push(`Body · ${quoteForCard(body)}`);
       return {
         kind: 'full',
@@ -347,34 +393,60 @@ function github(tool: string, args: Record<string, unknown>): CatalogCard {
       return { kind: 'full', title: 'Open this GitHub pull request?', lines };
     }
     case 'merge_pull_request': {
-      if (!hasOnly(args, ['owner', 'repo', 'pullNumber', 'merge_method', 'commit_title', 'commit_message']))
+      if (
+        !hasOnly(args, [
+          'owner',
+          'repo',
+          'pullNumber',
+          'merge_method',
+          'commit_title',
+          'commit_message',
+          'sha',
+          'expectedHeadSha',
+        ])
+      )
         return changed;
       const repoLine = githubRepoLine(args);
       const { pullNumber } = args;
       const mergeMethod = optionalDisplayText(args.merge_method);
       const commitTitle = optionalDisplayText(args.commit_title);
       const commitMessage = optionalDisplayText(args.commit_message);
+      const sha = optionalDisplayText(args.sha);
+      const expectedHeadSha = optionalDisplayText(args.expectedHeadSha);
       if (
         !repoLine ||
         !positiveInt(pullNumber) ||
         mergeMethod === null ||
         commitTitle === null ||
-        commitMessage === null
+        commitMessage === null ||
+        sha === null ||
+        expectedHeadSha === null
       )
         return changed;
       const lines = [repoLine, `Pull request · #${pullNumber}`];
       if (mergeMethod !== undefined) lines.push(`Method · ${quoteForCard(mergeMethod)}`);
       if (commitTitle !== undefined) lines.push(`Commit · ${quoteForCard(commitTitle)}`);
       if (commitMessage !== undefined) lines.push(`Message · ${quoteForCard(commitMessage)}`);
+      if (sha !== undefined) lines.push(`Head SHA · ${quoteForCard(sha)}`);
+      if (expectedHeadSha !== undefined) lines.push(`Head SHA · ${quoteForCard(expectedHeadSha)}`);
       return { kind: 'full', title: `Merge GitHub pull request #${pullNumber}?`, lines };
     }
     case 'projects_write': {
-      if (!hasOnly(args, ['owner', 'owner_type', 'project_number', 'method', 'title', 'item_id'])) return changed;
+      if (!hasOnly(args, ['owner', 'owner_type', 'project_number', 'method', 'title', 'item_id', 'updated_field']))
+        return changed;
       const { owner, project_number, method } = args;
       const ownerType = optionalDisplayText(args.owner_type);
       const title = optionalDisplayText(args.title);
-      const itemId = optionalDisplayText(args.item_id);
-      if (!displayText(owner) || !displayText(method) || ownerType === null || title === null || itemId === null)
+      const itemId = optionalItemId(args.item_id);
+      const updatedField = optionalUpdatedField(args.updated_field);
+      if (
+        !displayText(owner) ||
+        !displayText(method) ||
+        ownerType === null ||
+        title === null ||
+        itemId === null ||
+        updatedField === null
+      )
         return changed;
       if (project_number !== undefined && !positiveInt(project_number)) return changed;
       const lines = [`Owner · ${quoteForCard(owner)}`, `Action · ${quoteForCard(method)}`];
@@ -382,6 +454,7 @@ function github(tool: string, args: Record<string, unknown>): CatalogCard {
       if (project_number !== undefined) lines.push(`Project · #${project_number}`);
       if (title !== undefined) lines.push(`Title · ${quoteForCard(title)}`);
       if (itemId !== undefined) lines.push(`Item · ${quoteForCard(itemId)}`);
+      if (updatedField !== undefined) lines.push(`Field · ${updatedField}`);
       return {
         kind: 'full',
         title:

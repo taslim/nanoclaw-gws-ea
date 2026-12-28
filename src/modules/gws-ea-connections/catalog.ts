@@ -40,6 +40,11 @@ export interface CatalogOAuthProfile {
   readonly requiresClientSecret: boolean;
   /** True when tokens issued without `expires_in` and without `refresh_token` do not expire on a 1h timer. */
   readonly allowNonExpiringAccessToken: boolean;
+  /** Provider-specific token endpoint `error` codes that permanently refuse the grant or client (even on HTTP 200). */
+  readonly tokenErrorCodes?: {
+    readonly grantRefused?: readonly string[];
+    readonly clientRefused?: readonly string[];
+  };
 }
 
 export type CatalogTransport =
@@ -180,7 +185,7 @@ export const CATALOG: readonly CatalogEntry[] = [
     goodFor: 'Reading and updating GitHub repositories, issues, pull requests and projects',
     goodForShort: 'Repositories, issues, PRs and projects',
     requirements:
-      'Paste a classic personal access token (repo and project scopes) for a bot account or user Projects, or sign in with GitHub if your operator enabled OAuth.',
+      'Paste a classic personal access token (repo and project scopes; add read:org for teams) for a bot account or user Projects, or sign in with GitHub if your operator enabled OAuth.',
     transport: {
       kind: 'remote',
       url: 'https://api.githubcopilot.com/mcp/',
@@ -293,6 +298,10 @@ export const CATALOG: readonly CatalogEntry[] = [
       clientAuthMethod: 'client_secret_post',
       requiresClientSecret: true,
       allowNonExpiringAccessToken: true,
+      tokenErrorCodes: {
+        grantRefused: ['bad_refresh_token'],
+        clientRefused: ['incorrect_client_credentials'],
+      },
     },
   },
   {
@@ -521,6 +530,31 @@ export function catalogEntryFor(
   if (app.catalogId !== null) return catalogEntry(app.catalogId);
   if (app.transport !== 'remote') return undefined;
   return CATALOG.find((entry) => entry.transport.kind === 'remote' && hostOf(entry.transport.url) === app.host);
+}
+
+/**
+ * Normalizes a URL that differs from a remote catalog entry's canonical endpoint solely by a single trailing slash
+ * (e.g. `https://api.githubcopilot.com/mcp` -> `https://api.githubcopilot.com/mcp/`). Any other path on the host stays
+ * untouched and non-canonical.
+ */
+export function normalizeCanonicalCatalogUrl(url: string): string {
+  if (!URL.canParse(url)) return url;
+  const parsed = new URL(url);
+  for (const entry of CATALOG) {
+    if (entry.transport.kind !== 'remote') continue;
+    const canonical = new URL(entry.transport.url);
+    if (
+      parsed.origin === canonical.origin &&
+      parsed.search === canonical.search &&
+      parsed.hash === canonical.hash &&
+      (parsed.pathname === canonical.pathname ||
+        `${parsed.pathname}/` === canonical.pathname ||
+        parsed.pathname === `${canonical.pathname}/`)
+    ) {
+      return canonical.href;
+    }
+  }
+  return url;
 }
 
 /**

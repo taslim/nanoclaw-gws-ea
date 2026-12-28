@@ -1077,7 +1077,10 @@ export class ConnectionsStore {
       kind: 'oauth',
       renewable: row.secret !== null,
       accessIssuedAt: row.access_issued_at,
-      accessExpiresAt: row.access_non_expiring === 1 ? null : row.access_expires_at,
+      accessExpiresAt:
+        row.access_non_expiring === 1 && row.access_expires_at === NON_EXPIRING_ACCESS_SENTINEL
+          ? null
+          : row.access_expires_at,
       hasAccessToken: row.has_access_token === 1,
     };
   }
@@ -1236,7 +1239,8 @@ export class ConnectionsStore {
           generation: row.generation,
           token: this.unsealText(row.token, key),
           issuedAt: row.issued_at,
-          expiresAt: row.access_non_expiring === 1 ? null : row.expires_at,
+          expiresAt:
+            row.access_non_expiring === 1 && row.expires_at === NON_EXPIRING_ACCESS_SENTINEL ? null : row.expires_at,
         };
       });
     });
