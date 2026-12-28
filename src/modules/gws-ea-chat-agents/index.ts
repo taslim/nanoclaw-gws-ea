@@ -25,6 +25,8 @@ import { CHAT_AGENT, retiredChatGatewayDrift } from './gateway.js';
 import { safeErrorMessage } from '../../gws-ea/redact.js';
 import { getJobAgent, listJobAgents } from './jobs.js';
 import { chatAgentsMigration } from './migration.js';
+import { jobOperatorGrantsMigration } from './operator-grants-migration.js';
+import { listJobOperatorMcpGrants, listJobOperatorSecretIds } from './operator-grants.js';
 import { retireJobAgent } from './retire.js';
 import { JOB_DOCUMENT_ACTIONS } from './docs.js';
 import { JOB_SHEET_ACTIONS } from './sheets.js';
@@ -44,6 +46,18 @@ export {
 } from './jobs.js';
 export { retireJobAgent } from './retire.js';
 export {
+  getJobOperatorGrants,
+  grantJobOperatorMcpServer,
+  grantJobOperatorSecret,
+  listJobOperatorMcpGrants,
+  listJobOperatorSecretIds,
+  revokeJobOperatorMcpServer,
+  revokeJobOperatorSecret,
+  type GrantJobMcpInput,
+  type JobOperatorGrants,
+  type JobOperatorMcpGrant,
+} from './operator-grants.js';
+export {
   EXTERNAL_CHAT_CAPABILITIES,
   JOB_CHAT_CAPABILITIES,
   CHAT_TOOLS_CAPABILITY,
@@ -53,6 +67,7 @@ export {
 registerMigration(chatAgentsMigration);
 registerMigration(jobDocumentsMigration);
 registerMigration(jobFilesMigration);
+registerMigration(jobOperatorGrantsMigration);
 for (const [action, handler, guard] of [
   ...JOB_DOCUMENT_ACTIONS,
   ...JOB_SHEET_ACTIONS,
@@ -74,7 +89,12 @@ export async function reconcileChatAgents(): Promise<void> {
     if (job.state === 'retired' || job.state === 'retiring') continue;
     await reconcileChatShape(job.agent_group_id, 'job');
     if (job.state === 'creating' && (await getChat(job.messaging_group_id))?.state === 'moving') continue;
-    await reconcileSealedGateway(job.agent_group_id, CHAT_AGENT);
+    const extraSecretIds = await listJobOperatorSecretIds(job.agent_group_id);
+    await reconcileSealedGateway(
+      job.agent_group_id,
+      CHAT_AGENT,
+      extraSecretIds.length > 0 ? { extraSecretIds } : undefined,
+    );
   }
 }
 
@@ -184,10 +204,19 @@ register({
           : { status: 'degraded' as const, reason: 'External-chat has not been created.' }),
       },
       jobs: await Promise.all(
-        (await listJobAgents()).map(async (job) => ({
-          ...job,
-          health: await health(job.agent_group_id, job.state === 'retired'),
-        })),
+        (await listJobAgents()).map(async (job) => {
+          const [jobHealth, mcpGrants, secretIds] = await Promise.all([
+            health(job.agent_group_id, job.state === 'retired'),
+            job.state === 'retired' ? Promise.resolve([]) : listJobOperatorMcpGrants(job.agent_group_id),
+            job.state === 'retired' ? Promise.resolve([]) : listJobOperatorSecretIds(job.agent_group_id),
+          ]);
+          return {
+            ...job,
+            health: jobHealth,
+            operator_mcp_servers: mcpGrants.map((grant) => grant.server_name),
+            operator_secret_count: secretIds.length,
+          };
+        }),
       ),
     };
   },

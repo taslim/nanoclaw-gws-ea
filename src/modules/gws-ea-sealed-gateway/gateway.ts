@@ -1,7 +1,7 @@
 /**
- * The gateway identity of a host-owned sealed group: selective secret mode, holding exactly its provider's model
- * credential. Every other secret in the gateway, the principal's app credentials included, stays with main, whose
- * identity keeps all secrets.
+ * The gateway identity of a host-owned sealed group: selective secret mode, holding its provider's model
+ * credential plus any extra secret IDs explicitly granted by the host operator. Every other secret in the
+ * gateway, the principal's app credentials included, stays with main, whose identity keeps all secrets.
  */
 import { getContainerConfig } from '../../db/container-configs.js';
 import { getAgentGroup } from '../../db/agent-groups.js';
@@ -9,6 +9,11 @@ import { readEnvFile } from '../../env.js';
 import { createOnecliAdmin, type OnecliAdmin, type OnecliAgent } from '../../gws-ea/onecli-admin.js';
 import { getProviderHostContract } from '../../provider-contracts/index.js';
 import { resolveProviderName } from '../../providers/provider-name.js';
+
+export interface SealedGatewayOptions {
+  /** Extra OneCLI secret IDs explicitly granted by the host operator (e.g. for an active job agent). */
+  readonly extraSecretIds?: readonly string[];
+}
 
 /** `label` names the group in errors, as an operator reads it. */
 export function sealedGatewayAdmin(label: string): OnecliAdmin {
@@ -29,7 +34,30 @@ export async function sealedGatewayIdentity(
   return found[0];
 }
 
-async function modelSecret(client: OnecliAdmin, group: string, label: string): Promise<string> {
+function normalizeExtraSecrets(extraSecretIds: readonly string[] | undefined): string[] {
+  if (!extraSecretIds || extraSecretIds.length === 0) return [];
+  const seen = new Set<string>();
+  for (const id of extraSecretIds) {
+    if (typeof id !== 'string' || id.trim() === '' || id !== id.trim()) {
+      throw new Error('Granted gateway secret IDs must be non-empty trimmed strings');
+    }
+    seen.add(id);
+  }
+  return [...seen].sort((a, b) => a.localeCompare(b));
+}
+
+interface ExpectedSecrets {
+  readonly modelSecretId: string;
+  readonly desiredSecretIds: readonly string[];
+  readonly missingExtraSecretIds: readonly string[];
+}
+
+async function resolveExpectedSecrets(
+  client: OnecliAdmin,
+  group: string,
+  label: string,
+  options?: SealedGatewayOptions,
+): Promise<ExpectedSecrets> {
   const config = await getContainerConfig(group);
   const provider = resolveProviderName(null, config?.provider);
   const endpoints = getProviderHostContract(provider)?.modelEndpoints;
@@ -38,24 +66,45 @@ async function modelSecret(client: OnecliAdmin, group: string, label: string): P
       .filter((value): value is string => value !== undefined)
       .map((value) => new URL(value).hostname),
   );
-  const candidates = (await client.listSecrets()).filter(
+  const allSecrets = await client.listSecrets();
+  const candidates = allSecrets.filter(
     (secret) =>
       typeof secret.id === 'string' && typeof secret.hostPattern === 'string' && hosts.has(secret.hostPattern),
   );
   if (candidates.length !== 1) throw new Error(`${label} needs one unambiguous model credential`);
-  const id = candidates[0]?.id;
-  if (typeof id !== 'string' || !id) throw new Error(`${label} model credential has no ID`);
-  return id;
+  const modelSecretId = candidates[0]?.id;
+  if (typeof modelSecretId !== 'string' || !modelSecretId) throw new Error(`${label} model credential has no ID`);
+
+  const extra = normalizeExtraSecrets(options?.extraSecretIds);
+  const knownIds = new Set(allSecrets.flatMap((secret) => (typeof secret.id === 'string' ? [secret.id] : [])));
+  const missingExtraSecretIds = extra.filter((id) => !knownIds.has(id));
+  const desiredSecretIds = [...new Set([modelSecretId, ...extra])].sort((a, b) => a.localeCompare(b));
+  return { modelSecretId, desiredSecretIds, missingExtraSecretIds };
+}
+
+function sameSecretSet(assigned: readonly string[], desired: readonly string[]): boolean {
+  return (
+    assigned.length === desired.length &&
+    new Set(assigned).size === desired.length &&
+    assigned.every((id) => desired.includes(id))
+  );
 }
 
 /**
  * Admission refuses a group without an identity, so the gateway never creates one in its default all-secrets mode;
  * this creates it, repairs it, and reads back both restrictions. Only this group's identity is written.
  */
-export async function reconcileSealedGateway(group: string, label: string): Promise<void> {
-  if ((await sealedGatewayDrift(group, label)).length === 0) return;
+export async function reconcileSealedGateway(
+  group: string,
+  label: string,
+  options?: SealedGatewayOptions,
+): Promise<void> {
+  if ((await sealedGatewayDrift(group, label, options)).length === 0) return;
   const client = sealedGatewayAdmin(label);
-  const secret = await modelSecret(client, group, label);
+  const { desiredSecretIds, missingExtraSecretIds } = await resolveExpectedSecrets(client, group, label, options);
+  if (missingExtraSecretIds.length > 0) {
+    throw new Error(`${label} granted gateway secret is missing from OneCLI: ${missingExtraSecretIds.join(', ')}`);
+  }
   let current = await sealedGatewayIdentity(client, group, label);
   if (!current) {
     const stored = await getAgentGroup(group);
@@ -66,20 +115,39 @@ export async function reconcileSealedGateway(group: string, label: string): Prom
   if (!current) throw new Error(`${label} gateway identity was not created`);
   if (current.secretMode !== 'selective') await client.setSecretMode(current.id, 'selective');
   const assigned = await client.listAgentSecretIds(current.id);
-  if (assigned.length !== 1 || assigned[0] !== secret) await client.setAgentSecretIds(current.id, [secret]);
-  const problems = await sealedGatewayDrift(group, label);
+  if (!sameSecretSet(assigned, desiredSecretIds)) await client.setAgentSecretIds(current.id, [...desiredSecretIds]);
+  const problems = await sealedGatewayDrift(group, label, options);
   if (problems.length > 0) throw new Error(`${label} gateway reconciliation failed: ${problems.join('; ')}`);
 }
 
 /** Admission reads the gateway; a cached successful reconcile is not authority to start. */
-export async function sealedGatewayDrift(group: string, label: string): Promise<string[]> {
+export async function sealedGatewayDrift(
+  group: string,
+  label: string,
+  options?: SealedGatewayOptions,
+): Promise<string[]> {
   const client = sealedGatewayAdmin(label);
-  const model = modelSecret(client, group, label);
+  const expected = resolveExpectedSecrets(client, group, label, options);
   // The identity's own drift returns before the model credential is awaited; its failure must not go unhandled.
-  void model.catch(() => undefined);
+  void expected.catch(() => undefined);
   const current = await sealedGatewayIdentity(client, group, label);
   if (!current) return ['its gateway identity is missing'];
   if (current.secretMode !== 'selective') return ['its gateway secret mode is not selective'];
-  const [secret, assigned] = await Promise.all([model, client.listAgentSecretIds(current.id)]);
-  return assigned.length === 1 && assigned[0] === secret ? [] : ['its gateway secret assignments are not model-only'];
+  const [{ desiredSecretIds, missingExtraSecretIds }, assigned] = await Promise.all([
+    expected,
+    client.listAgentSecretIds(current.id),
+  ]);
+  const hasExtraGrants = normalizeExtraSecrets(options?.extraSecretIds).length > 0;
+  const problems: string[] = [];
+  if (missingExtraSecretIds.length > 0) {
+    problems.push(`its granted gateway secret is missing (${missingExtraSecretIds.join(', ')})`);
+  }
+  if (!sameSecretSet(assigned, desiredSecretIds)) {
+    problems.push(
+      hasExtraGrants
+        ? 'its gateway secret assignments differ from its authorized grants'
+        : 'its gateway secret assignments are not model-only',
+    );
+  }
+  return problems;
 }

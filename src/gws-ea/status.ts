@@ -167,6 +167,8 @@ export interface ChatAgentView extends ProbeResult {
   readonly agent_group_id: string | null;
   readonly messaging_group_id: string | null;
   readonly state: string | null;
+  readonly operator_mcp_servers: readonly string[];
+  readonly operator_secret_count: number;
 }
 export interface JobAgentFacts {
   readonly count: number | null;
@@ -1004,6 +1006,17 @@ async function jobAgentsProbe(report: () => Promise<unknown>): Promise<ProbeResu
       optionalString(row.agent_group_id) &&
       optionalString(row.messaging_group_id) &&
       oneOf(['creating', 'active', 'retiring', 'retired'] as const, row.state);
+    const operatorMcpServers =
+      row && Array.isArray(row.operator_mcp_servers) && row.operator_mcp_servers.every((v) => typeof v === 'string')
+        ? row.operator_mcp_servers
+        : [];
+    const operatorSecretCount =
+      row &&
+      typeof row.operator_secret_count === 'number' &&
+      Number.isInteger(row.operator_secret_count) &&
+      row.operator_secret_count >= 0
+        ? row.operator_secret_count
+        : 0;
     return {
       ...(valid
         ? reportedChatAgent(row.health)
@@ -1011,6 +1024,8 @@ async function jobAgentsProbe(report: () => Promise<unknown>): Promise<ProbeResu
       agent_group_id: optionalString(row?.agent_group_id) ?? null,
       messaging_group_id: optionalString(row?.messaging_group_id) ?? null,
       state: optionalString(row?.state) ?? null,
+      operator_mcp_servers: operatorMcpServers,
+      operator_secret_count: operatorSecretCount,
     };
   });
   const status = jobs.some((job) => job.status === 'degraded')
@@ -1933,7 +1948,13 @@ function calendarAccessLines(views: readonly CalendarAccessView[] | null, timezo
 }
 
 function jobAgentLine(job: ChatAgentView): string {
-  return `    ${job.agent_group_id ?? '(unknown)'}: ${job.state ?? 'unknown'}; chat ${job.messaging_group_id ?? '(unknown)'}; ${job.status}${job.reason ? `; ${job.reason}` : ''}`;
+  const grants = [
+    ...(job.operator_mcp_servers.length > 0 ? [`mcp ${job.operator_mcp_servers.join(', ')}`] : []),
+    ...(job.operator_secret_count > 0
+      ? [`${job.operator_secret_count} operator ${job.operator_secret_count === 1 ? 'secret' : 'secrets'}`]
+      : []),
+  ];
+  return `    ${job.agent_group_id ?? '(unknown)'}: ${job.state ?? 'unknown'}; chat ${job.messaging_group_id ?? '(unknown)'}; ${job.status}${grants.length > 0 ? `; ${grants.join('; ')}` : ''}${job.reason ? `; ${job.reason}` : ''}`;
 }
 
 function mainTurnLine({ provider, last, reason }: MainTurnView, timezone: string): string {

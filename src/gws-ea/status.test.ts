@@ -1133,6 +1133,8 @@ describe('status', () => {
                 messaging_group_id: 'chat-d',
                 state: 'active',
                 health: { status: 'ok', reason: null },
+                operator_mcp_servers: ['github'],
+                operator_secret_count: 1,
               },
             ],
           };
@@ -1149,10 +1151,10 @@ describe('status', () => {
       status: 'degraded',
       count: 4,
       jobs: [
-        { agent_group_id: 'job-a', status: 'degraded' },
-        { agent_group_id: 'job-b', status: 'unknown' },
-        { agent_group_id: 'job-c', status: 'unknown' },
-        { agent_group_id: 'job-d', status: 'ok' },
+        { agent_group_id: 'job-a', status: 'degraded', operator_mcp_servers: [], operator_secret_count: 0 },
+        { agent_group_id: 'job-b', status: 'unknown', operator_mcp_servers: [], operator_secret_count: 0 },
+        { agent_group_id: 'job-c', status: 'unknown', operator_mcp_servers: [], operator_secret_count: 0 },
+        { agent_group_id: 'job-d', status: 'ok', operator_mcp_servers: ['github'], operator_secret_count: 1 },
       ],
     });
     expect(observed.status.probes.external_email).toMatchObject({ status: 'ok' });
