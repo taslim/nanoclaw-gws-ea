@@ -84,6 +84,7 @@ import {
   initializeFile,
   providerStateVolumePath,
   realizeProviderSpawnSurfaces,
+  sanitizeShellFreeClaudeState,
   syncSharedSkillLinks,
   type ProviderSpawnRealization,
 } from './provider-contracts/realize.js';
@@ -1414,6 +1415,7 @@ export async function resolveProviderContribution(
       composeProjectDocument: (spec) =>
         composeGroupProjectDoc(agentGroup, context.groupDir, spec, context.selectedSkills),
     },
+    !containerConfig.capabilities.includes('shell'),
   );
   return { provider, contribution: surfaces.contribution, surfaces };
 }
@@ -1444,6 +1446,7 @@ async function realizeSessionSurfaces(
   sessionDirectory: string,
   selectedSkills: readonly string[],
   actions: Parameters<typeof realizeProviderSpawnSurfaces>[6],
+  shellFree = false,
 ): Promise<ProviderSpawnRealization> {
   const realization = await realizeProviderSpawnSurfaces(
     provider,
@@ -1453,6 +1456,7 @@ async function realizeSessionSurfaces(
     sessionDirectory,
     selectedSkills,
     actions,
+    { shellFree },
   );
   // Through the volume directory's descriptor, as at group init: the session
   // folder is the container's, so a symlink or FIFO planted at a file's name
@@ -1502,14 +1506,19 @@ export async function buildMounts(
         composeProjectDocument: (spec) =>
           composeGroupProjectDoc(agentGroup, groupDir, spec, selectedSkillNames(containerConfig)),
       },
+      !containerConfig.capabilities.includes('shell'),
     );
     skillBackingPaths = providerSurfaces.skillBackingPaths;
   } else if (defaultSurfaces) {
+    const selected = selectedSkillNames(containerConfig);
+    if (!containerConfig.capabilities.includes('shell')) {
+      sanitizeShellFreeClaudeState(path.join(DATA_DIR, 'v2-sessions', agentGroup.id), ['.claude-shared'], selected);
+    }
     syncSkillSymlinks(claudeDir, containerConfig);
 
     // Compose CLAUDE.md fresh every spawn: every instruction source inlined
     // into one flat file. See `project-doc-compose.ts`.
-    await composeGroupProjectDoc(agentGroup, groupDir, DEFAULT_PROJECT_DOC, selectedSkillNames(containerConfig));
+    await composeGroupProjectDoc(agentGroup, groupDir, DEFAULT_PROJECT_DOC, selected);
   }
 
   const mounts: VolumeMount[] = [];

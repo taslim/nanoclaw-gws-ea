@@ -168,8 +168,17 @@ export function allowsBuiltinTool(policy: ClaudeCapabilityPolicy, toolName: stri
   return policy.tools === undefined || policy.tools.includes(toolName);
 }
 
-export function allowsMcpTool(policy: ClaudeCapabilityPolicy, toolName: string): boolean {
-  return policy.externalMcpServers || toolName.startsWith(`mcp__${NANOCLAW_MCP_SERVER}__`);
+export function allowsMcpTool(
+  policy: ClaudeCapabilityPolicy,
+  toolName: string,
+  allowedPrefixes?: readonly string[],
+): boolean {
+  if (!policy.externalMcpServers) return toolName.startsWith(`mcp__${NANOCLAW_MCP_SERVER}__`);
+  if (!allowsBuiltinTool(policy, 'Bash')) {
+    const prefixes = allowedPrefixes ?? [`mcp__${NANOCLAW_MCP_SERVER}__`];
+    return prefixes.some((prefix) => toolName.startsWith(prefix));
+  }
+  return true;
 }
 
 export interface ClaudeToolOptions {
@@ -179,41 +188,61 @@ export interface ClaudeToolOptions {
   mcpServers: Record<string, McpServerConfig>;
   /** Ignore every MCP config file, so only the servers passed here can start. */
   strictMcpConfig?: true;
+  /** Which filesystem settings tiers Claude Code may load. */
+  settingSources: ('project' | 'user' | 'local')[];
+  /** Flag-level settings overrides required by the capability policy. */
+  settings: { disableSkillShellExecution?: true };
+  /**
+   * When defined, only MCP tools matching one of these server prefixes are
+   * allowed by PreToolUse / PostToolBatch accounting (strict MCP isolation).
+   */
+  allowedMcpPrefixes?: readonly string[];
   env: Record<string, string>;
 }
 
 /**
- * A policy that withholds nothing, MCP servers included, changes no option.
- * Without `mcp-servers` only NanoClaw's own server is passed, MCP config files
- * are ignored, and claude.ai connectors are switched off, so no other server's
- * command ever starts.
+ * A policy that grants `shell` and `mcp-servers` changes no MCP or settings
+ * isolation option. Any shell-free policy (no `Bash`) or policy without
+ * `mcp-servers` enforces `strictMcpConfig`, disables claude.ai connectors, and
+ * bounds MCP tool calls to only the explicitly resolved server prefixes so a
+ * planted `.mcp.json` or ambient connector can never run. Shell-free policies
+ * also exclude writable project/local settings sources and disable inline skill
+ * shell execution; `CLAUDE.md` is then loaded explicitly by the provider.
  */
 export function resolveClaudeToolOptions(
   policy: ClaudeCapabilityPolicy,
   mcp: { mcpServers: Record<string, McpServerConfig>; allowedTools: readonly string[] },
   disallowedTools: readonly string[],
 ): ClaudeToolOptions {
+  const shellFree = !allowsBuiltinTool(policy, 'Bash');
+  const strictMcp = shellFree || !policy.externalMcpServers;
   const mcpServers = policy.externalMcpServers
     ? mcp.mcpServers
     : Object.fromEntries(Object.entries(mcp.mcpServers).filter(([name]) => name === NANOCLAW_MCP_SERVER));
+  const allowedMcpPrefixes = strictMcp ? Object.keys(mcpServers).map(mcpToolPrefix) : undefined;
   const allowedTools = mcp.allowedTools.filter((tool) =>
-    tool.startsWith('mcp__') ? allowsMcpTool(policy, tool) : allowsBuiltinTool(policy, tool),
+    tool.startsWith('mcp__') ? allowsMcpTool(policy, tool, allowedMcpPrefixes) : allowsBuiltinTool(policy, tool),
   );
+  const settingSources: ('project' | 'user' | 'local')[] =
+    policy.tools?.length === 0 ? [] : shellFree ? ['user'] : ['project', 'user', 'local'];
   return {
     ...(policy.tools ? { tools: [...policy.tools] } : {}),
     allowedTools,
     disallowedTools: [...disallowedTools, ...policy.withheldTools],
     mcpServers,
-    ...(policy.externalMcpServers ? {} : { strictMcpConfig: true as const }),
+    ...(strictMcp ? { strictMcpConfig: true as const } : {}),
+    settingSources,
+    settings: shellFree ? { disableSkillShellExecution: true as const } : {},
+    ...(allowedMcpPrefixes ? { allowedMcpPrefixes } : {}),
     // The pinned CLI reads this switch beside its disableClaudeAiConnectors setting.
-    env: policy.externalMcpServers ? {} : { ENABLE_CLAUDEAI_MCP_SERVERS: 'false' },
+    env: strictMcp ? { ENABLE_CLAUDEAI_MCP_SERVERS: 'false' } : {},
   };
 }
 
 // MCP server names are sanitized by the SDK when forming tool prefixes:
 // any character outside [A-Za-z0-9_-] becomes '_'. Mirror that here so our
 // allowlist patterns match what the SDK actually exposes.
-function mcpToolPrefix(serverName: string): string {
+export function mcpToolPrefix(serverName: string): string {
   return `mcp__${serverName.replace(/[^a-zA-Z0-9_-]/g, '_')}__`;
 }
 
