@@ -10,6 +10,7 @@ import {
   docTab,
   docComments,
   workspaceList,
+  workspaceLinkFile,
   workspaceShare,
   workspaceExportPdf,
 } from './gws-ea-chat-docs.js';
@@ -35,6 +36,7 @@ it.each<[McpToolDefinition, Record<string, unknown>, string]>([
   [docTab, { file: 'document-1', revision: 'r1', operation: 'add', title: 'Budget' }, 'doc_tab'],
   [docComments, { file: 'document-1', operation: 'list' }, 'doc_comments'],
   [workspaceList, { limit: 20 }, 'workspace_list'],
+  [workspaceLinkFile, { file: 'document-1' }, 'workspace_link_file'],
   [workspaceShare, { file: 'document-1', audience: 'chat', role: 'reader' }, 'workspace_share'],
   [workspaceExportPdf, { file: 'document-1' }, 'workspace_export_pdf'],
 ])('sends %s to its host action without credentials or unexpected fields', async (tool, fields, action) => {

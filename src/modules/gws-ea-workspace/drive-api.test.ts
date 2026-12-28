@@ -8,7 +8,13 @@
 import { describe, expect, it } from 'vitest';
 
 import { GoogleApiError } from '../gws-ea-inbox/gmail-api.js';
-import { createDriveApi, generateDriveFileId, FOLDER_MIME_TYPE, isShareRefusal } from './drive-api.js';
+import {
+  createDriveApi,
+  generateDriveFileId,
+  FOLDER_MIME_TYPE,
+  isShareRefusal,
+  SHORTCUT_MIME_TYPE,
+} from './drive-api.js';
 
 interface Recorded {
   readonly method: string;
@@ -80,7 +86,7 @@ describe('the Drive client', () => {
     expect(request.url.origin).toBe('https://www.googleapis.com');
     expect(request.url.pathname).toBe('/drive/v3/files/folder-1');
     expect(request.url.searchParams.get('fields')).toBe(
-      'id,name,mimeType,trashed,parents,owners(emailAddress,permissionId),sharingUser(emailAddress,permissionId),sharedWithMeTime,capabilities(canShare),modifiedTime,lastModifyingUser(emailAddress,permissionId),version',
+      'id,name,mimeType,trashed,parents,owners(emailAddress,permissionId),sharingUser(emailAddress,permissionId),sharedWithMeTime,capabilities(canShare),modifiedTime,lastModifyingUser(emailAddress,permissionId),version,shortcutDetails(targetId,targetMimeType)',
     );
     expect(request.url.searchParams.get('supportsAllDrives')).toBe('true');
     expect(request.headers.authorization).toBe('Bearer host-drive-token');
@@ -144,13 +150,83 @@ describe('the Drive client', () => {
     expect(folder.url.searchParams.get('ignoreDefaultVisibility')).toBeNull();
     expect(document.url.searchParams.get('ignoreDefaultVisibility')).toBe('true');
     expect(folder.url.searchParams.get('fields')).toBe(
-      'id,name,mimeType,trashed,parents,owners(emailAddress,permissionId),sharingUser(emailAddress,permissionId),sharedWithMeTime,capabilities(canShare),modifiedTime,lastModifyingUser(emailAddress,permissionId),version',
+      'id,name,mimeType,trashed,parents,owners(emailAddress,permissionId),sharingUser(emailAddress,permissionId),sharedWithMeTime,capabilities(canShare),modifiedTime,lastModifyingUser(emailAddress,permissionId),version,shortcutDetails(targetId,targetMimeType)',
     );
     expect(folder.body).toEqual({ name: 'Morgan Ellery · Juno', mimeType: FOLDER_MIME_TYPE });
     expect(document.body).toEqual({
       name: 'Trip plan',
       mimeType: 'application/vnd.google-apps.document',
       parents: ['folder-2'],
+    });
+  });
+
+  it('lists direct non-trashed folder children across pages and creates Drive shortcuts', async () => {
+    const { api, requests } = stubGoogle((request) => {
+      if (request.method === 'GET' && request.url.pathname === '/drive/v3/files') {
+        const pageToken = request.url.searchParams.get('pageToken');
+        if (pageToken === null) {
+          return {
+            status: 200,
+            body: {
+              files: [{ id: 'doc-1', name: 'Plan', mimeType: 'application/vnd.google-apps.document' }],
+              nextPageToken: 'p2',
+            },
+          };
+        }
+        return {
+          status: 200,
+          body: {
+            files: [
+              {
+                id: 'sc-1',
+                name: 'External Sheet',
+                mimeType: SHORTCUT_MIME_TYPE,
+                shortcutDetails: {
+                  targetId: 'sheet-9',
+                  targetMimeType: 'application/vnd.google-apps.spreadsheet',
+                },
+              },
+            ],
+          },
+        };
+      }
+      if (request.method === 'POST' && request.url.pathname === '/drive/v3/files') {
+        return {
+          status: 200,
+          body: {
+            id: 'sc-2',
+            name: 'Vendor Tracker',
+            mimeType: SHORTCUT_MIME_TYPE,
+            parents: ['folder-1'],
+            shortcutDetails: { targetId: 'sheet-22', targetMimeType: 'application/vnd.google-apps.spreadsheet' },
+          },
+        };
+      }
+      return { status: 404 };
+    });
+
+    const children = await api.listChildren('folder-1');
+    expect(children).toHaveLength(2);
+    expect(children[1]?.shortcutDetails).toEqual({
+      targetId: 'sheet-9',
+      targetMimeType: 'application/vnd.google-apps.spreadsheet',
+    });
+    expect(requests[0]?.url.searchParams.get('q')).toBe("'folder-1' in parents and trashed = false");
+    expect(requests[0]?.url.searchParams.get('includeItemsFromAllDrives')).toBe('true');
+
+    const shortcut = await api.createShortcut({
+      name: 'Vendor Tracker',
+      targetId: 'sheet-22',
+      parents: ['folder-1'],
+      ignoreDefaultVisibility: true,
+    });
+    expect(shortcut.id).toBe('sc-2');
+    expect(requests[2]?.url.searchParams.get('ignoreDefaultVisibility')).toBe('true');
+    expect(requests[2]?.body).toEqual({
+      name: 'Vendor Tracker',
+      mimeType: SHORTCUT_MIME_TYPE,
+      parents: ['folder-1'],
+      shortcutDetails: { targetId: 'sheet-22' },
     });
   });
 

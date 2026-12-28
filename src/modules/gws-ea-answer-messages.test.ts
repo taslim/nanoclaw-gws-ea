@@ -465,6 +465,11 @@ const REVIEWED: Readonly<Record<string, Review>> = {
     kind: 'host-only',
     reason: "the address is main's own input, and the message words the status",
   },
+  'gws-ea-chat-agents/docs.ts workspaceLinkFile: ...(linked.shortcutId === undefined ? {} : { shortcut_id: linked.shortcutId }), already_linked, file, kind, source, url':
+    {
+      kind: 'rendered',
+      reason: 'the message states the linked file id, kind, shortcut id, already-linked status and canonical url',
+    },
   'gws-ea-profile/index.ts setPrincipalProfile: ...answer': {
     kind: 'host-only',
     reason: "the saved name and time zone are main's own input, and the message says what changed",

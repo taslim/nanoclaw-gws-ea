@@ -94,6 +94,7 @@ const JOB_DOCUMENT_TOOLS = [
   'slides_read',
   'slides_thumbnail',
   'workspace_export_pdf',
+  'workspace_link_file',
   'workspace_list',
   'workspace_share',
 ];

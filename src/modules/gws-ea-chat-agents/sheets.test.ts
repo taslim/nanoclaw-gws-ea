@@ -584,8 +584,15 @@ beforeEach(async () => {
       if (url.pathname === '/drive/v3/files/generateIds') {
         return Response.json({ ids: [`native-${++generatedIds}`] });
       }
-      if (url.pathname === '/drive/v3/files' && init?.method === 'GET' && url.searchParams.has('q')) {
+      if (url.pathname === '/drive/v3/files' && (init?.method ?? 'GET') === 'GET' && url.searchParams.has('q')) {
         const q = url.searchParams.get('q') ?? '';
+        const parentMatch = /^'([^']+)' in parents and trashed = false$/u.exec(q);
+        if (parentMatch) {
+          const children = await drive.listChildren(parentMatch[1]!);
+          return Response.json({
+            files: children.map((child) => ({ ...child, capabilities: { canShare: child.canShare } })),
+          });
+        }
         const keyMatch = /value='([a-f0-9]{64})'/u.exec(q);
         const found = keyMatch ? [...spreadsheets.values()].filter((s) => s.requestKey === keyMatch[1]) : [];
         return Response.json({ files: found.map((s) => ({ id: s.id })) });
@@ -594,6 +601,16 @@ beforeEach(async () => {
         (url.pathname === '/drive/v3/files' || url.pathname === '/upload/drive/v3/files') &&
         init?.method === 'POST'
       ) {
+        const rawPayload = body as Record<string, unknown>;
+        if (rawPayload.mimeType === 'application/vnd.google-apps.shortcut') {
+          const scDetails = rawPayload.shortcutDetails as { targetId: string };
+          const made = await drive.createShortcut({
+            name: String(rawPayload.name ?? ''),
+            targetId: scDetails.targetId,
+            parents: (rawPayload.parents as string[]) ?? [],
+          });
+          return Response.json({ ...made, capabilities: { canShare: true } });
+        }
         const payload = body as Parameters<FakeDrive['createFile']>[0] & {
           appProperties?: { gws_ea_job_request?: string };
         };
@@ -845,7 +862,7 @@ it('reads owned and accessible outside spreadsheets with untrusted framing, form
   );
   expect(row?.had_chat_cleared_content).toBe(1);
 
-  // Outside spreadsheet: refused when chat member Mira cannot open it, allowed once she has access!
+  // Outside spreadsheet: refused until linked into the job folder via workspace_link_file!
   const outsideId = drive.shareWithAssistant({
     name: 'External Sheet',
     owner: 'investor@external.example',
@@ -860,9 +877,9 @@ it('reads owned and accessible outside spreadsheets with untrusted framing, form
     batchRequests: [],
     writeCount: 0,
   });
-  expect(refused(await request(job, 'sheet_read', { file: outsideId }))).toContain('mira@example.com');
+  expect(refused(await request(job, 'sheet_read', { file: outsideId }))).toContain("not in this job's folder");
 
-  await drive.createPermission(outsideId, { type: 'user', emailAddress: 'mira@example.com', role: 'reader' });
+  accepted(await request(job, 'workspace_link_file', { file: outsideId }));
   const outsideRead = accepted(await request(job, 'sheet_read', { file: outsideId }));
   expect(outsideRead.title).toBe('External Sheet');
   expect(outsideRead.values).toEqual([['Hello', 'World']]);
@@ -1298,9 +1315,9 @@ it('refuses all 5 sheet actions from external-chat and refuses mutating outside 
     refused(await request(externalChat, 'sheet_tab', { file: outsideId, operation: 'add', title: 'Nope' })),
   ).toContain('active job agent');
 
-  // Job agent cannot mutate outside spreadsheets
+  // Job agent cannot mutate outside spreadsheets not in its folder
   expect(refused(await request(job, 'sheet_write', { file: outsideId, range: 'A1:A1', rows: [['x']] }))).toContain(
-    'Only files made for this job',
+    "not in this job's folder",
   );
   expect(
     refused(
@@ -1310,9 +1327,9 @@ it('refuses all 5 sheet actions from external-chat and refuses mutating outside 
         operations: [{ op: 'freeze', rows: 1 }],
       }),
     ),
-  ).toContain('Only files made for this job');
+  ).toContain("not in this job's folder");
   expect(refused(await request(job, 'sheet_tab', { file: outsideId, operation: 'add', title: 'Nope' }))).toContain(
-    'Only files made for this job',
+    "not in this job's folder",
   );
 
   // Job agent cannot run sheet_read / sheet_write on an owned doc file
@@ -1333,7 +1350,7 @@ it('enforces affirmative outside-file read auth in principal-only chats and bloc
   currentMembers = [{ key: 'whatsapp:11', isPrincipal: true }];
   await refreshChatRoster('budget', currentMembers);
 
-  // Unshared assistant-owned outside sheet -> refused in principal-only chat
+  // Unshared assistant-owned outside sheet -> refused because it is outside the job folder
   const unshared = await drive.createFile({ name: 'Assistant Private Sheet', mimeType: SPREADSHEET_MIME_TYPE });
   spreadsheets.set(unshared.id, {
     id: unshared.id,
@@ -1343,7 +1360,7 @@ it('enforces affirmative outside-file read auth in principal-only chats and bloc
     batchRequests: [],
     writeCount: 0,
   });
-  expect(refused(await request(job, 'sheet_read', { file: unshared.id }))).toContain('principal has access');
+  expect(refused(await request(job, 'sheet_read', { file: unshared.id }))).toContain("not in this job's folder");
 
   // Cross-job sheet owned by another job -> refused even if principal has Drive access!
   const otherJobFile = await drive.createFile({ name: 'Other Job Sheet', mimeType: SPREADSHEET_MIME_TYPE });
@@ -1395,12 +1412,13 @@ it('enforces affirmative outside-file read auth in principal-only chats and bloc
   );
   expect(refused(await request(job, 'sheet_read', { file: otherJobFile.id }))).toContain('another job');
 
-  // Outside sheet affirmatively shared with the principal -> allowed in principal-only chat!
-  await drive.createPermission(unshared.id, {
-    type: 'user',
-    emailAddress: 'principal@example.com',
-    role: 'reader',
-  });
+  // Once placed/shortcutted into this job's folder, it becomes readable immediately!
+  accepted(await request(job, 'sheet_create', { title: 'Seed Folder' }));
+  const folderRow = await getDb().get<{ folder_id: string }>(
+    'SELECT folder_id FROM gws_ea_job_folders WHERE agent_group_id=?',
+    'job',
+  );
+  drive.addShortcut({ name: 'Principal Shortcut', targetId: unshared.id, folderId: folderRow!.folder_id });
   const allowed = accepted(await request(job, 'sheet_read', { file: unshared.id }));
   expect(allowed.title).toBe('Assistant Private Sheet');
 });

@@ -613,12 +613,29 @@ beforeEach(async () => {
 
         if (url.pathname === '/drive/v3/files' && (init?.method ?? 'GET') === 'GET') {
           const q = url.searchParams.get('q') ?? '';
+          const parentMatch = /^'([^']+)' in parents and trashed = false$/u.exec(q);
+          if (parentMatch) {
+            const children = await drive.listChildren(parentMatch[1]!);
+            return Response.json({
+              files: children.map((child) => ({ ...child, capabilities: { canShare: child.canShare } })),
+            });
+          }
           const matchKey = /value='([a-f0-9]{64})'/u.exec(q)?.[1];
           const found = [...presentations.values()].filter((p) => p.requestKey === matchKey);
           return Response.json({ files: found.map((p) => ({ id: p.id })) });
         }
 
         if (url.pathname === '/drive/v3/files' && init?.method === 'POST') {
+          const rawPayload = body as Record<string, unknown>;
+          if (rawPayload.mimeType === 'application/vnd.google-apps.shortcut') {
+            const scDetails = rawPayload.shortcutDetails as { targetId: string };
+            const made = await drive.createShortcut({
+              name: String(rawPayload.name ?? ''),
+              targetId: scDetails.targetId,
+              parents: (rawPayload.parents as string[]) ?? [],
+            });
+            return Response.json({ ...made, capabilities: { canShare: true } });
+          }
           const payload = body as Parameters<FakeDrive['createFile']>[0] & {
             appProperties?: Record<string, string>;
           };
@@ -764,14 +781,12 @@ it('creates a blank presentation in the isolated job folder and recovers from a 
   expect(drive.calls.length).toBe(callsBefore);
 });
 
-it('copies an accessible outside template with {{key}} replacements, and refuses inaccessible or private templates/replacements', async () => {
-  const miraPermId = await drive.permissionId('mira@example.com');
+it('copies a linked template with {{key}} replacements, and refuses unlinked or private templates/replacements', async () => {
   const accessibleId = drive.shareWithAssistant({
     name: 'Board Template',
-    owner: 'principal@example.com',
+    owner: 'investor@external.example',
     role: 'writer',
     mimeType: PRESENTATION_MIME_TYPE,
-    access: [{ id: miraPermId!, type: 'user', role: 'reader', emailAddress: 'mira@example.com' }],
   });
   presentations.set(accessibleId, {
     id: accessibleId,
@@ -796,6 +811,7 @@ it('copies an accessible outside template with {{key}} replacements, and refuses
       },
     ],
   });
+  accepted(await request(job, 'workspace_link_file', { file: accessibleId }));
 
   const created = accepted(
     await request(job, 'slides_create', {
@@ -823,7 +839,7 @@ it('copies an accessible outside template with {{key}} replacements, and refuses
     ['Client\n', 'Acme Corp\n'],
   ]);
 
-  // Refuses an outside template that Mira cannot open.
+  // Refuses an outside template not in the job folder.
   const privateTemplateId = drive.shareWithAssistant({
     name: 'Private Deck Template',
     owner: 'principal@example.com',
@@ -843,7 +859,7 @@ it('copies an accessible outside template with {{key}} replacements, and refuses
         template_file: privateTemplateId,
       }),
     ),
-  ).toMatch(/cannot open|access|link/iu);
+  ).toContain("not in this job's folder");
 
   // Refuses replacements carrying an uncleared private value, AND templates carrying an uncleared private value.
   await addPrivateValue({ kind: 'address', value: '123 Secret Lane', label: 'Home' });
@@ -868,14 +884,12 @@ it('copies an accessible outside template with {{key}} replacements, and refuses
   ).toContain('not written or shared');
 });
 
-it('reads outside presentations only when chat members can open them, and marks private history on owned presentations', async () => {
-  const miraPermId = await drive.permissionId('mira@example.com');
+it('reads presentations only when in the job folder, and marks private history on owned presentations', async () => {
   const openDeck = drive.shareWithAssistant({
     name: 'Shared Deck',
-    owner: 'principal@example.com',
+    owner: 'investor@external.example',
     role: 'writer',
     mimeType: PRESENTATION_MIME_TYPE,
-    access: [{ id: miraPermId!, type: 'user', role: 'reader', emailAddress: 'mira@example.com' }],
   });
   presentations.set(openDeck, {
     id: openDeck,
@@ -890,6 +904,8 @@ it('reads outside presentations only when chat members can open them, and marks 
       },
     ],
   });
+  expect(refused(await request(job, 'slides_read', { file: openDeck }))).toContain("not in this job's folder");
+  accepted(await request(job, 'workspace_link_file', { file: openDeck }));
   const readOpen = accepted(await request(job, 'slides_read', { file: openDeck }));
   expect(readOpen.title).toBe('Shared Deck');
   expect(readOpen.revision).toBe('rev-3');
@@ -906,7 +922,7 @@ it('reads outside presentations only when chat members can open them, and marks 
     revision: 1,
     slides: [],
   });
-  expect(refused(await request(job, 'slides_read', { file: closedDeck }))).toMatch(/cannot open|access|link/iu);
+  expect(refused(await request(job, 'slides_read', { file: closedDeck }))).toContain("not in this job's folder");
 
   // Owned presentation edited by principal to hold a private value gets marked had_chat_cleared_content=1 on slides_read.
   const owned = accepted(await request(job, 'slides_create', { title: 'Owned Deck' }));
@@ -1226,9 +1242,9 @@ it('refuses all 4 slides actions from external-chat and refuses mutations or thu
         operations: [{ op: 'create_slide' }],
       }),
     ),
-  ).toContain('Only files made for this job');
+  ).toContain("not in this job's folder");
   expect(refused(await request(job, 'slides_thumbnail', { file: outsideDeck, slide_id: 'os-1' }))).toContain(
-    'Only files made for this job',
+    "not in this job's folder",
   );
 });
 
@@ -1264,7 +1280,7 @@ it('refuses principal-only unshared and cross-job outside slides on both slides_
   await refreshChatRoster('solo', soloMembers);
   const soloSession = (await resolveSession('solo-job', 'solo', null, 'shared')).session;
 
-  // Assistant-owned presentation that is NOT shared with the principal.
+  // Assistant-owned presentation outside the job folder.
   const assistantPrivate = await drive.createFile({
     name: 'Assistant Internal Deck',
     mimeType: PRESENTATION_MIME_TYPE,
@@ -1277,7 +1293,7 @@ it('refuses principal-only unshared and cross-job outside slides on both slides_
   });
 
   expect(refused(await request(soloSession, 'slides_read', { file: assistantPrivate.id }))).toContain(
-    'Cannot verify that the principal has access',
+    "not in this job's folder",
   );
   expect(
     refused(
@@ -1286,7 +1302,7 @@ it('refuses principal-only unshared and cross-job outside slides on both slides_
         template_file: assistantPrivate.id,
       }),
     ),
-  ).toContain('Cannot verify that the principal has access');
+  ).toContain("not in this job's folder");
 
   // Slide owned by another job (`job`) is refused from `solo-job` even though principal has writer access on `job`'s folder!
   const otherJobDeck = accepted(await request(job, 'slides_create', { title: 'Job A Deck' }));
@@ -1314,13 +1330,11 @@ it('preserves had_chat_cleared_content when replacements scrub a private templat
     new Date().toISOString(),
   );
 
-  const miraPermId = await drive.permissionId('mira@example.com');
   const secretTemplate = drive.shareWithAssistant({
     name: 'Boardroom Template',
-    owner: 'principal@example.com',
+    owner: 'investor@external.example',
     role: 'writer',
     mimeType: PRESENTATION_MIME_TYPE,
-    access: [{ id: miraPermId!, type: 'user', role: 'reader', emailAddress: 'mira@example.com' }],
   });
   presentations.set(secretTemplate, {
     id: secretTemplate,
@@ -1334,6 +1348,7 @@ it('preserves had_chat_cleared_content when replacements scrub a private templat
       },
     ],
   });
+  accepted(await request(job, 'workspace_link_file', { file: secretTemplate }));
 
   // Even though replacements replace the private address with public text, revision 1 of the copied file
   // holds the original template text, so had_chat_cleared_content MUST be 1 and external writer share MUST be refused!
@@ -1364,10 +1379,9 @@ it('preserves had_chat_cleared_content when replacements scrub a private templat
   // Partial-create recovery: copy succeeds, batchUpdate response is lost after landing -> replay refuses as unconfirmed!
   const cleanTemplate = drive.shareWithAssistant({
     name: 'Clean Template',
-    owner: 'principal@example.com',
+    owner: 'investor@external.example',
     role: 'writer',
     mimeType: PRESENTATION_MIME_TYPE,
-    access: [{ id: miraPermId!, type: 'user', role: 'reader', emailAddress: 'mira@example.com' }],
   });
   presentations.set(cleanTemplate, {
     id: cleanTemplate,
@@ -1375,6 +1389,7 @@ it('preserves had_chat_cleared_content when replacements scrub a private templat
     revision: 1,
     slides: [{ objectId: 'ct-1', notesText: '', elements: [{ objectId: 'ce-1', kind: 'shape', text: 'Hi {{name}}' }] }],
   });
+  accepted(await request(job, 'workspace_link_file', { file: cleanTemplate }));
 
   loseNextBatchResponse = true;
   const lostBatch = await request(
@@ -1668,13 +1683,11 @@ it('positions duplicate_slide accurately at index 0, middle, and end (M1) and en
 });
 
 it('re-checks the actual copied template before applying replacements (M3) and cleans pending rows on non-retryable create errors (L6)', async () => {
-  const miraPermId = await drive.permissionId('mira@example.com');
   const templateId = drive.shareWithAssistant({
     name: 'Race Template',
-    owner: 'principal@example.com',
+    owner: 'investor@external.example',
     role: 'writer',
     mimeType: PRESENTATION_MIME_TYPE,
-    access: [{ id: miraPermId!, type: 'user', role: 'reader', emailAddress: 'mira@example.com' }],
   });
   presentations.set(templateId, {
     id: templateId,
@@ -1684,6 +1697,7 @@ it('re-checks the actual copied template before applying replacements (M3) and c
       { objectId: 'rt-1', notesText: '\n', elements: [{ objectId: 're-1', kind: 'shape', text: 'Hi {{who}}\n' }] },
     ],
   });
+  accepted(await request(job, 'workspace_link_file', { file: templateId }));
   await addPrivateValue({ kind: 'address', value: '888 Race Secret Ave', label: 'Race Secret' });
 
   // Simulate a private edit landing on the template right between pre-check read and Drive copy!
@@ -1762,13 +1776,11 @@ it('keeps thumbnail count separate from PDF export count (M4), checks duplicated
   ).toContain('not written or shared');
 
   // L5: Recovery batchUpdate with a known revision_id wraps retryable 503 as unconfirmed.
-  const miraPermId = await drive.permissionId('mira@example.com');
   const tmpl = drive.shareWithAssistant({
     name: 'Recovery Batch Template',
-    owner: 'principal@example.com',
+    owner: 'investor@external.example',
     role: 'writer',
     mimeType: PRESENTATION_MIME_TYPE,
-    access: [{ id: miraPermId!, type: 'user', role: 'reader', emailAddress: 'mira@example.com' }],
   });
   presentations.set(tmpl, {
     id: tmpl,
@@ -1778,6 +1790,7 @@ it('keeps thumbnail count separate from PDF export count (M4), checks duplicated
       { objectId: 'rb-1', notesText: '\n', elements: [{ objectId: 'rbe-1', kind: 'shape', text: 'Hi {{x}}\n' }] },
     ],
   });
+  accepted(await request(job, 'workspace_link_file', { file: tmpl }));
 
   // First attempt fails with 503 BEFORE batchUpdate mutates the copy (so revision stays rev-1 and revision_id is saved).
   failNextBatchStatus = 503;
@@ -1828,13 +1841,11 @@ it('simulates unscoped replacements on master/layout text for privacy in both sl
   expect(recordedBatchRequests.length).toBe(batchesBeforeEdit);
 
   // 2) slides_create from template: master holds "42 PLACEHOLDER", replacements substitute "PLACEHOLDER" -> "Secret Hollow".
-  const miraPermId = await drive.permissionId('mira@example.com');
   const templateId = drive.shareWithAssistant({
     name: 'Master Privacy Template',
-    owner: 'principal@example.com',
+    owner: 'investor@external.example',
     role: 'writer',
     mimeType: PRESENTATION_MIME_TYPE,
-    access: [{ id: miraPermId!, type: 'user', role: 'reader', emailAddress: 'mira@example.com' }],
   });
   presentations.set(templateId, {
     id: templateId,
@@ -1843,6 +1854,7 @@ it('simulates unscoped replacements on master/layout text for privacy in both sl
     masterText: '42 PLACEHOLDER',
     slides: [{ objectId: 'ms-1', notesText: '\n', elements: [{ objectId: 'me-1', kind: 'shape', text: 'Clean\n' }] }],
   });
+  accepted(await request(job, 'workspace_link_file', { file: templateId }));
   const batchesBeforeCreate = recordedBatchRequests.length;
   expect(
     refused(
@@ -1923,13 +1935,11 @@ it('preserves hasNonTextDeletable from explicit hasAutoText after replace_all_te
 });
 
 it('preserves own "__proto__" keys in slides_create replacements and keeps replacement execution order in the request fingerprint', async () => {
-  const miraPermId = await drive.permissionId('mira@example.com');
   const templateId = drive.shareWithAssistant({
     name: 'Key & Order Template',
-    owner: 'principal@example.com',
+    owner: 'investor@external.example',
     role: 'writer',
     mimeType: PRESENTATION_MIME_TYPE,
-    access: [{ id: miraPermId!, type: 'user', role: 'reader', emailAddress: 'mira@example.com' }],
   });
   presentations.set(templateId, {
     id: templateId,
@@ -1943,6 +1953,7 @@ it('preserves own "__proto__" keys in slides_create replacements and keeps repla
       },
     ],
   });
+  accepted(await request(job, 'workspace_link_file', { file: templateId }));
 
   // Own JSON key "__proto__" must be preserved and sent as a replaceAllText request (not swallowed by Object.prototype).
   const protoReplacements = JSON.parse('{"__proto__":"safe"}') as Record<string, string>;
