@@ -56,6 +56,7 @@ const GRANT_APPROVAL_BOUND_FIELDS = [
   'serverKey',
   'catalogId',
   'grantGeneration',
+  'baseGrantRevision',
   'toolHashes',
 ] as const;
 
@@ -133,6 +134,7 @@ interface ParsedGrantRequest {
     readonly serverKey: string;
     readonly catalogId: string;
     readonly grantGeneration: number;
+    readonly baseGrantRevision: number;
     readonly toolHashes: Readonly<Record<string, string>>;
   };
 }
@@ -158,6 +160,10 @@ function parseGrantRequest(content: Record<string, unknown>, requestId: string):
     if (typeof grantGeneration !== 'number' || !Number.isSafeInteger(grantGeneration) || grantGeneration < 1) {
       throw invalidArgs('Invalid grantGeneration.');
     }
+    const baseGrantRevision = content.baseGrantRevision;
+    if (typeof baseGrantRevision !== 'number' || !Number.isSafeInteger(baseGrantRevision) || baseGrantRevision < 0) {
+      throw invalidArgs('Invalid baseGrantRevision.');
+    }
     const rawHashes = content.toolHashes;
     if (!isRecord(rawHashes)) {
       throw invalidArgs('Invalid toolHashes.');
@@ -167,7 +173,7 @@ function parseGrantRequest(content: Record<string, unknown>, requestId: string):
       if (typeof v !== 'string' || !v) throw invalidArgs('Invalid toolHashes entry.');
       toolHashes[k] = v;
     }
-    bound = { jobAgentGroupId, appId, serverKey, catalogId, grantGeneration, toolHashes };
+    bound = { jobAgentGroupId, appId, serverKey, catalogId, grantGeneration, baseGrantRevision, toolHashes };
   }
   return {
     requestId,
@@ -356,6 +362,7 @@ export function createGrantJobAppAction(dependencies: JobAppGrantActionDependenc
           tools: validated.tools,
           scope: validated.scope,
           toolHashes: bound.toolHashes,
+          expectedBaseRevision: bound.baseGrantRevision,
         });
       });
 
@@ -377,7 +384,7 @@ export function createGrantJobAppAction(dependencies: JobAppGrantActionDependenc
             ? 'The connected app is unavailable or no longer connected.'
             : error.message;
       log.warn('Approved job app grant did not activate', { approvalId, reason: message });
-      await note(`Could not apply the approved job app grant: ${message}`).catch(() => undefined);
+      await note(`Could not apply the approved job app grant: ${message}`);
     }
   };
 
@@ -467,6 +474,11 @@ export function createGrantJobAppAction(dependencies: JobAppGrantActionDependenc
           toolHashes[toolName] = hash;
         }
 
+        const existingGrantRow = await getDb().get<{ grant_revision: number }>(
+          'SELECT grant_revision FROM gws_ea_job_app_grants WHERE agent_group_id = ? AND app_id = ?',
+          job.agent_group_id,
+          app.id,
+        );
         const boundPayload: Record<string, unknown> = {
           action: GRANT_JOB_APP_ACTION,
           requestId,
@@ -480,6 +492,7 @@ export function createGrantJobAppAction(dependencies: JobAppGrantActionDependenc
           serverKey: app.serverKey,
           catalogId: entry.id,
           grantGeneration: liveGrant.generation,
+          baseGrantRevision: existingGrantRow?.grant_revision ?? 0,
           toolHashes,
         };
 

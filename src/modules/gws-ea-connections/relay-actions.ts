@@ -141,16 +141,39 @@ export async function drainRelayActions(waitMs = RELAY_SHUTDOWN_WAIT_MS): Promis
 
 const MAX_SETTLED_FRAMES = 64;
 
+interface SettledFrameEntry {
+  readonly frame: ResponseFrame;
+  readonly op: ParsedRelayRequest['op'];
+  readonly jobGrantBinding?: {
+    readonly serverKey: string;
+    readonly grantRevision: number;
+    readonly grantGeneration: number;
+  };
+}
+
 export function createRelayAction(dependencies: RelayActionDependencies): GuardedDeliveryHandler {
   const inFlight = new Map<string, Promise<ResponseFrame>>();
-  const settledFrames = new Map<string, ResponseFrame>();
+  const settledFrames = new Map<string, SettledFrameEntry>();
 
-  function rememberFrame(key: string, frame: ResponseFrame): void {
+  function rememberFrame(key: string, entry: SettledFrameEntry): void {
     settledFrames.delete(key);
-    settledFrames.set(key, frame);
+    settledFrames.set(key, entry);
     if (settledFrames.size > MAX_SETTLED_FRAMES) {
       const oldest = settledFrames.keys().next().value;
       if (oldest !== undefined) settledFrames.delete(oldest);
+    }
+  }
+
+  async function currentJobGrantBinding(
+    session: Session,
+    serverKey: string,
+  ): Promise<SettledFrameEntry['jobGrantBinding']> {
+    try {
+      const live = await requireActiveJobGrantForSession(session, serverKey);
+      return { serverKey, grantRevision: live.grantRevision, grantGeneration: live.grantGeneration };
+    } catch (error) {
+      if (error instanceof ActionRefusal) return undefined;
+      throw error;
     }
   }
 
@@ -162,6 +185,8 @@ export function createRelayAction(dependencies: RelayActionDependencies): Guarde
   ): Promise<ResponseFrame> {
     /* eslint-disable no-catch-all/no-catch-all -- every relay request must produce one authoritative response frame */
     try {
+      const isJobSession = session.agent_group_id !== (await readMainAgentGroupId());
+      const beforeBinding = isJobSession ? await currentJobGrantBinding(session, parsed.serverKey) : undefined;
       let frame: ResponseFrame;
       try {
         const relay = await dependencies.relay();
@@ -201,7 +226,18 @@ export function createRelayAction(dependencies: RelayActionDependencies): Guarde
         }
         frame = errorFrame(requestId, error);
       }
-      rememberFrame(key, frame);
+      if (!isJobSession) {
+        rememberFrame(key, { frame, op: parsed.op });
+      } else if (beforeBinding) {
+        const afterBinding = await currentJobGrantBinding(session, parsed.serverKey);
+        if (
+          afterBinding &&
+          afterBinding.grantRevision === beforeBinding.grantRevision &&
+          afterBinding.grantGeneration === beforeBinding.grantGeneration
+        ) {
+          rememberFrame(key, { frame, op: parsed.op, jobGrantBinding: afterBinding });
+        }
+      }
       return frame;
     } finally {
       inFlight.delete(key);
@@ -232,20 +268,34 @@ export function createRelayAction(dependencies: RelayActionDependencies): Guarde
       settledFrames.delete(key);
       return;
     }
-    let frame = settledFrames.get(key);
-    if (frame && session.agent_group_id !== (await readMainAgentGroupId())) {
+    const cached = settledFrames.get(key);
+    let frame = cached?.frame;
+    if (cached && session.agent_group_id !== (await readMainAgentGroupId())) {
       const serverKey = typeof content.serverKey === 'string' ? content.serverKey : undefined;
-      try {
-        if (!serverKey) throw forbidden('serverKey must name a principal-connected app.');
-        await requireActiveJobGrantForSession(session, serverKey);
-      } catch (error) {
+      const binding = cached.jobGrantBinding;
+      const live =
+        binding && serverKey === binding.serverKey ? await currentJobGrantBinding(session, serverKey) : undefined;
+      if (
+        !binding ||
+        !live ||
+        live.grantRevision !== binding.grantRevision ||
+        live.grantGeneration !== binding.grantGeneration
+      ) {
         settledFrames.delete(key);
-        if (error instanceof ActionRefusal) {
-          await writeActionResponse(session, requestId, APP_RELAY_ACTION, errorFrame(requestId, error));
-          clearOutbox(session.agent_group_id, session.id, requestId);
-          return;
-        }
-        throw error;
+        const withheld: ResponseFrame =
+          cached.op === 'tools/call'
+            ? {
+                id: requestId,
+                ok: true,
+                data: {
+                  status: 'unknown',
+                  text: 'Access to this app changed before the result could be returned; check before retrying.',
+                },
+              }
+            : errorFrame(requestId, forbidden('Access to this app was revoked or changed.'));
+        await writeActionResponse(session, requestId, APP_RELAY_ACTION, withheld);
+        clearOutbox(session.agent_group_id, session.id, requestId);
+        return;
       }
     }
     if (!frame) {

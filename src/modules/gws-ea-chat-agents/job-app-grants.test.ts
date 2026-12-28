@@ -1250,4 +1250,128 @@ describe('principal approval lifecycle and relay enforcement', () => {
     const settled = await store.getRelayCall(`direct:${jobSession.id}:req-revoke-during-exec`);
     expect(settled?.state).toBe('unknown');
   });
+
+  it('prevents stale approval replay from overwriting a newer grant, reloads live connection state, and resolves persisted calls before stale pin refresh', async () => {
+    let disconnectDuringCall: (() => Promise<void>) | undefined;
+    let upstreamDown = false;
+    const fake = new FakeMcpApp({
+      appUrl: GITHUB_URL,
+      issuer: 'https://api.githubcopilot.com',
+      tools: [ISSUE_READ, ISSUE_WRITE],
+      onToolCall: () => {
+        if (disconnectDuringCall) {
+          void disconnectDuringCall();
+        }
+        return { content: [{ type: 'text', text: 'persisted write #88' }] };
+      },
+    });
+    endpoints.use((request) => {
+      if (upstreamDown) return { status: 503, body: { error: 'unavailable' } };
+      return fake.handle(request);
+    });
+    const app = await connectGitHubApp(fake);
+    await relay.pinApp(app.id);
+
+    const { agentGroupId: jobId, session: jobSession } = await seedJob('chat-cas', 'CAS Chat');
+    const grantRun = getDeliveryAction(GRANT_JOB_APP_ACTION)!;
+
+    // 1. Approval A requested at baseGrantRevision 0 (broad: issue_read + issue_write), then activated (rev 1).
+    await grantRun(
+      {
+        action: GRANT_JOB_APP_ACTION,
+        requestId: 'req-a',
+        chat: 'chat-cas',
+        app: app.serverKey,
+        tools: ['issue_read', 'issue_write'],
+        scope: { repos: ['acme/widget'], projects: [] },
+      },
+      mainSess,
+    );
+    const [approvalA] = await getPendingApprovalsByAction(GRANT_JOB_APP_ACTION);
+    expect(approvalA).toBeDefined();
+    await getDb().run("UPDATE pending_approvals SET status = 'approved' WHERE approval_id = ?", approvalA!.approval_id);
+    await reenterGuardedDeliveryAction(GRANT_JOB_APP_ACTION)({
+      session: mainSess,
+      payload: JSON.parse(approvalA!.payload) as Record<string, unknown>,
+      approval: approvalA!,
+    });
+    expect((await getActiveJobAppGrant(jobId, app.serverKey))?.grantRevision).toBe(1);
+
+    // 2. Approval B requested at baseGrantRevision 1 (narrower: issue_read only), then activated (rev 2).
+    await grantRun(
+      {
+        action: GRANT_JOB_APP_ACTION,
+        requestId: 'req-b',
+        chat: 'chat-cas',
+        app: app.serverKey,
+        tools: ['issue_read'],
+        scope: { repos: ['acme/widget'], projects: [] },
+      },
+      mainSess,
+    );
+    const approvalsAfterB = await getPendingApprovalsByAction(GRANT_JOB_APP_ACTION);
+    const approvalB = approvalsAfterB.find((a) => a.approval_id !== approvalA!.approval_id)!;
+    await getDb().run("UPDATE pending_approvals SET status = 'approved' WHERE approval_id = ?", approvalB.approval_id);
+    await reenterGuardedDeliveryAction(GRANT_JOB_APP_ACTION)({
+      session: mainSess,
+      payload: JSON.parse(approvalB.payload) as Record<string, unknown>,
+      approval: approvalB,
+    });
+    expect((await getActiveJobAppGrant(jobId, app.serverKey))?.tools).toEqual(['issue_read']);
+
+    // Replaying older approval A (as after crash before row deletion) must NOT overwrite B!
+    await reenterGuardedDeliveryAction(GRANT_JOB_APP_ACTION)({
+      session: mainSess,
+      payload: JSON.parse(approvalA!.payload) as Record<string, unknown>,
+      approval: approvalA!,
+    });
+    const afterReplay = await getActiveJobAppGrant(jobId, app.serverKey);
+    expect(afterReplay?.grantRevision).toBe(2);
+    expect(afterReplay?.tools).toEqual(['issue_read']);
+
+    // 3. Persisted completed call resolves BEFORE refreshing a stale pin even when upstream is unavailable.
+    let fakeClock = Date.now();
+    const timedRelay = createAppRelay({ store, egress: endpoints.egress, now: () => fakeClock });
+    try {
+      const first = await timedRelay.callTool({
+        serverKey: app.serverKey,
+        toolName: 'issue_read',
+        args: { method: 'get', owner: 'acme', repo: 'widget', issue_number: 88 },
+        session: jobSession,
+        requestId: 'req-persisted-stale-pin',
+      });
+      expect(first.status).toBe('completed');
+
+      // Advance clock past pin freshness window and take upstream down.
+      fakeClock += 60 * 60 * 1000;
+      upstreamDown = true;
+      const replayed = await timedRelay.callTool({
+        serverKey: app.serverKey,
+        toolName: 'issue_read',
+        args: { method: 'get', owner: 'acme', repo: 'widget', issue_number: 88 },
+        session: jobSession,
+        requestId: 'req-persisted-stale-pin',
+      });
+      expect(replayed.status).toBe('completed');
+
+      // 4. Mid-flight disconnect (without invalidating the job grant row) still withholds result as `unknown`.
+      upstreamDown = false;
+      disconnectDuringCall = async () => {
+        const cur = await store.get(app.id);
+        await store.disconnect(cur.id, cur.version);
+      };
+      const disconnectedOutcome = await timedRelay.callTool({
+        serverKey: app.serverKey,
+        toolName: 'issue_read',
+        args: { method: 'get', owner: 'acme', repo: 'widget', issue_number: 89 },
+        session: jobSession,
+        requestId: 'req-disconnect-midflight',
+      });
+      disconnectDuringCall = undefined;
+      expect(disconnectedOutcome.status).toBe('unknown');
+      expect('result' in disconnectedOutcome).toBe(false);
+    } finally {
+      await timedRelay.drain(500);
+    }
+  });
 });

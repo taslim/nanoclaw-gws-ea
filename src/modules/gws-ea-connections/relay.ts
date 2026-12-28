@@ -1361,12 +1361,91 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
       readonly requestId: string;
     },
   ): Promise<RelayCallOutcome> {
+    const invocationId = `${input.session.id}:${input.requestId}`;
+    const callId = `direct:${invocationId}`;
+    const checkGrantStillLive = async (): Promise<boolean> => {
+      try {
+        // Reload current connection status and grant generation so mid-flight disconnect/reconnect is detected
+        // even if job-grant invalidation has not finished yet.
+        const liveApp = await store.get(app.id);
+        const liveGrant = await store.currentGrant(app.id);
+        if (liveApp.status !== 'connected' || !liveGrant || liveGrant.generation !== grant.generation) {
+          return false;
+        }
+        const live = await resolveJobGrantForSession(input.session, liveApp, liveGrant);
+        return (
+          live !== undefined &&
+          live.grantRevision === jobGrant.grantRevision &&
+          live.grantGeneration === liveGrant.generation
+        );
+      } catch (error) {
+        if (error instanceof ActionRefusal || error instanceof ConnectionsStoreError) return false;
+        throw error;
+      }
+    };
+
     const allowedSet = new Set(jobGrant.tools);
     const matchingTools = (list: readonly PinnedAppTool[]): readonly PinnedAppTool[] =>
       list.filter((entry) => allowedSet.has(entry.name) && entry.definitionHash === jobGrant.toolHashes[entry.name]);
     const loaded = await store.readAppTools(app.id);
     let pin = loaded?.pin;
     let tools: readonly PinnedAppTool[] = loaded?.tools ?? [];
+
+    // Resolve any persisted invocation BEFORE refreshing a stale pin so an upstream outage on retry
+    // cannot report an already-dispatched write as `unsent`.
+    const existingCall = await store.getRelayCall(callId);
+    if (existingCall) {
+      const existingTool = tools.find((entry) => entry.name === input.toolName);
+      const { callArgs: replayCallArgs, argsHash: replayArgsHash } = existingTool
+        ? prepareCallArgs(input.args, existingTool)
+        : { callArgs: input.args, argsHash: canonicalArgsHash(input.args).hash };
+      const versionField = pin
+        ? {
+            toolsVersion: computeJobToolsVersion(
+              pin.listHash,
+              matchingTools(tools),
+              jobGrant.grantRevision,
+              jobGrant.scope,
+            ),
+          }
+        : {};
+      if (
+        existingCall.appId !== app.id ||
+        existingCall.toolName !== input.toolName ||
+        existingCall.argsHash !== replayArgsHash
+      ) {
+        return {
+          status: 'unsent',
+          reason: 'request_id_conflict',
+          text: 'This request ID was already used for a different tool call; nothing was sent.',
+          ...versionField,
+        };
+      }
+      if (
+        existingCall.grantGeneration !== grant.generation ||
+        !allowedSet.has(existingCall.toolName) ||
+        existingCall.definitionHash !== jobGrant.toolHashes[existingCall.toolName] ||
+        !validateJobToolCallArgs(
+          jobGrant.catalogId,
+          jobGrant.scope,
+          jobGrant.tools,
+          existingCall.toolName,
+          replayCallArgs,
+        ).ok ||
+        !(await checkGrantStillLive())
+      ) {
+        return {
+          status: 'unknown',
+          text: 'Access to this app changed after this call was started; check before retrying.',
+          ...versionField,
+        };
+      }
+      if (existingCall.state === 'executing') {
+        return { status: 'unknown', text: UNKNOWN_OUTCOME_MESSAGE, ...versionField };
+      }
+      return outcomeFromSettledRecord(existingCall, versionField.toolsVersion);
+    }
+
     if (!pin) {
       const pinned = await pinConnectedApp(app, grant);
       pin = pinned.pin;
@@ -1445,46 +1524,6 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
       }
     }
 
-    const invocationId = `${input.session.id}:${input.requestId}`;
-    const callId = `direct:${invocationId}`;
-    const checkGrantStillLive = async (): Promise<boolean> => {
-      try {
-        const live = await resolveJobGrantForSession(input.session, app, grant);
-        return (
-          live !== undefined &&
-          live.grantRevision === jobGrant.grantRevision &&
-          live.grantGeneration === grant.generation
-        );
-      } catch (error) {
-        if (error instanceof ActionRefusal || error instanceof ConnectionsStoreError) return false;
-        throw error;
-      }
-    };
-
-    const existingCall = await store.getRelayCall(callId);
-    if (existingCall) {
-      if (existingCall.appId !== app.id || existingCall.toolName !== tool.name || existingCall.argsHash !== argsHash) {
-        return {
-          status: 'unsent',
-          reason: 'request_id_conflict',
-          text: 'This request ID was already used for a different tool call; nothing was sent.',
-          toolsVersion,
-        };
-      }
-      if (!(await checkGrantStillLive())) {
-        return {
-          status: 'unsent',
-          reason: 'grant_revoked',
-          text: 'Access to this app was revoked or changed, so nothing was sent.',
-          toolsVersion,
-        };
-      }
-      if (existingCall.state === 'executing') {
-        return { status: 'unknown', text: UNKNOWN_OUTCOME_MESSAGE, toolsVersion };
-      }
-      return outcomeFromSettledRecord(existingCall, toolsVersion);
-    }
-
     const at = new Date(now()).toISOString();
     const directClaim = await store.claimDirectCall({
       id: callId,
@@ -1527,9 +1566,8 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
     if (directClaim.status === 'already_settled') {
       if (!(await checkGrantStillLive())) {
         return {
-          status: 'unsent',
-          reason: 'grant_revoked',
-          text: 'Access to this app was revoked or changed, so nothing was sent.',
+          status: 'unknown',
+          text: 'Access to this app changed after this call was started; check before retrying.',
           toolsVersion,
         };
       }

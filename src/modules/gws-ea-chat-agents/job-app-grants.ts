@@ -342,9 +342,13 @@ function schedulePendingJobRestarts(): void {
   if (restartRetryTimer !== undefined || pendingJobRestarts.size === 0) return;
   restartRetryTimer = setTimeout(() => {
     restartRetryTimer = undefined;
-    void flushPendingJobRestarts().catch((err: unknown) => {
-      log.warn('Pending job session restart sweep failed', { err });
-    });
+    void flushPendingJobRestarts()
+      .catch((err: unknown) => {
+        log.warn('Pending job session restart sweep failed', { err });
+      })
+      .finally(() => {
+        if (pendingJobRestarts.size > 0) schedulePendingJobRestarts();
+      });
   }, RESTART_RETRY_MS);
   restartRetryTimer.unref();
 }
@@ -355,16 +359,25 @@ export function listPendingJobRestarts(): readonly string[] {
 
 export async function flushPendingJobRestarts(): Promise<void> {
   for (const agentGroupId of [...pendingJobRestarts]) {
-    await restartIdleJobSessions(agentGroupId);
+    try {
+      await restartIdleJobSessions(agentGroupId);
+      // eslint-disable-next-line no-catch-all/no-catch-all -- isolate per-job restart failures so peer jobs and gateway cleanup continue; failed entries stay queued.
+    } catch (err) {
+      log.warn('Pending job session restart sweep failed', { agentGroupId, err });
+    }
   }
+  if (pendingJobRestarts.size > 0) schedulePendingJobRestarts();
 }
 
 /**
  * Stops idle containers of a job agent after a grant change so the next turn
  * mounts the updated `mcp_servers` configuration without interrupting an active turn.
- * If any session is mid-turn, queues a deferred retry until that turn finishes.
+ * If any session is mid-turn or lookup fails, keeps a deferred retry queued until a pass succeeds.
  */
 export async function restartIdleJobSessions(agentGroupId: string): Promise<void> {
+  // Queue before the first rejecting await so a failed lookup/mailbox read still retries.
+  pendingJobRestarts.add(agentGroupId);
+  schedulePendingJobRestarts();
   const sessions = await getSessionsByAgentGroup(agentGroupId);
   let hasBusySession = false;
   for (const session of sessions) {
@@ -398,7 +411,6 @@ export async function restartIdleJobSessions(agentGroupId: string): Promise<void
     });
   }
   if (hasBusySession) {
-    pendingJobRestarts.add(agentGroupId);
     schedulePendingJobRestarts();
   } else {
     pendingJobRestarts.delete(agentGroupId);
@@ -417,6 +429,7 @@ export interface UpsertJobAppGrantInput {
   readonly tools: readonly string[];
   readonly scope: JobAppScope;
   readonly toolHashes: Readonly<Record<string, string>>;
+  readonly expectedBaseRevision?: number;
 }
 
 /**
@@ -450,7 +463,11 @@ export async function activateJobAppGrant(input: UpsertJobAppGrantInput): Promis
       input.agentGroupId,
       input.appId,
     );
-    const nextRevision = (existing?.grant_revision ?? 0) + 1;
+    const currentRevision = existing?.grant_revision ?? 0;
+    if (input.expectedBaseRevision !== undefined && currentRevision !== input.expectedBaseRevision) {
+      throw forbidden('This job’s app grant changed while waiting for approval; request again.');
+    }
+    const nextRevision = currentRevision + 1;
     await getDb().run(
       `INSERT INTO gws_ea_job_app_grants (
          agent_group_id, app_id, server_key, catalog_id, messaging_group_id,
@@ -594,23 +611,48 @@ export async function invalidateJobAppGrantsForApp(
 }
 
 /**
- * Invalidates active job grants on `appId` whose approved tool definition hashes no longer
+ * Atomically invalidates active job grants on `appId` whose approved tool definition hashes no longer
  * match the freshly pinned tool definitions, returning the invalidated grants so the caller
- * can notify main to request re-approval.
+ * can notify main to request re-approval. Re-reads inside the transaction so a replacement grant
+ * activated concurrently with matching hashes is never invalidated.
  */
 export async function invalidateDriftedJobAppGrantsForApp(
   appId: string,
   pinnedTools: readonly { readonly name: string; readonly definitionHash: string }[],
 ): Promise<readonly JobAppGrant[]> {
-  const active = await listActiveJobAppGrantsForApp(appId);
-  if (active.length === 0) return [];
+  if (!(await hasJobAppGrantsTable())) return [];
   const byName = new Map(pinnedTools.map((tool) => [tool.name, tool.definitionHash]));
-  const invalidated: JobAppGrant[] = [];
-  for (const grant of active) {
-    const drifted = grant.tools.some((toolName) => byName.get(toolName) !== grant.toolHashes[toolName]);
-    if (!drifted) continue;
-    const changed = await revokeJobAppGrant(grant.agentGroupId, grant.appId, 'tool_definition_changed', 'invalidated');
-    if (changed) invalidated.push(grant);
+  const now = new Date().toISOString();
+  const invalidated = await getDb().transaction(async () => {
+    const rows = await getDb().all<StoredJobAppGrantRow>(
+      "SELECT * FROM gws_ea_job_app_grants WHERE app_id = ? AND state = 'active' ORDER BY agent_group_id",
+      appId,
+    );
+    const driftedGrants: JobAppGrant[] = [];
+    for (const row of rows) {
+      const grant = hydrateGrant(row);
+      const drifted = grant.tools.some((toolName) => byName.get(toolName) !== grant.toolHashes[toolName]);
+      if (!drifted) continue;
+      const result = await getDb().run(
+        `UPDATE gws_ea_job_app_grants
+         SET state = 'invalidated', grant_revision = grant_revision + 1, updated_at = ?, revoked_at = ?, revocation_reason = ?
+         WHERE agent_group_id = ? AND app_id = ? AND state = 'active' AND grant_revision = ?`,
+        now,
+        now,
+        'tool_definition_changed',
+        grant.agentGroupId,
+        grant.appId,
+        grant.grantRevision,
+      );
+      if (result.changes === 0) continue;
+      const expected = await syncChatMcpServers(grant.agentGroupId, 'job');
+      await syncJobCapabilitiesForAppGrants(grant.agentGroupId, Object.keys(expected).length > 0);
+      driftedGrants.push(grant);
+    }
+    return driftedGrants;
+  });
+  for (const grant of invalidated) {
+    await restartIdleJobSessions(grant.agentGroupId);
   }
   return invalidated;
 }
