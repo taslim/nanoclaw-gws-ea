@@ -338,46 +338,61 @@ export interface ToolFloorResult {
   readonly reasons: readonly string[];
 }
 
-export function evaluateToolFloors(definition: ToolDefinition): ToolFloorResult {
+export function evaluateToolFloors(
+  definition: ToolDefinition,
+  entry?: Pick<CatalogEntry, 'readOnlyTools' | 'floorTools'>,
+  options?: { readonly allowReadOnlyExemption?: boolean },
+): ToolFloorResult {
   const reasons: string[] = [];
   let suspicious = false;
 
-  const tokens = tokenizeToolName(definition.name);
-  const hasConjunction = tokens.includes('and');
-  const leadingIsRead = tokens.length > 0 && READ_LEADING_VERBS.has(tokens[0]!);
-  const leadingIsPrepare = tokens.length > 0 && PREPARE_LEADING_VERBS.has(tokens[0]!);
-  const hasStagingTarget = tokens.some((token) => STAGING_TARGET_NOUNS.has(token));
-
-  const matchedVerbs = tokens.filter((token) => {
-    if (!FLOOR_VERBS.has(token)) return false;
-    if (!hasConjunction && leadingIsRead && READ_EXEMPT_NOUN_VERBS.has(token)) return false;
-    if (!hasConjunction && leadingIsPrepare && PREPARE_EXEMPT_NOUN_VERBS.has(token)) return false;
-    if (!hasConjunction && hasStagingTarget && STAGING_EXEMPT_VERBS.has(token)) return false;
-    return true;
-  });
-  if (matchedVerbs.length > 0) {
-    reasons.push(`Tool name indicates an action that makes changes or commitments (${matchedVerbs[0]})`);
+  if (entry?.floorTools?.includes(definition.name)) {
+    reasons.push('Catalog marks this write tool to ask first');
   }
 
-  const matchedPassthrough = tokens.filter((token, index) => {
-    if (!PASSTHROUGH_TOKENS.has(token)) return false;
-    if (
-      token === 'request' &&
-      !hasConjunction &&
-      leadingIsRead &&
-      index > 0 &&
-      (tokens[index - 1] === 'pull' || tokens[index - 1] === 'merge')
-    ) {
-      return false;
+  const reviewedReadOnly =
+    options?.allowReadOnlyExemption !== false &&
+    entry?.readOnlyTools?.includes(definition.name) === true &&
+    definition.annotations?.readOnlyHint === true;
+
+  if (!reviewedReadOnly) {
+    const tokens = tokenizeToolName(definition.name);
+    const hasConjunction = tokens.includes('and');
+    const leadingIsRead = tokens.length > 0 && READ_LEADING_VERBS.has(tokens[0]!);
+    const leadingIsPrepare = tokens.length > 0 && PREPARE_LEADING_VERBS.has(tokens[0]!);
+    const hasStagingTarget = tokens.some((token) => STAGING_TARGET_NOUNS.has(token));
+
+    const matchedVerbs = tokens.filter((token) => {
+      if (!FLOOR_VERBS.has(token)) return false;
+      if (!hasConjunction && leadingIsRead && READ_EXEMPT_NOUN_VERBS.has(token)) return false;
+      if (!hasConjunction && leadingIsPrepare && PREPARE_EXEMPT_NOUN_VERBS.has(token)) return false;
+      if (!hasConjunction && hasStagingTarget && STAGING_EXEMPT_VERBS.has(token)) return false;
+      return true;
+    });
+    if (matchedVerbs.length > 0) {
+      reasons.push(`Tool name indicates an action that makes changes or commitments (${matchedVerbs[0]})`);
     }
-    return true;
-  });
-  if (matchedPassthrough.length > 0) {
-    reasons.push(`General-purpose ${matchedPassthrough[0]} tool can run arbitrary actions`);
+
+    const matchedPassthrough = tokens.filter((token, index) => {
+      if (!PASSTHROUGH_TOKENS.has(token)) return false;
+      if (
+        token === 'request' &&
+        !hasConjunction &&
+        leadingIsRead &&
+        index > 0 &&
+        (tokens[index - 1] === 'pull' || tokens[index - 1] === 'merge')
+      ) {
+        return false;
+      }
+      return true;
+    });
+    if (matchedPassthrough.length > 0) {
+      reasons.push(`General-purpose ${matchedPassthrough[0]} tool can run arbitrary actions`);
+    }
   }
 
   const actionEnum = schemaHasActionEnum(definition.inputSchema);
-  if (actionEnum.matched) {
+  if (actionEnum.matched && !reviewedReadOnly) {
     reasons.push('Tool accepts an action or operation parameter that can perform multiple actions');
   } else if (actionEnum.truncated) {
     reasons.push('Tool input schema is too deeply nested to verify as read-only');
@@ -469,7 +484,8 @@ export interface ParsedSortToolEntry {
 export function resolveFinalToolUpdates(
   expected: ReadonlyMap<string, { readonly definitionHash: string; readonly definition: ToolDefinition }>,
   entries: readonly ParsedSortToolEntry[],
-  entry: Pick<CatalogEntry, 'name' | 'confirmedByApp'> | undefined,
+  entry: Pick<CatalogEntry, 'name' | 'confirmedByApp' | 'readOnlyTools' | 'floorTools'> | undefined,
+  options?: { readonly allowReadOnlyExemption?: boolean },
 ): {
   readonly updates: readonly ToolLabelUpdate[];
   readonly missing: readonly { readonly name: string; readonly definitionHash: string }[];
@@ -505,7 +521,7 @@ export function resolveFinalToolUpdates(
       });
       continue;
     }
-    const floor = evaluateToolFloors(target.definition);
+    const floor = evaluateToolFloors(target.definition, entry, options);
     if (floor.floor) {
       updates.push({
         name,

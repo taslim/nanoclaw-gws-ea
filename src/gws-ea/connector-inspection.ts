@@ -13,7 +13,7 @@ import {
 } from './web-connector.js';
 import { readWebOperatorConfig, webOperatorFiles, webApi, type WebOperatorConfig } from './web-cloudflare.js';
 import { CONNECTOR_ACTIONS, connectorDefinition, type ConnectorName, type ConnectorDefinition } from './connectors.js';
-import type { LinkConnectorDetails, ShopConnectorDetails } from './catalog-connector.js';
+import type { GithubConnectorDetails, LinkConnectorDetails, ShopConnectorDetails } from './catalog-connector.js';
 import {
   inspectVoiceCapability,
   capabilityLines,
@@ -66,7 +66,11 @@ export interface ConnectorObservation {
   readonly reasons: readonly string[];
   readonly next_actions: readonly NextAction[];
   readonly details:
-    VoiceCapabilityObservation | readonly WebCapabilityObservation[] | LinkConnectorDetails | ShopConnectorDetails;
+    | VoiceCapabilityObservation
+    | readonly WebCapabilityObservation[]
+    | LinkConnectorDetails
+    | ShopConnectorDetails
+    | GithubConnectorDetails;
 }
 export interface ConnectorInspection {
   readonly check?: boolean;
@@ -215,7 +219,7 @@ export async function inspectConnector(
   name: ConnectorName,
   options: ConnectorInspection = {},
 ): Promise<ConnectorObservation> {
-  if (name === 'link' || name === 'shop')
+  if (name === 'link' || name === 'shop' || name === 'github')
     return (await import('./catalog-connector.js')).inspectCatalogConnector(paths, name, options);
   const definition = connectorDefinition(name);
   const checked = options.check === true;
@@ -488,6 +492,7 @@ function detailLines(details: ConnectorObservation['details'], timezone: string)
         ),
       ];
     case 'shop':
+    case 'github':
       return [
         `  Client: ${details.client_id ?? 'not registered'}${details.client_secret ? ', with a stored secret' : ''}`,
         ...details.assistants.map(

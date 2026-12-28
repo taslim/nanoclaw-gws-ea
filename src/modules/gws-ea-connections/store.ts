@@ -228,10 +228,11 @@ export type LiveGrant = GrantFacts &
   (
     | {
         readonly kind: 'oauth';
-        /** False when the server issued no refresh token: the access token lapses at its expiry. */
+        /** False when the server issued no refresh token: the access token lapses at its expiry (or never if null). */
         readonly renewable: boolean;
         readonly accessIssuedAt: string;
-        readonly accessExpiresAt: string;
+        /** Null for reviewed non-expiring OAuth access tokens (e.g. GitHub OAuth Apps without `expires_in`). */
+        readonly accessExpiresAt: string | null;
         readonly hasAccessToken: boolean;
       }
     | { readonly kind: 'token' }
@@ -244,7 +245,7 @@ export type NewGrant =
       readonly refreshToken?: string;
       readonly accessToken: string;
       readonly accessIssuedAt: string;
-      readonly accessExpiresAt: string;
+      readonly accessExpiresAt: string | null;
     }
   | { readonly kind: 'token'; readonly token: string }
   | { readonly kind: 'none' };
@@ -253,7 +254,7 @@ export interface StoredAccessToken {
   readonly generation: number;
   readonly token: string;
   readonly issuedAt: string;
-  readonly expiresAt: string;
+  readonly expiresAt: string | null;
 }
 
 /** What only the host may hold: a live grant's secret, and for OAuth the app's client. */
@@ -272,7 +273,7 @@ export interface GrantRotation {
   readonly refreshToken?: string;
   readonly accessToken: string;
   readonly accessIssuedAt: string;
-  readonly accessExpiresAt: string;
+  readonly accessExpiresAt: string | null;
 }
 
 export interface ConnectResult {
@@ -466,6 +467,12 @@ interface AppRow extends Omit<ConnectionApp, 'hasClient' | 'clientEntered'> {
   readonly hasClient: number;
   readonly clientEntered: number;
 }
+/**
+ * Stored in `grants.access_expires_at` and `access_tokens.expires_at` alongside `grants.access_non_expiring = 1` so
+ * existing NOT NULL / CHECK constraints stay untouched and rollbacks to earlier releases keep reading the row cleanly.
+ */
+const NON_EXPIRING_ACCESS_SENTINEL = '9999-12-31T23:59:59.000Z';
+
 interface GrantRow {
   readonly app_id: string;
   readonly server_key: string;
@@ -477,6 +484,7 @@ interface GrantRow {
   readonly secret: Buffer | null;
   readonly access_issued_at: string | null;
   readonly access_expires_at: string | null;
+  readonly access_non_expiring: number;
   readonly has_access_token: number;
   readonly client: Buffer | null;
 }
@@ -485,6 +493,7 @@ interface AccessTokenRow {
   readonly token: Buffer;
   readonly issued_at: string;
   readonly expires_at: string;
+  readonly access_non_expiring: number;
 }
 interface SignInRow {
   readonly app_id: string;
@@ -704,7 +713,7 @@ function grantValid(grant: NewGrant): void {
       if (grant.refreshToken !== undefined) secretValid(grant.refreshToken);
       secretValid(grant.accessToken);
       isoValid(grant.accessIssuedAt);
-      isoValid(grant.accessExpiresAt);
+      if (grant.accessExpiresAt !== null) isoValid(grant.accessExpiresAt);
       return;
     case 'token':
       secretValid(grant.token);
@@ -748,6 +757,11 @@ export class ConnectionsStore {
     if (!appColumns.some((col) => col.name === 'catalog_id'))
       db.exec("ALTER TABLE apps ADD COLUMN catalog_id TEXT CHECK(transport = 'remote' OR catalog_id IS NOT NULL)");
     db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_apps_catalog_id ON apps(catalog_id) WHERE catalog_id IS NOT NULL');
+    const grantColumns = db.prepare<[], { name: string }>('PRAGMA table_info(grants)').all();
+    if (!grantColumns.some((col) => col.name === 'access_non_expiring'))
+      db.exec(
+        'ALTER TABLE grants ADD COLUMN access_non_expiring INTEGER NOT NULL DEFAULT 0 CHECK(access_non_expiring IN (0,1))',
+      );
   }
 
   private async use<T>(operation: (db: Database.Database) => T | Promise<T>): Promise<T> {
@@ -1038,7 +1052,7 @@ export class ConnectionsStore {
     return db
       .prepare<[string], GrantRow>(
         `SELECT g.app_id, a.server_key, a.host, a.url, g.generation, g.kind, g.state, g.secret,
-          g.access_issued_at, g.access_expires_at,
+          g.access_issued_at, g.access_expires_at, g.access_non_expiring,
           (t.token IS NOT NULL) AS has_access_token, a.client
           FROM grants g
           JOIN apps a ON a.id = g.app_id
@@ -1063,7 +1077,7 @@ export class ConnectionsStore {
       kind: 'oauth',
       renewable: row.secret !== null,
       accessIssuedAt: row.access_issued_at,
-      accessExpiresAt: row.access_expires_at,
+      accessExpiresAt: row.access_non_expiring === 1 ? null : row.access_expires_at,
       hasAccessToken: row.has_access_token === 1,
     };
   }
@@ -1090,34 +1104,44 @@ export class ConnectionsStore {
       sealedAccess = this.sealText(grant.accessToken, key);
     }
     const at = new Date().toISOString();
+    const nonExpiring = grant.kind === 'oauth' && grant.accessExpiresAt === null ? 1 : 0;
+    const storedExpiresAt = grant.kind === 'oauth' ? (grant.accessExpiresAt ?? NON_EXPIRING_ACCESS_SENTINEL) : null;
     db.prepare(
       `INSERT INTO grants (app_id, generation, kind, state, secret, access_issued_at, access_expires_at,
-          access_published, updated_at)
-        VALUES (?, ?, ?, 'live', ?, ?, ?, 0, ?)
+          access_non_expiring, access_published, updated_at)
+        VALUES (?, ?, ?, 'live', ?, ?, ?, ?, 0, ?)
         ON CONFLICT(app_id) DO UPDATE SET generation = excluded.generation, kind = excluded.kind, state = 'live',
           secret = excluded.secret, access_issued_at = excluded.access_issued_at,
-          access_expires_at = excluded.access_expires_at, access_published = 0, updated_at = excluded.updated_at`,
+          access_expires_at = excluded.access_expires_at, access_non_expiring = excluded.access_non_expiring,
+          access_published = 0, updated_at = excluded.updated_at`,
     ).run(
       app.id,
       generation,
       grant.kind,
       secret,
       grant.kind === 'oauth' ? grant.accessIssuedAt : null,
-      grant.kind === 'oauth' ? grant.accessExpiresAt : null,
+      storedExpiresAt,
+      nonExpiring,
       at,
     );
     db.prepare('DELETE FROM access_tokens WHERE app_id = ?').run(app.id);
     db.prepare('DELETE FROM app_pins WHERE app_id = ?').run(app.id);
     db.prepare('DELETE FROM app_tools WHERE app_id = ?').run(app.id);
     db.prepare('UPDATE relay_calls SET outcome_json = NULL WHERE app_id = ? AND approval_id IS NULL').run(app.id);
-    if (grant.kind === 'oauth' && sealedAccess) {
+    if (grant.kind === 'oauth' && sealedAccess && storedExpiresAt !== null) {
       db.prepare(
         `INSERT INTO access_tokens (app_id, generation, token, issued_at, expires_at)
           VALUES (?, ?, ?, ?, ?)`,
-      ).run(app.id, generation, sealedAccess, grant.accessIssuedAt, grant.accessExpiresAt);
+      ).run(app.id, generation, sealedAccess, grant.accessIssuedAt, storedExpiresAt);
     }
-    if (issuer === undefined) this.touch(db, app.id, app.version, 'auth = ?', grant.kind);
-    else this.touch(db, app.id, app.version, 'auth = ?, issuer = ?', grant.kind, issuer);
+    // Switching away from OAuth (e.g. GitHub OAuth -> pasted PAT) clears obsolete OAuth issuer/client state atomically.
+    if (grant.kind !== 'oauth') {
+      this.touch(db, app.id, app.version, 'auth = ?, issuer = NULL, client = NULL, client_entered = 0', grant.kind);
+    } else if (issuer === undefined) {
+      this.touch(db, app.id, app.version, 'auth = ?', grant.kind);
+    } else {
+      this.touch(db, app.id, app.version, 'auth = ?, issuer = ?', grant.kind, issuer);
+    }
     return { app: this.app(db, app.id), generation, replaced };
   }
 
@@ -1197,7 +1221,7 @@ export class ConnectionsStore {
     const find = (db: Database.Database): AccessTokenRow | undefined =>
       db
         .prepare<[string, number, number], AccessTokenRow>(
-          `SELECT t.generation, t.token, t.issued_at, t.expires_at
+          `SELECT t.generation, t.token, t.issued_at, t.expires_at, g.access_non_expiring
             FROM access_tokens t
             JOIN grants g ON g.app_id = t.app_id
             WHERE t.app_id = ? AND g.state = 'live' AND g.kind = 'oauth' AND g.generation = ? AND t.generation = ?`,
@@ -1212,7 +1236,7 @@ export class ConnectionsStore {
           generation: row.generation,
           token: this.unsealText(row.token, key),
           issuedAt: row.issued_at,
-          expiresAt: row.expires_at,
+          expiresAt: row.access_non_expiring === 1 ? null : row.expires_at,
         };
       });
     });
@@ -1223,25 +1247,28 @@ export class ConnectionsStore {
     if (rotation.refreshToken !== undefined) secretValid(rotation.refreshToken);
     secretValid(rotation.accessToken);
     isoValid(rotation.accessIssuedAt);
-    isoValid(rotation.accessExpiresAt);
+    if (rotation.accessExpiresAt !== null) isoValid(rotation.accessExpiresAt);
     return this.use(async (db) => {
       const row = this.grantRow(db, appId);
       if (row?.state !== 'live' || row.generation !== generation || row.kind !== 'oauth') return false;
       return this.withKey(db, (key) => {
         const sealedRefresh = rotation.refreshToken === undefined ? null : this.sealText(rotation.refreshToken, key);
         const sealedAccess = this.sealText(rotation.accessToken, key);
+        const nonExpiring = rotation.accessExpiresAt === null ? 1 : 0;
+        const storedExpiresAt = rotation.accessExpiresAt ?? NON_EXPIRING_ACCESS_SENTINEL;
         return db
           .transaction(() => {
             const changed = db
               .prepare(
                 `UPDATE grants SET secret = COALESCE(?, secret), access_issued_at = ?, access_expires_at = ?,
-                    access_published = 0, updated_at = ?
+                    access_non_expiring = ?, access_published = 0, updated_at = ?
                   WHERE app_id = ? AND generation = ? AND state = 'live' AND kind = 'oauth'`,
               )
               .run(
                 sealedRefresh,
                 rotation.accessIssuedAt,
-                rotation.accessExpiresAt,
+                storedExpiresAt,
+                nonExpiring,
                 new Date().toISOString(),
                 appId,
                 generation,
@@ -1252,7 +1279,7 @@ export class ConnectionsStore {
                 VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(app_id) DO UPDATE SET generation = excluded.generation, token = excluded.token,
                   issued_at = excluded.issued_at, expires_at = excluded.expires_at`,
-            ).run(appId, generation, sealedAccess, rotation.accessIssuedAt, rotation.accessExpiresAt);
+            ).run(appId, generation, sealedAccess, rotation.accessIssuedAt, storedExpiresAt);
             return true;
           })
           .immediate();
@@ -1281,7 +1308,7 @@ export class ConnectionsStore {
     db.prepare('UPDATE relay_calls SET outcome_json = NULL WHERE app_id = ? AND approval_id IS NULL').run(appId);
     db.prepare(
       `UPDATE grants SET state = ?, secret = NULL, access_issued_at = NULL, access_expires_at = NULL,
-          access_published = 0, updated_at = ?
+          access_non_expiring = 0, access_published = 0, updated_at = ?
         WHERE app_id = ?`,
     ).run(state, new Date().toISOString(), appId);
   }

@@ -361,6 +361,13 @@ const SHOP_DETAILS_SCHEMA = object({
   client_secret: bool,
   assistants: array(object(shopRedirect)),
 });
+const GITHUB_DETAILS_SCHEMA = object({
+  name: { const: 'github' },
+  policy_file: text,
+  client_id: nullable(text),
+  client_secret: bool,
+  assistants: array(object(shopRedirect)),
+});
 export const CONNECTOR_OBSERVATION_SCHEMA = object({
   name: connectorName,
   summary: text,
@@ -387,7 +394,15 @@ export const CONNECTOR_OBSERVATION_SCHEMA = object({
   assistants: array(connectorAssistant),
   reasons: array(text),
   next_actions: array(nextAction),
-  details: { oneOf: [VOICE_CAPABILITY_SCHEMA, array(WEB_CAPABILITY_SCHEMA), LINK_DETAILS_SCHEMA, SHOP_DETAILS_SCHEMA] },
+  details: {
+    oneOf: [
+      VOICE_CAPABILITY_SCHEMA,
+      array(WEB_CAPABILITY_SCHEMA),
+      LINK_DETAILS_SCHEMA,
+      SHOP_DETAILS_SCHEMA,
+      GITHUB_DETAILS_SCHEMA,
+    ],
+  },
 });
 export const ALERTS_DATA_SCHEMA = {
   oneOf: [
@@ -513,6 +528,16 @@ export const CONNECTOR_OPERATION_SCHEMA = {
       operator_actions: array(text),
     }),
     object({ name: { const: 'shop' }, registered: { const: false }, ...catalogUninstall }),
+    object({
+      name: { const: 'github' },
+      scope: { const: 'host' },
+      registered: { const: true },
+      client_id: text,
+      client_secret: { const: true },
+      assistants: array(object({ ...shopRedirect, message: text })),
+      operator_actions: array(text),
+    }),
+    object({ name: { const: 'github' }, registered: { const: false }, ...catalogUninstall }),
     VOICE_OPERATION_SCHEMA,
     object({
       name: { const: 'web' },

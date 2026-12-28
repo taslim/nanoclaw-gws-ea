@@ -511,7 +511,11 @@ export const COMMAND_DEFINITIONS: readonly CommandDefinition[] = [
                 'gws-ea connectors install shop --client-id CLIENT_ID',
                 'gws-ea connectors install shop --client-id CLIENT_ID --client-secret-file ~/.config/gws-ea/shop-client-secret',
               ]
-            : [`gws-ea connectors ${command} ${connector.name}`],
+            : connector.name === 'github' && command === 'install'
+              ? [
+                  'gws-ea connectors install github --client-id CLIENT_ID --client-secret-file ~/.config/gws-ea/github-client-secret',
+                ]
+              : [`gws-ea connectors ${command} ${connector.name}`],
       outputModes: managedModes,
       resultSchema: managedResultSchema(
         command === 'show' || command === 'check' ? CONNECTOR_OBSERVATION_SCHEMA : CONNECTOR_OPERATION_SCHEMA,

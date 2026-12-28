@@ -19,9 +19,16 @@ import {
   type ConnectionOAuthOptions,
   type SignInServer,
 } from './oauth.js';
+import { catalogEntry } from './catalog.js';
 import { probeApp } from './probe.js';
 import type { ClientRegistration } from './store.js';
-import { FakeMcpApp, startFakeEndpoints, type FakeEndpoints, type FakeHandler } from './testing/oauth-server.js';
+import {
+  FakeMcpApp,
+  startFakeEndpoints,
+  type FakeEndpoints,
+  type FakeHandler,
+  type FakeReply,
+} from './testing/oauth-server.js';
 import { testConnectionsStore } from './testing/store.js';
 
 const ASSISTANT = 'juno.example.test';
@@ -44,6 +51,8 @@ beforeAll(async () => {
     'notes.example.test',
     'auth.example.test',
     'mcp.pantry.example.test',
+    'api.githubcopilot.com',
+    'github.com',
     ASSISTANT,
   ]);
 });
@@ -594,5 +603,108 @@ describe('a Ledgerly-shaped server end to end', () => {
     const { released } = await store.disconnect(app.id, completion.app.version);
     expect(await revokeGrant(probe.method.issuer, released, options)).toBe('revoked');
     expect(fake.revoked).toEqual([renewed.refreshToken]);
+  });
+});
+
+describe('GitHub catalog oauthProfile', () => {
+  it('enforces S256 PKCE without code_challenge_methods_supported, pins minimal scopes, sends JSON accept + client_secret_post, and accepts non-expiring access tokens', async () => {
+    const github = catalogEntry('github');
+    if (!github?.oauthProfile) throw new Error('github oauthProfile missing');
+    const profileOptions: ConnectionOAuthOptions = { ...options, oauthProfile: github.oauthProfile };
+    const GITHUB_MCP = 'https://api.githubcopilot.com/mcp/';
+    const GITHUB_REDIRECT = appRedirectUri(ASSISTANT, 'api.githubcopilot.com');
+    const seenTokenRequests: { accept: string | null; auth: string | null; body: string }[] = [];
+
+    serve((request): FakeReply | undefined => {
+      if (request.host === 'api.githubcopilot.com' && request.path === '/mcp/') {
+        return {
+          status: 401,
+          headers: {
+            'www-authenticate':
+              'Bearer resource_metadata="https://api.githubcopilot.com/.well-known/oauth-protected-resource/mcp/"',
+          },
+          body: '',
+        };
+      }
+      if (request.host === 'api.githubcopilot.com' && request.path === '/.well-known/oauth-protected-resource/mcp/') {
+        return {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            resource: GITHUB_MCP,
+            authorization_servers: ['https://github.com/login/oauth'],
+            scopes_supported: ['repo', 'read:org', 'project', 'admin:org', 'delete_repo', 'workflow'],
+          }),
+        };
+      }
+      if (request.host === 'github.com' && request.path === '/.well-known/oauth-authorization-server/login/oauth') {
+        return {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            issuer: 'https://github.com/login/oauth',
+            authorization_endpoint: 'https://github.com/login/oauth/authorize',
+            token_endpoint: 'https://github.com/login/oauth/access_token',
+            response_types_supported: ['code'],
+            // Deliberately omit code_challenge_methods_supported (mirrors GitHub's live metadata).
+          }),
+        };
+      }
+      if (request.host === 'github.com' && request.path === '/login/oauth/access_token') {
+        seenTokenRequests.push({
+          accept: typeof request.headers.accept === 'string' ? request.headers.accept : null,
+          auth: typeof request.headers.authorization === 'string' ? request.headers.authorization : null,
+          body: request.body,
+        });
+        return {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            access_token: 'gho_non_expiring_oauth_sentinel',
+            token_type: 'bearer',
+            scope: 'project,read:org,repo',
+          }),
+        };
+      }
+      return undefined;
+    });
+
+    const probe = await probeApp(GITHUB_MCP, profileOptions);
+    if (probe.status !== 'ok' || probe.method.kind !== 'oauth') throw new Error('Expected OAuth probe for GitHub');
+    expect(probe.method.signIn.scope).toBe('repo read:org project');
+    expect(probe.method.signIn.server.tokenAuthMethods).toEqual(['client_secret_post']);
+
+    const client: ClientRegistration = {
+      clientId: 'Iv1.githubclient',
+      clientSecret: 'github-secret-sentinel',
+      tokenEndpointAuthMethod: 'client_secret_post',
+    };
+    const prepared = await prepareAuthorization(probe.method.signIn, client, GITHUB_REDIRECT);
+    const authUrl = new URL(prepared.authorizationUrl('state-gh-1'));
+    expect(authUrl.origin + authUrl.pathname).toBe('https://github.com/login/oauth/authorize');
+    expect(authUrl.searchParams.get('scope')).toBe('repo read:org project');
+    expect(authUrl.searchParams.get('code_challenge_method')).toBe('S256');
+    expect(authUrl.searchParams.get('code_challenge')).toBeTruthy();
+
+    const tokens = await completeAuthorization(
+      new URLSearchParams({ code: 'gh-code-1', state: 'state-gh-1' }),
+      {
+        verifier: prepared.verifier,
+        issuer: 'https://github.com/login/oauth',
+        redirectUri: GITHUB_REDIRECT,
+        resource: GITHUB_MCP,
+      },
+      client,
+      profileOptions,
+    );
+    expect(tokens.accessToken).toBe('gho_non_expiring_oauth_sentinel');
+    expect(tokens.accessExpiresAt).toBeNull();
+    expect(tokens.refreshToken).toBeUndefined();
+    expect(seenTokenRequests).toHaveLength(1);
+    expect(seenTokenRequests[0]?.accept).toContain('application/json');
+    expect(seenTokenRequests[0]?.auth).toBeNull();
+    const form = new URLSearchParams(seenTokenRequests[0]?.body ?? '');
+    expect(form.get('client_id')).toBe('Iv1.githubclient');
+    expect(form.get('client_secret')).toBe('github-secret-sentinel');
   });
 });

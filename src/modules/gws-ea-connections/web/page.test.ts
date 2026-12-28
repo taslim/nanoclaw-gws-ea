@@ -163,6 +163,8 @@ beforeAll(async () => {
     'ai.todoist.net',
     'mcp.shop.com',
     'accounts.shop.app',
+    'api.githubcopilot.com',
+    'github.com',
   ]);
 });
 afterAll(async () => {
@@ -1787,6 +1789,14 @@ describe('the catalog on the page', () => {
           signIn: 'sign_in_page',
         },
         {
+          id: 'github',
+          name: 'GitHub',
+          goodFor: 'Reading and updating GitHub repositories, issues, pull requests and projects',
+          requirements:
+            'Paste a classic personal access token (repo and project scopes) for a bot account or user Projects, or sign in with GitHub if your operator enabled OAuth.',
+          signIn: 'sign_in_page',
+        },
+        {
           id: 'link',
           name: 'Link',
           goodFor: 'Paying with your Link wallet; you approve each payment in the Link app',
@@ -2027,6 +2037,58 @@ describe('the catalog on the page', () => {
     expect(JSON.parse(shop.body)).toEqual({ error: 'This app isn’t available right now. Reload the page.' });
     expect((await catalogConnect('ledgerly')).status).toBe(404);
     expect(await store.apps()).toEqual([]);
+  });
+
+  describe('GitHub, with pasted PAT and optional operator OAuth', () => {
+    const GITHUB_URL = 'https://api.githubcopilot.com/mcp/';
+
+    it('connects GitHub with a pasted token without operator setup, and shows Sign in with GitHub only when operator OAuth is installed', async () => {
+      const fake = new FakeMcpApp({
+        appUrl: GITHUB_URL,
+        issuer: 'https://github.com/login/oauth',
+        tools: [
+          {
+            name: 'issue_read',
+            description: 'Read a GitHub issue',
+            annotations: { readOnlyHint: true },
+            inputSchema: { type: 'object', properties: { owner: { type: 'string' }, repo: { type: 'string' } } },
+          },
+        ],
+      });
+      fake.accessTokens.add('ghp_bot_pat_sentinel');
+      serve(fake.handle);
+
+      // Step 1: Without operator OAuth configured, catalog-connect opens the connect view with PAT form only.
+      const opened = await catalogConnect('github');
+      expect(opened.status).toBe(200);
+      const app = await onlyApp();
+      const pageWithoutOAuth = await request(`/connections/app/${app.id}`);
+      expect(pageWithoutOAuth.body).toContain('Personal access token');
+      expect(pageWithoutOAuth.body).not.toContain('Sign in with GitHub');
+
+      // Step 2: Once operator OAuth is configured, both "Sign in with GitHub" and PAT form are offered.
+      const secretFile = path.join(directory, 'github-client-secret');
+      await writeFile(secretFile, 'gh-client-secret-sentinel', { mode: 0o600 });
+      await writeCatalogPolicy({
+        schemaVersion: 1,
+        link: null,
+        shop: null,
+        github: { clientId: 'Iv1.gh-operator', clientSecretFile: secretFile },
+      });
+      const pageWithOAuth = await request(`/connections/app/${app.id}`);
+      expect(pageWithOAuth.body).toContain('Sign in with GitHub');
+      expect(pageWithOAuth.body).toContain('Connect with personal access token');
+
+      // Step 3: Pasting a valid PAT connects GitHub directly.
+      const connected = await post('/connections/connect', {
+        id: app.id,
+        version: String(app.version),
+        token: 'ghp_bot_pat_sentinel',
+      });
+      expect(connected.status).toBe(200);
+      expect((await onlyApp()).status).toBe('connected');
+      expect((await onlyApp()).auth).toBe('token');
+    });
   });
 });
 

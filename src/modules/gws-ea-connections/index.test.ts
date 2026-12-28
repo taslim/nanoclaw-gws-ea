@@ -517,4 +517,108 @@ describe('retiring catalog apps the operator turned off', () => {
       expect(writeNoteForMain).not.toHaveBeenCalled();
     });
   });
+
+  describe('a GitHub app when the operator turns GitHub OAuth off', () => {
+    const GITHUB_URL = 'https://api.githubcopilot.com/mcp/';
+    const GITHUB_ISSUER = 'https://github.com/login/oauth';
+    const PRINCIPAL = 'morgan@example.test';
+    const GITHUB_OPERATOR_CLIENT = {
+      clientId: 'Iv1.operator-gh',
+      clientSecret: 'gh-operator-secret-sentinel',
+      tokenEndpointAuthMethod: 'client_secret_post' as const,
+    };
+
+    async function writeGithubPolicy(offered: boolean): Promise<void> {
+      const secretFile = path.join(directory, 'github-client-secret');
+      await writeFile(secretFile, GITHUB_OPERATOR_CLIENT.clientSecret, { mode: 0o600 });
+      const file = path.join(directory, 'catalog.json');
+      await writeFile(
+        file,
+        JSON.stringify({
+          schemaVersion: 1,
+          link: null,
+          shop: null,
+          github: offered ? { clientId: GITHUB_OPERATOR_CLIENT.clientId, clientSecretFile: secretFile } : null,
+        }),
+        { mode: 0o600 },
+      );
+      process.env[CATALOG_POLICY_FILE_ENV] = file;
+    }
+
+    const retireGithub = async (): Promise<unknown> => {
+      const command = lookup(CATALOG_RETIRE_COMMAND);
+      if (!command) throw new Error('the retire command is not registered');
+      return command.handler(command.parseArgs({ entry: 'github' }), { caller: 'host' });
+    };
+
+    const start = async (): Promise<void> => {
+      if (!host.start) throw new Error('the connections module registered no host-start hook');
+      await host.start({ signal: new AbortController().signal });
+    };
+
+    it('disconnects an operator-OAuth GitHub app when the operator turns GitHub OAuth off', async () => {
+      const created = await store.create({
+        name: 'GitHub',
+        url: GITHUB_URL,
+        auth: 'oauth',
+        issuer: GITHUB_ISSUER,
+        catalogId: 'github',
+      });
+      const app = await store.setClient(created.id, created.version, {
+        issuer: GITHUB_ISSUER,
+        client: GITHUB_OPERATOR_CLIENT,
+        entered: false,
+      });
+      const pending = await store.startSignIn(app.id, app.version, {
+        principalId: PRINCIPAL,
+        verifier: 'v'.repeat(48),
+        issuer: GITHUB_ISSUER,
+        redirectUri: 'https://juno.example.test/connections/callback/api.githubcopilot.com',
+        resource: GITHUB_URL,
+      });
+      const claim = await store.claimSignIn(pending.state, { host: app.host, principalId: PRINCIPAL });
+      if (!claim) throw new Error('claim missing');
+      await store.completeSignIn(claim, {
+        kind: 'oauth',
+        accessToken: SENTINEL_TOKEN,
+        accessIssuedAt: new Date().toISOString(),
+        accessExpiresAt: null,
+      });
+
+      await writeGithubPolicy(true);
+      await start();
+      await writeGithubPolicy(false);
+
+      const reply = await retireGithub();
+      expect(reply).toEqual({ schemaVersion: 1, entry: 'github', retired: 1, remaining: 0 });
+      expect((await store.get(app.id)).status).toBe('not_connected');
+      expect(writeNoteForMain).toHaveBeenCalledOnce();
+    });
+
+    it('keeps a PAT-connected GitHub app connected while discarding any pending operator OAuth sign-in', async () => {
+      const created = await store.create({
+        name: 'GitHub',
+        url: GITHUB_URL,
+        auth: 'token',
+        catalogId: 'github',
+      });
+      const { app } = await store.connect(created.id, created.version, { kind: 'token', token: SENTINEL_TOKEN });
+      const pending = await store.startSignIn(app.id, app.version, {
+        principalId: PRINCIPAL,
+        verifier: 'w'.repeat(48),
+        issuer: GITHUB_ISSUER,
+        redirectUri: 'https://juno.example.test/connections/callback/api.githubcopilot.com',
+        resource: GITHUB_URL,
+      });
+
+      await writeGithubPolicy(false);
+      await start();
+
+      const reply = await retireGithub();
+      expect(reply).toEqual({ schemaVersion: 1, entry: 'github', retired: 0, remaining: 0 });
+      expect((await store.get(app.id)).status).toBe('connected');
+      expect(await store.claimSignIn(pending.state, { host: app.host, principalId: PRINCIPAL })).toBeUndefined();
+      expect(writeNoteForMain).not.toHaveBeenCalled();
+    });
+  });
 });

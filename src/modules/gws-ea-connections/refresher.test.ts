@@ -379,7 +379,7 @@ describe('renewal timing', () => {
       clock = START + tick * period;
       await refresher.tick();
       const grant = await grantOf(app);
-      if (grant?.kind !== 'oauth') throw new Error('The grant ended');
+      if (grant?.kind !== 'oauth' || grant.accessExpiresAt === null) throw new Error('The grant ended');
       expect(Date.parse(grant.accessExpiresAt)).toBeGreaterThan(clock + period);
     }
     expect(await storedTokenOf(app)).toBe(`sentinel-access-${tokens.issued}`);

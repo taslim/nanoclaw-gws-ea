@@ -73,6 +73,7 @@ async function exchange<T>(
   appUrl: string,
   fetch: PublicFetch,
   token: string | undefined,
+  extraHeaders: Readonly<Record<string, string>> | undefined,
   use: (client: Client) => Promise<T>,
 ): Promise<Exchange<T>> {
   const observed: Observed = { status: undefined, unauthorized: undefined, egressError: undefined };
@@ -80,6 +81,9 @@ async function exchange<T>(
     // Never open the standalone event stream: a 405 tells the transport the server offers none.
     if ((init?.method ?? 'GET').toUpperCase() === 'GET') return new Response(null, { status: 405 });
     const headers = new Headers(init?.headers);
+    if (extraHeaders) {
+      for (const [key, value] of Object.entries(extraHeaders)) headers.set(key, value);
+    }
     if (token !== undefined) headers.set('authorization', `Bearer ${token}`);
     try {
       const response = await fetch(input, { ...init, headers });
@@ -165,9 +169,12 @@ function unanswered(appUrl: string, observed: Observed, options: ConnectionOAuth
 }
 
 /** Connects to an admitted URL without credentials, then reads the sign-in the server describes. */
-export async function probeApp(appUrl: string, options: ConnectionOAuthOptions = {}): Promise<ProbeOutcome> {
+export async function probeApp(
+  appUrl: string,
+  options: ConnectionOAuthOptions & { readonly headers?: Readonly<Record<string, string>> } = {},
+): Promise<ProbeOutcome> {
   const scoped = { ...options, fetches: options.fetches ?? connectionFetches() };
-  const connected = await exchange(appUrl, scoped.fetches.direct, undefined, async (client) => {
+  const connected = await exchange(appUrl, scoped.fetches.direct, undefined, options.headers, async (client) => {
     const modern = client.getProtocolEra() === 'modern';
     if (modern) await client.listTools(undefined, { cacheMode: 'bypass' });
     return { name: advertisedName(client.getServerVersion()), modern };
@@ -188,11 +195,15 @@ export async function probeApp(appUrl: string, options: ConnectionOAuthOptions =
 export async function checkPastedToken(
   appUrl: string,
   token: string,
-  options: Pick<ConnectionOAuthOptions, 'fetches'> = {},
+  options: Pick<ConnectionOAuthOptions, 'fetches'> & { readonly headers?: Readonly<Record<string, string>> } = {},
 ): Promise<TokenCheck> {
   if (typeof token !== 'string' || !ACCESS_TOKEN.test(token)) return 'refused';
-  const checked = await exchange(appUrl, (options.fetches ?? connectionFetches()).direct, token, (client) =>
-    client.listTools(undefined, { cacheMode: 'bypass' }),
+  const checked = await exchange(
+    appUrl,
+    (options.fetches ?? connectionFetches()).direct,
+    token,
+    options.headers,
+    (client) => client.listTools(undefined, { cacheMode: 'bypass' }),
   );
   if (checked.answered) return 'valid';
   const { egressError, status } = checked.observed;

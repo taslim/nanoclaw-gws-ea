@@ -7,7 +7,7 @@ import { isRecord } from '../../gws-ea/validation.js';
 
 export const CATALOG_RETIRE_COMMAND = 'gws-ea-connections-catalog-retire';
 
-export const RETIRABLE_CATALOG_ENTRIES = ['link', 'shop'] as const;
+export const RETIRABLE_CATALOG_ENTRIES = ['link', 'shop', 'github'] as const;
 export type RetirableCatalogEntry = (typeof RETIRABLE_CATALOG_ENTRIES)[number];
 
 export interface CatalogRetireRequest {

@@ -2,7 +2,14 @@ import type { AlertsPass } from './alerts/pass.js';
 import type { AlertsView } from './alerts/view.js';
 import type { ConnectorObservation } from './connector-inspection.js';
 import type { WebConnectorOperation, WebConnectorUninstallData } from './web-connector.js';
-import type { LinkInstallData, LinkUninstallData, ShopInstallData, ShopUninstallData } from './catalog-connector.js';
+import type {
+  GithubInstallData,
+  GithubUninstallData,
+  LinkInstallData,
+  LinkUninstallData,
+  ShopInstallData,
+  ShopUninstallData,
+} from './catalog-connector.js';
 import {
   COMMAND_DEFINITIONS,
   findCommand,
@@ -76,6 +83,8 @@ export type CommandData =
   | LinkUninstallData
   | ShopInstallData
   | ShopUninstallData
+  | GithubInstallData
+  | GithubUninstallData
   | AlertsView
   | AlertsPass
   | AssistantListing

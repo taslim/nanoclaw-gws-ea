@@ -279,12 +279,31 @@ the new redirect URL to allow. Rerun install to change the client; principals
 reconnect once their sign-in stops renewing. `check` verifies the stored secret
 and that every assistant has a redirect URL.
 
-Uninstalling either connector first stops new connections, then asks every
-running assistant to disconnect its apps of that kind; main gets a note that the
+Uninstalling Link or Shop first stops new connections, then asks every running
+assistant to disconnect its apps of that kind; main gets a note that the
 operator turned the app off, and the app stays on the page as Not connected.
 Stopped assistants disconnect when they next start. The installed Link versions
 or the stored Shop secret are removed only once every running assistant confirms;
 until then the result is pending, and rerunning uninstall continues.
+
+```sh
+gws-ea connectors install github --client-id CLIENT_ID \
+  --client-secret-file ~/.config/gws-ea/github-client-secret
+gws-ea connectors show github --id <instance_id>
+gws-ea connectors check github
+gws-ea connectors uninstall github
+```
+
+GitHub is available in every assistant's catalog immediately with a pasted
+personal access token (classic PAT with `repo` and `project` scopes for a bot
+account or user-owned Projects). Installing the optional GitHub connector adds
+browser OAuth sign-in using a confidential GitHub App / OAuth app registered by
+the operator; `--client-secret-file` is required and must be an owner-only file
+under the operator config root. Install and `show github` list each assistant's
+callback URL, `https://<assistant hostname>/connections/callback/api.githubcopilot.com`:
+add each one to the GitHub app. Uninstalling `github` cancels pending operator
+OAuth sign-ins and disconnects operator-OAuth GitHub apps while leaving
+personal-access-token connections intact.
 
 ## Find and inspect an assistant
 

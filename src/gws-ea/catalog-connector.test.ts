@@ -223,6 +223,7 @@ describe('Link connector', () => {
         schemaVersion: 1,
         link: { enabled: true, versions: { [PINNED.version]: { installationDir: directory } } },
         shop: null,
+        github: null,
       },
     });
     expect((await stat(policyFile)).mode & 0o777).toBe(0o600);
@@ -324,6 +325,7 @@ describe('Link connector', () => {
         schemaVersion: 1,
         link: { enabled: true, versions: { [next.version]: { installationDir: newer } } },
         shop: null,
+        github: null,
       },
     });
   });
@@ -431,7 +433,7 @@ describe('Link connector', () => {
     expect(await exists(path.join(paths.configRoot, 'connectors', 'link'))).toBe(false);
     expect(await readCatalogPolicy(policyFile)).toEqual({
       status: 'read',
-      policy: { schemaVersion: 1, link: null, shop: null },
+      policy: { schemaVersion: 1, link: null, shop: null, github: null },
     });
   });
 
@@ -567,7 +569,12 @@ describe('Shop connector', () => {
     const stored = (await recordedShop()).clientSecretFile!;
     expect(await readCatalogPolicy(policyFile)).toEqual({
       status: 'read',
-      policy: { schemaVersion: 1, link: null, shop: { clientId: 'gws-ea-shop-client', clientSecretFile: stored } },
+      policy: {
+        schemaVersion: 1,
+        link: null,
+        shop: { clientId: 'gws-ea-shop-client', clientSecretFile: stored },
+        github: null,
+      },
     });
     expect(path.dirname(stored)).toBe(shopRoot());
     expect(await readFile(stored, 'utf8')).toBe(secret);
@@ -733,7 +740,12 @@ describe('Shop connector', () => {
     expect(result?.data).toMatchObject({ client_id: 'gws-ea-public-client', client_secret: false });
     expect(await readCatalogPolicy(policyFile)).toEqual({
       status: 'read',
-      policy: { schemaVersion: 1, link: null, shop: { clientId: 'gws-ea-public-client', clientSecretFile: null } },
+      policy: {
+        schemaVersion: 1,
+        link: null,
+        shop: { clientId: 'gws-ea-public-client', clientSecretFile: null },
+        github: null,
+      },
     });
     expect(await readdir(shopRoot())).toEqual([]);
   });
@@ -756,5 +768,74 @@ describe('Shop connector', () => {
     expect(result?.data).toMatchObject({ name: 'shop', registered: false, outcome: 'removed' });
     expect(await exists(path.join(paths.configRoot, 'connectors', 'shop'))).toBe(false);
     expect(await readCatalogPolicy(policyFile)).toMatchObject({ status: 'read', policy: { shop: null } });
+  });
+});
+
+describe('GitHub connector', () => {
+  it('requires a client secret file, records policy.github, outputs per-assistant callbacks, shows/checks and uninstalls cleanly', async () => {
+    await assistant('aya.example.test');
+    const missingSecret = await cli(['connectors', 'install', 'github', '--client-id', 'Iv1.gws-ea-gh', '--json']);
+    expect(missingSecret.code).toBe(2);
+
+    const source = path.join(paths.configRoot, 'github-secret');
+    await mkdir(paths.configRoot, { recursive: true, mode: 0o700 });
+    await writeFile(source, 'github-client-secret-sentinel', { mode: 0o600 });
+
+    const installed = await cli([
+      'connectors',
+      'install',
+      'github',
+      '--client-id',
+      'Iv1.gws-ea-gh',
+      '--client-secret-file',
+      source,
+      '--json',
+    ]);
+    expect(installed.code).toBe(0);
+    expectResultContract('connectors install github', installed.result);
+    const ALLOW =
+      'Allow https://aya.example.test/connections/callback/api.githubcopilot.com as the authorization callback URL of your GitHub OAuth App or GitHub App.';
+    expect(installed.result).toMatchObject({
+      data: { client_id: 'Iv1.gws-ea-gh', client_secret: true, operator_actions: [ALLOW] },
+    });
+
+    const policyState = await readCatalogPolicy(policyFile);
+    expect(policyState).toMatchObject({
+      status: 'read',
+      policy: {
+        schemaVersion: 1,
+        link: null,
+        shop: null,
+        github: { clientId: 'Iv1.gws-ea-gh', clientSecretFile: expect.any(String) },
+      },
+    });
+
+    const shown = await cli(['connectors', 'show', 'github', '--json']);
+    expect(shown.code).toBe(0);
+    expectResultContract('connectors show github', shown.result);
+    expect(shown.result?.data).toMatchObject({
+      name: 'github',
+      setup: 'installed',
+      details: { client_id: 'Iv1.gws-ea-gh', client_secret: true },
+    });
+
+    const checked = await cli(['connectors', 'check', 'github', '--json']);
+    expect(checked.code).toBe(0);
+    expectResultContract('connectors check github', checked.result);
+    expect(checked.result?.data).toMatchObject({
+      name: 'github',
+      readiness: { status: 'ready', checked: true },
+    });
+
+    hostNcl.mockImplementation(async () => confirmed('github'));
+    const uninstalled = await cli(['connectors', 'uninstall', 'github', '--json'], { serviceHelpers: services() });
+    expect(uninstalled.code).toBe(0);
+    expectResultContract('connectors uninstall github', uninstalled.result);
+    expect(hostNcl.mock.calls.map(([, args]) => args)).toEqual([
+      ['gws-ea-connections-catalog-retire', '--entry', 'github'],
+    ]);
+    expect(uninstalled.result?.data).toMatchObject({ name: 'github', registered: false, outcome: 'removed' });
+    expect(await exists(path.join(paths.configRoot, 'connectors', 'github'))).toBe(false);
+    expect(await readCatalogPolicy(policyFile)).toMatchObject({ status: 'read', policy: { github: null } });
   });
 });

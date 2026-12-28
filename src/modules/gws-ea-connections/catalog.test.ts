@@ -4,9 +4,14 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CATALOG,
+  canonicalCatalogEntryFor,
   catalogEntry,
   catalogEntryFor,
+  catalogRemoteHeaders,
+  catalogRulesMatch,
+  isToolOfferedByCatalog,
   operatorEnabled,
+  operatorOAuthAvailable,
   readCatalogPolicy,
   type CatalogEntry,
   type CatalogPolicyState,
@@ -119,7 +124,12 @@ describe('catalog policy', () => {
     const state = await readCatalogPolicy();
     expect(state).toEqual({
       status: 'read',
-      policy: { schemaVersion: 1, link: null, shop: { clientId: 'shop-client-remy', clientSecretFile: null } },
+      policy: {
+        schemaVersion: 1,
+        link: null,
+        shop: { clientId: 'shop-client-remy', clientSecretFile: null },
+        github: null,
+      },
     });
     expect(operatorEnabled(entry('shop'), state)).toBe(true);
   });
@@ -141,6 +151,7 @@ describe('catalog policy', () => {
       'notion',
       'granola',
       'todoist',
+      'github',
     ]);
   });
 
@@ -160,7 +171,7 @@ describe('listing', () => {
 
     expect(result.apps).toEqual([app]);
     expect(result.catalogEntries?.[app.id]?.id).toBe('notion');
-    expect(availableIds(result)).toEqual(['chowdeck', 'granola', 'todoist']);
+    expect(availableIds(result)).toEqual(['chowdeck', 'granola', 'todoist', 'github']);
   });
 
   it('keeps an app that needs reconnecting with the connected apps', async () => {
@@ -190,11 +201,19 @@ describe('listing', () => {
   });
 
   it('offers Link and Shop only once the operator enabled them', async () => {
-    expect(availableIds(await listing())).toEqual(['chowdeck', 'notion', 'granola', 'todoist']);
+    expect(availableIds(await listing())).toEqual(['chowdeck', 'notion', 'granola', 'todoist', 'github']);
     const enabled = await readCatalogPolicy(
       await policyFile({ ...installed(LINK_VERSION), shop: { clientId: 'shop-client-remy' } }),
     );
-    expect(availableIds(await listing(enabled))).toEqual(['chowdeck', 'notion', 'granola', 'todoist', 'shop', 'link']);
+    expect(availableIds(await listing(enabled))).toEqual([
+      'chowdeck',
+      'notion',
+      'granola',
+      'todoist',
+      'shop',
+      'github',
+      'link',
+    ]);
   });
 
   it('keeps a not-connected app whose entry the operator disabled with the apps', async () => {
@@ -205,5 +224,105 @@ describe('listing', () => {
     expect(result.apps.map(({ id }) => id)).toEqual([link.id]);
     expect(result.catalogEntries?.[link.id]?.id).toBe('link');
     expect(availableIds(result)).not.toContain('link');
+  });
+});
+
+describe('GitHub catalog entry', () => {
+  it('exposes the canonical endpoint, fixed toolset header, dual auth, and positive offered tool allowlist', () => {
+    const github = entry('github');
+    expect(github.transport).toEqual({
+      kind: 'remote',
+      url: 'https://api.githubcopilot.com/mcp/',
+      headers: { 'X-MCP-Toolsets': 'context,repos,issues,pull_requests,projects' },
+    });
+    expect(catalogRemoteHeaders(github)).toEqual({
+      'X-MCP-Toolsets': 'context,repos,issues,pull_requests,projects',
+    });
+    expect(github.prerequisite).toBe('none');
+    expect(github.supportsPastedToken).toBe(true);
+    expect(github.operatorOAuthClient).toBe('github');
+    expect(github.oauthProfile).toMatchObject({
+      issuer: 'https://github.com/login/oauth',
+      scopes: ['repo', 'read:org', 'project'],
+      clientAuthMethod: 'client_secret_post',
+      requiresClientSecret: true,
+      allowNonExpiringAccessToken: true,
+    });
+    expect(isToolOfferedByCatalog(github, 'issue_read')).toBe(true);
+    expect(isToolOfferedByCatalog(github, 'issue_write')).toBe(true);
+    expect(isToolOfferedByCatalog(github, 'projects_write')).toBe(true);
+    for (const omitted of ['delete_repository', 'create_repository', 'fork_repository', 'delete_file']) {
+      expect(isToolOfferedByCatalog(github, omitted)).toBe(false);
+    }
+  });
+
+  it('keeps positive offered rules matched when optional tools disappear and fails when none remain', () => {
+    const github = entry('github');
+    const makeTool = (name: string) => ({
+      name,
+      description: `${name} tool`,
+      inputSchema: { type: 'object', properties: {} },
+    });
+    expect(catalogRulesMatch(github, [makeTool('issue_read'), makeTool('delete_repository')])).toBe(true);
+    expect(catalogRulesMatch(github, [makeTool('delete_repository')])).toBe(false);
+    expect(catalogRulesMatch(github, [])).toBe(false);
+  });
+
+  it('binds privileged canonical lookup to the exact endpoint, never another path on the same host', () => {
+    expect(
+      canonicalCatalogEntryFor({
+        catalogId: null,
+        transport: 'remote',
+        host: 'api.githubcopilot.com',
+        url: 'https://api.githubcopilot.com/mcp/',
+      })?.id,
+    ).toBe('github');
+    expect(
+      canonicalCatalogEntryFor({
+        catalogId: null,
+        transport: 'remote',
+        host: 'api.githubcopilot.com',
+        url: 'https://api.githubcopilot.com/other',
+      }),
+    ).toBeUndefined();
+    expect(
+      catalogEntryFor({
+        catalogId: null,
+        transport: 'remote',
+        host: 'api.githubcopilot.com',
+      })?.id,
+    ).toBe('github');
+  });
+
+  it('parses optional github operator OAuth policy while preserving backwards compatibility with older files', async () => {
+    const legacyState = await readCatalogPolicy(await policyFile({ schemaVersion: 1, link: null, shop: null }));
+    expect(legacyState).toEqual({
+      status: 'read',
+      policy: { schemaVersion: 1, link: null, shop: null, github: null },
+    });
+    expect(operatorOAuthAvailable(entry('github'), legacyState)).toBe(false);
+
+    const secretFile = path.join(directory, 'github-secret');
+    await writeFile(secretFile, 'gh-secret', { mode: 0o600 });
+    const enabledState = await readCatalogPolicy(
+      await policyFile({
+        schemaVersion: 1,
+        link: null,
+        shop: null,
+        github: { clientId: 'gh-client', clientSecretFile: secretFile },
+      }),
+    );
+    expect(operatorOAuthAvailable(entry('github'), enabledState)).toBe(true);
+
+    expect(
+      await readCatalogPolicy(
+        await policyFile({ schemaVersion: 1, github: { clientId: 'gh-client', clientSecretFile: null } }),
+      ),
+    ).toEqual({ status: 'invalid' });
+    expect(
+      await readCatalogPolicy(
+        await policyFile({ schemaVersion: 1, github: { clientId: 'gh-client', clientSecretFile: 'relative' } }),
+      ),
+    ).toEqual({ status: 'invalid' });
   });
 });

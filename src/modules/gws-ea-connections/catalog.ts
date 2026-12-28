@@ -13,10 +13,37 @@ import type { ToolDefinition } from './canonical.js';
 import { catalogPolicyFile } from './config.js';
 import type { ClientRegistration, ConnectionApp } from './store.js';
 
-export type CatalogEntryId = 'chowdeck' | 'notion' | 'granola' | 'todoist' | 'shop' | 'link';
+export type CatalogEntryId = 'chowdeck' | 'notion' | 'granola' | 'todoist' | 'shop' | 'link' | 'github';
+
+export type OperatorOAuthClientSlot = 'shop' | 'github';
+
+/**
+ * Reviewed OAuth profile for a catalog entry whose authorization server omits
+ * RFC 8414 discovery fields, needs pinned minimal scopes, or requires custom
+ * token-endpoint conventions (e.g. GitHub's `Accept: application/json` and
+ * non-expiring OAuth App tokens).
+ */
+export interface CatalogOAuthProfile {
+  readonly resource: string;
+  readonly issuer: string;
+  readonly authorizationEndpoint: string;
+  readonly tokenEndpoint: string;
+  /** Minimal reviewed scopes requested instead of every scope the resource advertises. */
+  readonly scopes: readonly string[];
+  /** Server supports S256 PKCE even when its discovery metadata omits `code_challenge_methods_supported`. */
+  readonly pkceS256Supported: boolean;
+  /** Send `Accept: application/json` on token endpoint requests so GitHub does not return form-encoded text. */
+  readonly tokenAcceptJson: boolean;
+  /** Preferred client auth method for the token endpoint. */
+  readonly clientAuthMethod: 'client_secret_basic' | 'client_secret_post';
+  /** Whether the operator connector requires a client secret file. */
+  readonly requiresClientSecret: boolean;
+  /** True when tokens issued without `expires_in` and without `refresh_token` do not expire on a 1h timer. */
+  readonly allowNonExpiringAccessToken: boolean;
+}
 
 export type CatalogTransport =
-  | { readonly kind: 'remote'; readonly url: string }
+  | { readonly kind: 'remote'; readonly url: string; readonly headers?: Readonly<Record<string, string>> }
   | {
       readonly kind: 'host_cli';
       readonly package: string;
@@ -55,9 +82,27 @@ export interface CatalogEntry {
   readonly transport: CatalogTransport;
   /** Tools whose action the app itself confirms with the principal, so the assistant adds no approval of its own. */
   readonly confirmedByApp: readonly string[];
+  /**
+   * When present, a positive reviewed allowlist of tool names offered to main; any other tool the upstream lists is
+   * withheld at pinning, listing, dispatch, and approved-call replay.
+   */
+  readonly offered?: readonly string[];
   readonly withheld: readonly string[];
+  /**
+   * Reviewed read-only tools that skip name-verb/action-enum floors ONLY when the upstream also marks
+   * `annotations.readOnlyHint === true`. Suspicious-text, reserved-summary, schema-depth, and destructive checks still apply.
+   */
+  readonly readOnlyTools?: readonly string[];
+  /** Reviewed write tools guaranteed to stay behind the deterministic `ask_first` floor. */
+  readonly floorTools?: readonly string[];
   readonly refusedArguments: readonly RefusedArgument[];
   readonly prerequisite: OperatorPrerequisite;
+  /** When true, the principal can always connect with a pasted personal access token without operator OAuth setup. */
+  readonly supportsPastedToken?: boolean;
+  /** Operator OAuth client slot in `catalog.json` when this entry supports operator-configured OAuth sign-in. */
+  readonly operatorOAuthClient?: OperatorOAuthClientSlot;
+  /** Reviewed OAuth profile when this entry's authorization server requires pinned discovery/token handling. */
+  readonly oauthProfile?: CatalogOAuthProfile;
   /**
    * The principal's words for tools whose definitions carry no title. Each names a tool the pinned version lists, in
    * sentence case, as what it does for the principal.
@@ -127,6 +172,128 @@ export const CATALOG: readonly CatalogEntry[] = [
     withheld: ['create_spend_request', 'get_spend_request'],
     refusedArguments: [],
     prerequisite: 'shop_client',
+    operatorOAuthClient: 'shop',
+  },
+  {
+    id: 'github',
+    name: 'GitHub',
+    goodFor: 'Reading and updating GitHub repositories, issues, pull requests and projects',
+    goodForShort: 'Repositories, issues, PRs and projects',
+    requirements:
+      'Paste a classic personal access token (repo and project scopes) for a bot account or user Projects, or sign in with GitHub if your operator enabled OAuth.',
+    transport: {
+      kind: 'remote',
+      url: 'https://api.githubcopilot.com/mcp/',
+      headers: { 'X-MCP-Toolsets': 'context,repos,issues,pull_requests,projects' },
+    },
+    confirmedByApp: [],
+    offered: [
+      'get_me',
+      'get_teams',
+      'get_team_members',
+      'get_file_contents',
+      'list_branches',
+      'list_commits',
+      'get_commit',
+      'list_tags',
+      'get_tag',
+      'list_releases',
+      'get_latest_release',
+      'get_release_by_tag',
+      'search_code',
+      'search_repositories',
+      'search_users',
+      'search_commits',
+      'create_branch',
+      'create_or_update_file',
+      'push_files',
+      'issue_read',
+      'list_issues',
+      'search_issues',
+      'get_label',
+      'list_issue_types',
+      'list_issue_fields',
+      'issue_write',
+      'add_issue_comment',
+      'update_issue_comment',
+      'sub_issue_write',
+      'pull_request_read',
+      'list_pull_requests',
+      'search_pull_requests',
+      'create_pull_request',
+      'update_pull_request',
+      'update_pull_request_branch',
+      'merge_pull_request',
+      'pull_request_review_write',
+      'add_comment_to_pending_review',
+      'add_reply_to_pull_request_comment',
+      'projects_list',
+      'projects_get',
+      'projects_write',
+    ],
+    withheld: [],
+    readOnlyTools: [
+      'get_me',
+      'get_teams',
+      'get_team_members',
+      'get_file_contents',
+      'list_branches',
+      'list_commits',
+      'get_commit',
+      'list_tags',
+      'get_tag',
+      'list_releases',
+      'get_latest_release',
+      'get_release_by_tag',
+      'search_code',
+      'search_repositories',
+      'search_users',
+      'search_commits',
+      'issue_read',
+      'list_issues',
+      'search_issues',
+      'get_label',
+      'list_issue_types',
+      'list_issue_fields',
+      'pull_request_read',
+      'list_pull_requests',
+      'search_pull_requests',
+      'projects_list',
+      'projects_get',
+    ],
+    floorTools: [
+      'create_branch',
+      'create_or_update_file',
+      'push_files',
+      'issue_write',
+      'add_issue_comment',
+      'update_issue_comment',
+      'sub_issue_write',
+      'create_pull_request',
+      'update_pull_request',
+      'update_pull_request_branch',
+      'merge_pull_request',
+      'pull_request_review_write',
+      'add_comment_to_pending_review',
+      'add_reply_to_pull_request_comment',
+      'projects_write',
+    ],
+    refusedArguments: [],
+    prerequisite: 'none',
+    supportsPastedToken: true,
+    operatorOAuthClient: 'github',
+    oauthProfile: {
+      resource: 'https://api.githubcopilot.com/mcp/',
+      issuer: 'https://github.com/login/oauth',
+      authorizationEndpoint: 'https://github.com/login/oauth/authorize',
+      tokenEndpoint: 'https://github.com/login/oauth/access_token',
+      scopes: ['repo', 'read:org', 'project'],
+      pkceS256Supported: true,
+      tokenAcceptJson: true,
+      clientAuthMethod: 'client_secret_post',
+      requiresClientSecret: true,
+      allowNonExpiringAccessToken: true,
+    },
   },
   {
     id: 'link',
@@ -248,12 +415,23 @@ export function isConfirmedByApp(entry: Pick<CatalogEntry, 'confirmedByApp'>, to
   return entry.confirmedByApp.includes(toolName);
 }
 
+/** Whether a catalog entry permits offering `toolName` (respecting both `withheld` and a positive `offered` list). */
+export function isToolOfferedByCatalog(entry: CatalogEntry | undefined, toolName: string): boolean {
+  if (!entry) return true;
+  if (entry.withheld.includes(toolName)) return false;
+  if (entry.offered !== undefined && !entry.offered.includes(toolName)) return false;
+  return true;
+}
+
 /**
  * Whether every command and argument the entry's rules name is in the app's full listing. A rule that names nothing
- * the app lists no longer describes it, so none of the app's tools can be offered under it.
+ * the app lists no longer describes it, so none of the app's tools can be offered under it. When an entry uses a
+ * positive `offered` allowlist, at least one offered tool must appear in the listing so upstream changes to unrelated
+ * or optional tools never knock the entire app offline.
  */
 export function catalogRulesMatch(entry: CatalogEntry, listing: readonly ToolDefinition[]): boolean {
   const byName = new Map(listing.map((tool) => [tool.name, tool]));
+  if (entry.offered !== undefined && !entry.offered.some((name) => byName.has(name))) return false;
   if (![...entry.confirmedByApp, ...entry.withheld].every((name) => byName.has(name))) return false;
   return entry.refusedArguments.every((rule) => {
     const named =
@@ -329,10 +507,13 @@ export function isRemoteEntry(entry: CatalogEntry): entry is RemoteCatalogEntry 
   return entry.transport.kind === 'remote';
 }
 
+function sameCanonicalUrl(a: string, b: string): boolean {
+  return URL.canParse(a) && URL.canParse(b) && new URL(a).href === new URL(b).href;
+}
+
 /**
  * An app made from the catalog names its entry; one added earlier by address is its entry when it is on that entry's
- * host, so it carries its connection, tools and labels without being converted. A host-run app's placeholder host
- * belongs to no remote entry.
+ * host. A host-run app's placeholder host belongs to no remote entry.
  */
 export function catalogEntryFor(
   app: Pick<ConnectionApp, 'catalogId' | 'transport' | 'host'>,
@@ -340,6 +521,32 @@ export function catalogEntryFor(
   if (app.catalogId !== null) return catalogEntry(app.catalogId);
   if (app.transport !== 'remote') return undefined;
   return CATALOG.find((entry) => entry.transport.kind === 'remote' && hostOf(entry.transport.url) === app.host);
+}
+
+/**
+ * Whether `app` points to the exact canonical endpoint declared by `entry` (not merely another path on the same host).
+ * Privileged catalog behaviors — pinned OAuth profiles, operator client credentials, fixed remote headers, and
+ * reviewed read-only floor exemptions — apply only when this returns true.
+ */
+export function isCanonicalCatalogEndpoint(
+  app: Pick<ConnectionApp, 'transport' | 'url'>,
+  entry: CatalogEntry,
+): boolean {
+  if (entry.transport.kind !== 'remote') return app.transport === 'host_cli';
+  return app.transport === 'remote' && sameCanonicalUrl(app.url, entry.transport.url);
+}
+
+/** Resolves `app`'s catalog entry only when its transport and URL match the entry's canonical endpoint. */
+export function canonicalCatalogEntryFor(
+  app: Pick<ConnectionApp, 'catalogId' | 'transport' | 'host' | 'url'>,
+): CatalogEntry | undefined {
+  const entry = catalogEntryFor(app);
+  return entry && isCanonicalCatalogEndpoint(app, entry) ? entry : undefined;
+}
+
+/** Fixed remote request headers declared by a remote catalog entry, if any. */
+export function catalogRemoteHeaders(entry: CatalogEntry | undefined): Readonly<Record<string, string>> | undefined {
+  return entry?.transport.kind === 'remote' ? entry.transport.headers : undefined;
 }
 
 export const CATALOG_POLICY_SCHEMA_VERSION = 1;
@@ -352,13 +559,19 @@ export function isClientCredential(value: string): boolean {
   return CLIENT_CREDENTIAL.test(value);
 }
 
+export interface OperatorOAuthClientPolicy {
+  readonly clientId: string;
+  readonly clientSecretFile: string | null;
+}
+
 export interface CatalogPolicy {
   readonly schemaVersion: typeof CATALOG_POLICY_SCHEMA_VERSION;
   readonly link: {
     readonly enabled: boolean;
     readonly versions: Readonly<Record<string, { readonly installationDir: string }>>;
   } | null;
-  readonly shop: { readonly clientId: string; readonly clientSecretFile: string | null } | null;
+  readonly shop: OperatorOAuthClientPolicy | null;
+  readonly github: { readonly clientId: string; readonly clientSecretFile: string } | null;
 }
 
 export type CatalogPolicyState =
@@ -390,12 +603,20 @@ function parseShop(value: unknown): CatalogPolicy['shop'] | undefined {
   return { clientId: value.clientId, clientSecretFile: absoluteFile(secret) ? secret : null };
 }
 
+function parseGithub(value: unknown): CatalogPolicy['github'] | undefined {
+  if (value === undefined || value === null) return null;
+  if (!isRecord(value) || typeof value.clientId !== 'string' || !isClientCredential(value.clientId)) return undefined;
+  if (!absoluteFile(value.clientSecretFile)) return undefined;
+  return { clientId: value.clientId, clientSecretFile: value.clientSecretFile };
+}
+
 function parseCatalogPolicy(value: unknown): CatalogPolicy | undefined {
   if (!isRecord(value) || value.schemaVersion !== CATALOG_POLICY_SCHEMA_VERSION) return undefined;
   const link = parseLink(value.link);
   const shop = parseShop(value.shop);
-  if (link === undefined || shop === undefined) return undefined;
-  return { schemaVersion: CATALOG_POLICY_SCHEMA_VERSION, link, shop };
+  const github = parseGithub(value.github);
+  if (link === undefined || shop === undefined || github === undefined) return undefined;
+  return { schemaVersion: CATALOG_POLICY_SCHEMA_VERSION, link, shop, github };
 }
 
 /** A regular file only this user owns and can read, opened without following a link; undefined when it is not one. */
@@ -437,7 +658,12 @@ function invalidPolicy(): CatalogPolicyState {
 }
 
 export function usesOperatorClient(entry: CatalogEntry): boolean {
-  return entry.prerequisite === 'shop_client';
+  return entry.operatorOAuthClient !== undefined;
+}
+
+export function operatorOAuthAvailable(entry: CatalogEntry, state: CatalogPolicyState): boolean {
+  if (state.status !== 'read' || entry.operatorOAuthClient === undefined) return false;
+  return state.policy[entry.operatorOAuthClient] !== null;
 }
 
 export type OperatorClient =
@@ -450,13 +676,24 @@ export type OperatorClient =
  * each sign-in, so one the operator rotates is used from the next sign-in on.
  */
 export function operatorClient(entry: CatalogEntry, state: CatalogPolicyState): OperatorClient {
-  const shop = state.status === 'read' && usesOperatorClient(entry) ? state.policy.shop : null;
-  if (!shop) return { status: 'none' };
-  if (shop.clientSecretFile === null) return { status: 'registered', client: { clientId: shop.clientId } };
+  const slot = entry.operatorOAuthClient;
+  const record = state.status === 'read' && slot !== undefined ? state.policy[slot] : null;
+  if (!record) return { status: 'none' };
+  const authMethod = entry.oauthProfile?.clientAuthMethod;
+  if (record.clientSecretFile === null) {
+    if (entry.oauthProfile?.requiresClientSecret) return { status: 'unreadable' };
+    return {
+      status: 'registered',
+      client: {
+        clientId: record.clientId,
+        ...(authMethod ? { tokenEndpointAuthMethod: authMethod } : {}),
+      },
+    };
+  }
   let secret: string | undefined;
   /* eslint-disable no-catch-all/no-catch-all -- an unreadable secret closes this sign-in, never the page */
   try {
-    secret = readOwnerOnlyText(shop.clientSecretFile, CLIENT_SECRET_MAX_BYTES);
+    secret = readOwnerOnlyText(record.clientSecretFile, CLIENT_SECRET_MAX_BYTES);
   } catch {
     secret = undefined;
   }
@@ -465,7 +702,14 @@ export function operatorClient(entry: CatalogEntry, state: CatalogPolicyState): 
     log.warn('The operator’s client secret for a catalog app is unreadable', { entry: entry.id });
     return { status: 'unreadable' };
   }
-  return { status: 'registered', client: { clientId: shop.clientId, clientSecret: secret } };
+  return {
+    status: 'registered',
+    client: {
+      clientId: record.clientId,
+      clientSecret: secret,
+      ...(authMethod ? { tokenEndpointAuthMethod: authMethod } : {}),
+    },
+  };
 }
 
 /** Link counts only while this release's pinned version is installed, so a host never runs a version it did not pin. */
@@ -486,13 +730,14 @@ export function operatorEnabled(entry: CatalogEntry, state: CatalogPolicyState):
 }
 
 /**
- * Whether the operator has turned the entry off on this host, which retires its apps. An entry that is not available
- * yet, such as Link enabled without this release's pinned version, is not off; nor is anything an unreadable policy
- * names.
+ * Whether the operator has turned the entry (or its operator OAuth client) off on this host, which retires its
+ * operator-backed apps. An entry that is not available yet, such as Link enabled without this release's pinned
+ * version, is not off; nor is anything an unreadable policy names.
  */
 export function operatorDisabled(entry: CatalogEntry, state: CatalogPolicyState): boolean {
   if (state.status === 'invalid') return false;
   const policy = state.status === 'read' ? state.policy : undefined;
+  if (entry.operatorOAuthClient === 'github') return policy?.github == null;
   switch (entry.prerequisite) {
     case 'none':
       return false;

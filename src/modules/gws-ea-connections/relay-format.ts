@@ -1,6 +1,6 @@
 import { untrusted } from '../gws-ea-inbox/untrusted.js';
 import { canonicalJson, sha256Hex, type ToolDefinition } from './canonical.js';
-import { catalogEntryFor, isConfirmedByApp, type CatalogEntry } from './catalog.js';
+import { catalogEntryFor, isConfirmedByApp, isToolOfferedByCatalog, type CatalogEntry } from './catalog.js';
 import type { AppPin, ConnectionApp, PinnedAppTool, ToolLabel } from './store.js';
 
 export const MAX_RELAYED_INSTRUCTIONS_CHARS = 2_000;
@@ -48,9 +48,9 @@ export function confirmedByAppDescriptionSuffix(appName: string): string {
   return `${appName} asks the principal to approve this itself; tell them once what is waiting, then check the outcome when they say they approved or its window passes, without asking again or adding your own approval.`;
 }
 
-/** A command pinned before the app was known as the entry's, or before the entry withheld it, is not offered either. */
+/** A command pinned before the app was known as the entry's, or outside its withheld/offered rules, is not offered. */
 export function withheldBy(entry: CatalogEntry | undefined, toolName: string): boolean {
-  return entry?.withheld.includes(toolName) === true;
+  return !isToolOfferedByCatalog(entry, toolName);
 }
 
 export function formatToolForMain(pinned: PinnedAppTool, entry: CatalogEntry | undefined): RelayedTool {

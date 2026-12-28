@@ -94,6 +94,10 @@ export interface ShopUninstallData extends CatalogUninstallFacts {
   readonly name: 'shop';
   readonly registered: false;
 }
+export interface GithubUninstallData extends CatalogUninstallFacts {
+  readonly name: 'github';
+  readonly registered: false;
+}
 
 export interface ShopRedirect {
   readonly instance_id: string;
@@ -111,7 +115,22 @@ export interface ShopInstallData {
   readonly operator_actions: readonly string[];
 }
 
+export interface GithubInstallData {
+  readonly name: 'github';
+  readonly scope: 'host';
+  readonly registered: true;
+  readonly client_id: string;
+  readonly client_secret: true;
+  readonly assistants: readonly (ShopRedirect & { readonly message: string })[];
+  readonly operator_actions: readonly string[];
+}
+
 export interface ShopInstallRequest {
+  readonly clientId?: string;
+  readonly clientSecretFile?: string;
+}
+
+export interface GithubInstallRequest {
   readonly clientId?: string;
   readonly clientSecretFile?: string;
 }
@@ -138,6 +157,14 @@ export interface ShopConnectorDetails {
   readonly assistants: readonly ShopRedirect[];
 }
 
+export interface GithubConnectorDetails {
+  readonly name: 'github';
+  readonly policy_file: string;
+  readonly client_id: string | null;
+  readonly client_secret: boolean;
+  readonly assistants: readonly ShopRedirect[];
+}
+
 export function catalogPolicyFile(paths: Pick<ControlPlanePaths, 'configRoot'>): string {
   return path.join(paths.configRoot, CATALOG_POLICY_FILE_NAME);
 }
@@ -150,14 +177,14 @@ export function linkInstallationDirectory(paths: Pick<ControlPlanePaths, 'config
   return path.join(connectorRoot(paths, 'link'), version);
 }
 
-const SHOP_SECRET_PREFIX = 'client-secret';
+const CLIENT_SECRET_PREFIX = 'client-secret';
 
 /**
  * Each stored secret gets a name of its own, so the policy publishes a client ID with the secret file it pairs with
  * and a reader never sees one client's ID beside another's secret.
  */
-function newShopSecretFile(paths: Pick<ControlPlanePaths, 'configRoot'>): string {
-  return path.join(connectorRoot(paths, 'shop'), `${SHOP_SECRET_PREFIX}-${randomBytes(16).toString('hex')}`);
+function newClientSecretFile(paths: Pick<ControlPlanePaths, 'configRoot'>, entry: 'shop' | 'github'): string {
+  return path.join(connectorRoot(paths, entry), `${CLIENT_SECRET_PREFIX}-${randomBytes(16).toString('hex')}`);
 }
 
 /** Assistants on this release spawn exactly this version. */
@@ -167,10 +194,10 @@ export function pinnedLinkTransport(): HostCliTransport {
   return transport;
 }
 
-function shopHost(): string {
-  const transport = catalogEntry('shop')?.transport;
+function remoteCatalogHost(entry: 'shop' | 'github'): string {
+  const transport = catalogEntry(entry)?.transport;
   const host = transport?.kind === 'remote' ? hostOf(transport.url) : undefined;
-  if (!host) throw new Error('The catalog has no remote Shop entry');
+  if (!host) throw new Error(`The catalog has no remote ${entry} entry`);
   return host;
 }
 
@@ -184,7 +211,8 @@ async function readPolicy(paths: ControlPlanePaths): Promise<CatalogPolicy> {
   const file = catalogPolicyFile(paths);
   const state = await readCatalogPolicy(file);
   if (state.status === 'read') return state.policy;
-  if (state.status === 'absent') return { schemaVersion: CATALOG_POLICY_SCHEMA_VERSION, link: null, shop: null };
+  if (state.status === 'absent')
+    return { schemaVersion: CATALOG_POLICY_SCHEMA_VERSION, link: null, shop: null, github: null };
   throw new GwsEaError(
     'catalog_policy_invalid',
     `The catalog policy cannot be read. Inspect ${file}: it must be a valid owner-only (0600) file. Restore or remove it before retrying the connector command.`,
@@ -593,12 +621,15 @@ async function uninstallEntry(
   return underCatalogLock(paths, async () => {
     const policy = await readPolicy(paths);
     const root = connectorRoot(paths, entry);
-    const installed = entry === 'link' ? policy.link !== null : policy.shop !== null;
+    const installed =
+      entry === 'link' ? policy.link !== null : entry === 'shop' ? policy.shop !== null : policy.github !== null;
     if (!installed && !(await exists(root))) return { scope: 'host', outcome: 'removed', reason: null, assistants: [] };
     const disabled: CatalogPolicy =
       entry === 'link'
         ? { ...policy, link: policy.link && { enabled: false, versions: policy.link.versions } }
-        : { ...policy, shop: null };
+        : entry === 'shop'
+          ? { ...policy, shop: null }
+          : { ...policy, github: null };
     await writePolicyIfChanged(paths, policy, disabled, dependencies);
     const assistants = await retireEverywhere(paths, entry, dependencies);
     const unconfirmed = assistants.filter((assistant) => assistant.outcome === 'unconfirmed');
@@ -631,9 +662,20 @@ export async function uninstallShop(
   return { name: 'shop', registered: false, ...(await uninstallEntry(paths, 'shop', dependencies)) };
 }
 
-async function shopRedirects(paths: ControlPlanePaths, instanceId?: string): Promise<ShopRedirect[]> {
+export async function uninstallGithub(
+  paths: ControlPlanePaths,
+  dependencies: CatalogConnectorDependencies = {},
+): Promise<GithubUninstallData> {
+  return { name: 'github', registered: false, ...(await uninstallEntry(paths, 'github', dependencies)) };
+}
+
+async function oauthRedirects(
+  paths: ControlPlanePaths,
+  entry: 'shop' | 'github',
+  instanceId?: string,
+): Promise<ShopRedirect[]> {
   const instances = (await readRegistry(paths)).instances;
-  const host = shopHost();
+  const host = remoteCatalogHost(entry);
   return Object.keys(instances)
     .filter((id) => instanceId === undefined || id === instanceId)
     .sort()
@@ -647,8 +689,14 @@ function allowInstruction(redirectUri: string): string {
   return `Allow ${redirectUri} as a redirect URL of your Shopify client in the Shopify Dev Dashboard.`;
 }
 
+function allowGithubInstruction(redirectUri: string): string {
+  return `Allow ${redirectUri} as the authorization callback URL of your GitHub OAuth App or GitHub App.`;
+}
+
 const NO_WEB_ADDRESS =
   'Shop sign-in needs this assistant’s web address. Once web serves it, run gws-ea connectors show shop for the redirect URL to allow in Shopify.';
+const NO_GITHUB_WEB_ADDRESS =
+  'GitHub OAuth sign-in needs this assistant’s web address. Once web serves it, run gws-ea connectors show github for the callback URL to allow in GitHub.';
 
 export async function installShop(
   paths: ControlPlanePaths,
@@ -685,7 +733,7 @@ export async function installShop(
     let secretFile: string | null = null;
     dependencies.recordEffect?.(null);
     if (secret !== undefined) {
-      secretFile = newShopSecretFile(paths);
+      secretFile = newClientSecretFile(paths, 'shop');
       await writePrivateTextFile(secretFile, secret);
     }
     try {
@@ -703,11 +751,11 @@ export async function installShop(
     }
     // Earlier secrets, and any a failed install left behind, are retired once the new pair is published.
     for (const entry of await readdir(root))
-      if (entry.startsWith(SHOP_SECRET_PREFIX) && path.join(root, entry) !== secretFile)
+      if (entry.startsWith(CLIENT_SECRET_PREFIX) && path.join(root, entry) !== secretFile)
         await rm(path.join(root, entry), { force: true });
     dependencies.recordEffect?.(true);
     await bindAssistants(paths, dependencies);
-    const redirects = await shopRedirects(paths);
+    const redirects = await oauthRedirects(paths, 'shop');
     return {
       name: 'shop',
       scope: 'host',
@@ -720,6 +768,73 @@ export async function installShop(
       })),
       operator_actions: redirects.flatMap((redirect) =>
         redirect.redirect_uri ? [allowInstruction(redirect.redirect_uri)] : [],
+      ),
+    };
+  });
+}
+
+export async function installGithub(
+  paths: ControlPlanePaths,
+  request: GithubInstallRequest,
+  dependencies: CatalogConnectorDependencies = {},
+): Promise<GithubInstallData> {
+  const clientId = request.clientId?.trim();
+  if (!clientId || !isClientCredential(clientId))
+    throw new GwsEaError(
+      'invalid_arguments',
+      'GitHub OAuth needs the client ID of your GitHub OAuth App or GitHub App. Rerun with --client-id CLIENT_ID --client-secret-file FILE.',
+    );
+  if (!request.clientSecretFile?.trim())
+    throw new GwsEaError(
+      'invalid_arguments',
+      'GitHub OAuth requires a client secret for code exchange. Rerun with --client-id CLIENT_ID --client-secret-file FILE.',
+    );
+  return underCatalogLock(paths, async () => {
+    const policy = await readPolicy(paths);
+    const secret = (
+      await readOperatorFile(
+        request.clientSecretFile!,
+        paths.configRoot,
+        'GitHub client secret',
+        'github_client_secret_invalid',
+      )
+    ).trim();
+    registerSecret(secret);
+    if (!isClientCredential(secret))
+      throw new GwsEaError('github_client_secret_invalid', 'The GitHub client secret file must hold only the secret.');
+    const root = connectorRoot(paths, 'github');
+    await preparePrivateDirectory(path.dirname(root));
+    await preparePrivateDirectory(root);
+    dependencies.recordEffect?.(null);
+    const secretFile = newClientSecretFile(paths, 'github');
+    await writePrivateTextFile(secretFile, secret);
+    try {
+      await writePolicy(paths, { ...policy, github: { clientId, clientSecretFile: secretFile } });
+    } catch (error) {
+      const state = await readCatalogPolicy(catalogPolicyFile(paths));
+      const published =
+        state.status === 'read' ? state.policy.github?.clientSecretFile === secretFile : state.status === 'invalid';
+      if (!published) await rm(secretFile, { force: true });
+      throw error;
+    }
+    for (const entry of await readdir(root))
+      if (entry.startsWith(CLIENT_SECRET_PREFIX) && path.join(root, entry) !== secretFile)
+        await rm(path.join(root, entry), { force: true });
+    dependencies.recordEffect?.(true);
+    await bindAssistants(paths, dependencies);
+    const redirects = await oauthRedirects(paths, 'github');
+    return {
+      name: 'github',
+      scope: 'host',
+      registered: true,
+      client_id: clientId,
+      client_secret: true,
+      assistants: redirects.map((redirect) => ({
+        ...redirect,
+        message: redirect.redirect_uri ? `Callback URL: ${redirect.redirect_uri}` : NO_GITHUB_WEB_ADDRESS,
+      })),
+      operator_actions: redirects.flatMap((redirect) =>
+        redirect.redirect_uri ? [allowGithubInstruction(redirect.redirect_uri)] : [],
       ),
     };
   });
@@ -757,23 +872,43 @@ export async function provisionCatalogConnectors(
   }
   if (!occasion.created) return results;
   try {
-    if ((await readPolicy(operation.paths)).shop === null) return results;
-    const [redirect] = await shopRedirects(operation.paths, operation.instanceId);
-    results.push(
-      redirect?.redirect_uri
-        ? {
-            name: 'shop',
-            reason: 'shop_redirect_to_allow',
-            message: `Allow ${redirect.redirect_uri} in your Shopify client so this assistant's principal can connect Shop.`,
-            next_actions: [{ kind: 'external', instruction: allowInstruction(redirect.redirect_uri) }],
-          }
-        : {
-            name: 'shop',
-            reason: 'shop_redirect_unavailable',
-            message: NO_WEB_ADDRESS,
-            next_actions: [{ kind: 'command', argv: ['gws-ea', 'connectors', 'show', 'shop'] }],
-          },
-    );
+    const policy = await readPolicy(operation.paths);
+    if (policy.shop !== null) {
+      const [redirect] = await oauthRedirects(operation.paths, 'shop', operation.instanceId);
+      results.push(
+        redirect?.redirect_uri
+          ? {
+              name: 'shop',
+              reason: 'shop_redirect_to_allow',
+              message: `Allow ${redirect.redirect_uri} in your Shopify client so this assistant's principal can connect Shop.`,
+              next_actions: [{ kind: 'external', instruction: allowInstruction(redirect.redirect_uri) }],
+            }
+          : {
+              name: 'shop',
+              reason: 'shop_redirect_unavailable',
+              message: NO_WEB_ADDRESS,
+              next_actions: [{ kind: 'command', argv: ['gws-ea', 'connectors', 'show', 'shop'] }],
+            },
+      );
+    }
+    if (policy.github !== null) {
+      const [redirect] = await oauthRedirects(operation.paths, 'github', operation.instanceId);
+      results.push(
+        redirect?.redirect_uri
+          ? {
+              name: 'github',
+              reason: 'github_redirect_to_allow',
+              message: `Allow ${redirect.redirect_uri} in your GitHub OAuth app so this assistant's principal can sign in to GitHub with OAuth.`,
+              next_actions: [{ kind: 'external', instruction: allowGithubInstruction(redirect.redirect_uri) }],
+            }
+          : {
+              name: 'github',
+              reason: 'github_redirect_unavailable',
+              message: NO_GITHUB_WEB_ADDRESS,
+              next_actions: [{ kind: 'command', argv: ['gws-ea', 'connectors', 'show', 'github'] }],
+            },
+      );
+    }
     // eslint-disable-next-line no-catch-all/no-catch-all -- Optional setup reports any failure as pending; it never fails the committed release.
   } catch (cause) {
     results.push({
@@ -804,7 +939,7 @@ interface CatalogInspection {
   readonly assistants: ConnectorObservation['assistants'];
   readonly reasons: string[];
   readonly actions: NextAction[];
-  readonly details: LinkConnectorDetails | ShopConnectorDetails;
+  readonly details: LinkConnectorDetails | ShopConnectorDetails | GithubConnectorDetails;
 }
 
 async function inspectLink(
@@ -886,61 +1021,67 @@ async function inspectLink(
   return { setup, ready, assistants: [], reasons, actions, details };
 }
 
-async function inspectShop(
+async function inspectOAuthClient(
   paths: ControlPlanePaths,
+  entry: 'shop' | 'github',
   state: CatalogPolicyState,
   file: string,
   checked: boolean,
   invalidPolicy: string,
   instanceId: string | undefined,
 ): Promise<CatalogInspection> {
+  const label = entry === 'shop' ? 'Shop' : 'GitHub';
+  const noWebAddress = entry === 'shop' ? NO_WEB_ADDRESS : NO_GITHUB_WEB_ADDRESS;
+  const secretErrorCode = entry === 'shop' ? 'shop_client_secret_invalid' : 'github_client_secret_invalid';
   const reasons: string[] = [];
   const actions: NextAction[] = [];
   let setup: ConnectorObservation['setup'];
   let ready = false;
   let assistants: ConnectorObservation['assistants'] = [];
-  const shop = state.status === 'read' ? state.policy.shop : null;
-  const redirects = shop ? await shopRedirects(paths, instanceId) : [];
-  const details: ShopConnectorDetails = {
-    name: 'shop',
+  const client = state.status === 'read' ? state.policy[entry] : null;
+  const redirects = client ? await oauthRedirects(paths, entry, instanceId) : [];
+  const details: ShopConnectorDetails | GithubConnectorDetails = {
+    name: entry,
     policy_file: file,
-    client_id: shop?.clientId ?? null,
-    client_secret: shop?.clientSecretFile != null,
+    client_id: client?.clientId ?? null,
+    client_secret: client?.clientSecretFile != null,
     assistants: redirects,
   };
   if (state.status === 'invalid') {
     setup = 'unknown';
     reasons.push(invalidPolicy);
-  } else if (!shop) {
-    if (await exists(connectorRoot(paths, 'shop'))) {
+  } else if (!client) {
+    if (await exists(connectorRoot(paths, entry))) {
       setup = 'uninstall_incomplete';
-      reasons.push('Shop uninstall is incomplete: it accepts no new connections, and its client secret stays stored.');
-      actions.push(command('uninstall', 'shop'));
+      reasons.push(
+        `${label} uninstall is incomplete: it accepts no new OAuth connections, and its client secret stays stored.`,
+      );
+      actions.push(command('uninstall', entry));
     } else {
       setup = 'not_installed';
-      reasons.push('shop is not installed.');
-      actions.push(command('install', 'shop'));
+      reasons.push(`${entry} is not installed.`);
+      actions.push(command('install', entry));
     }
   } else {
     setup = 'installed';
     let secretReadable = true;
-    if (checked && shop.clientSecretFile)
+    if (checked && client.clientSecretFile)
       try {
         const stored = await readOperatorFile(
-          shop.clientSecretFile,
+          client.clientSecretFile,
           paths.configRoot,
-          'Shop client secret',
-          'shop_client_secret_invalid',
+          `${label} client secret`,
+          secretErrorCode,
         );
         if (!isClientCredential(stored))
-          throw new GwsEaError('shop_client_secret_invalid', 'The stored Shop client secret is not usable.');
+          throw new GwsEaError(secretErrorCode, `The stored ${label} client secret is not usable.`);
         // eslint-disable-next-line no-catch-all/no-catch-all -- An unusable secret is the observed fact; its contents never reach output.
       } catch (_error) {
         secretReadable = false;
-        reasons.push('The stored Shop client secret is missing, not owner-only, or not a usable secret.');
+        reasons.push(`The stored ${label} client secret is missing, not owner-only, or not a usable secret.`);
         actions.push({
           kind: 'external',
-          instruction: `Write the Shop client secret alone to an owner-only (0600) file under ${paths.configRoot}, then run gws-ea connectors install shop --client-id ${shellArgument(shop.clientId)} --client-secret-file <that file>.`,
+          instruction: `Write the ${label} client secret alone to an owner-only (0600) file under ${paths.configRoot}, then run gws-ea connectors install ${entry} --client-id ${shellArgument(client.clientId)} --client-secret-file <that file>.`,
         });
       }
     assistants = redirects.map((redirect) => ({
@@ -948,7 +1089,7 @@ async function inspectShop(
       compatibility: 'compatible',
       setup: redirect.redirect_uri ? 'installed' : 'pending',
       readiness: readiness(checked, secretReadable && redirect.redirect_uri !== null),
-      reasons: redirect.redirect_uri ? [] : [NO_WEB_ADDRESS],
+      reasons: redirect.redirect_uri ? [] : [noWebAddress],
       next_actions: [],
     }));
     ready = secretReadable && redirects.every((redirect) => redirect.redirect_uri !== null);
@@ -971,7 +1112,7 @@ export async function inspectCatalogConnector(
   const { setup, ready, assistants, reasons, actions, details } =
     name === 'link'
       ? await inspectLink(state, file, checked, invalidPolicy)
-      : await inspectShop(paths, state, file, checked, invalidPolicy, options.instanceId);
+      : await inspectOAuthClient(paths, name, state, file, checked, invalidPolicy, options.instanceId);
   return {
     name,
     summary: definition.summary,
