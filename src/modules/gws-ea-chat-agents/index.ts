@@ -228,17 +228,27 @@ register({
       },
       jobs: await Promise.all(
         (await listJobAgents()).map(async (job) => {
-          const [jobHealth, mcpGrants, secretIds] = await Promise.all([
-            health(job.agent_group_id, job.state === 'retired'),
-            job.state === 'retired' ? Promise.resolve([]) : listJobOperatorMcpGrants(job.agent_group_id),
-            job.state === 'retired' ? Promise.resolve([]) : listJobOperatorSecretIds(job.agent_group_id),
-          ]);
-          return {
-            ...job,
-            health: jobHealth,
-            operator_mcp_servers: mcpGrants.map((grant) => grant.server_name),
-            operator_secret_count: secretIds.length,
-          };
+          try {
+            const [jobHealth, mcpGrants, secretIds] = await Promise.all([
+              health(job.agent_group_id, job.state === 'retired'),
+              job.state === 'retired' ? Promise.resolve([]) : listJobOperatorMcpGrants(job.agent_group_id),
+              job.state === 'retired' ? Promise.resolve([]) : listJobOperatorSecretIds(job.agent_group_id),
+            ]);
+            return {
+              ...job,
+              health: jobHealth,
+              operator_mcp_servers: mcpGrants.map((grant) => grant.server_name),
+              operator_secret_count: secretIds.length,
+            };
+            // eslint-disable-next-line no-catch-all/no-catch-all -- Each unavailable observation belongs to this job, not the whole report.
+          } catch (error) {
+            return {
+              ...job,
+              health: { status: 'unknown' as const, reason: safeErrorMessage(error) },
+              operator_mcp_servers: [] as string[],
+              operator_secret_count: 0,
+            };
+          }
         }),
       ),
     };

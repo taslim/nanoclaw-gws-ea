@@ -49,6 +49,7 @@ function normalizeExtraSecrets(extraSecretIds: readonly string[] | undefined): s
 interface ExpectedSecrets {
   readonly modelSecretId: string;
   readonly desiredSecretIds: readonly string[];
+  readonly presentDesiredSecretIds: readonly string[];
   readonly missingExtraSecretIds: readonly string[];
 }
 
@@ -78,8 +79,12 @@ async function resolveExpectedSecrets(
   const extra = normalizeExtraSecrets(options?.extraSecretIds);
   const knownIds = new Set(allSecrets.flatMap((secret) => (typeof secret.id === 'string' ? [secret.id] : [])));
   const missingExtraSecretIds = extra.filter((id) => !knownIds.has(id));
+  const presentExtraSecretIds = extra.filter((id) => knownIds.has(id));
   const desiredSecretIds = [...new Set([modelSecretId, ...extra])].sort((a, b) => a.localeCompare(b));
-  return { modelSecretId, desiredSecretIds, missingExtraSecretIds };
+  const presentDesiredSecretIds = [...new Set([modelSecretId, ...presentExtraSecretIds])].sort((a, b) =>
+    a.localeCompare(b),
+  );
+  return { modelSecretId, desiredSecretIds, presentDesiredSecretIds, missingExtraSecretIds };
 }
 
 function sameSecretSet(assigned: readonly string[], desired: readonly string[]): boolean {
@@ -101,11 +106,12 @@ export async function reconcileSealedGateway(
 ): Promise<void> {
   if ((await sealedGatewayDrift(group, label, options)).length === 0) return;
   const client = sealedGatewayAdmin(label);
-  const { desiredSecretIds, missingExtraSecretIds } = await resolveExpectedSecrets(client, group, label, options);
-  if (missingExtraSecretIds.length > 0) {
-    const noun = missingExtraSecretIds.length === 1 ? 'secret' : 'secrets';
-    throw new Error(`${label} has ${missingExtraSecretIds.length} granted gateway ${noun} missing from OneCLI`);
-  }
+  const { presentDesiredSecretIds, missingExtraSecretIds } = await resolveExpectedSecrets(
+    client,
+    group,
+    label,
+    options,
+  );
   let current = await sealedGatewayIdentity(client, group, label);
   if (!current) {
     const stored = await getAgentGroup(group);
@@ -116,7 +122,13 @@ export async function reconcileSealedGateway(
   if (!current) throw new Error(`${label} gateway identity was not created`);
   if (current.secretMode !== 'selective') await client.setSecretMode(current.id, 'selective');
   const assigned = await client.listAgentSecretIds(current.id);
-  if (!sameSecretSet(assigned, desiredSecretIds)) await client.setAgentSecretIds(current.id, [...desiredSecretIds]);
+  if (!sameSecretSet(assigned, presentDesiredSecretIds)) {
+    await client.setAgentSecretIds(current.id, [...presentDesiredSecretIds]);
+  }
+  if (missingExtraSecretIds.length > 0) {
+    const noun = missingExtraSecretIds.length === 1 ? 'secret' : 'secrets';
+    throw new Error(`${label} has ${missingExtraSecretIds.length} granted gateway ${noun} missing from OneCLI`);
+  }
   const problems = await sealedGatewayDrift(group, label, options);
   if (problems.length > 0) throw new Error(`${label} gateway reconciliation failed: ${problems.join('; ')}`);
 }

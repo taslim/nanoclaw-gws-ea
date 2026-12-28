@@ -83,11 +83,11 @@ it('reconciles explicitly granted extra secrets alongside the model credential a
   expect(gateway.agents.get('ag-sealed')?.secrets).toEqual([MODEL_SECRET.id]);
 });
 
-it('fails closed when a granted extra secret no longer exists in OneCLI without exposing secret IDs', async () => {
-  const gateway = useFakeGateway([MODEL_SECRET]);
+it('strips ungranted secrets before throwing when a granted extra secret is missing from OneCLI', async () => {
+  const gateway = useFakeGateway([MODEL_SECRET, APP_SECRET]);
   Object.assign(gateway.createDefault('ag-sealed', 'sealed'), {
     secretMode: 'selective',
-    secrets: [MODEL_SECRET.id],
+    secrets: [MODEL_SECRET.id, APP_SECRET.id],
   });
 
   const single = await sealedGatewayDrift('ag-sealed', 'Chat agent', { extraSecretIds: ['deleted-secret'] });
@@ -110,4 +110,6 @@ it('fails closed when a granted extra secret no longer exists in OneCLI without 
   await expect(
     reconcileSealedGateway('ag-sealed', 'Chat agent', { extraSecretIds: ['deleted-secret'] }),
   ).rejects.toThrow('Chat agent has 1 granted gateway secret missing from OneCLI');
+  // The ungranted APP_SECRET was still stripped from the running agent's gateway identity.
+  expect(gateway.agents.get('ag-sealed')?.secrets).toEqual([MODEL_SECRET.id]);
 });

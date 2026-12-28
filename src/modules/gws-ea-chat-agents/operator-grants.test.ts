@@ -31,6 +31,7 @@ import {
   activateJobAgent,
   createJobAgent,
   ensureExternalChatGroup,
+  getJobAgent,
   getJobOperatorGrants,
   grantJobOperatorMcpServer,
   grantJobOperatorSecret,
@@ -447,8 +448,20 @@ it('compensates gateway assignments on post-write verification failure and sched
   expect(await listJobsNeedingGatewayRepair()).toEqual([jobId]);
   await expect(admit(jobId)).rejects.toThrow('model-only');
 
-  // Restore healthy OneCLI and run the periodic sweep; durable repair heals the gateway mismatch.
+  // Restore healthy OneCLI: `--all` reconciles pending gateway access even with 0 stored grants.
   vi.stubGlobal('fetch', origFetch);
+  await revokeAllJobOperatorSecrets(jobId);
+  expect(agents.get(jobId)?.secrets).toEqual(['model']);
+  expect(await listJobsNeedingGatewayRepair()).toEqual([]);
+  await expect(admit(jobId)).resolves.toBeUndefined();
+
+  // Also verify the periodic sweep repairs a durable repair row when OneCLI recovers.
+  agents.get(jobId)!.secrets.push('github-bot');
+  await getDb().run(
+    'INSERT INTO gws_ea_job_gateway_repairs (agent_group_id, updated_at) VALUES (?, ?)',
+    jobId,
+    new Date().toISOString(),
+  );
   await resumeRetiringJobAgents();
   expect(agents.get(jobId)?.secrets).toEqual(['model']);
   expect(await listJobsNeedingGatewayRepair()).toEqual([]);
@@ -461,6 +474,38 @@ it('compensates gateway assignments on post-write verification failure and sched
   expect(await getGroupCapabilities(jobId)).not.toContain(MCP_SERVERS_CAPABILITY);
   expect((await getContainerConfig(jobId))?.mcp_servers).toBe('{}');
   await expect(admit(jobId)).resolves.toBeUndefined();
+});
+
+it('isolates corrupt grant rows to that job in health output without discarding peer observations', async () => {
+  const brokenJob = await createActiveJob('haanta');
+  const healthyJob = await createActiveJob('beta');
+  await getDb().run(
+    "INSERT INTO gws_ea_job_operator_mcp_servers (agent_group_id, server_name, config_json, created_at, updated_at) VALUES (?, 'broken', '{not-json', ?, ?)",
+    brokenJob,
+    new Date().toISOString(),
+    new Date().toISOString(),
+  );
+
+  const health = await dispatch({ id: 'health', command: 'gws-ea-chat-agents-health', args: {} }, { caller: 'host' });
+  expect(health).toMatchObject({
+    ok: true,
+    data: {
+      jobs: expect.arrayContaining([
+        expect.objectContaining({
+          agent_group_id: brokenJob,
+          health: { status: 'unknown', reason: expect.any(String) },
+          operator_mcp_servers: [],
+          operator_secret_count: 0,
+        }),
+        expect.objectContaining({
+          agent_group_id: healthyJob,
+          health: { status: 'ok', reason: null },
+          operator_mcp_servers: [],
+          operator_secret_count: 0,
+        }),
+      ]),
+    },
+  });
 });
 
 it('leaves no secrets on a retired job when a secret grant races with retirement', async () => {
@@ -478,9 +523,11 @@ it('leaves no secrets on a retired job when a secret grant races with retirement
   const grantPromise = grantJobOperatorSecret(jobId, 'github-bot');
   await putStarted;
 
-  // Start retirement while the grant is mid-flight; retirement marks 'retiring' and waits on the per-job lock.
+  // Start retirement while the grant is mid-flight, and wait until 'retiring' is persisted before resuming PUT.
   const retirePromise = retireJobAgent(jobId);
-  // Let the grant finish its PUT; it sees 'retiring' post-write, clears gateway, and rejects while retirement completes.
+  await vi.waitFor(async () => {
+    expect((await getJobAgent(jobId))?.state).toBe('retiring');
+  });
   releasePut();
 
   await expect(grantPromise).rejects.toThrow('retiring');

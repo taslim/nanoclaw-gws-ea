@@ -496,7 +496,6 @@ export async function revokeAllJobOperatorSecrets(agentGroupId: string): Promise
       'SELECT secret_id, created_at FROM gws_ea_job_operator_secrets WHERE agent_group_id = ? ORDER BY secret_id',
       agentGroupId,
     );
-    if (rows.length === 0) return getJobOperatorGrants(agentGroupId);
     return revokeSecretRows(agentGroupId, rows);
   });
 }

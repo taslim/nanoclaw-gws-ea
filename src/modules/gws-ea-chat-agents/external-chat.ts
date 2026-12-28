@@ -19,18 +19,20 @@ import {
 } from './shape.js';
 
 export async function reconcileChatShape(group: string, kind: 'external-chat' | 'job'): Promise<void> {
-  await nameAssistantAgent(group);
-  await updateContainerConfigScalars(group, { cli_scope: 'disabled' });
-  const expectedMcpServers = await syncChatMcpServers(group, kind);
-  const hasMcpGrants = kind === 'job' && Object.keys(expectedMcpServers).length > 0;
-  const selection = parseStoredCapabilities((await getContainerConfig(group))?.capabilities, group);
-  const browser = kind === 'job' && selection !== 'all' && selection.includes('browser-delegate');
-  await updateContainerConfigJson(group, 'capabilities', [
-    ...(kind === 'external-chat' ? EXTERNAL_CHAT_CAPABILITIES : JOB_CHAT_CAPABILITIES),
-    ...(browser ? ['browser-delegate'] : []),
-    ...(hasMcpGrants ? [MCP_SERVERS_CAPABILITY] : []),
-  ]);
-  await updateContainerConfigJson(group, 'skills', [...CHAT_SHARED_SKILLS]);
+  await getDb().transaction(async () => {
+    await nameAssistantAgent(group);
+    await updateContainerConfigScalars(group, { cli_scope: 'disabled' });
+    const expectedMcpServers = await syncChatMcpServers(group, kind);
+    const hasMcpGrants = kind === 'job' && Object.keys(expectedMcpServers).length > 0;
+    const selection = parseStoredCapabilities((await getContainerConfig(group))?.capabilities, group);
+    const browser = kind === 'job' && selection !== 'all' && selection.includes('browser-delegate');
+    await updateContainerConfigJson(group, 'capabilities', [
+      ...(kind === 'external-chat' ? EXTERNAL_CHAT_CAPABILITIES : JOB_CHAT_CAPABILITIES),
+      ...(browser ? ['browser-delegate'] : []),
+      ...(hasMcpGrants ? [MCP_SERVERS_CAPABILITY] : []),
+    ]);
+    await updateContainerConfigJson(group, 'skills', [...CHAT_SHARED_SKILLS]);
+  });
 }
 
 /** The pointer and group are published atomically; gateway readiness is checked before any session starts. */
