@@ -141,6 +141,7 @@ const POLICY: Policy = {
     'gws-ea-chat-agents/forms.ts': 'job',
     'gws-ea-chat-agents/slides.ts': 'job',
     'gws-ea-chat-agents/workspace-folders.ts': 'job',
+    'gws-ea-chat-agents/job-app-grants-actions.ts': 'main',
     // The answers and notes of main's app tools; their cards name no tool.
     'gws-ea-connections/actions.ts': 'main',
     'gws-ea-connections/sort-rules.ts': 'external-email',
@@ -156,6 +157,28 @@ const POLICY: Policy = {
     'gws-ea-artifacts/sharing.ts': {
       gws_ea_artifact_shares: 'a host-only SQL table named in the shared JOIN fragment',
       gws_ea_artifact_revisions: 'a host-only SQL table named in the shared JOIN fragment',
+    },
+    'gws-ea-chat-agents/job-app-grants-scope.ts': {
+      project_number: 'a GitHub MCP project scope/tool parameter name validated by the job relay guard',
+      issue_read: 'a GitHub MCP tool name validated by the job relay guard',
+      issue_number: 'a GitHub MCP issue parameter name validated by the job relay guard',
+      issue_write: 'a GitHub MCP tool name validated by the job relay guard',
+      add_issue_comment: 'a GitHub MCP tool name validated by the job relay guard',
+      pull_request_read: 'a GitHub MCP tool name validated by the job relay guard',
+      projects_list: 'a GitHub MCP tool name validated by the job relay guard',
+      list_project_fields: 'a GitHub MCP projects_list method name validated by the job relay guard',
+      list_project_items: 'a GitHub MCP projects_list method name validated by the job relay guard',
+      projects_get: 'a GitHub MCP tool name validated by the job relay guard',
+      projects_write: 'a GitHub MCP tool name validated by the job relay guard',
+      add_project_item: 'a GitHub MCP projects_write method name validated by the job relay guard',
+      update_project_item: 'a GitHub MCP projects_write method name validated by the job relay guard',
+      delete_project_item: 'a GitHub MCP projects_write method name validated by the job relay guard',
+      item_owner: 'a GitHub MCP project item repository owner parameter name validated by the job relay guard',
+      item_repo: 'a GitHub MCP project item repository parameter name validated by the job relay guard',
+      pull_request_number: 'a GitHub MCP pull request parameter name validated by the job relay guard',
+    },
+    'gws-ea-chat-agents/job-app-grants.ts': {
+      tool_hashes_json: 'a host-only SQL column name in a stored-grant parse error, never shown to an agent',
     },
     'gws-ea-chats/handoffs.ts': {
       delivered_session_id: 'a column in the optional SQL delivery filter, read only by the host',

@@ -50,6 +50,11 @@ const REVIEWED: Readonly<Record<string, Review>> = {
     reason: 'the source event id ties the gap to host evidence; message states the complete gap',
   },
 
+  'gws-ea-chat-agents/job-app-grants-actions.ts errorFrame: code': {
+    kind: 'host-only',
+    reason:
+      'the response frame keeps its transport error code; the error message tells main why the job app grant or revoke request was refused',
+  },
   'gws-ea-connections/actions.ts refusal: code': {
     kind: 'host-only',
     reason:
