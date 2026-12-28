@@ -5,14 +5,27 @@ import { parseMcpServerConfig, validateMcpServerName, type McpHttpServerConfig }
 import { getDb } from '../../db/connection.js';
 import { getContainerConfig, updateContainerConfigJson } from '../../db/container-configs.js';
 import { hasControlCharacters, isRecord } from '../../gws-ea/validation.js';
+import { log } from '../../log.js';
 import { readMainAgentGroupId } from '../gws-ea-profile/db.js';
 import { reconcileSealedGateway, sealedGatewayAdmin } from '../gws-ea-sealed-gateway/gateway.js';
-import { CHAT_AGENT } from './gateway.js';
+import { CHAT_AGENT, retireChatGateway } from './gateway.js';
 import { JOB_CHAT_CAPABILITIES } from './shape.js';
 
 const HEADER_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u;
-const SECRET_HEADER_RE =
-  /^(?:(?:proxy-)?authorization|cookie|set-cookie|x-api-key|api-key|x-auth-token|x-access-token)$/iu;
+
+/**
+ * Explicit allowlist of non-credential MCP metadata headers that may live in
+ * stored job-agent config. Every auth header (Authorization, X-Goog-Api-Key,
+ * X-Api-Key, Cookie, etc.) is rejected so credentials live only in the gateway.
+ */
+const ALLOWED_METADATA_HEADERS: ReadonlySet<string> = new Set([
+  'x-mcp-toolsets',
+  'x-mcp-readonly',
+  'x-mcp-insiders',
+  'x-mcp-lockdown',
+  'x-mcp-host',
+  'accept-language',
+]);
 
 export interface JobOperatorMcpGrant {
   readonly agent_group_id: string;
@@ -43,12 +56,46 @@ interface StoredMcpGrantRow {
   readonly updated_at: string;
 }
 
+interface StoredSecretRow {
+  readonly secret_id: string;
+  readonly created_at: string;
+}
+
+const gatewayLocks = new Map<string, Promise<void>>();
+
+/**
+ * Serializes gateway mutations (grants, revocations, reconciliations, and
+ * retirement) per job agent so retirement and in-flight grants cannot interleave.
+ */
+export async function withJobGatewayLock<T>(agentGroupId: string, work: () => Promise<T>): Promise<T> {
+  const previous = gatewayLocks.get(agentGroupId) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.then(() => current);
+  gatewayLocks.set(agentGroupId, tail);
+  await previous;
+  try {
+    return await work();
+  } finally {
+    release();
+    if (gatewayLocks.get(agentGroupId) === tail) {
+      gatewayLocks.delete(agentGroupId);
+    }
+  }
+}
+
 async function hasMcpGrantsTable(): Promise<boolean> {
   return getDb().hasTable('gws_ea_job_operator_mcp_servers');
 }
 
 async function hasSecretGrantsTable(): Promise<boolean> {
   return getDb().hasTable('gws_ea_job_operator_secrets');
+}
+
+async function hasRepairsTable(): Promise<boolean> {
+  return getDb().hasTable('gws_ea_job_gateway_repairs');
 }
 
 function validateHttpMcpConfig(input: {
@@ -66,8 +113,10 @@ function validateHttpMcpConfig(input: {
   if (parsed.headers) {
     for (const [key, value] of Object.entries(parsed.headers)) {
       if (!HEADER_TOKEN_RE.test(key)) throw new Error(`Invalid HTTP header name "${key}"`);
-      if (SECRET_HEADER_RE.test(key)) {
-        throw new Error(`Header "${key}" carries a credential; store secrets in the gateway vault instead`);
+      if (!ALLOWED_METADATA_HEADERS.has(key.toLowerCase())) {
+        throw new Error(
+          `Header "${key}" is not an allowed non-credential metadata header; credentials must live in the gateway vault`,
+        );
       }
       if (hasControlCharacters(value)) throw new Error(`Header "${key}" value contains control characters`);
     }
@@ -94,6 +143,13 @@ function parseStoredHttpConfig(raw: string, serverName: string): McpHttpServerCo
   });
 }
 
+async function jobState(agentGroupId: string): Promise<string | undefined> {
+  if (!(await getDb().hasTable('gws_ea_job_agents'))) return undefined;
+  return (
+    await getDb().get<{ state: string }>('SELECT state FROM gws_ea_job_agents WHERE agent_group_id = ?', agentGroupId)
+  )?.state;
+}
+
 async function requireLiveJobAgent(agentGroupId: string): Promise<void> {
   if (!agentGroupId || hasControlCharacters(agentGroupId)) {
     throw new Error('--id must name a live job agent group');
@@ -102,16 +158,10 @@ async function requireLiveJobAgent(agentGroupId: string): Promise<void> {
   if (mainId !== null && agentGroupId === mainId) {
     throw new Error('Operator job grants apply only to job agents, never to main');
   }
-  if (!(await getDb().hasTable('gws_ea_job_agents'))) {
-    throw new Error(`Job agent "${agentGroupId}" does not exist`);
-  }
-  const job = await getDb().get<{ state: string }>(
-    'SELECT state FROM gws_ea_job_agents WHERE agent_group_id = ?',
-    agentGroupId,
-  );
-  if (!job) throw new Error(`Agent group "${agentGroupId}" is not a job agent`);
-  if (job.state !== 'active' && job.state !== 'creating') {
-    throw new Error(`Job agent "${agentGroupId}" is ${job.state} and cannot hold operator grants`);
+  const state = await jobState(agentGroupId);
+  if (state === undefined) throw new Error(`Agent group "${agentGroupId}" is not a job agent`);
+  if (state !== 'active' && state !== 'creating') {
+    throw new Error(`Job agent "${agentGroupId}" is ${state} and cannot hold operator grants`);
   }
 }
 
@@ -120,6 +170,30 @@ async function assertNotMain(agentGroupId: string): Promise<void> {
   if (mainId !== null && agentGroupId === mainId) {
     throw new Error('Chat-agent MCP sync may never modify main');
   }
+}
+
+export async function markJobGatewayRepairNeeded(agentGroupId: string): Promise<void> {
+  if (!(await hasRepairsTable())) return;
+  await getDb().run(
+    `INSERT INTO gws_ea_job_gateway_repairs (agent_group_id, updated_at)
+     VALUES (?, ?)
+     ON CONFLICT(agent_group_id) DO UPDATE SET updated_at = excluded.updated_at`,
+    agentGroupId,
+    new Date().toISOString(),
+  );
+}
+
+export async function clearJobGatewayRepair(agentGroupId: string): Promise<void> {
+  if (!(await hasRepairsTable())) return;
+  await getDb().run('DELETE FROM gws_ea_job_gateway_repairs WHERE agent_group_id = ?', agentGroupId);
+}
+
+export async function listJobsNeedingGatewayRepair(): Promise<string[]> {
+  if (!(await hasRepairsTable())) return [];
+  const rows = await getDb().all<{ agent_group_id: string }>(
+    'SELECT agent_group_id FROM gws_ea_job_gateway_repairs ORDER BY updated_at, agent_group_id',
+  );
+  return rows.map((row) => row.agent_group_id);
 }
 
 export async function listJobOperatorMcpGrants(agentGroupId: string): Promise<JobOperatorMcpGrant[]> {
@@ -262,70 +336,169 @@ function validateSecretId(secretId: string): string {
   return secretId;
 }
 
-export async function grantJobOperatorSecret(agentGroupId: string, secretId: string): Promise<JobOperatorGrants> {
-  await requireLiveJobAgent(agentGroupId);
-  const validId = validateSecretId(secretId);
+/**
+ * Reconciles OneCLI against the subset of stored grants that currently exist in
+ * OneCLI. Used during compensation and revocation so one deleted secret does not
+ * block revoking another or restoring gateway state; admission still fails closed
+ * while any missing grant remains stored.
+ */
+async function reconcilePresentGrantedSecrets(agentGroupId: string): Promise<void> {
   const client = sealedGatewayAdmin(CHAT_AGENT);
   const allSecrets = await client.listSecrets();
-  if (!allSecrets.some((secret) => secret.id === validId)) {
-    throw new Error(`Gateway secret "${validId}" was not found in OneCLI`);
-  }
-  const now = new Date().toISOString();
-  const inserted = await getDb().transaction(async () => {
-    await requireLiveJobAgent(agentGroupId);
-    const res = await getDb().run(
-      'INSERT OR IGNORE INTO gws_ea_job_operator_secrets (agent_group_id, secret_id, created_at) VALUES (?, ?, ?)',
-      agentGroupId,
-      validId,
-      now,
-    );
-    return res.changes > 0;
-  });
+  const knownIds = new Set(allSecrets.flatMap((secret) => (typeof secret.id === 'string' ? [secret.id] : [])));
+  const stored = await listJobOperatorSecretIds(agentGroupId);
+  const present = stored.filter((id) => knownIds.has(id));
+  await reconcileSealedGateway(agentGroupId, CHAT_AGENT, present.length > 0 ? { extraSecretIds: present } : undefined);
+}
+
+async function compensateGatewayOrScheduleRepair(agentGroupId: string): Promise<void> {
   try {
+    const state = await jobState(agentGroupId);
+    if (state === 'retiring' || state === 'retired') {
+      await retireChatGateway(agentGroupId);
+    } else if (state === 'active' || state === 'creating') {
+      await reconcilePresentGrantedSecrets(agentGroupId);
+    }
+    await clearJobGatewayRepair(agentGroupId);
+    // eslint-disable-next-line no-catch-all/no-catch-all -- compensation failure must be persisted for the sweep instead of masking the original error
+  } catch (compensationError) {
+    await markJobGatewayRepairNeeded(agentGroupId);
+    log.warn('Job gateway compensation failed; scheduled durable repair', {
+      agentGroupId,
+      error: compensationError instanceof Error ? compensationError.message : String(compensationError),
+    });
+  }
+}
+
+/**
+ * Reconciles a live job's OneCLI identity against its exact stored grants under
+ * the per-job lock, clearing any pending repair marker once synced.
+ */
+export async function reconcileJobGateway(agentGroupId: string): Promise<void> {
+  await withJobGatewayLock(agentGroupId, async () => {
+    const state = await jobState(agentGroupId);
+    if (state !== 'active' && state !== 'creating') {
+      await clearJobGatewayRepair(agentGroupId);
+      return;
+    }
     const extraSecretIds = await listJobOperatorSecretIds(agentGroupId);
-    await reconcileSealedGateway(agentGroupId, CHAT_AGENT, { extraSecretIds });
-  } catch (error) {
-    if (inserted) {
+    await reconcileSealedGateway(agentGroupId, CHAT_AGENT, extraSecretIds.length > 0 ? { extraSecretIds } : undefined);
+    const postState = await jobState(agentGroupId);
+    if (postState === 'retiring' || postState === 'retired') {
+      await retireChatGateway(agentGroupId);
+    }
+    await clearJobGatewayRepair(agentGroupId);
+  });
+}
+
+export async function grantJobOperatorSecret(agentGroupId: string, secretId: string): Promise<JobOperatorGrants> {
+  return withJobGatewayLock(agentGroupId, async () => {
+    await requireLiveJobAgent(agentGroupId);
+    const validId = validateSecretId(secretId);
+    const client = sealedGatewayAdmin(CHAT_AGENT);
+    const allSecrets = await client.listSecrets();
+    if (!allSecrets.some((secret) => secret.id === validId)) {
+      throw new Error(`Gateway secret "${validId}" was not found in OneCLI`);
+    }
+    const now = new Date().toISOString();
+    const inserted = await getDb().transaction(async () => {
+      await requireLiveJobAgent(agentGroupId);
+      const res = await getDb().run(
+        'INSERT OR IGNORE INTO gws_ea_job_operator_secrets (agent_group_id, secret_id, created_at) VALUES (?, ?, ?)',
+        agentGroupId,
+        validId,
+        now,
+      );
+      return res.changes > 0;
+    });
+    try {
+      const extraSecretIds = await listJobOperatorSecretIds(agentGroupId);
+      await reconcileSealedGateway(agentGroupId, CHAT_AGENT, { extraSecretIds });
+      const postState = await jobState(agentGroupId);
+      if (postState !== 'active' && postState !== 'creating') {
+        await clearJobOperatorGrants(agentGroupId);
+        await retireChatGateway(agentGroupId);
+        throw new Error(`Job agent "${agentGroupId}" became ${postState ?? 'missing'} during secret grant`);
+      }
+      await clearJobGatewayRepair(agentGroupId);
+    } catch (error) {
+      if (inserted) {
+        await getDb().run(
+          'DELETE FROM gws_ea_job_operator_secrets WHERE agent_group_id = ? AND secret_id = ?',
+          agentGroupId,
+          validId,
+        );
+      }
+      await compensateGatewayOrScheduleRepair(agentGroupId);
+      throw error;
+    }
+    return getJobOperatorGrants(agentGroupId);
+  });
+}
+
+async function revokeSecretRows(agentGroupId: string, rows: readonly StoredSecretRow[]): Promise<JobOperatorGrants> {
+  await getDb().transaction(async () => {
+    await requireLiveJobAgent(agentGroupId);
+    for (const row of rows) {
       await getDb().run(
         'DELETE FROM gws_ea_job_operator_secrets WHERE agent_group_id = ? AND secret_id = ?',
         agentGroupId,
-        validId,
+        row.secret_id,
       );
     }
+  });
+  try {
+    await reconcilePresentGrantedSecrets(agentGroupId);
+    const postState = await jobState(agentGroupId);
+    if (postState === 'retiring' || postState === 'retired') {
+      await retireChatGateway(agentGroupId);
+    }
+    await clearJobGatewayRepair(agentGroupId);
+  } catch (error) {
+    await getDb().transaction(async () => {
+      const state = await jobState(agentGroupId);
+      if (state !== 'active' && state !== 'creating') return;
+      for (const row of rows) {
+        await getDb().run(
+          'INSERT OR IGNORE INTO gws_ea_job_operator_secrets (agent_group_id, secret_id, created_at) VALUES (?, ?, ?)',
+          agentGroupId,
+          row.secret_id,
+          row.created_at,
+        );
+      }
+    });
+    await compensateGatewayOrScheduleRepair(agentGroupId);
     throw error;
   }
   return getJobOperatorGrants(agentGroupId);
 }
 
 export async function revokeJobOperatorSecret(agentGroupId: string, secretId: string): Promise<JobOperatorGrants> {
-  await requireLiveJobAgent(agentGroupId);
-  const validId = validateSecretId(secretId);
-  const existing = await getDb().get<{ created_at: string }>(
-    'SELECT created_at FROM gws_ea_job_operator_secrets WHERE agent_group_id = ? AND secret_id = ?',
-    agentGroupId,
-    validId,
-  );
-  if (!existing) {
-    throw new Error(`Gateway secret grant "${validId}" not found for job agent "${agentGroupId}"`);
-  }
-  await getDb().run(
-    'DELETE FROM gws_ea_job_operator_secrets WHERE agent_group_id = ? AND secret_id = ?',
-    agentGroupId,
-    validId,
-  );
-  try {
-    const extraSecretIds = await listJobOperatorSecretIds(agentGroupId);
-    await reconcileSealedGateway(agentGroupId, CHAT_AGENT, extraSecretIds.length > 0 ? { extraSecretIds } : undefined);
-  } catch (error) {
-    await getDb().run(
-      'INSERT OR IGNORE INTO gws_ea_job_operator_secrets (agent_group_id, secret_id, created_at) VALUES (?, ?, ?)',
+  return withJobGatewayLock(agentGroupId, async () => {
+    await requireLiveJobAgent(agentGroupId);
+    const validId = validateSecretId(secretId);
+    const existing = await getDb().get<StoredSecretRow>(
+      'SELECT secret_id, created_at FROM gws_ea_job_operator_secrets WHERE agent_group_id = ? AND secret_id = ?',
       agentGroupId,
       validId,
-      existing.created_at,
     );
-    throw error;
-  }
-  return getJobOperatorGrants(agentGroupId);
+    if (!existing) {
+      throw new Error(`Gateway secret grant "${validId}" not found for job agent "${agentGroupId}"`);
+    }
+    return revokeSecretRows(agentGroupId, [existing]);
+  });
+}
+
+export async function revokeAllJobOperatorSecrets(agentGroupId: string): Promise<JobOperatorGrants> {
+  return withJobGatewayLock(agentGroupId, async () => {
+    await requireLiveJobAgent(agentGroupId);
+    const rows = await getDb().all<StoredSecretRow>(
+      'SELECT secret_id, created_at FROM gws_ea_job_operator_secrets WHERE agent_group_id = ? ORDER BY secret_id',
+      agentGroupId,
+    );
+    if (rows.length === 0) return getJobOperatorGrants(agentGroupId);
+    return revokeSecretRows(agentGroupId, rows);
+  });
 }
 
 /** Idempotently clears all operator MCP & secret grants during job retirement. */
@@ -337,6 +510,9 @@ export async function clearJobOperatorGrants(agentGroupId: string): Promise<void
     }
     if (await hasSecretGrantsTable()) {
       await getDb().run('DELETE FROM gws_ea_job_operator_secrets WHERE agent_group_id = ?', agentGroupId);
+    }
+    if (await hasRepairsTable()) {
+      await getDb().run('DELETE FROM gws_ea_job_gateway_repairs WHERE agent_group_id = ?', agentGroupId);
     }
     const row = await getContainerConfig(agentGroupId);
     if (!row) return;
@@ -453,12 +629,16 @@ register({
 
 register({
   name: 'gws-ea-job-grants-remove-secret',
-  description: 'Revoke a OneCLI gateway secret ID grant from a live job agent (--id, --secret-id).',
+  description: 'Revoke one (--secret-id) or all (--all) OneCLI gateway secret ID grants from a live job agent (--id).',
   access: 'hidden',
   hostOnly: true,
   parseArgs(raw) {
-    assertAllowedFields(raw, ['id', 'secret_id']);
-    return { id: requireStringFlag(raw, 'id'), secretId: requireStringFlag(raw, 'secret_id', '--secret-id') };
+    assertAllowedFields(raw, ['id', 'secret_id', 'all']);
+    const id = requireStringFlag(raw, 'id');
+    if (raw.all === true && raw.secret_id === undefined) return { id, all: true as const };
+    if (raw.all !== undefined) throw new Error('Give --secret-id or --all, not both');
+    return { id, all: false as const, secretId: requireStringFlag(raw, 'secret_id', '--secret-id') };
   },
-  handler: ({ id, secretId }) => revokeJobOperatorSecret(id, secretId),
+  handler: (args) =>
+    args.all ? revokeAllJobOperatorSecrets(args.id) : revokeJobOperatorSecret(args.id, args.secretId),
 });

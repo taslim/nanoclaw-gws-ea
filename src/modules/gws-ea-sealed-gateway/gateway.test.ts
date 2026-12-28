@@ -83,18 +83,31 @@ it('reconciles explicitly granted extra secrets alongside the model credential a
   expect(gateway.agents.get('ag-sealed')?.secrets).toEqual([MODEL_SECRET.id]);
 });
 
-it('fails closed when a granted extra secret no longer exists in OneCLI', async () => {
+it('fails closed when a granted extra secret no longer exists in OneCLI without exposing secret IDs', async () => {
   const gateway = useFakeGateway([MODEL_SECRET]);
   Object.assign(gateway.createDefault('ag-sealed', 'sealed'), {
     secretMode: 'selective',
     secrets: [MODEL_SECRET.id],
   });
 
-  expect(await sealedGatewayDrift('ag-sealed', 'Chat agent', { extraSecretIds: ['deleted-secret'] })).toEqual([
-    'its granted gateway secret is missing (deleted-secret)',
+  const single = await sealedGatewayDrift('ag-sealed', 'Chat agent', { extraSecretIds: ['deleted-secret'] });
+  expect(single).toEqual([
+    '1 granted gateway secret is missing',
     'its gateway secret assignments differ from its authorized grants',
   ]);
+  expect(single.join(' ')).not.toContain('deleted-secret');
+
+  const multiple = await sealedGatewayDrift('ag-sealed', 'Chat agent', {
+    extraSecretIds: ['deleted-a', 'deleted-b'],
+  });
+  expect(multiple).toEqual([
+    '2 granted gateway secrets are missing',
+    'its gateway secret assignments differ from its authorized grants',
+  ]);
+  expect(multiple.join(' ')).not.toContain('deleted-a');
+  expect(multiple.join(' ')).not.toContain('deleted-b');
+
   await expect(
     reconcileSealedGateway('ag-sealed', 'Chat agent', { extraSecretIds: ['deleted-secret'] }),
-  ).rejects.toThrow('granted gateway secret is missing from OneCLI: deleted-secret');
+  ).rejects.toThrow('Chat agent has 1 granted gateway secret missing from OneCLI');
 });

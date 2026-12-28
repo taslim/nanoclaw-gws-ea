@@ -103,7 +103,8 @@ export async function reconcileSealedGateway(
   const client = sealedGatewayAdmin(label);
   const { desiredSecretIds, missingExtraSecretIds } = await resolveExpectedSecrets(client, group, label, options);
   if (missingExtraSecretIds.length > 0) {
-    throw new Error(`${label} granted gateway secret is missing from OneCLI: ${missingExtraSecretIds.join(', ')}`);
+    const noun = missingExtraSecretIds.length === 1 ? 'secret' : 'secrets';
+    throw new Error(`${label} has ${missingExtraSecretIds.length} granted gateway ${noun} missing from OneCLI`);
   }
   let current = await sealedGatewayIdentity(client, group, label);
   if (!current) {
@@ -140,7 +141,8 @@ export async function sealedGatewayDrift(
   const hasExtraGrants = normalizeExtraSecrets(options?.extraSecretIds).length > 0;
   const problems: string[] = [];
   if (missingExtraSecretIds.length > 0) {
-    problems.push(`its granted gateway secret is missing (${missingExtraSecretIds.join(', ')})`);
+    const count = missingExtraSecretIds.length;
+    problems.push(count === 1 ? '1 granted gateway secret is missing' : `${count} granted gateway secrets are missing`);
   }
   if (!sameSecretSet(assigned, desiredSecretIds)) {
     problems.push(

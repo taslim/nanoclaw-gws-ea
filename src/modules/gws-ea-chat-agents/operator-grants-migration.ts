@@ -19,6 +19,10 @@ export const jobOperatorGrantsMigration: ModuleMigration = {
         created_at TEXT NOT NULL,
         PRIMARY KEY (agent_group_id, secret_id)
       );
+      CREATE TABLE gws_ea_job_gateway_repairs (
+        agent_group_id TEXT PRIMARY KEY REFERENCES gws_ea_job_agents(agent_group_id) ON DELETE CASCADE,
+        updated_at TEXT NOT NULL
+      );
     `);
   },
 };

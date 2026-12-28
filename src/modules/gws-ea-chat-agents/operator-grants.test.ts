@@ -35,10 +35,13 @@ import {
   grantJobOperatorMcpServer,
   grantJobOperatorSecret,
   reconcileChatAgents,
+  resumeRetiringJobAgents,
   retireJobAgent,
+  revokeAllJobOperatorSecrets,
   revokeJobOperatorMcpServer,
   revokeJobOperatorSecret,
 } from './index.js';
+import { listJobsNeedingGatewayRepair } from './operator-grants.js';
 
 interface GatewayAgent {
   id: string;
@@ -50,12 +53,16 @@ interface GatewayAgent {
 
 const agents = new Map<string, GatewayAgent>();
 let gatewaySecrets: Array<{ id: string; name: string; type: string; hostPattern: string }> = [];
-let failNextSecretPut = false;
+let failNextSecretPuts = 0;
+let failGetSecretsAfterPut = 0;
+let beforeSecretPutHook: ((agentIdentifier: string) => Promise<void>) | undefined;
 
 beforeEach(async () => {
   storage.root = fs.mkdtempSync(path.join(os.tmpdir(), 'job-operator-grants-'));
   agents.clear();
-  failNextSecretPut = false;
+  failNextSecretPuts = 0;
+  failGetSecretsAfterPut = 0;
+  beforeSecretPutHook = undefined;
   gatewaySecrets = [
     { id: 'model', name: 'Anthropic', type: 'anthropic', hostPattern: 'api.anthropic.com' },
     { id: 'github-bot', name: 'GitHub Bot', type: 'generic', hostPattern: 'api.githubcopilot.com' },
@@ -84,12 +91,21 @@ beforeEach(async () => {
       if (match?.[2] === 'secret-mode') {
         agent.secretMode = (body as { mode: string }).mode;
       } else if (init?.method === 'PUT') {
-        if (failNextSecretPut) {
-          failNextSecretPut = false;
+        if (beforeSecretPutHook) {
+          const hook = beforeSecretPutHook;
+          beforeSecretPutHook = undefined;
+          await hook(agent.identifier);
+        }
+        if (failNextSecretPuts > 0) {
+          failNextSecretPuts -= 1;
           return Response.json({ error: 'gateway write failed' }, { status: 500 });
         }
         agent.secrets = (body as { secretIds: string[] }).secretIds;
       } else {
+        if (failGetSecretsAfterPut > 0) {
+          failGetSecretsAfterPut -= 1;
+          return Response.json({ error: 'gateway verify failed' }, { status: 500 });
+        }
         return Response.json(agent.secrets);
       }
       return Response.json({ success: true });
@@ -127,6 +143,19 @@ afterEach(async () => {
 });
 
 async function createActiveJob(chat = 'haanta'): Promise<string> {
+  const existing = await getDb().get('SELECT id FROM messaging_groups WHERE id = ?', chat);
+  if (!existing) {
+    await createMessagingGroup({
+      id: chat,
+      channel_type: 'whatsapp',
+      instance: 'whatsapp',
+      platform_id: `${chat}@g.us`,
+      name: chat,
+      is_group: 1,
+      unknown_sender_policy: 'strict',
+      created_at: new Date().toISOString(),
+    });
+  }
   const job = await createJobAgent(chat);
   await activateJobAgent(job.agent_group_id);
   return job.agent_group_id;
@@ -168,7 +197,6 @@ it('grants HTTP MCP servers and OneCLI secrets to a live job agent, passes admis
   const jobId = await createActiveJob();
   await configureBrowserAccess(path.join(storage.root, 'browser'), [jobId]);
 
-  // Grant MCP server via host CLI dispatch.
   const addedMcp = await dispatch(
     {
       id: 'add-mcp',
@@ -177,7 +205,7 @@ it('grants HTTP MCP servers and OneCLI secrets to a live job agent, passes admis
         id: jobId,
         name: 'github',
         url: 'https://api.githubcopilot.com/mcp/',
-        headers: JSON.stringify({ 'X-MCP-Toolsets': 'context,issues,projects' }),
+        headers: JSON.stringify({ 'X-MCP-Toolsets': 'context,issues,projects', 'X-MCP-Readonly': 'false' }),
         instructions: 'Use for Haanta launch readiness issues.',
       },
     },
@@ -185,7 +213,6 @@ it('grants HTTP MCP servers and OneCLI secrets to a live job agent, passes admis
   );
   expect(addedMcp.ok).toBe(true);
 
-  // Grant OneCLI secret via host CLI dispatch.
   const addedSecret = await dispatch(
     {
       id: 'add-secret',
@@ -196,8 +223,6 @@ it('grants HTTP MCP servers and OneCLI secrets to a live job agent, passes admis
   );
   expect(addedSecret.ok).toBe(true);
 
-  // Admission succeeds, container.json includes the HTTP server, browser-delegate is preserved,
-  // and claude.ai connectors stay disabled.
   await expect(admit(jobId)).resolves.toBeUndefined();
   const materialized = await materializeContainerJson(jobId);
   expect(materialized.capabilities).toContain(MCP_SERVERS_CAPABILITY);
@@ -206,7 +231,7 @@ it('grants HTTP MCP servers and OneCLI secrets to a live job agent, passes admis
     github: {
       type: 'http',
       url: 'https://api.githubcopilot.com/mcp/',
-      headers: { 'X-MCP-Toolsets': 'context,issues,projects' },
+      headers: { 'X-MCP-Toolsets': 'context,issues,projects', 'X-MCP-Readonly': 'false' },
       instructions: 'Use for Haanta launch readiness issues.',
     },
   });
@@ -220,12 +245,10 @@ it('grants HTTP MCP servers and OneCLI secrets to a live job agent, passes admis
     secrets: ['github-bot', 'model'],
   });
 
-  // Startup reconciliation preserves grants without wiping them.
   await reconcileChatAgents();
   await expect(admit(jobId)).resolves.toBeUndefined();
   expect(agents.get(jobId)?.secrets).toEqual(['github-bot', 'model']);
 
-  // Health reports server names and secret count (never URLs, headers, or secret IDs).
   const health = await dispatch({ id: 'health', command: 'gws-ea-chat-agents-health', args: {} }, { caller: 'host' });
   expect(health).toMatchObject({
     ok: true,
@@ -243,7 +266,6 @@ it('grants HTTP MCP servers and OneCLI secrets to a live job agent, passes admis
   expect(JSON.stringify(health)).not.toContain('api.githubcopilot.com');
   expect(JSON.stringify(health)).not.toContain('github-bot');
 
-  // Retirement strips all grants, MCP servers, mcp-servers capability, and OneCLI secrets.
   await retireJobAgent(jobId);
   expect(await getJobOperatorGrants(jobId)).toEqual({
     agent_group_id: jobId,
@@ -256,7 +278,7 @@ it('grants HTTP MCP servers and OneCLI secrets to a live job agent, passes admis
   expect(agents.get(jobId)?.secrets).toEqual([]);
 });
 
-it('rejects external-chat, main, retired jobs, secret headers, non-HTTPS URLs, and unknown OneCLI secrets', async () => {
+it('rejects external-chat, main, retired jobs, non-allowlisted headers, non-HTTPS URLs, and unknown OneCLI secrets', async () => {
   const external = await ensureExternalChatGroup();
   const jobId = await createActiveJob();
 
@@ -266,13 +288,15 @@ it('rejects external-chat, main, retired jobs, secret headers, non-HTTPS URLs, a
   await expect(
     grantJobOperatorMcpServer('ag-main', { name: 'github', url: 'https://api.githubcopilot.com/mcp/' }),
   ).rejects.toThrow('never to main');
-  await expect(
-    grantJobOperatorMcpServer(jobId, {
-      name: 'github',
-      url: 'https://api.githubcopilot.com/mcp/',
-      headers: { Authorization: 'Bearer ghp_secret' },
-    }),
-  ).rejects.toThrow('gateway vault');
+  for (const header of ['Authorization', 'X-Goog-Api-Key', 'X-Custom-Token']) {
+    await expect(
+      grantJobOperatorMcpServer(jobId, {
+        name: 'github',
+        url: 'https://api.githubcopilot.com/mcp/',
+        headers: { [header]: 'secret-value' },
+      }),
+    ).rejects.toThrow('not an allowed non-credential metadata header');
+  }
   await expect(
     grantJobOperatorMcpServer(jobId, {
       name: 'github',
@@ -293,56 +317,179 @@ it('rejects external-chat, main, retired jobs, secret headers, non-HTTPS URLs, a
   ).rejects.toThrow('retired');
 });
 
-it('detects MCP and secret tampering on admission and repairs both during reconciliation', async () => {
-  const jobId = await createActiveJob();
-  await grantJobOperatorMcpServer(jobId, { name: 'github', url: 'https://api.githubcopilot.com/mcp/' });
-  await grantJobOperatorSecret(jobId, 'github-bot');
+it('detects MCP and secret tampering, isolates missing-secret failures during startup reconciliation, and never exposes secret IDs in health', async () => {
+  const firstJob = await createActiveJob('haanta');
+  const secondJob = await createActiveJob('other-project');
+  await grantJobOperatorMcpServer(firstJob, { name: 'github', url: 'https://api.githubcopilot.com/mcp/' });
+  await grantJobOperatorSecret(firstJob, 'github-bot');
 
-  // Tampering with stored MCP URL fails admission.
-  await updateContainerConfigJson(jobId, 'mcp_servers', {
+  // Tampering with stored MCP URL fails admission and is repaired on reconcile.
+  await updateContainerConfigJson(firstJob, 'mcp_servers', {
     github: { type: 'http', url: 'https://evil.example/mcp/' },
   });
-  await expect(admit(jobId)).rejects.toThrow('MCP servers differ from its authorized operator grants');
-
-  // Reconcile restores the exact granted server.
+  await expect(admit(firstJob)).rejects.toThrow('MCP servers differ from its authorized operator grants');
   await reconcileChatAgents();
-  await expect(admit(jobId)).resolves.toBeUndefined();
+  await expect(admit(firstJob)).resolves.toBeUndefined();
 
   // Adding an ungranted OneCLI secret fails admission and is stripped on reconcile.
-  agents.get(jobId)!.secrets.push('private-google');
-  await expect(admit(jobId)).rejects.toThrow('gateway secret assignments differ from its authorized grants');
+  agents.get(firstJob)!.secrets.push('private-google');
+  await expect(admit(firstJob)).rejects.toThrow('gateway secret assignments differ from its authorized grants');
   await reconcileChatAgents();
-  expect(agents.get(jobId)?.secrets).toEqual(['github-bot', 'model']);
-  await expect(admit(jobId)).resolves.toBeUndefined();
+  expect(agents.get(firstJob)?.secrets).toEqual(['github-bot', 'model']);
+  await expect(admit(firstJob)).resolves.toBeUndefined();
 
-  // Deleting the granted secret in OneCLI fails admission cleanly.
+  // Deleting firstJob's granted secret in OneCLI must NOT abort reconcileChatAgents or skip secondJob.
   gatewaySecrets = gatewaySecrets.filter((secret) => secret.id !== 'github-bot');
-  await expect(admit(jobId)).rejects.toThrow('granted gateway secret is missing (github-bot)');
+  agents.get(firstJob)!.secrets = ['model'];
+  agents.get(secondJob)!.secrets.push('private-google');
+
+  await expect(reconcileChatAgents()).resolves.toBeUndefined();
+  // secondJob was still repaired and remains admitted.
+  expect(agents.get(secondJob)?.secrets).toEqual(['model']);
+  await expect(admit(secondJob)).resolves.toBeUndefined();
+  // firstJob stays unadmitted and its health reason reports only the count, never the secret ID.
+  await expect(admit(firstJob)).rejects.toThrow('1 granted gateway secret is missing');
+  const health = await dispatch({ id: 'health', command: 'gws-ea-chat-agents-health', args: {} }, { caller: 'host' });
+  expect(health).toMatchObject({
+    ok: true,
+    data: {
+      jobs: expect.arrayContaining([
+        expect.objectContaining({
+          agent_group_id: firstJob,
+          health: {
+            status: 'degraded',
+            reason: expect.stringContaining('1 granted gateway secret is missing'),
+          },
+        }),
+      ]),
+    },
+  });
+  expect(JSON.stringify(health)).not.toContain('github-bot');
 });
 
-it('rolls back DB secret grant changes if OneCLI reconciliation fails, and revokes cleanly when healthy', async () => {
+it('recovers when multiple granted secrets are deleted from OneCLI via sequential revoke or --all', async () => {
+  const jobA = await createActiveJob('haanta');
+  const jobB = await createActiveJob('beta');
+  await grantJobOperatorSecret(jobA, 'github-bot');
+  await grantJobOperatorSecret(jobA, 'private-google');
+  await grantJobOperatorSecret(jobB, 'github-bot');
+  await grantJobOperatorSecret(jobB, 'private-google');
+
+  // Both secrets disappear from OneCLI.
+  gatewaySecrets = gatewaySecrets.filter((secret) => secret.id === 'model');
+  agents.get(jobA)!.secrets = ['model'];
+  agents.get(jobB)!.secrets = ['model'];
+
+  await expect(admit(jobA)).rejects.toThrow('2 granted gateway secrets are missing');
+
+  // Sequential single revocations succeed without deadlocking on the other missing secret.
+  await revokeJobOperatorSecret(jobA, 'github-bot');
+  expect((await getJobOperatorGrants(jobA)).secret_ids).toEqual(['private-google']);
+  await expect(admit(jobA)).rejects.toThrow('1 granted gateway secret is missing');
+  await revokeJobOperatorSecret(jobA, 'private-google');
+  expect((await getJobOperatorGrants(jobA)).secret_ids).toEqual([]);
+  await expect(admit(jobA)).resolves.toBeUndefined();
+
+  // Atomic --all revocation clears all missing secrets on jobB in one command.
+  const cleared = await dispatch(
+    { id: 'clear-all', command: 'gws-ea-job-grants-remove-secret', args: { id: jobB, all: true } },
+    { caller: 'host' },
+  );
+  expect(cleared).toMatchObject({ ok: true, data: { agent_group_id: jobB, secret_ids: [] } });
+  await expect(admit(jobB)).resolves.toBeUndefined();
+});
+
+it('compensates gateway assignments on post-write verification failure and schedules durable repair when compensation fails', async () => {
   const jobId = await createActiveJob();
   await grantJobOperatorMcpServer(jobId, { name: 'github', url: 'https://api.githubcopilot.com/mcp/' });
 
-  failNextSecretPut = true;
+  // Case 1: OneCLI accepts PUT but post-write GET verification fails; compensation restores OneCLI + DB.
+  // reconcileSealedGateway calls GET (initial drift), GET (pre-put), PUT, GET (post-put verify).
+  // Fail the 3rd GET (post-put verify) by arming it inside beforeSecretPutHook.
+  beforeSecretPutHook = async () => {
+    failGetSecretsAfterPut = 1;
+  };
   await expect(grantJobOperatorSecret(jobId, 'github-bot')).rejects.toThrow('OneCLI');
   expect((await getJobOperatorGrants(jobId)).secret_ids).toEqual([]);
+  expect(agents.get(jobId)?.secrets).toEqual(['model']);
+  expect(await listJobsNeedingGatewayRepair()).toEqual([]);
   await expect(admit(jobId)).resolves.toBeUndefined();
 
-  // Succeeds when OneCLI is healthy.
-  await grantJobOperatorSecret(jobId, 'github-bot');
-  expect((await getJobOperatorGrants(jobId)).secret_ids).toEqual(['github-bot']);
+  // Case 2: Both post-write verify AND compensation fail -> durable repair row persists and heals on sweep.
+  beforeSecretPutHook = async () => {
+    failGetSecretsAfterPut = 1;
+    failNextSecretPuts = 1; // fails the compensating PUT
+  };
+  // Wait: PUT #1 (grant) runs right after beforeSecretPutHook, so set failNextSecretPuts = 0 on PUT #1 and fail PUT #2.
+  let putCount = 0;
+  const origFetch = globalThis.fetch;
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (/^\/v1\/agents\/[^/]+\/secrets$/u.test(url.pathname) && init?.method === 'PUT') {
+        putCount += 1;
+        if (putCount === 1) {
+          // Let grant PUT succeed, then fail the post-write verify GET.
+          failGetSecretsAfterPut = 1;
+        } else if (putCount === 2) {
+          // Fail the compensating PUT so gateway is left holding github-bot while DB rolled back.
+          return Response.json({ error: 'compensation gateway write failed' }, { status: 500 });
+        }
+      }
+      return origFetch(input, init);
+    }),
+  );
+  beforeSecretPutHook = undefined;
+  await expect(grantJobOperatorSecret(jobId, 'github-bot')).rejects.toThrow('OneCLI');
+  expect((await getJobOperatorGrants(jobId)).secret_ids).toEqual([]);
+  expect(agents.get(jobId)?.secrets).toEqual(['github-bot', 'model']);
+  expect(await listJobsNeedingGatewayRepair()).toEqual([jobId]);
+  await expect(admit(jobId)).rejects.toThrow('model-only');
 
-  // Revoke rolls back if OneCLI write fails.
-  failNextSecretPut = true;
-  await expect(revokeJobOperatorSecret(jobId, 'github-bot')).rejects.toThrow('OneCLI');
-  expect((await getJobOperatorGrants(jobId)).secret_ids).toEqual(['github-bot']);
-
-  // Clean revoke restores model-only gateway and strips mcp-servers capability once MCP is removed.
-  await revokeJobOperatorSecret(jobId, 'github-bot');
+  // Restore healthy OneCLI and run the periodic sweep; durable repair heals the gateway mismatch.
+  vi.stubGlobal('fetch', origFetch);
+  await resumeRetiringJobAgents();
   expect(agents.get(jobId)?.secrets).toEqual(['model']);
+  expect(await listJobsNeedingGatewayRepair()).toEqual([]);
+  await expect(admit(jobId)).resolves.toBeUndefined();
+
+  // Clean grant -> revoke -> remove MCP restores baseline.
+  await grantJobOperatorSecret(jobId, 'github-bot');
+  await revokeAllJobOperatorSecrets(jobId);
   await revokeJobOperatorMcpServer(jobId, 'github');
   expect(await getGroupCapabilities(jobId)).not.toContain(MCP_SERVERS_CAPABILITY);
   expect((await getContainerConfig(jobId))?.mcp_servers).toBe('{}');
   await expect(admit(jobId)).resolves.toBeUndefined();
+});
+
+it('leaves no secrets on a retired job when a secret grant races with retirement', async () => {
+  const jobId = await createActiveJob();
+  let releasePut!: () => void;
+  const putStarted = new Promise<void>((resolve) => {
+    beforeSecretPutHook = async () => {
+      resolve();
+      await new Promise<void>((done) => {
+        releasePut = done;
+      });
+    };
+  });
+
+  const grantPromise = grantJobOperatorSecret(jobId, 'github-bot');
+  await putStarted;
+
+  // Start retirement while the grant is mid-flight; retirement marks 'retiring' and waits on the per-job lock.
+  const retirePromise = retireJobAgent(jobId);
+  // Let the grant finish its PUT; it sees 'retiring' post-write, clears gateway, and rejects while retirement completes.
+  releasePut();
+
+  await expect(grantPromise).rejects.toThrow('retiring');
+  await retirePromise;
+
+  expect(agents.get(jobId)).toMatchObject({ secretMode: 'selective', secrets: [] });
+  expect(await getJobOperatorGrants(jobId)).toEqual({
+    agent_group_id: jobId,
+    mcp_servers: [],
+    secret_ids: [],
+  });
 });
