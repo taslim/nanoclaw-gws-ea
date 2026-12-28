@@ -44,7 +44,8 @@ export const jobAppGrantsMigration: ModuleMigration = {
       CREATE TABLE gws_ea_job_pending_restarts (
         agent_group_id TEXT PRIMARY KEY REFERENCES gws_ea_job_agents(agent_group_id) ON DELETE CASCADE,
         applied_at TEXT NOT NULL,
-        immediate INTEGER NOT NULL DEFAULT 0 CHECK(immediate IN (0, 1))
+        immediate INTEGER NOT NULL DEFAULT 0 CHECK(immediate IN (0, 1)),
+        revision INTEGER NOT NULL DEFAULT 1
       );
     `);
 

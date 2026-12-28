@@ -353,23 +353,24 @@ async function markJobPendingRestart(
 ): Promise<void> {
   if (!(await hasPendingRestartsTable())) return;
   await getDb().run(
-    `INSERT INTO gws_ea_job_pending_restarts (agent_group_id, applied_at, immediate)
-     VALUES (?, ?, ?)
+    `INSERT INTO gws_ea_job_pending_restarts (agent_group_id, applied_at, immediate, revision)
+     VALUES (?, ?, ?, 1)
      ON CONFLICT(agent_group_id) DO UPDATE SET
        applied_at = excluded.applied_at,
-       immediate = MAX(gws_ea_job_pending_restarts.immediate, excluded.immediate)`,
+       immediate = MAX(gws_ea_job_pending_restarts.immediate, excluded.immediate),
+       revision = gws_ea_job_pending_restarts.revision + 1`,
     agentGroupId,
     appliedAt,
     immediate ? 1 : 0,
   );
 }
 
-async function clearJobPendingRestart(agentGroupId: string, appliedAt: string): Promise<void> {
+async function clearJobPendingRestart(agentGroupId: string, revision: number): Promise<void> {
   if (!(await hasPendingRestartsTable())) return;
   await getDb().run(
-    'DELETE FROM gws_ea_job_pending_restarts WHERE agent_group_id = ? AND applied_at = ?',
+    'DELETE FROM gws_ea_job_pending_restarts WHERE agent_group_id = ? AND revision = ?',
     agentGroupId,
-    appliedAt,
+    revision,
   );
 }
 
@@ -430,14 +431,15 @@ export async function flushPendingJobRestarts(): Promise<void> {
  */
 export async function restartIdleJobSessions(agentGroupId: string): Promise<void> {
   if (!(await hasPendingRestartsTable())) return;
-  const pendingRow = await getDb().get<{ applied_at: string; immediate: number }>(
-    'SELECT applied_at, immediate FROM gws_ea_job_pending_restarts WHERE agent_group_id = ?',
+  const pendingRow = await getDb().get<{ applied_at: string; immediate: number; revision: number }>(
+    'SELECT applied_at, immediate, revision FROM gws_ea_job_pending_restarts WHERE agent_group_id = ?',
     agentGroupId,
   );
   if (!pendingRow) return;
   const appliedAt = pendingRow.applied_at;
   const appliedAtMs = Date.parse(appliedAt);
   const immediate = pendingRow.immediate === 1;
+  const { revision } = pendingRow;
   schedulePendingJobRestarts();
 
   const sessions = await getSessionsByAgentGroup(agentGroupId);
@@ -449,7 +451,7 @@ export async function restartIdleJobSessions(agentGroupId: string): Promise<void
       schedulePendingJobRestarts();
       return;
     }
-    await clearJobPendingRestart(agentGroupId, appliedAt);
+    await clearJobPendingRestart(agentGroupId, revision);
     return;
   }
 
@@ -503,7 +505,7 @@ export async function restartIdleJobSessions(agentGroupId: string): Promise<void
   if (hasPendingSession) {
     schedulePendingJobRestarts();
   } else {
-    await clearJobPendingRestart(agentGroupId, appliedAt);
+    await clearJobPendingRestart(agentGroupId, revision);
   }
 }
 

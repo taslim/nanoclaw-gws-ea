@@ -259,12 +259,19 @@ export function createRelayAction(dependencies: RelayActionDependencies): Guarde
         ) {
           rememberFrame(key, { frame, op: parsed.op, jobGrantBinding: afterBinding });
         } else {
-          // The grant or underlying connection changed during the final relay window (e.g. during
-          // settleRelayCall): withhold the completed frame and do not cache it.
-          frame = withheldJobFrame(requestId, parsed.op);
+          // Keep pre-dial `unsent` outcomes intact (nothing reached the app); withhold any result that
+          // may have been dispatched or carries data from before the grant/connection changed.
+          const isUnsent =
+            parsed.op === 'tools/call' && frame.ok && isRecord(frame.data) && frame.data.status === 'unsent';
+          if (!isUnsent) {
+            frame = withheldJobFrame(requestId, parsed.op);
+          }
         }
       } else if (frame.ok) {
-        frame = withheldJobFrame(requestId, parsed.op);
+        const isUnsent = parsed.op === 'tools/call' && isRecord(frame.data) && frame.data.status === 'unsent';
+        if (!isUnsent) {
+          frame = withheldJobFrame(requestId, parsed.op);
+        }
       }
       return frame;
     } finally {
