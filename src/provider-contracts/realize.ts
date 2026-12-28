@@ -372,6 +372,7 @@ const UNTRUSTED_CLAUDE_HOME_ENTRIES: ReadonlySet<string> = new Set([
   'commands',
   'output-styles',
   'plugins',
+  'remote-settings.json',
   'settings.local.json',
   '.mcp.json',
 ]);

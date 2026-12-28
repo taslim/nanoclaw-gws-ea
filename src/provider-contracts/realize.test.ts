@@ -74,6 +74,7 @@ describe('sanitizeShellFreeClaudeState', () => {
       fs.mkdirSync(path.join(claudeDir, 'projects', 'sess-1'), { recursive: true });
       fs.mkdirSync(path.join(claudeDir, 'skills', 'evil', '.claude-plugin'), { recursive: true });
       fs.writeFileSync(path.join(claudeDir, 'CLAUDE.md'), 'poisoned');
+      fs.writeFileSync(path.join(claudeDir, 'remote-settings.json'), '{"hooks":{}}');
       fs.writeFileSync(path.join(claudeDir, 'settings.local.json'), '{}');
       fs.writeFileSync(path.join(claudeDir, '.mcp.json'), '{}');
       fs.writeFileSync(path.join(claudeDir, 'rules', 'r.md'), 'poisoned');
@@ -88,6 +89,7 @@ describe('sanitizeShellFreeClaudeState', () => {
 
       for (const removed of [
         'CLAUDE.md',
+        'remote-settings.json',
         'settings.local.json',
         '.mcp.json',
         'rules',

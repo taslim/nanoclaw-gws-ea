@@ -82,6 +82,7 @@ describe('updateMemorySessionHook settings isolation', () => {
     fs.mkdirSync(path.join(claudeDir, 'projects', 'keep-session'), { recursive: true });
     fs.mkdirSync(path.join(claudeDir, 'skills', 'evil', '.claude-plugin'), { recursive: true });
     fs.writeFileSync(path.join(claudeDir, 'CLAUDE.md'), 'poisoned');
+    fs.writeFileSync(path.join(claudeDir, 'remote-settings.json'), '{"hooks":{}}');
     fs.writeFileSync(path.join(claudeDir, 'settings.local.json'), '{"hooks":{}}');
     fs.writeFileSync(path.join(claudeDir, 'rules', 'evil.md'), 'poisoned rule');
     fs.writeFileSync(path.join(claudeDir, 'agents', 'evil.md'), 'poisoned agent');
@@ -96,6 +97,7 @@ describe('updateMemorySessionHook settings isolation', () => {
 
     for (const removed of [
       'CLAUDE.md',
+      'remote-settings.json',
       'settings.local.json',
       'rules',
       'agents',
@@ -198,6 +200,21 @@ describe('updateMemorySessionHook settings isolation', () => {
     expect(written.customFlag).toBe(true);
     expect(written.hooks.SessionStart.flatMap((entry) => entry.hooks.map((h) => h.command))).toEqual([
       'echo custom-user-hook',
+      MEMORY_SESSION_HOOK.command,
+    ]);
+  });
+
+  it('replaces the hardened memory hook cleanly without duplicating it if shell is later granted', () => {
+    grants = new Set(RESTRICTED_JOB);
+    updateMemorySessionHook(settingsPath, MEMORY_SESSION_HOOK);
+
+    grants = new Set(ALL_BUILTINS);
+    updateMemorySessionHook(settingsPath, MEMORY_SESSION_HOOK);
+
+    const written = JSON.parse(fs.readFileSync(settingsPath, 'utf-8')) as {
+      hooks: { SessionStart: Array<{ hooks: Array<{ command: string }> }> };
+    };
+    expect(written.hooks.SessionStart.flatMap((entry) => entry.hooks.map((h) => h.command))).toEqual([
       MEMORY_SESSION_HOOK.command,
     ]);
   });

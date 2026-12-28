@@ -289,7 +289,7 @@ describe('composeSessionSpec', () => {
   it('splits PID 1 so a driver can preserve the image init', () => {
     const agent = compose().containers[0];
     expect(agent.command).toEqual(['bash', '-c']);
-    expect(agent.args).toEqual(['exec bun run /app/src/index.ts']);
+    expect(agent.args).toEqual(['cd /app && exec bun --config=/dev/null run /app/src/index.ts']);
   });
 
   it('asks for a shared-private network and the standard posture', () => {

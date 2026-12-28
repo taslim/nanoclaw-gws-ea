@@ -78,6 +78,7 @@ const UNTRUSTED_USER_CLAUDE_ENTRIES: ReadonlySet<string> = new Set([
   'commands',
   'output-styles',
   'plugins',
+  'remote-settings.json',
   'settings.local.json',
   '.mcp.json',
 ]);
@@ -142,7 +143,7 @@ export function updateMemorySessionHook(
   const sessionStart = hooks.SessionStart === undefined ? [] : hooks.SessionStart;
   if (!Array.isArray(sessionStart)) throw new Error(`${filePath} hooks.SessionStart must be an array`);
 
-  const memoryCommands = new Set([hook.command, ...hook.legacyCommands]);
+  const memoryCommands = new Set([hook.command, hardenBunHookCommand(hook.command), ...hook.legacyCommands]);
   const nextSessionStart = sessionStart
     .map((entry) => removeMemoryCommands(entry, new Set([...memoryCommands, WEEK_VIEW_HOOK_COMMAND])))
     .filter((entry) => entry !== undefined);
