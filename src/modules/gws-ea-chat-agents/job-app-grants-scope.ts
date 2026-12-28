@@ -15,7 +15,16 @@ export const JOB_APP_GRANT_POLICY_VERSION = 1;
 const GITHUB_OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/u;
 const GITHUB_REPO_RE = /^[A-Za-z0-9._-]{1,100}$/u;
 
-export const GITHUB_JOB_REPO_TOOLS = ['issue_read', 'issue_write', 'add_issue_comment', 'pull_request_read'] as const;
+export const GITHUB_JOB_REPO_TOOLS = [
+  'list_issues',
+  'issue_read',
+  'issue_write',
+  'add_issue_comment',
+  'update_issue_comment',
+  'list_pull_requests',
+  'pull_request_read',
+  'get_file_contents',
+] as const;
 
 export const GITHUB_JOB_PROJECT_TOOLS = ['projects_list', 'projects_get', 'projects_write'] as const;
 
@@ -192,6 +201,19 @@ export function formatJobAppScopeLines(catalogId: string, scope: JobAppScope): r
 }
 
 const TOOL_ALLOWED_ARGS: Readonly<Record<GitHubJobGrantableTool, ReadonlySet<string>>> = {
+  list_issues: new Set([
+    'owner',
+    'repo',
+    'state',
+    'labels',
+    'since',
+    'direction',
+    'orderBy',
+    'perPage',
+    'after',
+    'fields',
+    'field_filters',
+  ]),
   issue_read: new Set(['method', 'owner', 'repo', 'issue_number', 'page', 'perPage']),
   issue_write: new Set([
     'method',
@@ -207,9 +229,24 @@ const TOOL_ALLOWED_ARGS: Readonly<Record<GitHubJobGrantableTool, ReadonlySet<str
     'milestone',
     'type',
     'duplicate_of',
+    'issue_fields',
   ]),
   add_issue_comment: new Set(['owner', 'repo', 'issue_number', 'body']),
+  update_issue_comment: new Set(['owner', 'repo', 'comment_id', 'body']),
+  list_pull_requests: new Set([
+    'owner',
+    'repo',
+    'state',
+    'head',
+    'base',
+    'sort',
+    'direction',
+    'perPage',
+    'page',
+    'fields',
+  ]),
   pull_request_read: new Set(['method', 'owner', 'repo', 'pullNumber', 'page', 'perPage', 'after']),
+  get_file_contents: new Set(['owner', 'repo', 'path', 'ref', 'sha', 'fields']),
   projects_list: new Set([
     'method',
     'owner',
@@ -378,6 +415,12 @@ export function validateJobToolCallArgs(
   }
 
   switch (tool) {
+    case 'list_issues': {
+      if (!matchesRepoScope(scope, args.owner, args.repo)) {
+        return { ok: false, reason: 'Repository is outside this job’s approved GitHub scope.' };
+      }
+      return { ok: true };
+    }
     case 'issue_read': {
       if (typeof args.method !== 'string' || !ISSUE_READ_METHODS.has(args.method)) {
         return { ok: false, reason: 'issue_read requires a supported read method.' };
@@ -411,6 +454,21 @@ export function validateJobToolCallArgs(
       }
       return { ok: true };
     }
+    case 'update_issue_comment': {
+      if (!matchesRepoScope(scope, args.owner, args.repo)) {
+        return { ok: false, reason: 'Repository is outside this job’s approved GitHub scope.' };
+      }
+      if (!isPositiveSafeInt(args.comment_id) || typeof args.body !== 'string' || !args.body.trim()) {
+        return { ok: false, reason: 'update_issue_comment requires a positive integer comment_id and non-empty body.' };
+      }
+      return { ok: true };
+    }
+    case 'list_pull_requests': {
+      if (!matchesRepoScope(scope, args.owner, args.repo)) {
+        return { ok: false, reason: 'Repository is outside this job’s approved GitHub scope.' };
+      }
+      return { ok: true };
+    }
     case 'pull_request_read': {
       if (typeof args.method !== 'string' || !PR_READ_METHODS.has(args.method)) {
         return { ok: false, reason: 'pull_request_read requires a supported read method.' };
@@ -420,6 +478,12 @@ export function validateJobToolCallArgs(
       }
       if (!isPositiveSafeInt(args.pullNumber)) {
         return { ok: false, reason: 'pull_request_read requires a positive integer pullNumber.' };
+      }
+      return { ok: true };
+    }
+    case 'get_file_contents': {
+      if (!matchesRepoScope(scope, args.owner, args.repo)) {
+        return { ok: false, reason: 'Repository is outside this job’s approved GitHub scope.' };
       }
       return { ok: true };
     }

@@ -50,7 +50,7 @@ registerCapability(MAIN_CHAT_CAPABILITY, {
 export const MAIN_APPS_CAPABILITY = 'gws-ea-connections';
 registerCapability(MAIN_APPS_CAPABILITY, {
   description:
-    "add_app, delete_app and app_tool_ask: the principal's apps and tool approval settings, each change approved by the principal",
+    "add_app, delete_app, app_tool_ask, grant_job_app and revoke_job_app: the principal's apps, tool approval settings, and scoped job-agent app grants",
   default: 'off',
   instructions: [MAIN_APPS_CAPABILITY],
   // Custom apps are main's alone, so no other group learns to ask for them.

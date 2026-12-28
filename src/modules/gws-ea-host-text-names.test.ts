@@ -164,6 +164,8 @@ const POLICY: Policy = {
       issue_number: 'a GitHub MCP issue parameter name validated by the job relay guard',
       issue_write: 'a GitHub MCP tool name validated by the job relay guard',
       add_issue_comment: 'a GitHub MCP tool name validated by the job relay guard',
+      update_issue_comment: 'a GitHub MCP tool name validated by the job relay guard',
+      comment_id: 'a GitHub MCP comment parameter name validated by the job relay guard',
       pull_request_read: 'a GitHub MCP tool name validated by the job relay guard',
       projects_list: 'a GitHub MCP tool name validated by the job relay guard',
       list_project_fields: 'a GitHub MCP projects_list method name validated by the job relay guard',

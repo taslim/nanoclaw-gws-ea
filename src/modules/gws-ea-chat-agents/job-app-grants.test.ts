@@ -423,10 +423,14 @@ describe('job-app-grants scope validation', () => {
     const parsed = parseAndValidateJobAppGrantSpec(
       'github',
       [
+        'list_issues',
         'issue_read',
         'issue_write',
         'add_issue_comment',
+        'update_issue_comment',
+        'list_pull_requests',
         'pull_request_read',
+        'get_file_contents',
         'projects_list',
         'projects_get',
         'projects_write',
@@ -438,15 +442,37 @@ describe('job-app-grants scope validation', () => {
     );
     expect(parsed.tools).toEqual([
       'add_issue_comment',
+      'get_file_contents',
       'issue_read',
       'issue_write',
+      'list_issues',
+      'list_pull_requests',
       'projects_get',
       'projects_list',
       'projects_write',
       'pull_request_read',
+      'update_issue_comment',
     ]);
 
-    // Real GitHub MCP arguments for all 7 grantable tools pass.
+    // Real GitHub MCP arguments for all 11 grantable tools pass.
+    expect(
+      validateJobToolCallArgs('github', parsed.scope, parsed.tools, 'list_issues', {
+        owner: 'acme',
+        repo: 'widget',
+        state: 'OPEN',
+        labels: ['maintenance'],
+        perPage: 25,
+        after: 'cursor_1',
+        fields: ['number', 'title', 'state'],
+      }),
+    ).toEqual({ ok: true });
+    expect(
+      validateJobToolCallArgs('github', parsed.scope, parsed.tools, 'list_issues', {
+        owner: 'acme',
+        repo: 'other-repo',
+        state: 'OPEN',
+      }).ok,
+    ).toBe(false);
     expect(
       validateJobToolCallArgs('github', parsed.scope, parsed.tools, 'issue_read', {
         method: 'get',
@@ -461,6 +487,7 @@ describe('job-app-grants scope validation', () => {
         owner: 'acme',
         repo: 'widget',
         title: 'Sync bug',
+        issue_fields: [{ field_name: 'Priority', field_option_name: 'P1' }],
       }),
     ).toEqual({ ok: true });
     expect(
@@ -471,6 +498,37 @@ describe('job-app-grants scope validation', () => {
         body: 'Status updated',
       }),
     ).toEqual({ ok: true });
+    expect(
+      validateJobToolCallArgs('github', parsed.scope, parsed.tools, 'update_issue_comment', {
+        owner: 'acme',
+        repo: 'widget',
+        comment_id: 555,
+        body: 'Corrected ETA to Thursday',
+      }),
+    ).toEqual({ ok: true });
+    expect(
+      validateJobToolCallArgs('github', parsed.scope, parsed.tools, 'list_pull_requests', {
+        owner: 'acme',
+        repo: 'widget',
+        state: 'open',
+        perPage: 10,
+      }),
+    ).toEqual({ ok: true });
+    expect(
+      validateJobToolCallArgs('github', parsed.scope, parsed.tools, 'get_file_contents', {
+        owner: 'acme',
+        repo: 'widget',
+        path: 'README.md',
+        ref: 'main',
+      }),
+    ).toEqual({ ok: true });
+    expect(
+      validateJobToolCallArgs('github', parsed.scope, parsed.tools, 'get_file_contents', {
+        owner: 'acme',
+        repo: 'other-repo',
+        path: 'README.md',
+      }).ok,
+    ).toBe(false);
     expect(
       validateJobToolCallArgs('github', parsed.scope, parsed.tools, 'pull_request_read', {
         method: 'get_review_comments',
