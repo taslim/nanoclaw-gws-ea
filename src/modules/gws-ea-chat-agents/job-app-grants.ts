@@ -12,6 +12,7 @@ import { forbidden } from '../../cli/delivery-action.js';
 import {
   getContainerConfigReadAtMs,
   getSpawningConfigReadAtMs,
+  isAdoptionPending,
   isContainerRunning,
   killContainer,
 } from '../../container-runner.js';
@@ -345,14 +346,21 @@ async function hasPendingRestartsTable(): Promise<boolean> {
   return getDb().hasTable('gws_ea_job_pending_restarts');
 }
 
-async function markJobPendingRestart(agentGroupId: string, appliedAt = new Date().toISOString()): Promise<void> {
+async function markJobPendingRestart(
+  agentGroupId: string,
+  appliedAt = new Date().toISOString(),
+  immediate = false,
+): Promise<void> {
   if (!(await hasPendingRestartsTable())) return;
   await getDb().run(
-    `INSERT INTO gws_ea_job_pending_restarts (agent_group_id, applied_at)
-     VALUES (?, ?)
-     ON CONFLICT(agent_group_id) DO UPDATE SET applied_at = excluded.applied_at`,
+    `INSERT INTO gws_ea_job_pending_restarts (agent_group_id, applied_at, immediate)
+     VALUES (?, ?, ?)
+     ON CONFLICT(agent_group_id) DO UPDATE SET
+       applied_at = excluded.applied_at,
+       immediate = MAX(gws_ea_job_pending_restarts.immediate, excluded.immediate)`,
     agentGroupId,
     appliedAt,
+    immediate ? 1 : 0,
   );
 }
 
@@ -422,20 +430,22 @@ export async function flushPendingJobRestarts(): Promise<void> {
  */
 export async function restartIdleJobSessions(agentGroupId: string): Promise<void> {
   if (!(await hasPendingRestartsTable())) return;
-  const pendingRow = await getDb().get<{ applied_at: string }>(
-    'SELECT applied_at FROM gws_ea_job_pending_restarts WHERE agent_group_id = ?',
+  const pendingRow = await getDb().get<{ applied_at: string; immediate: number }>(
+    'SELECT applied_at, immediate FROM gws_ea_job_pending_restarts WHERE agent_group_id = ?',
     agentGroupId,
   );
   if (!pendingRow) return;
   const appliedAt = pendingRow.applied_at;
   const appliedAtMs = Date.parse(appliedAt);
+  const immediate = pendingRow.immediate === 1;
   schedulePendingJobRestarts();
 
   const sessions = await getSessionsByAgentGroup(agentGroupId);
   const behind = sessions.filter((session) => isContainerRunning(session.id) && readBefore(session.id, appliedAtMs));
   const hasStartingBehind = sessions.some((session) => startingBefore(session.id, appliedAtMs));
+  const hasPendingAdoption = sessions.some((session) => isAdoptionPending(session.id));
   if (behind.length === 0) {
-    if (hasStartingBehind) {
+    if (hasStartingBehind || hasPendingAdoption) {
       schedulePendingJobRestarts();
       return;
     }
@@ -443,7 +453,7 @@ export async function restartIdleJobSessions(agentGroupId: string): Promise<void
     return;
   }
 
-  let hasPendingSession = hasStartingBehind;
+  let hasPendingSession = hasStartingBehind || hasPendingAdoption;
   for (const session of behind) {
     if (stoppingJobSessions.has(session.id)) {
       hasPendingSession = true;
@@ -453,28 +463,31 @@ export async function restartIdleJobSessions(agentGroupId: string): Promise<void
       turnRunning: mailbox.getProcessingClaims().length > 0,
       due: mailbox.countDueMessages() > 0,
     }))) ?? { turnRunning: false, due: false };
-    if (state.turnRunning) {
+    // Normal grant changes wait for an active turn to finish; legacy migration teardown (`immediate`)
+    // stops stale containers immediately so they cannot serve another turn with legacy MCP servers.
+    if (state.turnRunning && !immediate) {
       hasPendingSession = true;
       continue;
     }
+    const shouldRespawn = state.due || state.turnRunning;
     const intent = (value: 'respawn_after_stop' | null): Promise<void> =>
       shadowWrite(value ? 'stop-intent' : 'stop-intent-clear', () =>
         setStopIntent(session.id, value, new Date().toISOString()),
       );
-    if (state.due) await intent('respawn_after_stop');
+    if (shouldRespawn) await intent('respawn_after_stop');
     if (!isContainerRunning(session.id)) {
-      if (state.due) await intent(null);
+      if (shouldRespawn) await intent(null);
       continue;
     }
     if (!readBefore(session.id, appliedAtMs)) {
-      if (state.due) await intent(null);
+      if (shouldRespawn) await intent(null);
       continue;
     }
     stoppingJobSessions.add(session.id);
     hasPendingSession = true;
     killContainer(session.id, 'job-app-grant-changed', () => {
       stoppingJobSessions.delete(session.id);
-      if (state.due) {
+      if (shouldRespawn) {
         void (async () => {
           const current = await getSession(session.id);
           if (current) await requestWake(current, 'container-restart');
@@ -586,7 +599,8 @@ export async function activateJobAppGrant(input: UpsertJobAppGrantInput): Promis
     );
     const expected = await syncChatMcpServers(input.agentGroupId, 'job');
     await syncJobCapabilitiesForAppGrants(input.agentGroupId, Object.keys(expected).length > 0);
-    await markJobPendingRestart(input.agentGroupId, now);
+    // Capture `applied_at` AFTER config updates commit so any session that read the prior config has readAt <= applied_at.
+    await markJobPendingRestart(input.agentGroupId, new Date().toISOString());
     const row = await getDb().get<StoredJobAppGrantRow>(
       'SELECT * FROM gws_ea_job_app_grants WHERE agent_group_id = ? AND app_id = ?',
       input.agentGroupId,
@@ -637,7 +651,7 @@ export async function revokeJobAppGrant(
     if (result.changes === 0) return false;
     const expected = await syncChatMcpServers(agentGroupId, 'job');
     await syncJobCapabilitiesForAppGrants(agentGroupId, Object.keys(expected).length > 0);
-    await markJobPendingRestart(agentGroupId, now);
+    await markJobPendingRestart(agentGroupId, new Date().toISOString());
     return true;
   });
   if (changed) await restartIdleJobSessions(agentGroupId);
@@ -695,7 +709,7 @@ export async function invalidateJobAppGrantsForApp(
     for (const agentGroupId of groups) {
       const expected = await syncChatMcpServers(agentGroupId, 'job');
       await syncJobCapabilitiesForAppGrants(agentGroupId, Object.keys(expected).length > 0);
-      await markJobPendingRestart(agentGroupId, now);
+      await markJobPendingRestart(agentGroupId, new Date().toISOString());
     }
     return groups;
   });
@@ -747,7 +761,7 @@ export async function invalidateDriftedJobAppGrantsForApp(
       if (result.changes === 0) continue;
       const expected = await syncChatMcpServers(grant.agentGroupId, 'job');
       await syncJobCapabilitiesForAppGrants(grant.agentGroupId, Object.keys(expected).length > 0);
-      await markJobPendingRestart(grant.agentGroupId, now);
+      await markJobPendingRestart(grant.agentGroupId, new Date().toISOString());
       driftedGrants.push(grant);
     }
     return driftedGrants;

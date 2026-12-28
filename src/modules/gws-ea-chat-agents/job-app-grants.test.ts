@@ -6,6 +6,13 @@ import Database from 'better-sqlite3';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const storage = vi.hoisted(() => ({ root: '' }));
+const runnerHooks = vi.hoisted(() => ({
+  running: new Set<string>(),
+  configReadAt: new Map<string, number>(),
+  spawningReadAt: new Map<string, number>(),
+  pendingAdoption: new Set<string>(),
+  killed: [] as Array<{ sessionId: string; reason: string; onExit?: () => void }>,
+}));
 vi.mock('../../config.js', async (original) => ({
   ...(await original<typeof import('../../config.js')>()),
   get GROUPS_DIR() {
@@ -16,6 +23,29 @@ vi.mock('../../config.js', async (original) => ({
   },
   TEMPLATES_DIR: `${process.cwd()}/templates`,
 }));
+vi.mock('../../container-runner.js', async (original) => {
+  const actual = await original<typeof import('../../container-runner.js')>();
+  return {
+    ...actual,
+    isContainerRunning: (sessionId: string) =>
+      runnerHooks.running.has(sessionId) || actual.isContainerRunning(sessionId),
+    getContainerConfigReadAtMs: (sessionId: string) =>
+      runnerHooks.configReadAt.get(sessionId) ?? actual.getContainerConfigReadAtMs(sessionId),
+    getSpawningConfigReadAtMs: (sessionId: string) =>
+      runnerHooks.spawningReadAt.get(sessionId) ?? actual.getSpawningConfigReadAtMs(sessionId),
+    isAdoptionPending: (sessionId: string) =>
+      runnerHooks.pendingAdoption.has(sessionId) || actual.isAdoptionPending(sessionId),
+    killContainer: (sessionId: string, reason: string, onExit?: () => void) => {
+      if (runnerHooks.running.has(sessionId)) {
+        runnerHooks.killed.push({ sessionId, reason, onExit });
+        runnerHooks.running.delete(sessionId);
+        onExit?.();
+        return true;
+      }
+      return actual.killContainer(sessionId, reason, onExit);
+    },
+  };
+});
 
 import { answeredGuard } from '../../cli/delivery-action.js';
 import { getContainerConfig, updateContainerConfigJson } from '../../db/container-configs.js';
@@ -34,7 +64,8 @@ import {
   registerDeliveryAction,
   setDeliveryAdapter,
 } from '../../delivery.js';
-import { inboundDbPath } from '../../mailbox/sqlite/paths.js';
+import { inboundDbPath, outboundDbPath } from '../../mailbox/sqlite/paths.js';
+import { initSessionFolder } from '../../session-manager.js';
 import type { Session } from '../../types.js';
 import { toolDefinitionHash } from '../gws-ea-connections/canonical.js';
 import { ConnectionOperations } from '../gws-ea-connections/operations.js';
@@ -57,12 +88,14 @@ import '../gws-ea-profile/index.js';
 import { activateJobAgent, createJobAgent } from './jobs.js';
 import {
   activateJobAppGrant,
+  flushPendingJobRestarts,
   getActiveJobAppGrant,
   listActiveJobAppGrants,
   listJobsNeedingGatewayCleanup,
   listPendingJobRestarts,
   reconcileActiveJobAppGrantsWithStore,
   reconcileJobGateway,
+  restartIdleJobSessions,
   revokeJobAppGrant,
 } from './job-app-grants.js';
 import {
@@ -1436,6 +1469,100 @@ describe('principal approval lifecycle and relay enforcement', () => {
       expect(parsedFrame?.data && 'result' in parsedFrame.data).toBe(false);
     } finally {
       await timedRelay.drain(500);
+    }
+  });
+
+  it('kills adopted busy containers immediately after legacy migration, retains pending restarts during deferred adoption, and timestamps applied_at after config write', async () => {
+    try {
+      const { agentGroupId: jobId, session: jobSession } = await seedJob('chat-restart-edge', 'Restart Edge');
+
+      // 1. Legacy migration row (`immediate = 1`) kills an adopted container (`configReadAt` undefined)
+      // even when a turn is actively running in its mailbox, and clears the row once exited.
+      const now = new Date().toISOString();
+      await getDb().run(
+        `INSERT INTO gws_ea_job_pending_restarts (agent_group_id, applied_at, immediate)
+         VALUES (?, ?, 1)
+         ON CONFLICT(agent_group_id) DO UPDATE SET applied_at = excluded.applied_at, immediate = 1`,
+        jobId,
+        now,
+      );
+      initSessionFolder(jobSession.agent_group_id, jobSession.id);
+      const out = new Database(outboundDbPath(jobSession.agent_group_id, jobSession.id));
+      try {
+        out
+          .prepare(
+            `INSERT INTO processing_ack (message_id, status, status_changed) VALUES (?, ?, ?)
+             ON CONFLICT(message_id) DO UPDATE SET status = excluded.status`,
+          )
+          .run('msg-busy-adopted', 'processing', now);
+      } finally {
+        out.close();
+      }
+      runnerHooks.running.add(jobSession.id);
+      await flushPendingJobRestarts();
+      expect(runnerHooks.killed.map((k) => k.sessionId)).toContain(jobSession.id);
+
+      // Next sweep after container exits clears the pending row.
+      await flushPendingJobRestarts();
+      expect(await listPendingJobRestarts()).not.toContain(jobId);
+
+      // 2. Deferred startup adoption retains the durable pending-restart row (never clears prematurely).
+      await getDb().run(
+        `INSERT INTO gws_ea_job_pending_restarts (agent_group_id, applied_at, immediate)
+         VALUES (?, ?, 0)
+         ON CONFLICT(agent_group_id) DO UPDATE SET applied_at = excluded.applied_at, immediate = 0`,
+        jobId,
+        new Date().toISOString(),
+      );
+      runnerHooks.pendingAdoption.add(jobSession.id);
+      await restartIdleJobSessions(jobId);
+      expect(await listPendingJobRestarts()).toContain(jobId);
+
+      // Once adoption settles (and no running container is behind), the row clears.
+      runnerHooks.pendingAdoption.delete(jobSession.id);
+      await restartIdleJobSessions(jobId);
+      expect(await listPendingJobRestarts()).not.toContain(jobId);
+
+      // 3. `applied_at` is captured AFTER `syncChatMcpServers` updates config, so a session starting
+      // with a pre-update config read keeps the pending restart row alive.
+      const fake = new FakeMcpApp({
+        appUrl: GITHUB_URL,
+        issuer: 'https://api.githubcopilot.com',
+        tools: [ISSUE_READ],
+      });
+      endpoints.use(fake.handle);
+      const app = await connectGitHubApp(fake);
+      await relay.pinApp(app.id);
+
+      const preUpdateReadMs = Date.now();
+      runnerHooks.spawningReadAt.set(jobSession.id, preUpdateReadMs);
+      await activateJobAppGrant({
+        agentGroupId: jobId,
+        appId: app.id,
+        serverKey: app.serverKey,
+        catalogId: 'github',
+        messagingGroupId: 'chat-restart-edge',
+        grantGeneration: 1,
+        approvalId: 'appr-spawn-race',
+        approvedByUserId: 'gchat:users/principal',
+        tools: ['issue_read'],
+        scope: { repos: [{ owner: 'acme', repo: 'widget' }], projects: [] },
+        toolHashes: { issue_read: toolDefinitionHash(ISSUE_READ) },
+      });
+      const pendingRow = await getDb().get<{ applied_at: string }>(
+        'SELECT applied_at FROM gws_ea_job_pending_restarts WHERE agent_group_id = ?',
+        jobId,
+      );
+      const cfg = await getContainerConfig(jobId);
+      expect(pendingRow).toBeDefined();
+      expect(Date.parse(pendingRow!.applied_at)).toBeGreaterThanOrEqual(Date.parse(cfg!.updated_at));
+      expect(Date.parse(pendingRow!.applied_at)).toBeGreaterThanOrEqual(preUpdateReadMs);
+    } finally {
+      runnerHooks.running.clear();
+      runnerHooks.configReadAt.clear();
+      runnerHooks.spawningReadAt.clear();
+      runnerHooks.pendingAdoption.clear();
+      runnerHooks.killed.length = 0;
     }
   });
 });
