@@ -143,36 +143,52 @@ async function oauthFrom(
   };
 }
 
-async function signInDiscovery(run: () => Promise<ProbeOutcome>): Promise<ProbeOutcome> {
+async function signInDiscovery(
+  run: () => Promise<ProbeOutcome>,
+  fallbackOnFailure?: ProbeOutcome,
+): Promise<ProbeOutcome> {
   try {
     return await run();
   } catch (error) {
-    if (error instanceof ConnectionOAuthError)
+    if (error instanceof ConnectionOAuthError) {
+      if (fallbackOnFailure) return fallbackOnFailure;
       return { status: error.code === 'unreachable' ? 'unreachable' : 'unsupported' };
+    }
     throw error;
   }
 }
 
-function unauthorized(appUrl: string, response: Response, options: ConnectionOAuthOptions): Promise<ProbeOutcome> {
-  const { resourceMetadataUrl, scope } = extractWWWAuthenticateParams(response);
-  return signInDiscovery(async () => {
-    const resource = await readProtectedResource(appUrl, { ...options, metadataUrl: resourceMetadataUrl });
-    if (!resource) return { status: 'ok', method: { kind: 'token' }, advertisedName: undefined };
-    return oauthFrom(resource, scope, options);
-  });
+export interface ProbeAppOptions extends ConnectionOAuthOptions {
+  readonly headers?: Readonly<Record<string, string>>;
+  /**
+   * When the MCP endpoint itself answered 401 (reachable) and only OAuth discovery failed or was transiently
+   * unavailable, fall back to pasted-token auth instead of refusing the probe.
+   */
+  readonly fallbackToTokenOnDiscoveryFailure?: boolean;
 }
 
-function unanswered(appUrl: string, observed: Observed, options: ConnectionOAuthOptions): Promise<ProbeOutcome> {
+function unauthorized(appUrl: string, response: Response, options: ProbeAppOptions): Promise<ProbeOutcome> {
+  const { resourceMetadataUrl, scope } = extractWWWAuthenticateParams(response);
+  return signInDiscovery(
+    async () => {
+      const resource = await readProtectedResource(appUrl, { ...options, metadataUrl: resourceMetadataUrl });
+      if (!resource) return { status: 'ok', method: { kind: 'token' }, advertisedName: undefined };
+      return oauthFrom(resource, scope, options);
+    },
+    options.fallbackToTokenOnDiscoveryFailure
+      ? { status: 'ok', method: { kind: 'token' }, advertisedName: undefined }
+      : undefined,
+  );
+}
+
+function unanswered(appUrl: string, observed: Observed, options: ProbeAppOptions): Promise<ProbeOutcome> {
   if (observed.egressError) return Promise.resolve({ status: 'unreachable' });
   if (observed.unauthorized) return unauthorized(appUrl, observed.unauthorized, options);
   return Promise.resolve({ status: transientStatus(observed.status) ? 'unreachable' : 'unsupported' });
 }
 
 /** Connects to an admitted URL without credentials, then reads the sign-in the server describes. */
-export async function probeApp(
-  appUrl: string,
-  options: ConnectionOAuthOptions & { readonly headers?: Readonly<Record<string, string>> } = {},
-): Promise<ProbeOutcome> {
+export async function probeApp(appUrl: string, options: ProbeAppOptions = {}): Promise<ProbeOutcome> {
   const scoped = { ...options, fetches: options.fetches ?? connectionFetches() };
   const connected = await exchange(appUrl, scoped.fetches.direct, undefined, options.headers, async (client) => {
     const modern = client.getProtocolEra() === 'modern';

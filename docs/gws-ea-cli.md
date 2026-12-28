@@ -303,7 +303,9 @@ App / OAuth app registered by the operator; `--client-secret-file` is required
 and must be an owner-only file under the operator config root. Install and
 `show github` list each assistant's callback URL,
 `https://<assistant hostname>/connections/callback/api.githubcopilot.com`: add
-each one to the GitHub app. Disconnecting a non-expiring GitHub token removes it
+each one to the GitHub app (GitHub allows at most 10 callback URLs per app, so
+deployments with more than 10 distinct assistant hostnames cannot all share one
+app and can use pasted PAT connections or separate apps instead). Disconnecting a non-expiring GitHub token removes it
 locally (revoke it in GitHub settings if you also want to invalidate the token
 upstream). Uninstalling `github` cancels pending operator OAuth sign-ins and
 disconnects operator-OAuth GitHub apps while leaving personal-access-token

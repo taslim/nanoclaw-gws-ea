@@ -526,14 +526,12 @@ export class ConnectionOperations {
       host: admission.host,
       url: appUrl,
     });
-    const probe = await probeApp(appUrl, this.probeOptionsFor(entry));
-    if (probe.status !== 'ok') {
-      // A dual-auth catalog entry (e.g. GitHub) still supports pasted PATs even if OAuth metadata discovery fails.
-      if (!entry?.supportsPastedToken || probe.status === 'unreachable') {
-        return { status: 'refused', reason: probe.status };
-      }
-    }
-    const method = probe.status === 'ok' ? probe.method : { kind: 'token' as const };
+    const probe = await probeApp(appUrl, {
+      ...this.probeOptionsFor(entry),
+      fallbackToTokenOnDiscoveryFailure: entry?.supportsPastedToken === true,
+    });
+    if (probe.status !== 'ok') return { status: 'refused', reason: probe.status };
+    const { method } = probe;
     const initialAuth: 'none' | 'oauth' | 'token' = entry?.supportsPastedToken ? 'token' : method.kind;
     let client: ClientRegistration | undefined;
     let usesDocument = false;

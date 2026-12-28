@@ -407,6 +407,17 @@ describe('other catalog approval contracts', () => {
       title: 'Merge GitHub pull request #7?',
       lines: ['Repository · "haanta/tracker"', 'Pull request · #7', 'Method · "squash"', 'Head SHA · "abc123"'],
     });
+    // `sha` is ignored by the GitHub MCP merge handler (only `expectedHeadSha` is enforced), so it falls back instead
+    // of displaying a misleading Head SHA guard.
+    expect(
+      catalogCard(
+        'github',
+        'merge_pull_request',
+        { owner: 'haanta', repo: 'tracker', pullNumber: 7, sha: 'abc123' },
+        [],
+        now,
+      ),
+    ).toEqual({ kind: 'fallback', reason: 'arguments' });
     expect(
       catalogCard(
         'github',

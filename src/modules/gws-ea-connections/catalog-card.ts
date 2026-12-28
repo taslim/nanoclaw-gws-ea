@@ -393,6 +393,8 @@ function github(tool: string, args: Record<string, unknown>): CatalogCard {
       return { kind: 'full', title: 'Open this GitHub pull request?', lines };
     }
     case 'merge_pull_request': {
+      // GitHub's merge_pull_request handler enforces only `expectedHeadSha` (not `sha`); reject `sha` so the card
+      // falls back to raw arguments instead of implying an unenforced merge guard.
       if (
         !hasOnly(args, [
           'owner',
@@ -401,7 +403,6 @@ function github(tool: string, args: Record<string, unknown>): CatalogCard {
           'merge_method',
           'commit_title',
           'commit_message',
-          'sha',
           'expectedHeadSha',
         ])
       )
@@ -411,7 +412,6 @@ function github(tool: string, args: Record<string, unknown>): CatalogCard {
       const mergeMethod = optionalDisplayText(args.merge_method);
       const commitTitle = optionalDisplayText(args.commit_title);
       const commitMessage = optionalDisplayText(args.commit_message);
-      const sha = optionalDisplayText(args.sha);
       const expectedHeadSha = optionalDisplayText(args.expectedHeadSha);
       if (
         !repoLine ||
@@ -419,7 +419,6 @@ function github(tool: string, args: Record<string, unknown>): CatalogCard {
         mergeMethod === null ||
         commitTitle === null ||
         commitMessage === null ||
-        sha === null ||
         expectedHeadSha === null
       )
         return changed;
@@ -427,7 +426,6 @@ function github(tool: string, args: Record<string, unknown>): CatalogCard {
       if (mergeMethod !== undefined) lines.push(`Method · ${quoteForCard(mergeMethod)}`);
       if (commitTitle !== undefined) lines.push(`Commit · ${quoteForCard(commitTitle)}`);
       if (commitMessage !== undefined) lines.push(`Message · ${quoteForCard(commitMessage)}`);
-      if (sha !== undefined) lines.push(`Head SHA · ${quoteForCard(sha)}`);
       if (expectedHeadSha !== undefined) lines.push(`Head SHA · ${quoteForCard(expectedHeadSha)}`);
       return { kind: 'full', title: `Merge GitHub pull request #${pullNumber}?`, lines };
     }

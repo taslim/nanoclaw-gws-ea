@@ -2503,5 +2503,70 @@ describe('catalog rules at the relay', () => {
       await expect(relay.pinApp(created.id)).rejects.toThrow();
       expect((await store.get(created.id)).status).toBe('needs_reconnecting');
     });
+
+    it('enforces catalog floorTools on pre-existing sorter-owned just_do labels at dispatch and on re-pin', async () => {
+      const fake = new FakeMcpApp({
+        appUrl: GITHUB_URL,
+        issuer: 'https://github.com/login/oauth',
+        tools: [
+          {
+            name: 'push_files',
+            description: 'Push files to a repository branch',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                owner: { type: 'string' },
+                repo: { type: 'string' },
+                branch: { type: 'string' },
+                message: { type: 'string' },
+              },
+            },
+          },
+        ],
+      });
+      fake.accessTokens.add('ghp_floor_sentinel');
+      endpoints.use(fake.handle);
+
+      const created = await store.create({
+        name: 'GitHub',
+        url: GITHUB_URL,
+        auth: 'token',
+        catalogId: 'github',
+      });
+      const { app } = await store.connect(created.id, created.version, { kind: 'token', token: 'ghp_floor_sentinel' });
+      await relay.pinApp(app.id);
+
+      // Simulate a pre-upgrade sorter-owned `just_do` label on `push_files`.
+      const pinnedTool = (await store.listTools(app.id))[0]!;
+      await store.applyToolLabels(app.id, [
+        {
+          name: 'push_files',
+          definitionHash: pinnedTool.definitionHash,
+          label: 'just_do',
+          source: 'sorter',
+          reason: 'Pre-upgrade sorter label',
+        },
+      ]);
+      expect((await store.listTools(app.id))[0]?.label).toBe('just_do');
+
+      // Even before a re-pin, dispatch must hold `push_files` for approval rather than invoking it directly.
+      const held = await relay.callTool({
+        serverKey: app.serverKey,
+        toolName: 'push_files',
+        args: { owner: 'acme', repo: 'widget', branch: 'main', message: 'test' },
+        session,
+        requestId: 'req-gh-push-floor',
+      });
+      expect(held).toMatchObject({ status: 'held' });
+      expect(fake.toolCalls).toEqual([]);
+
+      // Re-pinning also upgrades the persisted sorter-owned label back to `ask_first` with source `'floor'`.
+      await relay.pinApp(app.id);
+      expect((await store.listTools(app.id))[0]).toMatchObject({
+        name: 'push_files',
+        label: 'ask_first',
+        labelSource: 'floor',
+      });
+    });
   });
 });
