@@ -9,7 +9,12 @@
 import { isDeepStrictEqual } from 'node:util';
 import { MCP_SERVERS_CAPABILITY, parseStoredCapabilities } from '../../capabilities.js';
 import { forbidden } from '../../cli/delivery-action.js';
-import { isContainerRunning, killContainer } from '../../container-runner.js';
+import {
+  getContainerConfigReadAtMs,
+  getSpawningConfigReadAtMs,
+  isContainerRunning,
+  killContainer,
+} from '../../container-runner.js';
 import { getDb } from '../../db/connection.js';
 import type { DbDriver } from '../../db/driver.js';
 import { getContainerConfig, updateContainerConfigJson } from '../../db/container-configs.js';
@@ -280,7 +285,9 @@ export async function reconcileActiveJobAppGrantsWithStore(store: ConnectionsSto
       valid = false;
     }
     if (!valid) {
-      const changed = await revokeJobAppGrant(grant.agentGroupId, grant.appId, 'app_state_changed', 'invalidated');
+      const changed = await revokeJobAppGrant(grant.agentGroupId, grant.appId, 'app_state_changed', 'invalidated', {
+        expectedRevision: grant.grantRevision,
+      });
       if (changed) invalidated += 1;
     }
   }
@@ -334,31 +341,68 @@ async function syncJobCapabilitiesForAppGrants(agentGroupId: string, hasAppGrant
   await updateContainerConfigJson(agentGroupId, 'capabilities', next);
 }
 
-const pendingJobRestarts = new Set<string>();
+async function hasPendingRestartsTable(): Promise<boolean> {
+  return getDb().hasTable('gws_ea_job_pending_restarts');
+}
+
+async function markJobPendingRestart(agentGroupId: string, appliedAt = new Date().toISOString()): Promise<void> {
+  if (!(await hasPendingRestartsTable())) return;
+  await getDb().run(
+    `INSERT INTO gws_ea_job_pending_restarts (agent_group_id, applied_at)
+     VALUES (?, ?)
+     ON CONFLICT(agent_group_id) DO UPDATE SET applied_at = excluded.applied_at`,
+    agentGroupId,
+    appliedAt,
+  );
+}
+
+async function clearJobPendingRestart(agentGroupId: string, appliedAt: string): Promise<void> {
+  if (!(await hasPendingRestartsTable())) return;
+  await getDb().run(
+    'DELETE FROM gws_ea_job_pending_restarts WHERE agent_group_id = ? AND applied_at = ?',
+    agentGroupId,
+    appliedAt,
+  );
+}
+
+/** Sessions whose container this module has stopped and that have not exited yet. */
+const stoppingJobSessions = new Set<string>();
 let restartRetryTimer: NodeJS.Timeout | undefined;
 const RESTART_RETRY_MS = 5_000;
 
+function readBefore(sessionId: string, appliedAtMs: number): boolean {
+  const readAt = getContainerConfigReadAtMs(sessionId);
+  return readAt === undefined || readAt <= appliedAtMs;
+}
+
+function startingBefore(sessionId: string, appliedAtMs: number): boolean {
+  const readAt = getSpawningConfigReadAtMs(sessionId);
+  return readAt !== undefined && readAt <= appliedAtMs;
+}
+
 function schedulePendingJobRestarts(): void {
-  if (restartRetryTimer !== undefined || pendingJobRestarts.size === 0) return;
+  if (restartRetryTimer !== undefined) return;
   restartRetryTimer = setTimeout(() => {
     restartRetryTimer = undefined;
-    void flushPendingJobRestarts()
-      .catch((err: unknown) => {
-        log.warn('Pending job session restart sweep failed', { err });
-      })
-      .finally(() => {
-        if (pendingJobRestarts.size > 0) schedulePendingJobRestarts();
-      });
+    void flushPendingJobRestarts().catch((err: unknown) => {
+      log.warn('Pending job session restart sweep failed', { err });
+      schedulePendingJobRestarts();
+    });
   }, RESTART_RETRY_MS);
   restartRetryTimer.unref();
 }
 
-export function listPendingJobRestarts(): readonly string[] {
-  return [...pendingJobRestarts];
+export async function listPendingJobRestarts(): Promise<readonly string[]> {
+  if (!(await hasPendingRestartsTable())) return [];
+  const rows = await getDb().all<{ agent_group_id: string }>(
+    'SELECT agent_group_id FROM gws_ea_job_pending_restarts ORDER BY agent_group_id',
+  );
+  return rows.map((row) => row.agent_group_id);
 }
 
 export async function flushPendingJobRestarts(): Promise<void> {
-  for (const agentGroupId of [...pendingJobRestarts]) {
+  const pending = await listPendingJobRestarts();
+  for (const agentGroupId of pending) {
     try {
       await restartIdleJobSessions(agentGroupId);
       // eslint-disable-next-line no-catch-all/no-catch-all -- isolate per-job restart failures so peer jobs and gateway cleanup continue; failed entries stay queued.
@@ -366,28 +410,51 @@ export async function flushPendingJobRestarts(): Promise<void> {
       log.warn('Pending job session restart sweep failed', { agentGroupId, err });
     }
   }
-  if (pendingJobRestarts.size > 0) schedulePendingJobRestarts();
+  if ((await listPendingJobRestarts()).length > 0) schedulePendingJobRestarts();
 }
 
 /**
- * Stops idle containers of a job agent after a grant change so the next turn
- * mounts the updated `mcp_servers` configuration without interrupting an active turn.
- * If any session is mid-turn or lookup fails, keeps a deferred retry queued until a pass succeeds.
+ * Stops idle containers of a job agent whose configuration predates the latest
+ * durable grant/migration change (including adopted containers with unknown read
+ * times) so the next turn mounts the updated `mcp_servers` without interrupting an
+ * active turn. Keeps the durable pending-restart row until no running or starting
+ * session remains behind `applied_at`.
  */
 export async function restartIdleJobSessions(agentGroupId: string): Promise<void> {
-  // Queue before the first rejecting await so a failed lookup/mailbox read still retries.
-  pendingJobRestarts.add(agentGroupId);
+  if (!(await hasPendingRestartsTable())) return;
+  const pendingRow = await getDb().get<{ applied_at: string }>(
+    'SELECT applied_at FROM gws_ea_job_pending_restarts WHERE agent_group_id = ?',
+    agentGroupId,
+  );
+  if (!pendingRow) return;
+  const appliedAt = pendingRow.applied_at;
+  const appliedAtMs = Date.parse(appliedAt);
   schedulePendingJobRestarts();
+
   const sessions = await getSessionsByAgentGroup(agentGroupId);
-  let hasBusySession = false;
-  for (const session of sessions) {
-    if (!isContainerRunning(session.id)) continue;
+  const behind = sessions.filter((session) => isContainerRunning(session.id) && readBefore(session.id, appliedAtMs));
+  const hasStartingBehind = sessions.some((session) => startingBefore(session.id, appliedAtMs));
+  if (behind.length === 0) {
+    if (hasStartingBehind) {
+      schedulePendingJobRestarts();
+      return;
+    }
+    await clearJobPendingRestart(agentGroupId, appliedAt);
+    return;
+  }
+
+  let hasPendingSession = hasStartingBehind;
+  for (const session of behind) {
+    if (stoppingJobSessions.has(session.id)) {
+      hasPendingSession = true;
+      continue;
+    }
     const state = (await withExistingMailboxSession(session.agent_group_id, session.id, (mailbox) => ({
       turnRunning: mailbox.getProcessingClaims().length > 0,
       due: mailbox.countDueMessages() > 0,
     }))) ?? { turnRunning: false, due: false };
     if (state.turnRunning) {
-      hasBusySession = true;
+      hasPendingSession = true;
       continue;
     }
     const intent = (value: 'respawn_after_stop' | null): Promise<void> =>
@@ -399,21 +466,31 @@ export async function restartIdleJobSessions(agentGroupId: string): Promise<void
       if (state.due) await intent(null);
       continue;
     }
+    if (!readBefore(session.id, appliedAtMs)) {
+      if (state.due) await intent(null);
+      continue;
+    }
+    stoppingJobSessions.add(session.id);
+    hasPendingSession = true;
     killContainer(session.id, 'job-app-grant-changed', () => {
-      if (!state.due) return;
-      void (async () => {
-        const current = await getSession(session.id);
-        if (current) await requestWake(current, 'container-restart');
-        await intent(null);
-      })().catch((err: unknown) => {
-        log.warn('Job container did not come back after an app grant change', { sessionId: session.id, err });
-      });
+      stoppingJobSessions.delete(session.id);
+      if (state.due) {
+        void (async () => {
+          const current = await getSession(session.id);
+          if (current) await requestWake(current, 'container-restart');
+          await intent(null);
+        })().catch((err: unknown) => {
+          log.warn('Job container did not come back after an app grant change', { sessionId: session.id, err });
+        });
+      }
+      schedulePendingJobRestarts();
     });
   }
-  if (hasBusySession) {
+
+  if (hasPendingSession) {
     schedulePendingJobRestarts();
   } else {
-    pendingJobRestarts.delete(agentGroupId);
+    await clearJobPendingRestart(agentGroupId, appliedAt);
   }
 }
 
@@ -509,6 +586,7 @@ export async function activateJobAppGrant(input: UpsertJobAppGrantInput): Promis
     );
     const expected = await syncChatMcpServers(input.agentGroupId, 'job');
     await syncJobCapabilitiesForAppGrants(input.agentGroupId, Object.keys(expected).length > 0);
+    await markJobPendingRestart(input.agentGroupId, now);
     const row = await getDb().get<StoredJobAppGrantRow>(
       'SELECT * FROM gws_ea_job_app_grants WHERE agent_group_id = ? AND app_id = ?',
       input.agentGroupId,
@@ -526,24 +604,40 @@ export async function revokeJobAppGrant(
   appId: string,
   reason: string,
   targetState: 'revoked' | 'invalidated' = 'revoked',
+  options?: { readonly expectedRevision?: number },
 ): Promise<boolean> {
   if (!(await hasJobAppGrantsTable())) return false;
   const now = new Date().toISOString();
   const changed = await getDb().transaction(async () => {
-    const result = await getDb().run(
-      `UPDATE gws_ea_job_app_grants
-       SET state = ?, grant_revision = grant_revision + 1, updated_at = ?, revoked_at = ?, revocation_reason = ?
-       WHERE agent_group_id = ? AND app_id = ? AND state = 'active'`,
-      targetState,
-      now,
-      now,
-      reason,
-      agentGroupId,
-      appId,
-    );
+    const result =
+      options?.expectedRevision === undefined
+        ? await getDb().run(
+            `UPDATE gws_ea_job_app_grants
+             SET state = ?, grant_revision = grant_revision + 1, updated_at = ?, revoked_at = ?, revocation_reason = ?
+             WHERE agent_group_id = ? AND app_id = ? AND state = 'active'`,
+            targetState,
+            now,
+            now,
+            reason,
+            agentGroupId,
+            appId,
+          )
+        : await getDb().run(
+            `UPDATE gws_ea_job_app_grants
+             SET state = ?, grant_revision = grant_revision + 1, updated_at = ?, revoked_at = ?, revocation_reason = ?
+             WHERE agent_group_id = ? AND app_id = ? AND state = 'active' AND grant_revision = ?`,
+            targetState,
+            now,
+            now,
+            reason,
+            agentGroupId,
+            appId,
+            options.expectedRevision,
+          );
     if (result.changes === 0) return false;
     const expected = await syncChatMcpServers(agentGroupId, 'job');
     await syncJobCapabilitiesForAppGrants(agentGroupId, Object.keys(expected).length > 0);
+    await markJobPendingRestart(agentGroupId, now);
     return true;
   });
   if (changed) await restartIdleJobSessions(agentGroupId);
@@ -601,11 +695,17 @@ export async function invalidateJobAppGrantsForApp(
     for (const agentGroupId of groups) {
       const expected = await syncChatMcpServers(agentGroupId, 'job');
       await syncJobCapabilitiesForAppGrants(agentGroupId, Object.keys(expected).length > 0);
+      await markJobPendingRestart(agentGroupId, now);
     }
     return groups;
   });
   for (const agentGroupId of affectedGroups) {
-    await restartIdleJobSessions(agentGroupId);
+    try {
+      await restartIdleJobSessions(agentGroupId);
+      // eslint-disable-next-line no-catch-all/no-catch-all -- isolate per-job restart failures so peer jobs still get a restart attempt; durable pending-restart rows keep retries.
+    } catch (err) {
+      log.warn('Pending job session restart sweep failed', { agentGroupId, err });
+    }
   }
   return affectedGroups.length;
 }
@@ -647,12 +747,18 @@ export async function invalidateDriftedJobAppGrantsForApp(
       if (result.changes === 0) continue;
       const expected = await syncChatMcpServers(grant.agentGroupId, 'job');
       await syncJobCapabilitiesForAppGrants(grant.agentGroupId, Object.keys(expected).length > 0);
+      await markJobPendingRestart(grant.agentGroupId, now);
       driftedGrants.push(grant);
     }
     return driftedGrants;
   });
   for (const grant of invalidated) {
-    await restartIdleJobSessions(grant.agentGroupId);
+    try {
+      await restartIdleJobSessions(grant.agentGroupId);
+      // eslint-disable-next-line no-catch-all/no-catch-all -- isolate per-job restart failures so peer jobs still get a restart attempt; durable pending-restart rows keep retries.
+    } catch (err) {
+      log.warn('Pending job session restart sweep failed', { agentGroupId: grant.agentGroupId, err });
+    }
   }
   return invalidated;
 }

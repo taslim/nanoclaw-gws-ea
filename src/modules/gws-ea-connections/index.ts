@@ -323,7 +323,7 @@ export async function ensureAppRelayStarted(): Promise<AppRelay | undefined> {
 registerWebMount(connectionsWebMount);
 registerWebMount(clientDocumentsWebMount);
 registerAppActions();
-registerRelayAction({ relay: ensureAppRelayStarted });
+registerRelayAction({ relay: ensureAppRelayStarted, store: () => getConnectionsStore() });
 registerContainerEnv('gws-ea-connections:spawn-refresh', ({ agentGroupId }) => {
   if (agentGroupId === knownMainAgentGroupId()) {
     void getAppRelay()?.refreshPinnedApps();

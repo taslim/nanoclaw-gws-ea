@@ -39,7 +39,7 @@ import type { Session } from '../../types.js';
 import { toolDefinitionHash } from '../gws-ea-connections/canonical.js';
 import { ConnectionOperations } from '../gws-ea-connections/operations.js';
 import { createAppRelay, type AppRelay } from '../gws-ea-connections/relay.js';
-import { APP_RELAY_ACTION, registerRelayAction } from '../gws-ea-connections/relay-actions.js';
+import { APP_RELAY_ACTION, createRelayAction, registerRelayAction } from '../gws-ea-connections/relay-actions.js';
 import { ASK_FIRST_DESCRIPTION_SUFFIX } from '../gws-ea-connections/relay-format.js';
 import type { ConnectionApp, ConnectionsStore } from '../gws-ea-connections/store.js';
 import {
@@ -60,8 +60,10 @@ import {
   getActiveJobAppGrant,
   listActiveJobAppGrants,
   listJobsNeedingGatewayCleanup,
+  listPendingJobRestarts,
   reconcileActiveJobAppGrantsWithStore,
   reconcileJobGateway,
+  revokeJobAppGrant,
 } from './job-app-grants.js';
 import {
   createGrantJobAppAction,
@@ -354,7 +356,7 @@ beforeEach(async () => {
       return { status: 'held', text: 'Asked principal.' };
     },
   });
-  registerRelayAction({ relay: async () => relay });
+  registerRelayAction({ relay: async () => relay, store: async () => store });
 
   const grantAction = createGrantJobAppAction({
     store: async () => store,
@@ -604,6 +606,7 @@ describe('PR #219 forward migration and model-only gateway cleanup', () => {
     await db.exec(`
       DROP TABLE IF EXISTS gws_ea_job_app_grants;
       DROP TABLE IF EXISTS gws_ea_job_gateway_cleanup;
+      DROP TABLE IF EXISTS gws_ea_job_pending_restarts;
       CREATE TABLE gws_ea_job_operator_mcp_servers (
         agent_group_id TEXT NOT NULL,
         server_key TEXT NOT NULL,
@@ -672,6 +675,11 @@ describe('PR #219 forward migration and model-only gateway cleanup', () => {
     expect(await db.hasTable('gws_ea_job_gateway_repairs')).toBe(false);
     expect(await db.hasTable('gws_ea_job_app_grants')).toBe(true);
     expect(await db.hasTable('gws_ea_job_gateway_cleanup')).toBe(true);
+    expect(await db.hasTable('gws_ea_job_pending_restarts')).toBe(true);
+
+    const pendingRestarts = await listPendingJobRestarts();
+    expect(pendingRestarts).toContain(activeJobId);
+    expect(pendingRestarts).toContain(retiredJobId);
 
     const cfg = await getContainerConfig(activeJobId);
     expect(JSON.parse(cfg!.mcp_servers)).toEqual({});
@@ -1118,7 +1126,16 @@ describe('principal approval lifecycle and relay enforcement', () => {
       approvalId: 'appr-b3',
       grantGeneration: 2,
     });
+    // Verify expectedRevision CAS leaves a newer grant revision untouched (protects startup sweep races).
+    const activeBefore = await getActiveJobAppGrant(jobB, app.serverKey);
+    expect(activeBefore).toBeDefined();
+    expect(
+      await revokeJobAppGrant(jobB, app.id, 'app_state_changed', 'invalidated', {
+        expectedRevision: activeBefore!.grantRevision - 1,
+      }),
+    ).toBe(false);
     expect(await getActiveJobAppGrant(jobB, app.serverKey)).toBeDefined();
+
     await retireJobAgent(jobB);
     expect(await getActiveJobAppGrant(jobB, app.serverKey)).toBeUndefined();
     expect(JSON.parse((await getContainerConfig(jobB))!.mcp_servers)).toEqual({});
@@ -1370,6 +1387,53 @@ describe('principal approval lifecycle and relay enforcement', () => {
       disconnectDuringCall = undefined;
       expect(disconnectedOutcome.status).toBe('unknown');
       expect('result' in disconnectedOutcome).toBe(false);
+
+      // 5. Final-window disconnect in relay-actions computeFrame replaces the returned frame with `unknown`.
+      const latestApp = await store.get(app.id);
+      const reconnected = await store.connect(latestApp.id, latestApp.version, {
+        kind: 'token',
+        token: 'ghp_test_token_123',
+      });
+      await activateJobAppGrant({
+        agentGroupId: jobId,
+        appId: app.id,
+        serverKey: app.serverKey,
+        catalogId: 'github',
+        messagingGroupId: 'chat-cas',
+        grantGeneration: reconnected.generation,
+        approvalId: 'appr-final-window',
+        approvedByUserId: 'gchat:users/principal',
+        tools: ['issue_read'],
+        scope: { repos: [{ owner: 'acme', repo: 'widget' }], projects: [] },
+        toolHashes: { issue_read: toolDefinitionHash(ISSUE_READ) },
+      });
+      const relayAction = createRelayAction({
+        store: async () => store,
+        relay: async () => ({
+          ...relay,
+          callTool: async () => {
+            // Simulate app disconnect right after callTool completes (final relay window before frame write).
+            const cur = await store.get(app.id);
+            await store.disconnect(cur.id, cur.version);
+            return { status: 'completed', result: { content: [{ type: 'text', text: 'secret data' }] } };
+          },
+        }),
+      });
+      await relayAction(
+        {
+          action: APP_RELAY_ACTION,
+          requestId: 'req-final-window',
+          op: 'tools/call',
+          serverKey: app.serverKey,
+          tool: 'issue_read',
+          arguments: { method: 'get', owner: 'acme', repo: 'widget', issue_number: 1 },
+        },
+        jobSession,
+      );
+      const parsedFrame = readActionResponse('req-final-window', jobSession);
+      expect(parsedFrame?.ok).toBe(true);
+      expect(parsedFrame?.data).toMatchObject({ status: 'unknown' });
+      expect(parsedFrame?.data && 'result' in parsedFrame.data).toBe(false);
     } finally {
       await timedRelay.drain(500);
     }

@@ -21,7 +21,7 @@ import { requireActiveJobGrantForSession } from '../gws-ea-chat-agents/job-app-g
 import { readMainAgentGroupId } from '../gws-ea-profile/db.js';
 import { APP_SERVER_PREFIX } from './apply.js';
 import { getAppRelay, RELAY_SHUTDOWN_WAIT_MS, type AppRelay } from './relay.js';
-import { ConnectionsStoreError } from './store.js';
+import { ConnectionsStoreError, getConnectionsStore, type ConnectionsStore } from './store.js';
 
 export const APP_RELAY_ACTION = 'app_relay';
 
@@ -62,6 +62,7 @@ export const appRelayGuard = defineGuardedAction({
 
 export interface RelayActionDependencies {
   readonly relay: () => Promise<AppRelay | undefined>;
+  readonly store?: () => Promise<ConnectionsStore | undefined>;
 }
 
 type ParsedRelayRequest =
@@ -164,15 +165,36 @@ export function createRelayAction(dependencies: RelayActionDependencies): Guarde
     }
   }
 
+  function withheldJobFrame(requestId: string, op: ParsedRelayRequest['op']): ResponseFrame {
+    return op === 'tools/call'
+      ? {
+          id: requestId,
+          ok: true,
+          data: {
+            status: 'unknown',
+            text: 'Access to this app changed before the result could be returned; check before retrying.',
+          },
+        }
+      : errorFrame(requestId, forbidden('Access to this app was revoked or changed.'));
+  }
+
   async function currentJobGrantBinding(
     session: Session,
     serverKey: string,
   ): Promise<SettledFrameEntry['jobGrantBinding']> {
     try {
       const live = await requireActiveJobGrantForSession(session, serverKey);
+      if (dependencies.store) {
+        const store = await dependencies.store();
+        if (!store) return undefined;
+        const app = await store.byServerKey(serverKey);
+        if (!app || app.status !== 'connected') return undefined;
+        const liveGrant = await store.currentGrant(app.id);
+        if (!liveGrant || liveGrant.generation !== live.grantGeneration) return undefined;
+      }
       return { serverKey, grantRevision: live.grantRevision, grantGeneration: live.grantGeneration };
     } catch (error) {
-      if (error instanceof ActionRefusal) return undefined;
+      if (error instanceof ActionRefusal || error instanceof ConnectionsStoreError) return undefined;
       throw error;
     }
   }
@@ -236,7 +258,13 @@ export function createRelayAction(dependencies: RelayActionDependencies): Guarde
           afterBinding.grantGeneration === beforeBinding.grantGeneration
         ) {
           rememberFrame(key, { frame, op: parsed.op, jobGrantBinding: afterBinding });
+        } else {
+          // The grant or underlying connection changed during the final relay window (e.g. during
+          // settleRelayCall): withhold the completed frame and do not cache it.
+          frame = withheldJobFrame(requestId, parsed.op);
         }
+      } else if (frame.ok) {
+        frame = withheldJobFrame(requestId, parsed.op);
       }
       return frame;
     } finally {
@@ -282,18 +310,7 @@ export function createRelayAction(dependencies: RelayActionDependencies): Guarde
         live.grantGeneration !== binding.grantGeneration
       ) {
         settledFrames.delete(key);
-        const withheld: ResponseFrame =
-          cached.op === 'tools/call'
-            ? {
-                id: requestId,
-                ok: true,
-                data: {
-                  status: 'unknown',
-                  text: 'Access to this app changed before the result could be returned; check before retrying.',
-                },
-              }
-            : errorFrame(requestId, forbidden('Access to this app was revoked or changed.'));
-        await writeActionResponse(session, requestId, APP_RELAY_ACTION, withheld);
+        await writeActionResponse(session, requestId, APP_RELAY_ACTION, withheldJobFrame(requestId, cached.op));
         clearOutbox(session.agent_group_id, session.id, requestId);
         return;
       }
@@ -336,7 +353,10 @@ export function createRelayAction(dependencies: RelayActionDependencies): Guarde
 }
 
 export function registerRelayAction(
-  dependencies: RelayActionDependencies = { relay: async () => getAppRelay() },
+  dependencies: RelayActionDependencies = {
+    relay: async () => getAppRelay(),
+    store: () => getConnectionsStore(),
+  },
 ): void {
   registerDeliveryAction(APP_RELAY_ACTION, createRelayAction(dependencies), answeredGuard(appRelayGuard), {
     concurrency: (content) =>

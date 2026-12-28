@@ -41,6 +41,10 @@ export const jobAppGrantsMigration: ModuleMigration = {
         agent_group_id TEXT PRIMARY KEY REFERENCES gws_ea_job_agents(agent_group_id) ON DELETE CASCADE,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE gws_ea_job_pending_restarts (
+        agent_group_id TEXT PRIMARY KEY REFERENCES gws_ea_job_agents(agent_group_id) ON DELETE CASCADE,
+        applied_at TEXT NOT NULL
+      );
     `);
 
     const now = new Date().toISOString();
@@ -68,7 +72,9 @@ export const jobAppGrantsMigration: ModuleMigration = {
     }
 
     // Clear legacy operator MCP servers and `mcp-servers` capability from every job
-    // agent while preserving all other capabilities (including `browser-delegate`).
+    // agent while preserving all other capabilities (including `browser-delegate`),
+    // and queue a durable restart for any job whose legacy config was cleared so
+    // adopted running containers cannot keep spawn-time legacy MCP servers.
     if ((await db.hasTable('gws_ea_job_agents')) && (await db.hasTable('container_configs'))) {
       const jobs = await db.all<{ agent_group_id: string }>('SELECT agent_group_id FROM gws_ea_job_agents');
       for (const { agent_group_id } of jobs) {
@@ -77,6 +83,16 @@ export const jobAppGrantsMigration: ModuleMigration = {
           agent_group_id,
         );
         if (!config) continue;
+        let hadLegacyConfig = false;
+        try {
+          const parsedMcp: unknown = JSON.parse(config.mcp_servers);
+          if (parsedMcp && typeof parsedMcp === 'object' && Object.keys(parsedMcp).length > 0) {
+            hadLegacyConfig = true;
+          }
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+          hadLegacyConfig = config.mcp_servers.trim() !== '{}' && config.mcp_servers.trim() !== '';
+        }
         await db.run(
           "UPDATE container_configs SET mcp_servers = '{}', updated_at = ? WHERE agent_group_id = ?",
           now,
@@ -85,6 +101,7 @@ export const jobAppGrantsMigration: ModuleMigration = {
         try {
           const parsed: unknown = JSON.parse(config.capabilities);
           if (Array.isArray(parsed) && parsed.includes(MCP_SERVERS_CAPABILITY)) {
+            hadLegacyConfig = true;
             const filtered = parsed.filter((cap) => cap !== MCP_SERVERS_CAPABILITY);
             await db.run(
               'UPDATE container_configs SET capabilities = ?, updated_at = ? WHERE agent_group_id = ?',
@@ -95,6 +112,15 @@ export const jobAppGrantsMigration: ModuleMigration = {
           }
         } catch (error) {
           if (!(error instanceof SyntaxError)) throw error;
+        }
+        if (hadLegacyConfig || cleanupIds.has(agent_group_id)) {
+          await db.run(
+            `INSERT INTO gws_ea_job_pending_restarts (agent_group_id, applied_at)
+             VALUES (?, ?)
+             ON CONFLICT(agent_group_id) DO UPDATE SET applied_at = excluded.applied_at`,
+            agent_group_id,
+            now,
+          );
         }
       }
     }
