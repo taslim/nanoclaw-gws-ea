@@ -104,7 +104,7 @@ beforeEach(async () => {
       };
     },
   });
-  registerRelayAction({ relay: async () => relay });
+  registerRelayAction({ relay: async () => relay, store: async () => store });
 });
 
 afterEach(async () => {

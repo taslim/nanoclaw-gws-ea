@@ -25,6 +25,7 @@ import {
   type PageHeader,
   type Shell,
 } from '../../gws-ea-web/kit/index.js';
+import type { JobAppGrantSummary } from '../../gws-ea-chat-agents/job-app-grants.js';
 import { hostOf } from '../admit.js';
 import type { OperatorServer } from '../apply.js';
 import type { ToolDefinition } from '../canonical.js';
@@ -769,6 +770,26 @@ function appSide(
   return `<aside class="app-side" aria-label="${escapeHtml(`About ${app.name}`)}">${renderKeyValues(facts)}<div class="app-side-actions">${disconnect}${remove}</div></aside>`;
 }
 
+function jobGrantRow(app: ConnectionApp, grant: JobAppGrantSummary): string {
+  const details = [...grant.scopeLines, `Tools: ${grant.tools.join(', ')}`].join(' · ');
+  const revoke = `<form method="post" action="/connections/revoke-job-grant" data-send><input type="hidden" name="id" value="${escapeHtml(app.id)}"><input type="hidden" name="agentGroupId" value="${escapeHtml(grant.agentGroupId)}">${renderButton({ label: 'Revoke', variant: 'danger', size: 'row', ariaLabel: `Revoke ${app.name} access for ${grant.chatName}`, pendingLabel: 'Revoking…' })}</form>`;
+  return renderRow({
+    title: grant.chatName,
+    sub: details,
+    trailing: revoke,
+    attributes: { 'data-job-grant-row': grant.agentGroupId },
+  });
+}
+
+function jobGrantsSection(app: ConnectionApp, grants: readonly JobAppGrantSummary[] | undefined): string {
+  if (!grants || grants.length === 0) return '';
+  return renderSection({
+    id: 'job-grants-heading',
+    title: 'Job agents',
+    body: renderStack(grants.map((grant) => jobGrantRow(app, grant))),
+  });
+}
+
 function connectedPage(
   subject: { readonly app: ConnectionApp; readonly entry?: CatalogEntry },
   state: ConnectionsPageState,
@@ -789,7 +810,8 @@ function connectedPage(
     : tools.length > 0
       ? toolGroups(app, entry, tools)
       : `<div class="tools-empty" data-tools-empty>${escapeHtml(`${app.name} lists no actions.`)}</div>`;
-  const main = `<section class="app-main" aria-labelledby="tools-heading"><h2 class="section-title" id="tools-heading">${escapeHtml(`What ${assistant} can do`)}</h2><div class="tools-body" data-tools-body>${body}</div></section>`;
+  const grants = jobGrantsSection(app, state.listing.jobGrantsByApp?.[app.id]);
+  const main = `<section class="app-main" aria-labelledby="tools-heading"><h2 class="section-title" id="tools-heading">${escapeHtml(`What ${assistant} can do`)}</h2><div class="tools-body" data-tools-body>${body}</div>${grants}</section>`;
   return `<div class="app-view" data-tools-app="${escapeHtml(app.id)}" data-tools-status="${app.status}" data-tools-polling="${checking ? 'true' : 'false'}" data-tools-list-hash="${escapeHtml(pin?.listHash ?? '')}">${appHeader(subject, assistant, false)}${reconnect}${reviewCard(app, pin, toolLabelsHash(tools), showReview, assistant)}<div class="app-columns">${main}${appSide(app, entry, assistant, state.browserPaymentActive)}</div>${renameDialog(app)}</div>`;
 }
 

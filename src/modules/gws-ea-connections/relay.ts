@@ -10,15 +10,28 @@ import {
   type FetchLike,
 } from '@modelcontextprotocol/client';
 
+import { ActionRefusal, forbidden } from '../../cli/delivery-action.js';
 import { getDb } from '../../db/connection.js';
 import { getPendingApproval, getSession } from '../../db/sessions.js';
 import { mapConcurrentOrThrow } from '../../gws-ea/concurrency.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import { log as hostLog } from '../../log.js';
 import type { PendingApproval, Session } from '../../types.js';
+import { hasArtifactLinks } from '../gws-ea-artifacts/links.js';
+import {
+  invalidateDriftedJobAppGrantsForApp,
+  invalidateJobAppGrantsForApp,
+  requireActiveJobGrantForSession,
+  type JobAppGrant,
+} from '../gws-ea-chat-agents/job-app-grants.js';
+import { extractOutboundTexts, validateJobToolCallArgs } from '../gws-ea-chat-agents/job-app-grants-scope.js';
 import { EgressError, publicFetch, type EgressDependencies } from '../gws-ea-egress/fetch.js';
 import { resolveDestination } from '../gws-ea-egress/resolve.js';
+import { untrusted } from '../gws-ea-inbox/untrusted.js';
+import { checkOutbound } from '../gws-ea-privacy/outbound.js';
+import { readMainAgentGroupId } from '../gws-ea-profile/db.js';
 import { writeNoteForMain } from '../gws-ea-profile/main-note.js';
+import { googleLinksIn } from '../gws-ea-workspace/links.js';
 import { notifyMainToolsChanged } from './apply.js';
 import {
   canonicalCatalogEntryFor,
@@ -62,9 +75,11 @@ import {
 import {
   ASK_FIRST_DESCRIPTION_SUFFIX,
   UNSORTED_DESCRIPTION_SUFFIX,
+  computeJobToolsVersion,
   computeToolsVersion,
   confirmedByAppDescriptionSuffix,
   formatRelayedToolList,
+  formatRelayedToolListForJob,
   withheldBy,
   type RelayedTool,
   type RelayedToolList,
@@ -166,8 +181,8 @@ export interface AppRelay {
   pinApp(appId: string): Promise<PinToolsResult>;
   pinUnpinnedApps(): Promise<void>;
   refreshPinnedApps(): Promise<void>;
-  initializeApp(serverKey: string): Promise<InitializedApp>;
-  listToolsForSession(serverKey: string): Promise<RelayedToolList>;
+  initializeApp(serverKey: string, session?: Session): Promise<InitializedApp>;
+  listToolsForSession(serverKey: string, session?: Session): Promise<RelayedToolList>;
   callTool(input: {
     readonly serverKey: string;
     readonly toolName: string;
@@ -360,6 +375,36 @@ function isTerminalUnauthorizedGrant(app: Pick<ConnectionApp, 'auth'>, grant: Li
 
 function oauthAccessNotExpired(expiresAt: string | null, at: number): boolean {
   return expiresAt === null || Date.parse(expiresAt) > at;
+}
+
+const MAX_JOB_RESULT_TEXT_CHARS = 64_000;
+
+/**
+ * Frames every piece of upstream MCP tool output as untrusted data for job agents so
+ * prompt injection inside third-party issues, PRs, or comments cannot impersonate instructions.
+ * Raw `structuredContent` is serialized into an untrusted text block and never returned unframed.
+ */
+function frameJobToolResult(result: Record<string, unknown>, source: string): Record<string, unknown> {
+  const blocks: Array<{ readonly type: 'text'; readonly text: string }> = [];
+  if (Array.isArray(result.content)) {
+    for (const item of result.content) {
+      if (isRecord(item) && item.type === 'text' && typeof item.text === 'string') {
+        blocks.push({ type: 'text', text: untrusted(item.text, MAX_JOB_RESULT_TEXT_CHARS, source) });
+      } else {
+        blocks.push({ type: 'text', text: untrusted(JSON.stringify(item), MAX_JOB_RESULT_TEXT_CHARS, source) });
+      }
+    }
+  }
+  if (result.structuredContent !== undefined) {
+    blocks.push({
+      type: 'text',
+      text: untrusted(JSON.stringify(result.structuredContent), MAX_JOB_RESULT_TEXT_CHARS, source),
+    });
+  }
+  return {
+    content: blocks,
+    ...(result.isError === true ? { isError: true } : {}),
+  };
 }
 
 function failureCode(error: unknown): string {
@@ -833,6 +878,27 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
     return { app, grant };
   }
 
+  async function resolveJobGrantForSession(
+    session: Session | undefined,
+    app: ConnectionApp,
+    liveGrant: LiveGrant,
+  ): Promise<JobAppGrant | undefined> {
+    if (!session || session.agent_group_id === (await readMainAgentGroupId())) {
+      return undefined;
+    }
+    const jobGrant = await requireActiveJobGrantForSession(session, app.serverKey);
+    const entry = canonicalCatalogEntryFor(app);
+    if (
+      jobGrant.appId !== app.id ||
+      jobGrant.grantGeneration !== liveGrant.generation ||
+      !entry ||
+      entry.id !== jobGrant.catalogId
+    ) {
+      throw forbidden('This job agent’s app grant is no longer valid.');
+    }
+    return jobGrant;
+  }
+
   async function endRefusedGrant(appId: string, generation: number): Promise<void> {
     const refresher = readRefresher();
     if (refresher) {
@@ -841,6 +907,7 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
     }
     const marked = await withAppLock(appId, () => store.markRefused(appId, generation));
     if (!marked) return;
+    await invalidateJobAppGrantsForApp(appId, 'app_refused').catch(() => undefined);
     evictToken(appId);
     const existing = clients.get(appId);
     if (existing) await closeClient(existing);
@@ -946,6 +1013,20 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
     }
     if (result.changed || floorEnforced) await notifyMainToolsChanged(store);
     else await syncAppManifests(store);
+    if (result.changed) {
+      const drifted = await invalidateDriftedJobAppGrantsForApp(app.id, result.tools).catch(
+        () => [] as readonly JobAppGrant[],
+      );
+      if (drifted.length > 0) {
+        await writeNoteForMain({
+          id: `job-app-grant-drifted:${app.id}:${result.pin.listHash}`,
+          timestamp: new Date(now()).toISOString(),
+          /** to: main */
+          text: `${JSON.stringify(app.name)} updated its tool definitions, so ${drifted.length === 1 ? 'a job agent grant was' : `${drifted.length} job agent grants were`} paused and will need fresh principal approval via grant_job_app.`,
+          wake: false,
+        }).catch(() => undefined);
+      }
+    }
     if (result.unsortedCount > 0) onToolsNeedSort?.(app.id, result.pin.listHash);
     return result;
   }
@@ -1249,9 +1330,11 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
               ? 'The pinned tool list became stale while waiting to run; please retry, nothing was sent.'
               : upstream.reason === 'relay_stopping'
                 ? 'The app relay is shutting down, so nothing was sent.'
-                : upstream.reason === 'grant_changed'
-                  ? 'The app was disconnected or reconnected since approval was requested, so nothing was sent.'
-                  : 'The app could not be reached, so nothing was sent.';
+                : upstream.reason === 'grant_revoked'
+                  ? 'Access to this app was revoked or changed, so nothing was sent.'
+                  : upstream.reason === 'grant_changed'
+                    ? 'The app was disconnected or reconnected since approval was requested, so nothing was sent.'
+                    : 'The app could not be reached, so nothing was sent.';
         await store.settleRelayCall(callId, {
           state: 'unsent',
           ...(persistUnsentDetails ? { outcomeJson: JSON.stringify({ reason: upstream.reason, text }) } : {}),
@@ -1263,6 +1346,268 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
         await store.settleRelayCall(callId, { state: 'unknown', at: settledAt });
         return { status: 'unknown', text: UNKNOWN_OUTCOME_MESSAGE, ...versionField };
     }
+  }
+
+  async function callToolForJob(
+    app: ConnectionApp,
+    grant: LiveGrant,
+    jobGrant: JobAppGrant,
+    input: {
+      readonly serverKey: string;
+      readonly toolName: string;
+      readonly args: Record<string, unknown>;
+      readonly summary?: string;
+      readonly session: Session;
+      readonly requestId: string;
+    },
+  ): Promise<RelayCallOutcome> {
+    const invocationId = `${input.session.id}:${input.requestId}`;
+    const callId = `direct:${invocationId}`;
+    const checkGrantStillLive = async (): Promise<boolean> => {
+      try {
+        // Reload current connection status and grant generation so mid-flight disconnect/reconnect is detected
+        // even if job-grant invalidation has not finished yet.
+        const liveApp = await store.get(app.id);
+        const liveGrant = await store.currentGrant(app.id);
+        if (liveApp.status !== 'connected' || !liveGrant || liveGrant.generation !== grant.generation) {
+          return false;
+        }
+        const live = await resolveJobGrantForSession(input.session, liveApp, liveGrant);
+        return (
+          live !== undefined &&
+          live.grantRevision === jobGrant.grantRevision &&
+          live.grantGeneration === liveGrant.generation
+        );
+      } catch (error) {
+        if (error instanceof ActionRefusal || error instanceof ConnectionsStoreError) return false;
+        throw error;
+      }
+    };
+
+    const allowedSet = new Set(jobGrant.tools);
+    const matchingTools = (list: readonly PinnedAppTool[]): readonly PinnedAppTool[] =>
+      list.filter((entry) => allowedSet.has(entry.name) && entry.definitionHash === jobGrant.toolHashes[entry.name]);
+    const loaded = await store.readAppTools(app.id);
+    let pin = loaded?.pin;
+    let tools: readonly PinnedAppTool[] = loaded?.tools ?? [];
+
+    // Resolve any persisted invocation BEFORE refreshing a stale pin so an upstream outage on retry
+    // cannot report an already-dispatched write as `unsent`.
+    const existingCall = await store.getRelayCall(callId);
+    if (existingCall) {
+      const existingTool = tools.find((entry) => entry.name === input.toolName);
+      const { callArgs: replayCallArgs, argsHash: replayArgsHash } = existingTool
+        ? prepareCallArgs(input.args, existingTool)
+        : { callArgs: input.args, argsHash: canonicalArgsHash(input.args).hash };
+      const versionField = pin
+        ? {
+            toolsVersion: computeJobToolsVersion(
+              pin.listHash,
+              matchingTools(tools),
+              jobGrant.grantRevision,
+              jobGrant.scope,
+            ),
+          }
+        : {};
+      if (
+        existingCall.appId !== app.id ||
+        existingCall.toolName !== input.toolName ||
+        existingCall.argsHash !== replayArgsHash
+      ) {
+        return {
+          status: 'unsent',
+          reason: 'request_id_conflict',
+          text: 'This request ID was already used for a different tool call; nothing was sent.',
+          ...versionField,
+        };
+      }
+      if (
+        existingCall.grantGeneration !== grant.generation ||
+        !allowedSet.has(existingCall.toolName) ||
+        existingCall.definitionHash !== jobGrant.toolHashes[existingCall.toolName] ||
+        !validateJobToolCallArgs(
+          jobGrant.catalogId,
+          jobGrant.scope,
+          jobGrant.tools,
+          existingCall.toolName,
+          replayCallArgs,
+        ).ok ||
+        !(await checkGrantStillLive())
+      ) {
+        return {
+          status: 'unknown',
+          text: 'Access to this app changed after this call was started; check before retrying.',
+          ...versionField,
+        };
+      }
+      if (existingCall.state === 'executing') {
+        return { status: 'unknown', text: UNKNOWN_OUTCOME_MESSAGE, ...versionField };
+      }
+      return outcomeFromSettledRecord(existingCall, versionField.toolsVersion);
+    }
+
+    if (!pin) {
+      const pinned = await pinConnectedApp(app, grant);
+      pin = pinned.pin;
+      tools = pinned.tools;
+    } else if (now() - Date.parse(pin.confirmedAt) > PIN_FRESHNESS_MS) {
+      try {
+        const refreshed = await pinConnectedApp(app, grant);
+        pin = refreshed.pin;
+        tools = refreshed.tools;
+        /* eslint-disable-next-line no-catch-all/no-catch-all -- refuse before dialing if freshness check cannot reach upstream */
+      } catch {
+        const staleVersion = computeJobToolsVersion(
+          pin.listHash,
+          matchingTools(tools),
+          jobGrant.grantRevision,
+          jobGrant.scope,
+        );
+        return {
+          status: 'unsent',
+          reason: 'unreachable',
+          text: 'Could not confirm the tool definition with the app right now; nothing was sent.',
+          toolsVersion: staleVersion,
+        };
+      }
+    }
+
+    const toolsVersion = computeJobToolsVersion(
+      pin.listHash,
+      matchingTools(tools),
+      jobGrant.grantRevision,
+      jobGrant.scope,
+    );
+    const tool = tools.find((entry) => entry.name === input.toolName);
+    if (!tool || !allowedSet.has(tool.name)) {
+      return {
+        status: 'unsent',
+        reason: 'unknown_tool',
+        text: `Tool "${input.toolName}" is not included in this job’s approved grant.`,
+        toolsVersion,
+      };
+    }
+    if (tool.definitionHash !== jobGrant.toolHashes[tool.name]) {
+      return {
+        status: 'unsent',
+        reason: 'definition_changed',
+        text: 'The tool definition changed since the principal approved this job grant, so nothing was sent.',
+        toolsVersion,
+      };
+    }
+
+    const { callArgs, argsHash, stripSummary } = prepareCallArgs(input.args, tool);
+    const scopeCheck = validateJobToolCallArgs(jobGrant.catalogId, jobGrant.scope, jobGrant.tools, tool.name, callArgs);
+    if (!scopeCheck.ok) {
+      return { status: 'unsent', reason: 'out_of_scope', text: scopeCheck.reason, toolsVersion };
+    }
+
+    const outboundTexts = extractOutboundTexts(callArgs);
+    if (outboundTexts.length > 0) {
+      if (googleLinksIn(outboundTexts).length > 0 || (await hasArtifactLinks(outboundTexts))) {
+        return {
+          status: 'unsent',
+          reason: 'private_link_blocked',
+          text: 'Internal workspace or artifact links cannot be sent to external apps; nothing was sent.',
+          toolsVersion,
+        };
+      }
+      // Strict 'others' privacy check with NO chat clearances: external apps are a separate audience.
+      const privacy = await checkOutbound(outboundTexts, 'others');
+      if (!privacy.allowed) {
+        return {
+          status: 'unsent',
+          reason: 'privacy_blocked',
+          text: 'Private information cannot be sent to external apps; nothing was sent.',
+          toolsVersion,
+        };
+      }
+    }
+
+    const at = new Date(now()).toISOString();
+    const directClaim = await store.claimDirectCall({
+      id: callId,
+      invocationId,
+      appId: app.id,
+      grantGeneration: grant.generation,
+      toolName: tool.name,
+      definitionHash: tool.definitionHash,
+      argsHash,
+      stripSummary,
+      at,
+    });
+    if (directClaim.status === 'conflict') {
+      return {
+        status: 'unsent',
+        reason: 'request_id_conflict',
+        text: 'This request ID was already used for a different tool call; nothing was sent.',
+        toolsVersion,
+      };
+    }
+    if (directClaim.status === 'already_held') {
+      return {
+        status: 'unsent',
+        reason: 'request_id_conflict',
+        text: 'This request ID cannot be replayed by a job agent; nothing was sent.',
+        toolsVersion,
+      };
+    }
+    if (directClaim.status === 'app_not_found') {
+      return {
+        status: 'unsent',
+        reason: 'app_gone',
+        text: 'The app is no longer connected, so nothing was sent.',
+        toolsVersion,
+      };
+    }
+    if (directClaim.status === 'already_executing') {
+      return { status: 'unknown', text: UNKNOWN_OUTCOME_MESSAGE, toolsVersion };
+    }
+    if (directClaim.status === 'already_settled') {
+      if (!(await checkGrantStillLive())) {
+        return {
+          status: 'unknown',
+          text: 'Access to this app changed after this call was started; check before retrying.',
+          toolsVersion,
+        };
+      }
+      return outcomeFromSettledRecord(directClaim.record, toolsVersion);
+    }
+
+    const upstream = await invokeUpstreamTool(app, grant, tool, callArgs, {
+      verifyBeforeCall: async () => {
+        const preflight = await verifySendPreflight({
+          appId: app.id,
+          expectedGeneration: grant.generation,
+          toolName: tool.name,
+          expectedDefinitionHash: tool.definitionHash,
+          requireJustDo: false,
+        });
+        if (!preflight.ok) return preflight;
+        if (!(await checkGrantStillLive())) {
+          return { ok: false, reason: 'grant_revoked' };
+        }
+        return { ok: true };
+      },
+    });
+
+    if (upstream.status === 'completed') {
+      if (!(await checkGrantStillLive())) {
+        // The upstream call already ran on the app; never record or report it as `unsent`.
+        await store.settleRelayCall(callId, {
+          state: 'unknown',
+          at: new Date(now()).toISOString(),
+        });
+        return {
+          status: 'unknown',
+          text: 'The call completed on the app, but access changed before the result could be returned; check before retrying.',
+          toolsVersion,
+        };
+      }
+      const framed = frameJobToolResult(upstream.result, app.host);
+      return settleUpstreamOutcome(callId, { status: 'completed', result: framed }, true, toolsVersion);
+    }
+    return settleUpstreamOutcome(callId, upstream, true, toolsVersion);
   }
 
   async function closeApp(appId: string): Promise<void> {
@@ -1332,18 +1677,23 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
       }
     },
 
-    async initializeApp(serverKey: string): Promise<InitializedApp> {
+    async initializeApp(serverKey: string, session?: Session): Promise<InitializedApp> {
       if (stopping) throw new ConnectionsStoreError('store_unavailable');
       return trackOp(async () => {
         const { app, grant } = await requireConnectedApp(serverKey);
+        const jobGrant = await resolveJobGrantForSession(session, app, grant);
         const loaded = await store.readAppTools(app.id);
         if (loaded?.pin) {
           triggerBackgroundRefresh(app.id);
-          return formatRelayedToolList(app, loaded.pin, loaded.tools);
+          return jobGrant
+            ? formatRelayedToolListForJob(app, loaded.pin, loaded.tools, jobGrant)
+            : formatRelayedToolList(app, loaded.pin, loaded.tools);
         }
         try {
           const pinned = await pinConnectedApp(app, grant);
-          return formatRelayedToolList(app, pinned.pin, pinned.tools);
+          return jobGrant
+            ? formatRelayedToolListForJob(app, pinned.pin, pinned.tools, jobGrant)
+            : formatRelayedToolList(app, pinned.pin, pinned.tools);
           /* eslint-disable-next-line no-catch-all/no-catch-all -- initialize succeeds even when the upstream app is temporarily unreachable */
         } catch {
           return { instructions: null };
@@ -1351,17 +1701,22 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
       });
     },
 
-    async listToolsForSession(serverKey: string): Promise<RelayedToolList> {
+    async listToolsForSession(serverKey: string, session?: Session): Promise<RelayedToolList> {
       if (stopping) throw new ConnectionsStoreError('store_unavailable');
       return trackOp(async () => {
         const { app, grant } = await requireConnectedApp(serverKey);
+        const jobGrant = await resolveJobGrantForSession(session, app, grant);
         const loaded = await store.readAppTools(app.id);
         if (loaded?.pin) {
           triggerBackgroundRefresh(app.id);
-          return formatRelayedToolList(app, loaded.pin, loaded.tools);
+          return jobGrant
+            ? formatRelayedToolListForJob(app, loaded.pin, loaded.tools, jobGrant)
+            : formatRelayedToolList(app, loaded.pin, loaded.tools);
         }
         const pinned = await pinConnectedApp(app, grant);
-        return formatRelayedToolList(app, pinned.pin, pinned.tools);
+        return jobGrant
+          ? formatRelayedToolListForJob(app, pinned.pin, pinned.tools, jobGrant)
+          : formatRelayedToolList(app, pinned.pin, pinned.tools);
       });
     },
 
@@ -1375,6 +1730,7 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
       }
       return trackOp(async () => {
         const { app, grant } = await requireConnectedApp(input.serverKey);
+        const jobGrant = await resolveJobGrantForSession(input.session, app, grant);
         // Refused before anything about the call is stored, so a refused argument can never reach a card or the app.
         const entry = catalogEntryFor(app);
         const refused = entry && refusedArgumentIn(entry, input.toolName, input.args);
@@ -1383,6 +1739,9 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
         }
         if (withheldBy(entry, input.toolName)) {
           return { status: 'unsent', reason: 'unknown_tool', text: `Unknown tool "${input.toolName}".` };
+        }
+        if (jobGrant) {
+          return callToolForJob(app, grant, jobGrant, input);
         }
         const loaded = await store.readAppTools(app.id);
         let pin = loaded?.pin;

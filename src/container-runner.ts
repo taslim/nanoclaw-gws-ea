@@ -316,6 +316,11 @@ export function resumeGatewaySessionAdmission(): void {
  * discovering the container gone, or on losing the claim to another live host.
  */
 const pendingAdoptions = new Set<string>();
+
+/** Whether startup adoption for `sessionId` was deferred (e.g. failed claim write) and has not settled yet. */
+export function isAdoptionPending(sessionId: string): boolean {
+  return pendingAdoptions.has(sessionId);
+}
 /**
  * Pending sessions whose container a retry decided to stop but could not.
  * Later retries only re-attempt that stop: the handle keeps its stop intent,

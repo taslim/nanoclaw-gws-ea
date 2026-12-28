@@ -15,6 +15,7 @@ import {
   sendPage,
 } from '../../gws-ea-web/kit/index.js';
 import { getBrowserPaymentProvider } from '../../gws-ea-browser/payment-provider.js';
+import { revokeJobAppGrant } from '../../gws-ea-chat-agents/job-app-grants.js';
 import { catalogEntry, catalogEntryFor } from '../catalog.js';
 import { deviceSignInView, type DeviceSignInView } from '../device-sign-in.js';
 import { getPendingHeldCallApproval, resolveHeldCallFromWeb, resolvePrincipalZoneAt } from '../held-calls.js';
@@ -85,6 +86,7 @@ const WRITES = [
   'tool-label',
   'review-tools',
   'held-decision',
+  'revoke-job-grant',
 ] as const;
 type WriteAction = (typeof WRITES)[number];
 type Route =
@@ -479,6 +481,14 @@ async function write(
       const reviewed = await operations.markToolsReviewed(id, listHash, labelsHash);
       if (!reviewed) return refused({ kind: 'app', id }, CHANGED, 409);
       return done({ kind: 'app', id }, 'Saved.');
+    }
+    case 'revoke-job-grant': {
+      only(data, ['id', 'agentGroupId']);
+      const id = text(data, 'id');
+      const agentGroupId = text(data, 'agentGroupId').trim();
+      if (!EXACT_APP_ID.test(id) || !agentGroupId) throw new InvalidSubmission();
+      const revoked = await revokeJobAppGrant(agentGroupId, id, 'revoked_by_principal', 'revoked');
+      return done({ kind: 'app', id }, revoked ? 'Job agent access revoked.' : 'Job agent access was already revoked.');
     }
   }
 }

@@ -30,6 +30,7 @@ const WORDED = [
   'app_tool_ask',
   'app_tool_call',
   'delete_app',
+  'grant_job_app',
   'browser_credential_release',
   'browser_settle_hold',
   'principal_address_add',
