@@ -871,6 +871,7 @@ export async function provisionCatalogConnectors(
     });
   }
   if (!occasion.created) return results;
+  let activeConnector: 'shop' | 'github' = 'shop';
   try {
     const policy = await readPolicy(operation.paths);
     if (policy.shop !== null) {
@@ -892,6 +893,7 @@ export async function provisionCatalogConnectors(
       );
     }
     if (policy.github !== null) {
+      activeConnector = 'github';
       const [redirect] = await oauthRedirects(operation.paths, 'github', operation.instanceId);
       results.push(
         redirect?.redirect_uri
@@ -912,10 +914,10 @@ export async function provisionCatalogConnectors(
     // eslint-disable-next-line no-catch-all/no-catch-all -- Optional setup reports any failure as pending; it never fails the committed release.
   } catch (cause) {
     results.push({
-      name: 'shop',
+      name: activeConnector,
       reason: safeErrorCode(cause),
       message: safeErrorMessage(cause),
-      next_actions: [{ kind: 'command', argv: ['gws-ea', 'connectors', 'show', 'shop'] }],
+      next_actions: [{ kind: 'command', argv: ['gws-ea', 'connectors', 'show', activeConnector] }],
     });
   }
   return results;

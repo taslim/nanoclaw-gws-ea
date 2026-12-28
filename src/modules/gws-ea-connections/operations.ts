@@ -15,6 +15,7 @@ import {
   catalogEntry,
   catalogEntryFor,
   catalogRemoteHeaders,
+  isCanonicalCatalogEndpoint,
   isClientCredential,
   isRemoteEntry,
   normalizeCanonicalCatalogUrl,
@@ -868,10 +869,12 @@ export class ConnectionOperations {
     const dualAuth = entry?.supportsPastedToken === true;
     const isOperatorOwnedGrant = (app: ConnectionApp): boolean => {
       if (!signsInWithOperatorClient) return true;
+      if (!isCanonicalCatalogEndpoint(app, entry)) return false;
       if (app.clientEntered) return false;
       return dualAuth ? app.auth === 'oauth' : true;
     };
-    const isOperatorClientPending = (app: ConnectionApp): boolean => !signsInWithOperatorClient || !app.clientEntered;
+    const isOperatorClientPending = (app: ConnectionApp): boolean =>
+      !signsInWithOperatorClient || (isCanonicalCatalogEndpoint(app, entry) && !app.clientEntered);
     const matching = async (): Promise<readonly ConnectionApp[]> =>
       (await this.store.apps()).filter((app) => catalogEntryFor(app)?.id === entryId);
     const own = async (): Promise<readonly ConnectionApp[]> => (await matching()).filter(isOperatorOwnedGrant);

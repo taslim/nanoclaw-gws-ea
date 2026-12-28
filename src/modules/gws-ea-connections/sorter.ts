@@ -406,6 +406,44 @@ export function createAppToolSorter(dependencies: AppToolSorterDependencies): Ap
       if (stopped || dependencies.signal?.aborted) return;
       let pendingApps: readonly { readonly appId: string; readonly listHash: string }[];
       try {
+        // Immediately enforce any newly added catalog floorTools on existing non-user `just_do` rows.
+        const [apps, allTools] = await Promise.all([store.apps(), store.listAllTools()]);
+        const toolsByApp = new Map<string, PinnedAppTool[]>();
+        for (const tool of allTools) {
+          const list = toolsByApp.get(tool.appId) ?? [];
+          list.push(tool);
+          toolsByApp.set(tool.appId, list);
+        }
+        let floorsUpdated = false;
+        for (const app of apps) {
+          if (app.status !== 'connected') continue;
+          const entry = catalogEntryFor(app);
+          if (!entry || !isCanonicalCatalogEndpoint(app, entry) || !entry.floorTools?.length) continue;
+          const floorSet = new Set(entry.floorTools);
+          const staleFloorUpdates = (toolsByApp.get(app.id) ?? [])
+            .filter(
+              (tool) =>
+                floorSet.has(tool.name) &&
+                tool.label === 'just_do' &&
+                tool.labelSource !== 'principal' &&
+                tool.labelSource !== 'approved_request',
+            )
+            .map((tool) => ({
+              name: tool.name,
+              definitionHash: tool.definitionHash,
+              label: 'ask_first' as const,
+              source: 'floor' as const,
+              reason: 'Catalog marks this write tool to ask first',
+            }));
+          if (staleFloorUpdates.length > 0) {
+            const applied = await store.applyToolLabels(app.id, staleFloorUpdates, {
+              at: new Date(now()).toISOString(),
+            });
+            if (applied > 0) floorsUpdated = true;
+          }
+        }
+        if (floorsUpdated) await notifyMainToolsChanged(store).catch(() => undefined);
+
         const groupId = await getExternalEmailAgentGroupId();
         const currentVersion = groupId ? sorterVersion(await resolveExternalEmailModel(groupId)) : undefined;
         pendingApps = await store.appsNeedingSort(currentVersion);

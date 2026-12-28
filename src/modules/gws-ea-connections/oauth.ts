@@ -579,7 +579,7 @@ function issued(
   const seconds = tokens.expires_in;
   const hasExpiry = seconds !== undefined && Number.isFinite(seconds) && seconds > 0;
   const nonExpiring =
-    !hasExpiry &&
+    seconds === undefined &&
     refreshToken === undefined &&
     previousRefreshToken === undefined &&
     profile?.allowNonExpiringAccessToken === true;

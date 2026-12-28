@@ -839,9 +839,8 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
       await refresher.refuse(appId, generation);
       return;
     }
-    await withAppLock(appId, async () => {
-      await store.markRefused(appId, generation);
-    });
+    const marked = await withAppLock(appId, () => store.markRefused(appId, generation));
+    if (!marked) return;
     evictToken(appId);
     const existing = clients.get(appId);
     if (existing) await closeClient(existing);
@@ -917,7 +916,35 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
       expectedGrantGeneration: grant.generation,
       at: new Date(now()).toISOString(),
     });
-    if (result.changed) await notifyMainToolsChanged(store);
+    const canonicalEntry = canonicalCatalogEntryFor(app);
+    const floorTools = canonicalEntry?.floorTools;
+    let floorEnforced = false;
+    if (floorTools && floorTools.length > 0) {
+      const floorSet = new Set(floorTools);
+      const staleFloorUpdates = result.tools
+        .filter(
+          (tool) =>
+            floorSet.has(tool.name) &&
+            tool.label === 'just_do' &&
+            tool.labelSource !== 'principal' &&
+            tool.labelSource !== 'approved_request',
+        )
+        .map((tool) => ({
+          name: tool.name,
+          definitionHash: tool.definitionHash,
+          label: 'ask_first' as const,
+          source: 'floor' as const,
+          reason: 'Catalog marks this write tool to ask first',
+        }));
+      if (staleFloorUpdates.length > 0) {
+        const applied = await store.applyToolLabels(app.id, staleFloorUpdates, {
+          expectedGrantGeneration: grant.generation,
+          at: new Date(now()).toISOString(),
+        });
+        floorEnforced = applied > 0;
+      }
+    }
+    if (result.changed || floorEnforced) await notifyMainToolsChanged(store);
     else await syncAppManifests(store);
     if (result.unsortedCount > 0) onToolsNeedSort?.(app.id, result.pin.listHash);
     return result;
@@ -1574,7 +1601,13 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
 
         const { callArgs, canonical, argsHash, stripSummary } = prepareCallArgs(input.args, tool);
 
-        if (tool.label === 'ask_first') {
+        const catalogFloorEnforced =
+          tool.label === 'just_do' &&
+          tool.labelSource !== 'principal' &&
+          tool.labelSource !== 'approved_request' &&
+          canonicalCatalogEntryFor(app)?.floorTools?.includes(tool.name) === true;
+
+        if (tool.label === 'ask_first' || catalogFloorEnforced) {
           const held = await holdHandler({
             app,
             grantGeneration: grant.generation,
