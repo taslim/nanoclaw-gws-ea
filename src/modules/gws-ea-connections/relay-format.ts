@@ -1,4 +1,5 @@
 import { untrusted } from '../gws-ea-inbox/untrusted.js';
+import { jobScopeHash, type JobAppScope } from '../gws-ea-chat-agents/job-app-grants-scope.js';
 import { canonicalJson, sha256Hex, type ToolDefinition } from './canonical.js';
 import { catalogEntryFor, isConfirmedByApp, isToolOfferedByCatalog, type CatalogEntry } from './catalog.js';
 import type { AppPin, ConnectionApp, PinnedAppTool, ToolLabel } from './store.js';
@@ -85,5 +86,57 @@ export function formatRelayedToolList(
     instructions: formatRelayedInstructions(pin.instructions, source),
     tools: tools.filter((tool) => !withheldBy(entry, tool.name)).map((tool) => formatToolForMain(tool, entry)),
     toolsVersion: computeToolsVersion(pin.listHash, tools),
+  };
+}
+
+/**
+ * Job agents receive only the tools named in their principal-approved grant whose pinned
+ * definition hash still matches the approved hash, with no main-only approval suffixes.
+ */
+export function formatToolForJob(pinned: PinnedAppTool): RelayedTool {
+  return {
+    name: pinned.definition.name,
+    ...(pinned.definition.title === undefined ? {} : { title: pinned.definition.title }),
+    ...(pinned.definition.description === undefined ? {} : { description: pinned.definition.description }),
+    inputSchema: pinned.definition.inputSchema,
+    ...(pinned.definition.annotations === undefined ? {} : { annotations: pinned.definition.annotations }),
+    label: 'just_do',
+  };
+}
+
+export function computeJobToolsVersion(
+  listHash: string,
+  tools: readonly PinnedAppTool[],
+  grantRevision: number,
+  scope: JobAppScope,
+): string {
+  const summary = tools.map((tool) => [tool.name, tool.definitionHash]);
+  return sha256Hex(canonicalJson({ listHash, grantRevision, scopeHash: jobScopeHash(scope), tools: summary })).slice(
+    0,
+    16,
+  );
+}
+
+export function formatRelayedToolListForJob(
+  app: ConnectionApp,
+  pin: Pick<AppPin, 'instructions' | 'listHash'>,
+  tools: readonly PinnedAppTool[],
+  jobGrant: {
+    readonly tools: readonly string[];
+    readonly toolHashes: Readonly<Record<string, string>>;
+    readonly grantRevision: number;
+    readonly scope: JobAppScope;
+  },
+): RelayedToolList & { readonly toolsVersion: string } {
+  const entry = catalogEntryFor(app);
+  const allowed = new Set(jobGrant.tools);
+  const matching = tools.filter(
+    (tool) =>
+      !withheldBy(entry, tool.name) && allowed.has(tool.name) && tool.definitionHash === jobGrant.toolHashes[tool.name],
+  );
+  return {
+    instructions: null,
+    tools: matching.map((tool) => formatToolForJob(tool)),
+    toolsVersion: computeJobToolsVersion(pin.listHash, matching, jobGrant.grantRevision, jobGrant.scope),
   };
 }

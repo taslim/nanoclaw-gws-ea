@@ -9,6 +9,10 @@ import {
   notifyPaymentProviderDisconnected,
   registerBrowserPaymentProvider,
 } from '../gws-ea-browser/payment-provider.js';
+import {
+  invalidateJobAppGrantsForApp,
+  reconcileActiveJobAppGrantsWithStore,
+} from '../gws-ea-chat-agents/job-app-grants.js';
 import { knownMainAgentGroupId } from '../gws-ea-profile/db.js';
 import { clientDocumentsServed } from '../gws-ea-web/index.js';
 import { registerWebMount } from '../gws-ea-web/mounts.js';
@@ -253,6 +257,7 @@ function ensureConnectionsRuntime(
             getAppRelay()?.closeApp(appId),
             withdrawHeldAppCalls(appId),
             withdrawToolAskApprovals(appId),
+            invalidateJobAppGrantsForApp(appId, 'app_disconnected'),
             disconnectedCatalogId === 'link' ? notifyPaymentProviderDisconnected('link') : Promise.resolve(),
           ]);
           const rejected = settled.filter((entry): entry is PromiseRejectedResult => entry.status === 'rejected');
@@ -353,6 +358,7 @@ onHostStart(async ({ signal }) => {
     if (!runtime) return;
     await retireAtStart(runtime.store);
     await applyMainServers(runtime.store);
+    await reconcileActiveJobAppGrantsWithStore(runtime.store);
     void (async () => {
       if (signal.aborted) return;
       await runtime.relay.pinUnpinnedApps();

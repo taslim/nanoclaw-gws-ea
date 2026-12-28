@@ -9,6 +9,7 @@ import {
   writeActionResponse,
 } from '../../cli/delivery-action.js';
 import type { ResponseFrame } from '../../cli/frame.js';
+import { getSession } from '../../db/sessions.js';
 import type { GuardedDeliveryHandler } from '../../delivery-guard.js';
 import { registerDeliveryAction } from '../../delivery.js';
 import { ALLOW, DENY, defineGuardedAction } from '../../guard/index.js';
@@ -16,6 +17,7 @@ import { isRecord } from '../../gws-ea/validation.js';
 import { log } from '../../log.js';
 import { clearOutbox, withExistingMailboxSession } from '../../session-manager.js';
 import type { Session } from '../../types.js';
+import { requireActiveJobGrantForSession } from '../gws-ea-chat-agents/job-app-grants.js';
 import { readMainAgentGroupId } from '../gws-ea-profile/db.js';
 import { APP_SERVER_PREFIX } from './apply.js';
 import { getAppRelay, RELAY_SHUTDOWN_WAIT_MS, type AppRelay } from './relay.js';
@@ -28,10 +30,33 @@ const SUMMARY_MAX = 500;
 
 export const appRelayGuard = defineGuardedAction({
   action: 'gws_ea_connections.app_relay',
-  async decide({ actor }) {
-    return actor.kind === 'agent' && actor.agentGroupId === (await readMainAgentGroupId())
-      ? ALLOW('Main reaches its connected principal apps through the host relay.')
-      : DENY('Only main may reach connected principal apps through the host relay.');
+  async decide({ actor, payload }) {
+    if (actor.kind !== 'agent') {
+      return DENY('Only main or an approved job agent may reach connected principal apps through the host relay.');
+    }
+    if (actor.agentGroupId === (await readMainAgentGroupId())) {
+      return ALLOW('Main reaches its connected principal apps through the host relay.');
+    }
+    if (actor.sessionId === undefined) {
+      return DENY('Only a live serving job session may reach a granted app through the host relay.');
+    }
+    const serverKey = isRecord(payload) && typeof payload.serverKey === 'string' ? payload.serverKey : undefined;
+    if (!serverKey || !serverKey.startsWith(APP_SERVER_PREFIX)) {
+      return DENY('Only main or an approved job agent may reach connected principal apps through the host relay.');
+    }
+    const session = await getSession(actor.sessionId);
+    if (!session || session.agent_group_id !== actor.agentGroupId) {
+      return DENY('This is not a live serving job session.');
+    }
+    try {
+      await requireActiveJobGrantForSession(session, serverKey);
+      return ALLOW('Live job agent with an active principal-approved app grant.');
+    } catch (error) {
+      if (error instanceof ActionRefusal) {
+        return DENY('Only main or an approved job agent may reach connected principal apps through the host relay.');
+      }
+      throw error;
+    }
   },
 });
 
@@ -146,10 +171,10 @@ export function createRelayAction(dependencies: RelayActionDependencies): Guarde
         let data: Record<string, unknown>;
         switch (parsed.op) {
           case 'initialize':
-            data = { ...(await relay.initializeApp(parsed.serverKey)) };
+            data = { ...(await relay.initializeApp(parsed.serverKey, session)) };
             break;
           case 'tools/list':
-            data = { ...(await relay.listToolsForSession(parsed.serverKey)) };
+            data = { ...(await relay.listToolsForSession(parsed.serverKey, session)) };
             break;
           case 'tools/call':
             data = {
@@ -208,6 +233,21 @@ export function createRelayAction(dependencies: RelayActionDependencies): Guarde
       return;
     }
     let frame = settledFrames.get(key);
+    if (frame && session.agent_group_id !== (await readMainAgentGroupId())) {
+      const serverKey = typeof content.serverKey === 'string' ? content.serverKey : undefined;
+      try {
+        if (!serverKey) throw forbidden('serverKey must name a principal-connected app.');
+        await requireActiveJobGrantForSession(session, serverKey);
+      } catch (error) {
+        settledFrames.delete(key);
+        if (error instanceof ActionRefusal) {
+          await writeActionResponse(session, requestId, APP_RELAY_ACTION, errorFrame(requestId, error));
+          clearOutbox(session.agent_group_id, session.id, requestId);
+          return;
+        }
+        throw error;
+      }
+    }
     if (!frame) {
       let parsed: ParsedRelayRequest;
       try {

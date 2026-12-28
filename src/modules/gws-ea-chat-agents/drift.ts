@@ -14,7 +14,7 @@ import { hasBrowserAccess } from '../gws-ea-browser/access.js';
 import { sealedGatewayDrift } from '../gws-ea-sealed-gateway/gateway.js';
 import { mayObtainPrincipalPage, PRINCIPAL_PAGES_CAPABILITY } from '../gws-ea-web/page-link.js';
 import { CHAT_AGENT } from './gateway.js';
-import { expectedJobMcpServers, listJobOperatorSecretIds } from './operator-grants.js';
+import { expectedJobMcpServers } from './job-app-grants.js';
 import {
   CHAT_SHARED_SKILLS,
   EXTERNAL_CHAT_CAPABILITIES,
@@ -105,7 +105,6 @@ export async function chatAgentDrift(
   const problems: string[] = [];
   const expectedMcpServers = kind === 'job' ? await expectedJobMcpServers(groupId) : {};
   const hasMcpGrants = kind === 'job' && Object.keys(expectedMcpServers).length > 0;
-  const extraSecretIds = kind === 'job' ? await listJobOperatorSecretIds(groupId) : [];
 
   const stored = parseStoredCapabilities(config.capabilities, group.name);
   const granted = kind === 'job' && stored !== 'all' && stored.includes('browser-delegate');
@@ -141,7 +140,7 @@ export async function chatAgentDrift(
       Array.isArray(parsedServers) ||
       !isDeepStrictEqual(parsedServers, expectedMcpServers)
     ) {
-      problems.push('its MCP servers differ from its authorized operator grants');
+      problems.push('its MCP servers differ from its authorized app grants');
     }
   }
   if (carries(config.packages_apt, 'array') || carries(config.packages_npm, 'array'))
@@ -162,8 +161,6 @@ export async function chatAgentDrift(
     )
       problems.push(`its provider ${provider} does not isolate session state`);
   }
-  problems.push(
-    ...(await sealedGatewayDrift(groupId, CHAT_AGENT, extraSecretIds.length > 0 ? { extraSecretIds } : undefined)),
-  );
+  problems.push(...(await sealedGatewayDrift(groupId, CHAT_AGENT)));
   return problems;
 }

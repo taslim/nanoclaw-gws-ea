@@ -51,4 +51,45 @@ export const appToolAsk = requestTool({
   timeoutMs: 120_000,
 });
 
-registerTools([addApp, deleteApp, appToolAsk], 'gws-ea-connections');
+export const grantJobApp = requestTool({
+  name: 'grant_job_app',
+  description:
+    'Ask the principal to grant an active job chat scoped access to one of the principal’s connected catalog apps (such as GitHub) through the host relay. Name the job chat ID, the app key from principal_page connections (app_…), the exact tool names, and the exact scope (for GitHub: repos and/or projects). The host sends the principal an approval request; awaiting_principal means it is out, and a host message tells you once they decide. After a timeout use request_status before asking again.',
+  properties: {
+    chat: { type: 'string', description: 'The job chat messaging group ID.' },
+    app: { type: 'string', description: "The connected app's key, starting with app_." },
+    tools: {
+      type: 'array',
+      items: { type: 'string' },
+      minItems: 1,
+      description: 'Exact grantable tool names the job agent may call.',
+    },
+    scope: {
+      type: 'object',
+      description:
+        'App-specific resource scope (for GitHub: { repos?: ["owner/repo"], projects?: [{ owner, project_number }] }).',
+      additionalProperties: true,
+    },
+    reason: { type: 'string', description: 'Optional short one-line explanation for the principal.' },
+  },
+  required: ['chat', 'app', 'tools', 'scope'],
+  additionalProperties: false,
+  repeatable: false,
+  timeoutMs: 120_000,
+});
+
+export const revokeJobApp = requestTool({
+  name: 'revoke_job_app',
+  description:
+    'Immediately revoke a job chat’s access to a connected principal app. Takes the job chat ID and the app key (app_…). Takes effect immediately without waiting for approval.',
+  properties: {
+    chat: { type: 'string', description: 'The job chat messaging group ID.' },
+    app: { type: 'string', description: "The connected app's key, starting with app_." },
+  },
+  required: ['chat', 'app'],
+  additionalProperties: false,
+  repeatable: true,
+  timeoutMs: 30_000,
+});
+
+registerTools([addApp, deleteApp, appToolAsk, grantJobApp, revokeJobApp], 'gws-ea-connections');

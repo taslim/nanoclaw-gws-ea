@@ -25,13 +25,14 @@ import { safeErrorMessage } from '../../gws-ea/redact.js';
 import { getJobAgent, listJobAgents } from './jobs.js';
 import { chatAgentsMigration } from './migration.js';
 import { jobOperatorGrantsMigration } from './operator-grants-migration.js';
+import { jobAppGrantsMigration } from './job-app-grants-migration.js';
 import {
-  listJobOperatorMcpGrants,
-  listJobOperatorSecretIds,
-  listJobsNeedingGatewayRepair,
-  markJobGatewayRepairNeeded,
+  listActiveJobAppGrants,
+  listJobsNeedingGatewayCleanup,
+  markJobGatewayCleanupNeeded,
   reconcileJobGateway,
-} from './operator-grants.js';
+} from './job-app-grants.js';
+import { registerJobAppGrantActions } from './job-app-grants-actions.js';
 import { retireJobAgent } from './retire.js';
 import { JOB_DOCUMENT_ACTIONS } from './docs.js';
 import { JOB_SHEET_ACTIONS } from './sheets.js';
@@ -51,19 +52,27 @@ export {
 } from './jobs.js';
 export { retireJobAgent } from './retire.js';
 export {
-  getJobOperatorGrants,
-  grantJobOperatorMcpServer,
-  grantJobOperatorSecret,
-  listJobOperatorMcpGrants,
-  listJobOperatorSecretIds,
+  activateJobAppGrant,
+  expectedJobMcpServers,
+  getActiveJobAppGrant,
+  invalidateJobAppGrantsForApp,
+  invalidateJobAppGrantsForJob,
+  listActiveJobAppGrants,
+  listActiveJobAppGrantsForApp,
   reconcileJobGateway,
-  revokeAllJobOperatorSecrets,
-  revokeJobOperatorMcpServer,
-  revokeJobOperatorSecret,
-  type GrantJobMcpInput,
-  type JobOperatorGrants,
-  type JobOperatorMcpGrant,
-} from './operator-grants.js';
+  revokeJobAppGrant,
+  syncChatMcpServers,
+  withJobGatewayLock,
+  type JobAppGrant,
+  type JobAppGrantState,
+} from './job-app-grants.js';
+export { GRANT_JOB_APP_ACTION, REVOKE_JOB_APP_ACTION, registerJobAppGrantActions } from './job-app-grants-actions.js';
+export {
+  GITHUB_JOB_GRANTABLE_TOOLS,
+  validateJobToolCallArgs,
+  parseAndValidateJobAppGrantSpec,
+  type JobAppScope,
+} from './job-app-grants-scope.js';
 export {
   EXTERNAL_CHAT_CAPABILITIES,
   JOB_CHAT_CAPABILITIES,
@@ -75,6 +84,8 @@ registerMigration(chatAgentsMigration);
 registerMigration(jobDocumentsMigration);
 registerMigration(jobFilesMigration);
 registerMigration(jobOperatorGrantsMigration);
+registerMigration(jobAppGrantsMigration);
+registerJobAppGrantActions();
 for (const [action, handler, guard] of [
   ...JOB_DOCUMENT_ACTIONS,
   ...JOB_SHEET_ACTIONS,
@@ -88,7 +99,7 @@ async function kind(group: string): Promise<'external-chat' | 'job' | undefined>
   return (await getJobAgent(group)) ? 'job' : undefined;
 }
 
-const gatewaySync = retriedWork('Job agent gateway grants not synced');
+const gatewaySync = retriedWork('Job agent gateway model-only sync failed');
 
 async function syncOneJobGateway(agentGroupId: string): Promise<void> {
   try {
@@ -96,13 +107,13 @@ async function syncOneJobGateway(agentGroupId: string): Promise<void> {
     gatewaySync.over(agentGroupId);
     // eslint-disable-next-line no-catch-all/no-catch-all -- isolate one job's gateway failure so peer jobs and host startup continue; admission stays closed until synced.
   } catch (error) {
-    await markJobGatewayRepairNeeded(agentGroupId);
+    await markJobGatewayCleanupNeeded(agentGroupId);
     failedUnlessGatewayClosed(gatewaySync, agentGroupId, { agentGroupId, error });
   }
 }
 
 export async function reconcilePendingJobGateways(): Promise<void> {
-  for (const agentGroupId of await listJobsNeedingGatewayRepair()) {
+  for (const agentGroupId of await listJobsNeedingGatewayCleanup()) {
     await syncOneJobGateway(agentGroupId);
   }
 }
@@ -229,24 +240,29 @@ register({
       jobs: await Promise.all(
         (await listJobAgents()).map(async (job) => {
           try {
-            const [jobHealth, mcpGrants, secretIds] = await Promise.all([
+            const [jobHealth, appGrants] = await Promise.all([
               health(job.agent_group_id, job.state === 'retired'),
-              job.state === 'retired' ? Promise.resolve([]) : listJobOperatorMcpGrants(job.agent_group_id),
-              job.state === 'retired' ? Promise.resolve([]) : listJobOperatorSecretIds(job.agent_group_id),
+              job.state === 'retired' ? Promise.resolve([]) : listActiveJobAppGrants(job.agent_group_id),
             ]);
             return {
               ...job,
               health: jobHealth,
-              operator_mcp_servers: mcpGrants.map((grant) => grant.server_name),
-              operator_secret_count: secretIds.length,
+              app_grants: appGrants.map((grant) => ({
+                server_key: grant.serverKey,
+                catalog_id: grant.catalogId,
+                tools: grant.tools,
+              })),
             };
             // eslint-disable-next-line no-catch-all/no-catch-all -- Each unavailable observation belongs to this job, not the whole report.
           } catch (error) {
             return {
               ...job,
               health: { status: 'unknown' as const, reason: safeErrorMessage(error) },
-              operator_mcp_servers: [] as string[],
-              operator_secret_count: 0,
+              app_grants: [] as readonly {
+                readonly server_key: string;
+                readonly catalog_id: string;
+                readonly tools: readonly string[];
+              }[],
             };
           }
         }),

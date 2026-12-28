@@ -10,7 +10,7 @@ import {
 } from '../gws-ea-profile/db.js';
 import { reconcileSealedGateway } from '../gws-ea-sealed-gateway/gateway.js';
 import { CHAT_AGENT } from './gateway.js';
-import { syncChatMcpServers } from './operator-grants.js';
+import { syncChatMcpServers } from './job-app-grants.js';
 import {
   CHAT_SHARED_SKILLS,
   EXTERNAL_CHAT_CAPABILITIES,

@@ -1,6 +1,11 @@
 import { log } from '../../log.js';
 import { notifyPaymentProviderDisconnected } from '../gws-ea-browser/payment-provider.js';
 import {
+  invalidateJobAppGrantsForApp,
+  listActiveJobAppGrantsByApp,
+  type JobAppGrantSummary,
+} from '../gws-ea-chat-agents/job-app-grants.js';
+import {
   APP_CREDENTIAL_PREFIX,
   admissionDependencies,
   admitAppUrl,
@@ -193,6 +198,8 @@ export interface ConnectionsListing {
   readonly toolsByApp?: Readonly<Record<string, readonly PinnedAppTool[]>>;
   /** Pending held-call approvals waiting for the principal. */
   readonly pendingApprovals?: readonly PendingHeldCallItem[];
+  /** Active per-job relay grants grouped by principal app id. */
+  readonly jobGrantsByApp?: Readonly<Record<string, readonly JobAppGrantSummary[]>>;
 }
 
 export interface ListingSources {
@@ -224,6 +231,9 @@ export async function readListing(
   })();
 
   const pendingApprovalsPromise = listPendingHeldCallApprovals().catch((): readonly PendingHeldCallItem[] => []);
+  const jobGrantsPromise = listActiveJobAppGrantsByApp().catch(
+    (): Readonly<Record<string, readonly JobAppGrantSummary[]>> => ({}),
+  );
 
   if (!store) {
     const [{ operators }, pendingApprovals] = await Promise.all([operatorsPromise, pendingApprovalsPromise]);
@@ -267,10 +277,11 @@ export async function readListing(
     }
   })();
 
-  const [opResult, storeResult, pendingApprovals] = await Promise.all([
+  const [opResult, storeResult, pendingApprovals, jobGrantsByApp] = await Promise.all([
     operatorsPromise,
     storePromise,
     pendingApprovalsPromise,
+    jobGrantsPromise,
   ]);
   if (!storeResult.listed)
     return {
@@ -291,6 +302,7 @@ export async function readListing(
     pins: storeResult.pins,
     toolsByApp: storeResult.toolsByApp,
     ...(pendingApprovals.length > 0 ? { pendingApprovals } : {}),
+    ...(Object.keys(jobGrantsByApp).length > 0 ? { jobGrantsByApp } : {}),
   };
 }
 
@@ -1121,6 +1133,12 @@ export class ConnectionOperations {
   }
 
   private async notifyDisconnected(appId: string): Promise<void> {
+    try {
+      await invalidateJobAppGrantsForApp(appId, 'app_disconnected');
+      /* eslint-disable-next-line no-catch-all/no-catch-all -- invalidating job grants must not block disconnect or reconnect */
+    } catch {
+      log.warn('Could not invalidate job app grants after disconnect', { appId });
+    }
     try {
       await this.onDisconnected(appId);
       /* eslint-disable-next-line no-catch-all/no-catch-all -- closing cached relay clients or withdrawing holds must not block disconnect */

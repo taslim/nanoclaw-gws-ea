@@ -82,8 +82,8 @@ const MCP_SERVER_WRITERS: Readonly<Record<string, string>> = {
   'src/templates/create-agent.ts': 'stamping a new agent: writes only the group it creates',
   'src/modules/self-mod/apply.ts': 'the add_mcp_server delivery action: refused for main',
   'src/modules/gws-ea-connections/apply.ts': "host-owned: main's app entries reconciled to the connections store",
-  'src/modules/gws-ea-chat-agents/operator-grants.ts':
-    'host-owned: chat-agent MCP servers reconciled to operator grants; refuses main',
+  'src/modules/gws-ea-chat-agents/job-app-grants.ts':
+    'host-owned: chat-agent MCP servers reconciled strictly to durable job app grants; refuses main',
 };
 
 function sourceFiles(directory: string): string[] {

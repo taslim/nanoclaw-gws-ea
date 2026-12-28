@@ -6,7 +6,7 @@ import { closeSessionDb, getInboundDb, initTestSessionDb } from '../mailbox/sqli
 import type { McpToolDefinition } from './types.js';
 // The barrel loads every tool module under its key, as the container does.
 import './index.js';
-import { addApp, appToolAsk, deleteApp } from './gws-ea-connections.js';
+import { addApp, appToolAsk, deleteApp, grantJobApp, revokeJobApp } from './gws-ea-connections.js';
 
 beforeEach(initTestSessionDb);
 afterEach(closeSessionDb);
@@ -118,4 +118,59 @@ it('teaches that held/setup app answers are normal and when the Connections link
   ])
     expect(instructions).toContain(rule);
   expect(instructions).not.toMatch(/authenticate/iu);
+});
+
+it('asks the host to grant a job agent app grant with strict schema', async () => {
+  const validateGrant = new Ajv().compile(grantJobApp.tool.inputSchema);
+  expect(
+    validateGrant({
+      chat: 'whatsapp:123@g.us',
+      app: 'app_github',
+      tools: ['issue_read', 'issue_write'],
+      scope: { repos: ['taslim/haanta'] },
+      reason: 'Sync issue tracker with group chat',
+    }),
+  ).toBe(true);
+  for (const bad of [
+    {},
+    { chat: 'whatsapp:123@g.us', app: 'app_github', tools: [], scope: { repos: ['taslim/haanta'] } },
+    { chat: 'whatsapp:123@g.us', app: 'app_github', tools: ['issue_read'], scope: {}, extra: 'no' },
+  ]) {
+    expect(validateGrant(bad)).toBe(false);
+  }
+  const { request: grantReq, id: grantId } = await call(
+    grantJobApp,
+    {
+      chat: 'whatsapp:123@g.us',
+      app: 'app_github',
+      tools: ['issue_read'],
+      scope: { repos: ['taslim/haanta'] },
+    },
+    { status: 'awaiting_principal' },
+  );
+  expect(grantReq).toEqual({
+    action: 'grant_job_app',
+    requestId: grantId,
+    chat: 'whatsapp:123@g.us',
+    app: 'app_github',
+    tools: ['issue_read'],
+    scope: { repos: ['taslim/haanta'] },
+  });
+});
+
+it('asks the host to revoke a job agent app grant with strict schema', async () => {
+  const validateRevoke = new Ajv().compile(revokeJobApp.tool.inputSchema);
+  expect(validateRevoke({ chat: 'whatsapp:123@g.us', app: 'app_github' })).toBe(true);
+  expect(validateRevoke({ chat: 'whatsapp:123@g.us', app: 'app_github', extra: 1 })).toBe(false);
+  const { request: revokeReq, id: revokeId } = await call(
+    revokeJobApp,
+    { chat: 'whatsapp:123@g.us', app: 'app_github' },
+    { status: 'revoked' },
+  );
+  expect(revokeReq).toEqual({
+    action: 'revoke_job_app',
+    requestId: revokeId,
+    chat: 'whatsapp:123@g.us',
+    app: 'app_github',
+  });
 });
