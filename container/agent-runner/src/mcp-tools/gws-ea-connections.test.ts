@@ -127,13 +127,13 @@ it('asks the host to grant a job agent app grant with strict schema', async () =
       chat: 'whatsapp:123@g.us',
       app: 'app_github',
       tools: ['issue_read', 'issue_write'],
-      scope: { repos: ['taslim/haanta'] },
+      scope: { repos: ['acme/widget'] },
       reason: 'Sync issue tracker with group chat',
     }),
   ).toBe(true);
   for (const bad of [
     {},
-    { chat: 'whatsapp:123@g.us', app: 'app_github', tools: [], scope: { repos: ['taslim/haanta'] } },
+    { chat: 'whatsapp:123@g.us', app: 'app_github', tools: [], scope: { repos: ['acme/widget'] } },
     { chat: 'whatsapp:123@g.us', app: 'app_github', tools: ['issue_read'], scope: {}, extra: 'no' },
   ]) {
     expect(validateGrant(bad)).toBe(false);
@@ -144,7 +144,7 @@ it('asks the host to grant a job agent app grant with strict schema', async () =
       chat: 'whatsapp:123@g.us',
       app: 'app_github',
       tools: ['issue_read'],
-      scope: { repos: ['taslim/haanta'] },
+      scope: { repos: ['acme/widget'] },
     },
     { status: 'awaiting_principal' },
   );
@@ -154,7 +154,7 @@ it('asks the host to grant a job agent app grant with strict schema', async () =
     chat: 'whatsapp:123@g.us',
     app: 'app_github',
     tools: ['issue_read'],
-    scope: { repos: ['taslim/haanta'] },
+    scope: { repos: ['acme/widget'] },
   });
 });
 

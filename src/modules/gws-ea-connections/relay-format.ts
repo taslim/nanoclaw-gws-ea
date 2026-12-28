@@ -1,5 +1,9 @@
 import { untrusted } from '../gws-ea-inbox/untrusted.js';
-import { jobScopeHash, type JobAppScope } from '../gws-ea-chat-agents/job-app-grants-scope.js';
+import {
+  jobScopeHash,
+  narrowJobToolInputSchema,
+  type JobAppScope,
+} from '../gws-ea-chat-agents/job-app-grants-scope.js';
 import { canonicalJson, sha256Hex, type ToolDefinition } from './canonical.js';
 import { catalogEntryFor, isConfirmedByApp, isToolOfferedByCatalog, type CatalogEntry } from './catalog.js';
 import type { AppPin, ConnectionApp, PinnedAppTool, ToolLabel } from './store.js';
@@ -93,12 +97,12 @@ export function formatRelayedToolList(
  * Job agents receive only the tools named in their principal-approved grant whose pinned
  * definition hash still matches the approved hash, with no main-only approval suffixes.
  */
-export function formatToolForJob(pinned: PinnedAppTool): RelayedTool {
+export function formatToolForJob(pinned: PinnedAppTool, catalogId: string): RelayedTool {
   return {
     name: pinned.definition.name,
     ...(pinned.definition.title === undefined ? {} : { title: pinned.definition.title }),
     ...(pinned.definition.description === undefined ? {} : { description: pinned.definition.description }),
-    inputSchema: pinned.definition.inputSchema,
+    inputSchema: narrowJobToolInputSchema(catalogId, pinned.definition.name, pinned.definition.inputSchema),
     ...(pinned.definition.annotations === undefined ? {} : { annotations: pinned.definition.annotations }),
     label: 'just_do',
   };
@@ -122,6 +126,7 @@ export function formatRelayedToolListForJob(
   pin: Pick<AppPin, 'instructions' | 'listHash'>,
   tools: readonly PinnedAppTool[],
   jobGrant: {
+    readonly catalogId: string;
     readonly tools: readonly string[];
     readonly toolHashes: Readonly<Record<string, string>>;
     readonly grantRevision: number;
@@ -136,7 +141,7 @@ export function formatRelayedToolListForJob(
   );
   return {
     instructions: null,
-    tools: matching.map((tool) => formatToolForJob(tool)),
+    tools: matching.map((tool) => formatToolForJob(tool, jobGrant.catalogId)),
     toolsVersion: computeJobToolsVersion(pin.listHash, matching, jobGrant.grantRevision, jobGrant.scope),
   };
 }

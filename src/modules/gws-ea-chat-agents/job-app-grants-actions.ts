@@ -192,9 +192,10 @@ function formatGrantCard(input: {
   const scopeLines = formatJobAppScopeLines(input.catalogId, input.scope);
   const lines = [
     ...scopeLines,
+    ...(input.scope.projects.length > 0 ? ['Project access covers items in that project from any repository.'] : []),
     `Tools: ${input.tools.join(', ')}`,
     ...(input.reason ? [`Why: ${quoteForCard(input.reason)}`] : []),
-    'You can revoke this anytime on your Connections page.',
+    'These tools run without asking you again. Approving replaces any existing grant for this chat and app. You can revoke anytime on your Connections page.',
   ];
   return {
     title,
@@ -289,7 +290,7 @@ export function createGrantJobAppAction(dependencies: JobAppGrantActionDependenc
         id: `job-app-grant:${approvalId}`,
         timestamp: new Date().toISOString(),
         text,
-        wake: false,
+        wake: true,
       });
     };
 
@@ -301,14 +302,23 @@ export function createGrantJobAppAction(dependencies: JobAppGrantActionDependenc
     const { bound } = parsed;
 
     try {
-      // Idempotent replay check: if this approval ID already activated a grant, do nothing again.
-      const existingByApproval = await getDb().get<{ grant_revision: number }>(
-        'SELECT grant_revision FROM gws_ea_job_app_grants WHERE agent_group_id = ? AND app_id = ? AND approval_id = ?',
+      // Idempotent replay check: if this approval ID already activated a grant, ensure main's
+      // idempotent outcome note was written without bumping the grant revision again.
+      const existingByApproval = await getDb().get<{ grant_revision: number; tools_json: string; catalog_id: string }>(
+        'SELECT grant_revision, tools_json, catalog_id FROM gws_ea_job_app_grants WHERE agent_group_id = ? AND app_id = ? AND approval_id = ?',
         bound.jobAgentGroupId,
         bound.appId,
         approvalId,
       );
-      if (existingByApproval) return;
+      if (existingByApproval) {
+        const chatLabel = await resolveChatLabel(parsed.chat);
+        const appName = catalogEntry(existingByApproval.catalog_id)?.name ?? existingByApproval.catalog_id;
+        const tools = JSON.parse(existingByApproval.tools_json) as string[];
+        await note(
+          `The principal approved ${appName} access for the job agent in ${JSON.stringify(chatLabel)} (revision ${existingByApproval.grant_revision}; tools: ${tools.join(', ')}).`,
+        );
+        return;
+      }
 
       const store = await dependencies.store();
       const activated = await withAppLock(bound.appId, async () => {

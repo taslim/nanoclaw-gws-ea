@@ -27,6 +27,7 @@ import { chatAgentsMigration } from './migration.js';
 import { jobOperatorGrantsMigration } from './operator-grants-migration.js';
 import { jobAppGrantsMigration } from './job-app-grants-migration.js';
 import {
+  flushPendingJobRestarts,
   listActiveJobAppGrants,
   listJobsNeedingGatewayCleanup,
   markJobGatewayCleanupNeeded,
@@ -113,6 +114,7 @@ async function syncOneJobGateway(agentGroupId: string): Promise<void> {
 }
 
 export async function reconcilePendingJobGateways(): Promise<void> {
+  await flushPendingJobRestarts();
   for (const agentGroupId of await listJobsNeedingGatewayCleanup()) {
     await syncOneJobGateway(agentGroupId);
   }

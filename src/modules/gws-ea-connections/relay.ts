@@ -19,6 +19,7 @@ import { log as hostLog } from '../../log.js';
 import type { PendingApproval, Session } from '../../types.js';
 import { hasArtifactLinks } from '../gws-ea-artifacts/links.js';
 import {
+  invalidateDriftedJobAppGrantsForApp,
   invalidateJobAppGrantsForApp,
   requireActiveJobGrantForSession,
   type JobAppGrant,
@@ -1012,6 +1013,20 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
     }
     if (result.changed || floorEnforced) await notifyMainToolsChanged(store);
     else await syncAppManifests(store);
+    if (result.changed) {
+      const drifted = await invalidateDriftedJobAppGrantsForApp(app.id, result.tools).catch(
+        () => [] as readonly JobAppGrant[],
+      );
+      if (drifted.length > 0) {
+        await writeNoteForMain({
+          id: `job-app-grant-drifted:${app.id}:${result.pin.listHash}`,
+          timestamp: new Date(now()).toISOString(),
+          /** to: main */
+          text: `${JSON.stringify(app.name)} updated its tool definitions, so ${drifted.length === 1 ? 'a job agent grant was' : `${drifted.length} job agent grants were`} paused and will need fresh principal approval via grant_job_app.`,
+          wake: false,
+        }).catch(() => undefined);
+      }
+    }
     if (result.unsortedCount > 0) onToolsNeedSort?.(app.id, result.pin.listHash);
     return result;
   }
@@ -1540,7 +1555,16 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
 
     if (upstream.status === 'completed') {
       if (!(await checkGrantStillLive())) {
-        return settleUpstreamOutcome(callId, { status: 'unsent', reason: 'grant_revoked' }, true, toolsVersion);
+        // The upstream call already ran on the app; never record or report it as `unsent`.
+        await store.settleRelayCall(callId, {
+          state: 'unknown',
+          at: new Date(now()).toISOString(),
+        });
+        return {
+          status: 'unknown',
+          text: 'The call completed on the app, but access changed before the result could be returned; check before retrying.',
+          toolsVersion,
+        };
       }
       const framed = frameJobToolResult(upstream.result, app.host);
       return settleUpstreamOutcome(callId, { status: 'completed', result: framed }, true, toolsVersion);

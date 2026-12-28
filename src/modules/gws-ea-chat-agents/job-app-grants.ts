@@ -334,19 +334,49 @@ async function syncJobCapabilitiesForAppGrants(agentGroupId: string, hasAppGrant
   await updateContainerConfigJson(agentGroupId, 'capabilities', next);
 }
 
+const pendingJobRestarts = new Set<string>();
+let restartRetryTimer: NodeJS.Timeout | undefined;
+const RESTART_RETRY_MS = 5_000;
+
+function schedulePendingJobRestarts(): void {
+  if (restartRetryTimer !== undefined || pendingJobRestarts.size === 0) return;
+  restartRetryTimer = setTimeout(() => {
+    restartRetryTimer = undefined;
+    void flushPendingJobRestarts().catch((err: unknown) => {
+      log.warn('Pending job session restart sweep failed', { err });
+    });
+  }, RESTART_RETRY_MS);
+  restartRetryTimer.unref();
+}
+
+export function listPendingJobRestarts(): readonly string[] {
+  return [...pendingJobRestarts];
+}
+
+export async function flushPendingJobRestarts(): Promise<void> {
+  for (const agentGroupId of [...pendingJobRestarts]) {
+    await restartIdleJobSessions(agentGroupId);
+  }
+}
+
 /**
  * Stops idle containers of a job agent after a grant change so the next turn
  * mounts the updated `mcp_servers` configuration without interrupting an active turn.
+ * If any session is mid-turn, queues a deferred retry until that turn finishes.
  */
 export async function restartIdleJobSessions(agentGroupId: string): Promise<void> {
   const sessions = await getSessionsByAgentGroup(agentGroupId);
+  let hasBusySession = false;
   for (const session of sessions) {
     if (!isContainerRunning(session.id)) continue;
     const state = (await withExistingMailboxSession(session.agent_group_id, session.id, (mailbox) => ({
       turnRunning: mailbox.getProcessingClaims().length > 0,
       due: mailbox.countDueMessages() > 0,
     }))) ?? { turnRunning: false, due: false };
-    if (state.turnRunning) continue;
+    if (state.turnRunning) {
+      hasBusySession = true;
+      continue;
+    }
     const intent = (value: 'respawn_after_stop' | null): Promise<void> =>
       shadowWrite(value ? 'stop-intent' : 'stop-intent-clear', () =>
         setStopIntent(session.id, value, new Date().toISOString()),
@@ -366,6 +396,12 @@ export async function restartIdleJobSessions(agentGroupId: string): Promise<void
         log.warn('Job container did not come back after an app grant change', { sessionId: session.id, err });
       });
     });
+  }
+  if (hasBusySession) {
+    pendingJobRestarts.add(agentGroupId);
+    schedulePendingJobRestarts();
+  } else {
+    pendingJobRestarts.delete(agentGroupId);
   }
 }
 
@@ -555,6 +591,28 @@ export async function invalidateJobAppGrantsForApp(
     await restartIdleJobSessions(agentGroupId);
   }
   return affectedGroups.length;
+}
+
+/**
+ * Invalidates active job grants on `appId` whose approved tool definition hashes no longer
+ * match the freshly pinned tool definitions, returning the invalidated grants so the caller
+ * can notify main to request re-approval.
+ */
+export async function invalidateDriftedJobAppGrantsForApp(
+  appId: string,
+  pinnedTools: readonly { readonly name: string; readonly definitionHash: string }[],
+): Promise<readonly JobAppGrant[]> {
+  const active = await listActiveJobAppGrantsForApp(appId);
+  if (active.length === 0) return [];
+  const byName = new Map(pinnedTools.map((tool) => [tool.name, tool.definitionHash]));
+  const invalidated: JobAppGrant[] = [];
+  for (const grant of active) {
+    const drifted = grant.tools.some((toolName) => byName.get(toolName) !== grant.toolHashes[toolName]);
+    if (!drifted) continue;
+    const changed = await revokeJobAppGrant(grant.agentGroupId, grant.appId, 'tool_definition_changed', 'invalidated');
+    if (changed) invalidated.push(grant);
+  }
+  return invalidated;
 }
 
 /**
