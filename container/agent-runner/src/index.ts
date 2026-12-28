@@ -124,7 +124,7 @@ async function main(): Promise<void> {
   const mcpServers: Record<string, McpServerConfig> = {
     nanoclaw: {
       command: 'bun',
-      args: ['--config=/dev/null', 'run', mcpServerPath],
+      args: ['--config=/dev/null', '--no-env-file', 'run', mcpServerPath],
       cwd: '/app',
       env: {},
     },

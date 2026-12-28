@@ -57,12 +57,22 @@ describe('updateMemorySessionHook settings isolation', () => {
       },
       hooks: {
         PreCompact: [
-          { hooks: [{ type: 'command', command: 'bun --config=/dev/null /app/src/compact-instructions.ts' }] },
+          {
+            hooks: [
+              { type: 'command', command: 'bun --config=/dev/null --no-env-file /app/src/compact-instructions.ts' },
+            ],
+          },
         ],
         SessionStart: [
           {
             matcher: 'startup|resume|clear|compact',
-            hooks: [{ type: 'command', command: 'bun --config=/dev/null /app/src/memory/hook.ts', timeout: 10 }],
+            hooks: [
+              {
+                type: 'command',
+                command: 'bun --config=/dev/null --no-env-file /app/src/memory/hook.ts',
+                timeout: 10,
+              },
+            ],
           },
         ],
       },
@@ -118,11 +128,13 @@ describe('updateMemorySessionHook settings isolation', () => {
     const written = JSON.parse(fs.readFileSync(settingsPath, 'utf-8')) as { hooks: Record<string, unknown> };
     expect(written.hooks.SessionStart).toBeUndefined();
     expect(written.hooks.PreCompact).toEqual([
-      { hooks: [{ type: 'command', command: 'bun --config=/dev/null /app/src/compact-instructions.ts' }] },
+      {
+        hooks: [{ type: 'command', command: 'bun --config=/dev/null --no-env-file /app/src/compact-instructions.ts' }],
+      },
     ]);
   });
 
-  it('installs main-context week hooks when gws-ea-main-context is held without shell', () => {
+  it('installs hardened main-context week hooks when gws-ea-main-context is held without shell', () => {
     grants = new Set(['gws-ea-main-context']);
     updateMemorySessionHook(settingsPath, SEALED_MEMORY_SESSION_HOOK);
 
@@ -130,11 +142,17 @@ describe('updateMemorySessionHook settings isolation', () => {
     expect(written.hooks.SessionStart).toEqual([
       {
         matcher: 'startup|resume|clear|compact',
-        hooks: [{ type: 'command', command: 'bun /app/src/week-view/hook.ts', timeout: 10 }],
+        hooks: [
+          { type: 'command', command: 'bun --config=/dev/null --no-env-file /app/src/week-view/hook.ts', timeout: 10 },
+        ],
       },
     ]);
     expect(written.hooks.UserPromptSubmit).toEqual([
-      { hooks: [{ type: 'command', command: 'bun /app/src/week-view/hook.ts', timeout: 10 }] },
+      {
+        hooks: [
+          { type: 'command', command: 'bun --config=/dev/null --no-env-file /app/src/week-view/hook.ts', timeout: 10 },
+        ],
+      },
     ]);
   });
 
