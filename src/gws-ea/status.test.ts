@@ -1379,6 +1379,7 @@ describe('status', () => {
       ['web', 'not_installed'],
       ['link', 'not_installed'],
       ['shop', 'not_installed'],
+      ['github', 'not_installed'],
     ]);
   });
 

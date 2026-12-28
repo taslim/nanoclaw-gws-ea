@@ -10,18 +10,25 @@ import {
 import { applyMainServers, MainServersUnreadableError, mainOperatorServers, type OperatorServer } from './apply.js';
 import { writeNoteForMain, type NoteForMain, type NoteForMainResult } from '../gws-ea-profile/main-note.js';
 import {
+  CATALOG,
+  canonicalCatalogEntryFor,
   catalogEntry,
   catalogEntryFor,
+  catalogRemoteHeaders,
+  isCanonicalCatalogEndpoint,
   isClientCredential,
   isRemoteEntry,
+  normalizeCanonicalCatalogUrl,
   operatorClient,
   operatorDisabled,
   operatorEnabled,
+  operatorOAuthAvailable,
   placeCatalogApps,
   readCatalogPolicy,
   usesOperatorClient,
   type AvailableCatalogEntry,
   type CatalogEntry,
+  type CatalogEntryId,
   type CatalogPolicyState,
   type OperatorClient,
   type RemoteCatalogEntry,
@@ -178,6 +185,8 @@ export interface ConnectionsListing {
   readonly operators: readonly OperatorServer[];
   readonly catalogEntries?: Readonly<Record<string, CatalogEntry>>;
   readonly available?: readonly AvailableCatalogEntry[];
+  /** Catalog entries whose operator OAuth client is currently registered in `catalog.json`. */
+  readonly operatorOAuthEntries?: readonly CatalogEntryId[];
   /** Pinned tool metadata per principal app id, read without Keychain. */
   readonly pins?: Readonly<Record<string, AppPin>>;
   /** Pinned tools per principal app id, read without Keychain. */
@@ -241,9 +250,13 @@ export async function readListing(
       for (const tool of allTools) {
         (toolsByApp[tool.appId] ??= []).push(tool);
       }
+      const operatorOAuthEntries = CATALOG.filter((entry) => operatorOAuthAvailable(entry, policy)).map(
+        (entry) => entry.id,
+      );
       return {
         listed: true as const,
         catalog: placeCatalogApps(apps, policy),
+        operatorOAuthEntries,
         pins,
         toolsByApp,
         available: availability.available,
@@ -274,6 +287,7 @@ export async function readListing(
     operators: opResult.operators,
     catalogEntries: storeResult.catalog.entries,
     available: storeResult.catalog.available,
+    operatorOAuthEntries: storeResult.operatorOAuthEntries,
     pins: storeResult.pins,
     toolsByApp: storeResult.toolsByApp,
     ...(pendingApprovals.length > 0 ? { pendingApprovals } : {}),
@@ -366,6 +380,15 @@ export class ConnectionOperations {
       });
   }
 
+  private oauthOptionsFor(entry: CatalogEntry | undefined): ConnectionOAuthOptions {
+    return entry?.oauthProfile ? { ...this.oauth, oauthProfile: entry.oauthProfile } : this.oauth;
+  }
+
+  private probeOptionsFor(entry: CatalogEntry | undefined) {
+    const headers = catalogRemoteHeaders(entry);
+    return { ...this.oauthOptionsFor(entry), ...(headers ? { headers } : {}) };
+  }
+
   private redirectUri(app: Pick<ConnectionApp, 'host'>): string {
     return appRedirectUri(this.webHostname, app.host);
   }
@@ -405,7 +428,7 @@ export class ConnectionOperations {
         if (added.status === 'refused') return { status: 'add_refused', reason: added.reason };
         app = added.app;
       }
-      if (app.auth !== 'oauth' || (!app.hasClient && !usesOperatorClient(entry)))
+      if (entry.supportsPastedToken || app.auth !== 'oauth' || (!app.hasClient && !usesOperatorClient(entry)))
         return { status: 'connect_view', app };
       return this.startSignIn(app.id, app.version, principalId);
     });
@@ -496,15 +519,30 @@ export class ConnectionOperations {
   ): Promise<AddOutcome> {
     const admission = await admitAppUrl(url, this.admission);
     if (!admission.admitted) return { status: 'refused', reason: admission.reason };
-    const probe = await probeApp(admission.url, this.oauth);
+    const appUrl = normalizeCanonicalCatalogUrl(admission.url);
+    const entry = canonicalCatalogEntryFor({
+      catalogId: catalogId ?? null,
+      transport: 'remote',
+      host: admission.host,
+      url: appUrl,
+    });
+    const probe = await probeApp(appUrl, {
+      ...this.probeOptionsFor(entry),
+      fallbackToTokenOnDiscoveryFailure: entry?.supportsPastedToken === true,
+    });
     if (probe.status !== 'ok') return { status: 'refused', reason: probe.status };
     const { method } = probe;
+    const initialAuth: 'none' | 'oauth' | 'token' = entry?.supportsPastedToken ? 'token' : method.kind;
     let client: ClientRegistration | undefined;
     let usesDocument = false;
     // The operator's client is set at each sign-in instead, so none is made for the app.
-    const entry = catalogEntryFor({ catalogId: catalogId ?? null, transport: 'remote', host: admission.host });
     const operatorSignIn = entry !== undefined && usesOperatorClient(entry);
-    if (method.kind === 'oauth' && !operatorSignIn && (method.clientDocuments || method.dynamicRegistration)) {
+    if (
+      initialAuth === 'oauth' &&
+      method.kind === 'oauth' &&
+      !operatorSignIn &&
+      (method.clientDocuments || method.dynamicRegistration)
+    ) {
       try {
         const kind = newClientKind(method.signIn.server, { served: this.documentsServed(), refused: false });
         if (kind === 'document') usesDocument = true;
@@ -519,12 +557,12 @@ export class ConnectionOperations {
     }
     const catalog = catalogId === undefined ? {} : { catalogId };
     let app: ConnectionApp | undefined;
-    for (const name of names(probe.advertisedName, admission.host)) {
+    for (const name of names(probe.status === 'ok' ? probe.advertisedName : undefined, admission.host)) {
       try {
         app = await this.store.create(
-          method.kind === 'oauth'
-            ? { name, url: admission.url, auth: 'oauth', issuer: method.issuer, ...catalog }
-            : { name, url: admission.url, auth: method.kind, ...catalog },
+          initialAuth === 'oauth' && method.kind === 'oauth'
+            ? { name, url: appUrl, auth: 'oauth', issuer: method.issuer, ...catalog }
+            : { name, url: appUrl, auth: initialAuth === 'oauth' ? 'token' : initialAuth, ...catalog },
         );
         break;
       } catch (error) {
@@ -536,19 +574,21 @@ export class ConnectionOperations {
     }
     if (!app) return { status: 'refused', reason: 'duplicate_name' };
     if (usesDocument) client = documentClient(appClientDocumentUrl(this.webHostname, app.id));
-    if (client && method.kind === 'oauth')
+    if (client && initialAuth === 'oauth' && method.kind === 'oauth')
       app = await this.store.setClient(app.id, app.version, { issuer: method.issuer, client, entered: false });
     return { status: 'added', app };
   }
 
-  /** A server without sign-in, or one taking a pasted token; OAuth apps connect through `startSignIn`. */
+  /** A server without sign-in, or one taking a pasted token; OAuth-only apps connect through `startSignIn`. */
   async connect(id: string, version: number, input: { readonly token?: string } = {}): Promise<ConnectOutcome> {
     const outcome = await withAppLock(id, async (): Promise<ConnectOutcome> => {
       const app = await this.current(id, version);
       if (app.status === 'connected') return refusedConnect('already_connected');
-      if (app.auth === 'oauth' || app.transport === 'host_cli') return refusedConnect('wrong_method');
+      const entry = canonicalCatalogEntryFor(app);
+      const allowsToken = app.auth === 'token' || entry?.supportsPastedToken === true;
+      if (app.transport === 'host_cli' || (app.auth === 'oauth' && !allowsToken)) return refusedConnect('wrong_method');
       if (app.auth === 'none') {
-        const probe = await probeApp(app.url, this.oauth);
+        const probe = await probeApp(app.url, this.probeOptionsFor(entry));
         if (probe.status !== 'ok') return refusedConnect(probe.status);
         if (probe.method.kind !== 'none') return refusedConnect('method_changed');
         const result = await this.store.connect(id, version, { kind: 'none' });
@@ -557,7 +597,7 @@ export class ConnectionOperations {
       }
       const token = input.token?.trim();
       if (!token) return refusedConnect('token_missing');
-      const check = await checkPastedToken(app.url, token, this.oauth);
+      const check = await checkPastedToken(app.url, token, this.probeOptionsFor(entry));
       if (check !== 'valid') return refusedConnect(check === 'refused' ? 'token_refused' : check);
       const result = await this.store.connect(id, version, { kind: 'token', token });
       await this.notifyDisconnected(result.app.id);
@@ -586,15 +626,19 @@ export class ConnectionOperations {
     return withAppLock(id, async () => {
       let app = await this.current(id, version);
       if (app.status === 'connected') return refusedConnect('already_connected');
-      if (app.auth !== 'oauth') return refusedConnect('wrong_method');
+      const entry = canonicalCatalogEntryFor(app);
+      const allowsOAuth = app.auth === 'oauth' || (entry !== undefined && usesOperatorClient(entry));
+      if (!allowsOAuth) return refusedConnect('wrong_method');
       const own = entered && enteredClient(entered);
       if (entered && !own) return refusedConnect('invalid_client');
       const operator = own || app.clientEntered ? undefined : await this.operatorClientFor(app);
       if (operator?.status === 'none') return refusedConnect('not_offered');
       if (operator?.status === 'unreadable') return refusedConnect('client_unavailable');
-      const probe = await probeApp(app.url, this.oauth);
+      const oauthOptions = this.oauthOptionsFor(entry);
+      const probe = await probeApp(app.url, this.probeOptionsFor(entry));
       if (probe.status !== 'ok') return refusedConnect(probe.status);
-      if (probe.method.kind !== 'oauth' || probe.method.issuer !== app.issuer) return refusedConnect('method_changed');
+      if (probe.method.kind !== 'oauth' || (app.issuer !== null && probe.method.issuer !== app.issuer))
+        return refusedConnect('method_changed');
       const { signIn } = probe.method;
       const redirectUri = this.redirectUri(app);
       let prepared: PreparedAuthorization;
@@ -620,7 +664,7 @@ export class ConnectionOperations {
               // Without a stored client nothing shows the document was never refused, so no document is offered.
               ...(stored.client === undefined ? {} : { document: this.documentOffer(app, false) }),
             },
-            this.oauth,
+            oauthOptions,
           );
           client = settled.client;
           if (settled.created)
@@ -660,10 +704,23 @@ export class ConnectionOperations {
       let tokens: IssuedTokens;
       let client: ClientRegistration | undefined;
       let previousIssuer: string | null;
+      let currentApp: ConnectionApp;
+      let oauthOptions: ConnectionOAuthOptions = this.oauth;
       try {
+        currentApp = await this.store.get(claim.appId);
+        const entry = canonicalCatalogEntryFor(currentApp);
+        oauthOptions = this.oauthOptionsFor(entry);
+        // Recheck operator OAuth availability under the app lock so a concurrent uninstall cannot lose a race.
+        if (this.holdsOperatorClient(currentApp)) {
+          const operator = await this.operatorClientFor(currentApp);
+          if (operator?.status !== 'registered') {
+            await this.store.discardSignIn(claim);
+            return 'expired';
+          }
+        }
         ({ issuer: previousIssuer, client } = await this.store.readClient(claim.appId));
         if (!client) throw new ConnectionOAuthError('client_refused');
-        tokens = await completeAuthorization(returned, claim, client, this.oauth);
+        tokens = await completeAuthorization(returned, claim, client, oauthOptions);
       } catch (error) {
         await this.store.discardSignIn(claim);
         if (error instanceof ConnectionOAuthError) {
@@ -673,6 +730,19 @@ export class ConnectionOperations {
         }
         if (error instanceof ConnectionsStoreError) return error.reason === 'app_not_found' ? 'expired' : 'failed';
         throw error;
+      }
+      // Recheck operator OAuth availability once more after the token exchange before persisting the grant.
+      if (this.holdsOperatorClient(currentApp)) {
+        const operator = await this.operatorClientFor(currentApp);
+        if (operator?.status !== 'registered') {
+          await this.store.discardSignIn(claim);
+          await revokeGrant(
+            claim.issuer,
+            { kind: 'oauth', generation: 0, refreshToken: tokens.refreshToken, client },
+            oauthOptions,
+          );
+          return 'expired';
+        }
       }
       const issued = (refreshToken: string | undefined): GrantCredentials => ({
         kind: 'oauth',
@@ -689,11 +759,11 @@ export class ConnectionOperations {
       });
       if (completion.status === 'expired') {
         // A disconnect or a newer sign-in won meanwhile; the grant just issued is not kept, so it is ended.
-        await revokeGrant(claim.issuer, issued(tokens.refreshToken), this.oauth);
+        await revokeGrant(claim.issuer, issued(tokens.refreshToken), oauthOptions);
         return 'expired';
       }
       await this.notifyDisconnected(completion.app.id);
-      await revokeGrant(previousIssuer, completion.replaced, this.oauth);
+      await revokeGrant(previousIssuer, completion.replaced, oauthOptions);
       connectedApp = completion.app;
       return 'connected';
     });
@@ -786,24 +856,32 @@ export class ConnectionOperations {
   }
 
   /**
-   * Disconnects every app of the entry once the operator has turned it off on this host, and notes main for each. An
-   * app added earlier by address counts as the entry's, as at placement; one signed in with a client the principal
-   * entered is theirs, not the operator's, so the operator's turn-off leaves it alone. While the entry is still offered,
-   * or the policy cannot be read, nothing is retired.
+   * Disconnects every operator-backed app of the entry once the operator has turned it off on this host, and notes
+   * main for each. An app signed in with a client the principal entered, or with a pasted token on a dual-auth entry
+   * (e.g. GitHub PAT), is theirs, so the operator's turn-off leaves its grant alone while still cancelling any pending
+   * operator OAuth sign-ins. While the entry is still offered, or the policy cannot be read, nothing is retired.
    */
   async retireCatalogEntry(entryId: RetirableCatalogEntry): Promise<CatalogRetireReply> {
     const entry = catalogEntry(entryId);
     const signsInWithOperatorClient = entry !== undefined && usesOperatorClient(entry);
-    const operators = (app: ConnectionApp): boolean => !(signsInWithOperatorClient && app.clientEntered);
-    const own = async (): Promise<readonly ConnectionApp[]> =>
-      (await this.store.apps()).filter((app) => catalogEntryFor(app)?.id === entryId && operators(app));
+    const dualAuth = entry?.supportsPastedToken === true;
+    const isOperatorOwnedGrant = (app: ConnectionApp): boolean => {
+      if (!signsInWithOperatorClient) return true;
+      if (!isCanonicalCatalogEndpoint(app, entry)) return false;
+      if (app.clientEntered) return false;
+      return dualAuth ? app.auth === 'oauth' : true;
+    };
+    const isOperatorClientPending = (app: ConnectionApp): boolean =>
+      !signsInWithOperatorClient || (isCanonicalCatalogEndpoint(app, entry) && !app.clientEntered);
+    const matching = async (): Promise<readonly ConnectionApp[]> =>
+      (await this.store.apps()).filter((app) => catalogEntryFor(app)?.id === entryId);
+    const own = async (): Promise<readonly ConnectionApp[]> => (await matching()).filter(isOperatorOwnedGrant);
     const connectedCount = async (): Promise<number> =>
       (await own()).filter((app) => app.status !== 'not_connected').length;
     let retired = 0;
     if (entry && operatorDisabled(entry, await readCatalogPolicy())) {
-      // Under each app's lock, so a sign-in finishing now has either connected, and is disconnected below, or never will.
-      // The principal may have entered their own client since the app was picked; that sign-in is theirs to keep.
-      for (const app of await own())
+      // Under each app's lock: cancel any pending operator OAuth sign-ins (even if the app currently holds a PAT).
+      for (const app of await matching())
         await withAppLock(app.id, async () => {
           let current: ConnectionApp;
           try {
@@ -812,7 +890,7 @@ export class ConnectionOperations {
             if (error instanceof ConnectionsStoreError && error.reason === 'app_not_found') return;
             throw error;
           }
-          if (!operators(current)) return;
+          if (!isOperatorClientPending(current)) return;
           cancelDeviceSignIn(app.id);
           await this.store.discardSignIns(app.id);
         });
@@ -1002,7 +1080,7 @@ export class ConnectionOperations {
   }
 
   private async operatorClientFor(app: ConnectionApp): Promise<OperatorClient | undefined> {
-    const entry = catalogEntryFor(app);
+    const entry = canonicalCatalogEntryFor(app);
     if (!entry || !usesOperatorClient(entry)) return undefined;
     return operatorClient(entry, await readCatalogPolicy());
   }
@@ -1012,7 +1090,7 @@ export class ConnectionOperations {
    * it, and each sign-in sets the one the operator holds then.
    */
   private holdsOperatorClient(app: ConnectionApp): boolean {
-    const entry = catalogEntryFor(app);
+    const entry = canonicalCatalogEntryFor(app);
     return !app.clientEntered && entry !== undefined && usesOperatorClient(entry);
   }
 

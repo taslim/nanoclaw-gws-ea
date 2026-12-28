@@ -5,6 +5,8 @@ import type { ConnectorInspection, ConnectorObservation } from './connector-insp
 import type { VoiceOperatorDependencies } from './local-voice.js';
 import type {
   CatalogConnectorDependencies,
+  GithubInstallData,
+  GithubUninstallData,
   LinkInstallData,
   LinkUninstallData,
   ShopInstallData,
@@ -15,7 +17,7 @@ import type { OptionDefinition } from './command-definitions.js';
 import { DEFAULT_VOICE_MODEL } from './install-voice.js';
 import { VOICE_MODEL_CATALOG } from './voice-assets.js';
 
-export const CONNECTOR_NAMES = ['voice', 'web', 'link', 'shop'] as const;
+export const CONNECTOR_NAMES = ['voice', 'web', 'link', 'shop', 'github'] as const;
 export type ConnectorName = (typeof CONNECTOR_NAMES)[number];
 export const CONNECTOR_ACTIONS = ['install', 'uninstall', 'show', 'check'] as const;
 export type ConnectorAction = (typeof CONNECTOR_ACTIONS)[number];
@@ -26,7 +28,9 @@ export type ConnectorOperation =
   | LinkInstallData
   | LinkUninstallData
   | ShopInstallData
-  | ShopUninstallData;
+  | ShopUninstallData
+  | GithubInstallData
+  | GithubUninstallData;
 export interface ConnectorLifecycleContext {
   readonly paths: ControlPlanePaths;
   readonly options: CommandOptions;
@@ -39,12 +43,14 @@ interface ConnectorInstallResults {
   web: WebConnectorOperation;
   link: LinkInstallData;
   shop: ShopInstallData;
+  github: GithubInstallData;
 }
 interface ConnectorUninstallResults {
   voice: Extract<ConnectorOperation, { name: 'voice' }>;
   web: WebConnectorUninstallData;
   link: LinkUninstallData;
   shop: ShopUninstallData;
+  github: GithubUninstallData;
 }
 export interface ConnectorDefinitionFor<Name extends ConnectorName> {
   readonly inspect: (paths: ControlPlanePaths, options?: ConnectorInspection) => Promise<ConnectorObservation>;
@@ -265,6 +271,53 @@ export const CONNECTOR_CATALOG: readonly ConnectorDefinition[] = [
       ],
       uninstall: [
         'Stops new Shop connections first and disconnects Shop on every running assistant; stopped ones disconnect when they next start. The stored client secret is removed once every running assistant confirms.',
+      ],
+      show: observation,
+      check,
+    },
+  },
+  {
+    name: 'github',
+    inspect: async (paths, options) =>
+      (await import('./connector-inspection.js')).inspectConnector(paths, 'github', options),
+    install: async ({ paths, options, catalog }) =>
+      (await import('./catalog-connector.js')).installGithub(
+        paths,
+        { clientId: options['client-id'], clientSecretFile: options['client-secret-file'] },
+        catalog,
+      ),
+    uninstall: async ({ paths, catalog }) => (await import('./catalog-connector.js')).uninstallGithub(paths, catalog),
+    summary:
+      'Register the operator’s GitHub OAuth client so principals can sign in to GitHub with OAuth (pasted personal access tokens always work without this).',
+    prerequisites: [
+      'A GitHub OAuth App or GitHub App with a client ID and client secret.',
+      'Web serving for each assistant: the app must allow that assistant’s callback URL.',
+    ],
+    account: 'The operator’s GitHub OAuth client; each principal signs in to their own GitHub account.',
+    scope: {
+      installation: 'host',
+      configuration: 'host',
+      resources: 'assistant',
+      access: 'Every assistant whose release includes the catalog; each principal connects their own account.',
+    },
+    options: {
+      install: [
+        value('client-id', 'client_id', 'Client ID of the GitHub OAuth App or GitHub App; required.'),
+        file(
+          'client-secret-file',
+          'Owner-only file under the operator config root holding the GitHub client secret; required.',
+        ),
+      ],
+      uninstall: [],
+      show: [id],
+      check: [id],
+    },
+    effects: {
+      install: [
+        'Records the client and lists each assistant’s callback URL to allow in GitHub; OAuth sign-in is then offered beside personal access tokens on every assistant.',
+      ],
+      uninstall: [
+        'Stops new GitHub OAuth sign-ins first, cancels pending OAuth sign-ins, and disconnects operator-backed GitHub OAuth grants on every running assistant (leaving pasted personal access tokens intact). The stored client secret is removed once every running assistant confirms.',
       ],
       show: observation,
       check,

@@ -198,6 +198,28 @@ describe('probeApp', () => {
     expect(await probeApp(LEDGER, { fetches: endpoints.fetches })).toEqual({ status: 'unreachable' });
     expect(endpoints.requests.map((request) => request.host)).toEqual(['mcp.ledger.example.test']);
   });
+
+  it('falls back to pasted-token auth when OAuth discovery returns 503 if allowed, while refusing an unreachable endpoint', async () => {
+    const app = ledgerly();
+    serve((request) => {
+      if (request.path.startsWith('/.well-known/oauth-authorization-server')) {
+        return { status: 503, body: { error: 'temporarily_unavailable' } };
+      }
+      return app.handle(request);
+    });
+    expect(await probeApp(LEDGERLY, { fetches: endpoints.fetches })).toEqual({ status: 'unreachable' });
+    expect(await probeApp(LEDGERLY, { fetches: endpoints.fetches, fallbackToTokenOnDiscoveryFailure: true })).toEqual({
+      status: 'ok',
+      method: { kind: 'token' },
+      advertisedName: undefined,
+    });
+
+    endpoints.reset();
+    serve(() => ({ status: 503, body: { error: 'endpoint_down' } }));
+    expect(await probeApp(LEDGERLY, { fetches: endpoints.fetches, fallbackToTokenOnDiscoveryFailure: true })).toEqual({
+      status: 'unreachable',
+    });
+  });
 });
 
 describe('checkPastedToken', () => {

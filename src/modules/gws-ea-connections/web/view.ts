@@ -28,7 +28,13 @@ import {
 import { hostOf } from '../admit.js';
 import type { OperatorServer } from '../apply.js';
 import type { ToolDefinition } from '../canonical.js';
-import { catalogEntry, catalogEntryFor, isConfirmedByApp, type CatalogEntry } from '../catalog.js';
+import {
+  catalogEntry,
+  catalogEntryFor,
+  isCanonicalCatalogEndpoint,
+  isConfirmedByApp,
+  type CatalogEntry,
+} from '../catalog.js';
 import type { DeviceSignInFailure, DeviceSignInView } from '../device-sign-in.js';
 import { escapeInvisibleChars, hasAnyInvisible } from '../held-card.js';
 import type { HeldAppCallPayload, PendingHeldCallItem } from '../held-calls.js';
@@ -533,6 +539,19 @@ function connectForm(
 ): string {
   const signInHost = (app.issuer === null ? undefined : hostOf(app.issuer)) ?? app.host;
   const signIn = entry ? verb : `Continue to ${signInHost}`;
+  const canonicalEntry = entry && isCanonicalCatalogEndpoint(app, entry) ? entry : undefined;
+  if (canonicalEntry?.supportsPastedToken) {
+    const oauthReady =
+      canonicalEntry.operatorOAuthClient !== undefined &&
+      (state.listing.operatorOAuthEntries?.includes(canonicalEntry.id) === true || app.clientEntered);
+    const oauthBlock = oauthReady
+      ? `<form method="post" action="/connections/sign-in" data-sign-in>${hiddenApp(app)}${trust}${primary(`Sign in with ${canonicalEntry.name}`, 'Opening sign-in…')}</form>${app.clientEntered ? changeClientForm(app) : ''}`
+      : '';
+    const tokenTrust = oauthReady ? '' : trust;
+    const tokenVerb = oauthReady ? 'Connect with personal access token' : verb;
+    const tokenBlock = `<form method="post" action="/connections/connect" data-send>${hiddenApp(app)}${inputField('token', 'token', 'Personal access token', 'password', true)}${tokenTrust}${primary(tokenVerb, 'Checking…')}</form>`;
+    return oauthBlock ? `${oauthBlock}${tokenBlock}` : tokenBlock;
+  }
   switch (app.auth) {
     case 'none':
       return `<form method="post" action="/connections/connect" data-send>${hiddenApp(app)}${trust}${primary(verb, 'Connecting…')}</form>`;

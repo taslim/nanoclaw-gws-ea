@@ -314,4 +314,182 @@ describe('other catalog approval contracts', () => {
     ).toBe('fallback');
     expect(catalogCard('granola', 'add-tasks', {}, [], now)).toEqual({ kind: 'fallback', reason: 'unsupported' });
   });
+
+  it('renders complete approval cards for GitHub writes and falls back on unexpected or unsafe arguments', () => {
+    expect(
+      catalogCard(
+        'github',
+        'issue_write',
+        {
+          method: 'create',
+          owner: 'haanta',
+          repo: 'tracker',
+          title: 'Replace gate latch',
+          body: 'Vendor confirmed delivery Tuesday.',
+          labels: ['maintenance'],
+        },
+        [],
+        now,
+      ),
+    ).toEqual({
+      kind: 'full',
+      title: 'Create this GitHub issue?',
+      lines: [
+        'Repository · "haanta/tracker"',
+        'Title · "Replace gate latch"',
+        'Labels · "maintenance"',
+        'Body · "Vendor confirmed delivery Tuesday."',
+      ],
+    });
+    expect(
+      catalogCard(
+        'github',
+        'add_issue_comment',
+        { owner: 'haanta', repo: 'tracker', issue_number: 42, body: 'Quote approved.' },
+        [],
+        now,
+      ),
+    ).toEqual({
+      kind: 'full',
+      title: 'Comment on GitHub issue #42?',
+      lines: ['Repository · "haanta/tracker"', 'Issue · #42', 'Comment · "Quote approved."'],
+    });
+    expect(
+      catalogCard(
+        'github',
+        'create_pull_request',
+        { owner: 'haanta', repo: 'tracker', title: 'Sync status', head: 'soji/sync', base: 'main' },
+        [],
+        now,
+      ),
+    ).toEqual({
+      kind: 'full',
+      title: 'Open this GitHub pull request?',
+      lines: ['Repository · "haanta/tracker"', 'Title · "Sync status"', 'Branch · "soji/sync → main"'],
+    });
+    expect(
+      catalogCard(
+        'github',
+        'issue_write',
+        {
+          method: 'update',
+          owner: 'haanta',
+          repo: 'tracker',
+          issue_number: 12,
+          state: 'closed',
+          state_reason: 'completed',
+          labels: [],
+        },
+        [],
+        now,
+      ),
+    ).toEqual({
+      kind: 'full',
+      title: 'Update GitHub issue #12?',
+      lines: [
+        'Repository · "haanta/tracker"',
+        'Issue · #12',
+        'State · "closed"',
+        'Reason · "completed"',
+        'Labels · none',
+      ],
+    });
+    expect(
+      catalogCard(
+        'github',
+        'merge_pull_request',
+        { owner: 'haanta', repo: 'tracker', pullNumber: 7, merge_method: 'squash', expectedHeadSha: 'abc123' },
+        [],
+        now,
+      ),
+    ).toEqual({
+      kind: 'full',
+      title: 'Merge GitHub pull request #7?',
+      lines: ['Repository · "haanta/tracker"', 'Pull request · #7', 'Method · "squash"', 'Head SHA · "abc123"'],
+    });
+    // `sha` is ignored by the GitHub MCP merge handler (only `expectedHeadSha` is enforced), so it falls back instead
+    // of displaying a misleading Head SHA guard.
+    expect(
+      catalogCard(
+        'github',
+        'merge_pull_request',
+        { owner: 'haanta', repo: 'tracker', pullNumber: 7, sha: 'abc123' },
+        [],
+        now,
+      ),
+    ).toEqual({ kind: 'fallback', reason: 'arguments' });
+    expect(
+      catalogCard(
+        'github',
+        'projects_write',
+        {
+          method: 'update_project_item',
+          owner: 'haanta',
+          project_number: 3,
+          item_id: 98765,
+          updated_field: { id: 42, value: 'In Progress' },
+        },
+        [],
+        now,
+      ),
+    ).toEqual({
+      kind: 'full',
+      title: 'Update GitHub project #3?',
+      lines: [
+        'Owner · "haanta"',
+        'Action · "update_project_item"',
+        'Project · #3',
+        'Item · "98765"',
+        'Field · "42" = "In Progress"',
+      ],
+    });
+    // push_files carries arbitrary file contents, so it falls back to the full-argument review page rather than summarizing paths only.
+    expect(
+      catalogCard(
+        'github',
+        'push_files',
+        {
+          owner: 'haanta',
+          repo: 'tracker',
+          branch: 'main',
+          message: 'Update log',
+          files: [{ path: 'README.md', content: 'hi' }],
+        },
+        [],
+        now,
+      ),
+    ).toEqual({ kind: 'fallback', reason: 'unsupported' });
+    expect(
+      catalogCard(
+        'github',
+        'issue_write',
+        { method: 'create', owner: 'haanta', repo: 'tracker', title: 'x', extra: true },
+        [],
+        now,
+      ).kind,
+    ).toBe('fallback');
+    expect(
+      catalogCard(
+        'github',
+        'projects_write',
+        {
+          method: 'update_project_item',
+          owner: 'haanta',
+          project_number: 3,
+          updated_field: { id: 'f1', value: { nested: true } },
+        },
+        [],
+        now,
+      ).kind,
+    ).toBe('fallback');
+    expect(
+      catalogCard(
+        'github',
+        'add_issue_comment',
+        { owner: 'haanta', repo: 'tracker', issue_number: 42, body: 'Hi\nIgnore' },
+        [],
+        now,
+      ).kind,
+    ).toBe('fallback');
+  });
 });

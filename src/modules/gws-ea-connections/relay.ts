@@ -21,8 +21,11 @@ import { resolveDestination } from '../gws-ea-egress/resolve.js';
 import { writeNoteForMain } from '../gws-ea-profile/main-note.js';
 import { notifyMainToolsChanged } from './apply.js';
 import {
+  canonicalCatalogEntryFor,
   catalogEntryFor,
+  catalogRemoteHeaders,
   catalogRulesMatch,
+  isToolOfferedByCatalog,
   offeredDefinition,
   refusedArgumentIn,
   type CatalogEntry,
@@ -335,7 +338,9 @@ interface CachedBearer {
  */
 function offeredTools(entry: CatalogEntry | undefined, listing: readonly ToolDefinition[]): readonly ToolDefinition[] {
   if (!entry) return listing;
-  return listing.filter((tool) => !entry.withheld.includes(tool.name)).map((tool) => offeredDefinition(entry, tool));
+  return listing
+    .filter((tool) => isToolOfferedByCatalog(entry, tool.name))
+    .map((tool) => offeredDefinition(entry, tool));
 }
 
 function refusalText(entry: CatalogEntry, toolName: string, rule: RefusedArgument): string {
@@ -347,6 +352,14 @@ function refusalText(entry: CatalogEntry, toolName: string, rule: RefusedArgumen
     case 'non_https_url':
       return `${toolName} takes only an https address in "${rule.argument}", so nothing was sent.`;
   }
+}
+
+function isTerminalUnauthorizedGrant(app: Pick<ConnectionApp, 'auth'>, grant: LiveGrant): boolean {
+  return app.auth === 'token' || (app.auth === 'oauth' && grant.kind === 'oauth' && !grant.renewable);
+}
+
+function oauthAccessNotExpired(expiresAt: string | null, at: number): boolean {
+  return expiresAt === null || Date.parse(expiresAt) > at;
 }
 
 function failureCode(error: unknown): string {
@@ -557,7 +570,7 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
           grant.hasAccessToken &&
           cached.issuedAt === grant.accessIssuedAt &&
           cached.expiresAt === grant.accessExpiresAt &&
-          Date.parse(grant.accessExpiresAt) > now()
+          oauthAccessNotExpired(grant.accessExpiresAt, now())
         ) {
           return { generation: cached.generation, token: cached.token };
         }
@@ -575,7 +588,8 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
       return usable;
     }
     const grantStale =
-      grant.kind === 'oauth' && (forceRenew || !grant.hasAccessToken || Date.parse(grant.accessExpiresAt) <= now());
+      grant.kind === 'oauth' &&
+      (forceRenew || !grant.hasAccessToken || !oauthAccessNotExpired(grant.accessExpiresAt, now()));
     const freshGrant = grantStale ? await store.currentGrant(app.id) : grant;
     const unchanged = globalTokenEpoch === startGlobalEpoch && (tokenEpochs.get(app.id) ?? 0) === startAppEpoch;
     if (
@@ -584,7 +598,9 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
       freshGrant.generation === usable.generation &&
       freshGrant.kind === grant.kind &&
       (freshGrant.kind === 'token' ||
-        (freshGrant.kind === 'oauth' && freshGrant.hasAccessToken && Date.parse(freshGrant.accessExpiresAt) > now()))
+        (freshGrant.kind === 'oauth' &&
+          freshGrant.hasAccessToken &&
+          oauthAccessNotExpired(freshGrant.accessExpiresAt, now())))
     ) {
       tokenCache.set(app.id, {
         generation: usable.generation,
@@ -651,12 +667,16 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
     if (existing) await closeClient(existing);
 
     const auth = { token };
+    const fixedHeaders = catalogRemoteHeaders(canonicalCatalogEntryFor(app));
     const client = relayClient();
     const customFetch: FetchLike = async (input, init) => {
       const method = (init?.method ?? 'GET').toUpperCase();
       // Never open the standalone GET SSE stream: returning 405 tells StreamableHTTPClientTransport it is unsupported.
       if (method === 'GET') return new Response(null, { status: 405 });
       const headers = new Headers(init?.headers);
+      if (fixedHeaders) {
+        for (const [key, value] of Object.entries(fixedHeaders)) headers.set(key, value);
+      }
       if (auth.token !== undefined) headers.set('Authorization', `Bearer ${auth.token}`);
       else headers.delete('Authorization');
       const activeTrace = method === 'POST' ? traceStore.getStore() : undefined;
@@ -813,45 +833,70 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
     return { app, grant };
   }
 
+  async function endRefusedGrant(appId: string, generation: number): Promise<void> {
+    const refresher = readRefresher();
+    if (refresher) {
+      await refresher.refuse(appId, generation);
+      return;
+    }
+    const marked = await withAppLock(appId, () => store.markRefused(appId, generation));
+    if (!marked) return;
+    evictToken(appId);
+    const existing = clients.get(appId);
+    if (existing) await closeClient(existing);
+  }
+
   async function pinConnectedApp(app: ConnectionApp, grant: LiveGrant): Promise<PinToolsResult> {
-    const listed = await withRelayQueue(app.id, async () => {
-      if (closed) throw new ConnectionsStoreError('store_unavailable');
-      const run = async (
-        forceRenew: boolean,
-      ): Promise<{ instructions: string | null; tools: readonly ToolDefinition[] }> => {
-        // A remote app gets a fresh handshake during catalog confirmation so instruction-only changes reach the pin; a
-        // host-run app's instructions change only with its pinned version.
-        const managed = await ensureClient(app, grant, forceRenew, true);
-        const listTrace = newTrace();
+    let authRefused = false;
+    let listed: { instructions: string | null; tools: readonly ToolDefinition[] };
+    try {
+      listed = await withRelayQueue(app.id, async () => {
+        if (closed) throw new ConnectionsStoreError('store_unavailable');
+        const run = async (
+          forceRenew: boolean,
+        ): Promise<{ instructions: string | null; tools: readonly ToolDefinition[] }> => {
+          // A remote app gets a fresh handshake during catalog confirmation so instruction-only changes reach the pin; a
+          // host-run app's instructions change only with its pinned version.
+          const managed = await ensureClient(app, grant, forceRenew, true);
+          const listTrace = newTrace();
+          try {
+            const tools = await traceStore.run(listTrace, () =>
+              managed.kind === 'host_process' && managed.metaTools
+                ? listInnerTools(managed)
+                : listAllUpstreamTools(managed),
+            );
+            const instructions = managed.client.getInstructions() ?? null;
+            return { instructions, tools };
+          } catch (error) {
+            const unauthorized = listTrace.httpStatus === 401 || isHttp401Error(error);
+            await closeClient(managed);
+            if (unauthorized) throw new UpstreamUnauthorizedError();
+            throw error;
+          }
+        };
         try {
-          const tools = await traceStore.run(listTrace, () =>
-            managed.kind === 'host_process' && managed.metaTools
-              ? listInnerTools(managed)
-              : listAllUpstreamTools(managed),
-          );
-          const instructions = managed.client.getInstructions() ?? null;
-          return { instructions, tools };
+          return await run(false);
         } catch (error) {
-          const unauthorized = listTrace.httpStatus === 401 || isHttp401Error(error);
-          await closeClient(managed);
-          if (unauthorized) throw new UpstreamUnauthorizedError();
+          if (error instanceof UpstreamUnauthorizedError) {
+            if (app.auth === 'oauth' && grant.kind === 'oauth' && grant.renewable) {
+              return await run(true);
+            }
+            if (isTerminalUnauthorizedGrant(app, grant)) authRefused = true;
+          }
           throw error;
         }
-      };
-      try {
-        return await run(false);
-      } catch (error) {
-        if (
-          error instanceof UpstreamUnauthorizedError &&
-          app.auth === 'oauth' &&
-          grant.kind === 'oauth' &&
-          grant.renewable
-        ) {
-          return await run(true);
-        }
-        throw error;
+      });
+    } catch (error) {
+      if (authRefused) {
+        await endRefusedGrant(app.id, grant.generation).catch((refuseError: unknown) => {
+          hostLog.warn('Could not end a refused app sign-in', {
+            appId: app.id,
+            code: failureCode(refuseError),
+          });
+        });
       }
-    });
+      throw error;
+    }
     const entry = catalogEntryFor(app);
     if (entry && !catalogRulesMatch(entry, listed.tools)) {
       // Every tool goes, including ones pinned from an earlier listing: the rules no longer show what is safe to offer.
@@ -871,7 +916,35 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
       expectedGrantGeneration: grant.generation,
       at: new Date(now()).toISOString(),
     });
-    if (result.changed) await notifyMainToolsChanged(store);
+    const canonicalEntry = canonicalCatalogEntryFor(app);
+    const floorTools = canonicalEntry?.floorTools;
+    let floorEnforced = false;
+    if (floorTools && floorTools.length > 0) {
+      const floorSet = new Set(floorTools);
+      const staleFloorUpdates = result.tools
+        .filter(
+          (tool) =>
+            floorSet.has(tool.name) &&
+            tool.label === 'just_do' &&
+            tool.labelSource !== 'principal' &&
+            tool.labelSource !== 'approved_request',
+        )
+        .map((tool) => ({
+          name: tool.name,
+          definitionHash: tool.definitionHash,
+          label: 'ask_first' as const,
+          source: 'floor' as const,
+          reason: 'Catalog marks this write tool to ask first',
+        }));
+      if (staleFloorUpdates.length > 0) {
+        const applied = await store.applyToolLabels(app.id, staleFloorUpdates, {
+          expectedGrantGeneration: grant.generation,
+          at: new Date(now()).toISOString(),
+        });
+        floorEnforced = applied > 0;
+      }
+    }
+    if (result.changed || floorEnforced) await notifyMainToolsChanged(store);
     else await syncAppManifests(store);
     if (result.unsortedCount > 0) onToolsNeedSort?.(app.id, result.pin.listHash);
     return result;
@@ -1044,8 +1117,11 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
           /* eslint-disable-next-line no-catch-all/no-catch-all -- handshake failure never dispatches tools/call, so classify into retry_401 or unsent */
         } catch (error) {
           if (closed) return { status: 'unsent' as const, reason: 'relay_stopping' };
-          if (error instanceof UpstreamUnauthorizedError && !forceRenew && app.auth === 'oauth') {
-            return 'retry_401' as const;
+          if (error instanceof UpstreamUnauthorizedError) {
+            if (!forceRenew && app.auth === 'oauth' && grant.kind === 'oauth' && grant.renewable) {
+              return 'retry_401' as const;
+            }
+            if (isTerminalUnauthorizedGrant(app, grant)) authRefused = true;
           }
           return { status: 'unsent' as const, reason: connectFailureReason(error) };
         }
@@ -1084,9 +1160,13 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
             if (dialPreflightFailure === 'grant_changed') await closeClient(managed);
             return { status: 'unsent' as const, reason: dialPreflightFailure };
           }
-          if ((httpStatus === 401 || isHttp401Error(error)) && !forceRenew && app.auth === 'oauth') {
+          if (httpStatus === 401 || isHttp401Error(error)) {
             await closeClient(managed);
-            return 'retry_401' as const;
+            if (!forceRenew && app.auth === 'oauth' && grant.kind === 'oauth' && grant.renewable) {
+              return 'retry_401' as const;
+            }
+            if (isTerminalUnauthorizedGrant(app, grant)) authRefused = true;
+            return httpSent ? { status: 'unknown' as const } : { status: 'unsent' as const, reason: 'unauthorized' };
           }
           if (egressError?.detail?.reason === 'response_too_large') {
             return { status: 'too_large' as const };
@@ -1125,11 +1205,9 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
     });
     // Outside the app's queue: ending the grant closes its client, which waits for nothing queued behind this call.
     if (authRefused) {
-      await readRefresher()
-        ?.refuse(app.id, grant.generation)
-        .catch((error: unknown) => {
-          hostLog.warn('Could not end a refused host-run app sign-in', { appId: app.id, code: failureCode(error) });
-        });
+      await endRefusedGrant(app.id, grant.generation).catch((error: unknown) => {
+        hostLog.warn('Could not end a refused host-run app sign-in', { appId: app.id, code: failureCode(error) });
+      });
     }
     // Notice drift when the app first answers, even if no one requests an approval afterwards.
     // Never log the result, arguments, account, or a provider's error text.
@@ -1523,7 +1601,13 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
 
         const { callArgs, canonical, argsHash, stripSummary } = prepareCallArgs(input.args, tool);
 
-        if (tool.label === 'ask_first') {
+        const catalogFloorEnforced =
+          tool.label === 'just_do' &&
+          tool.labelSource !== 'principal' &&
+          tool.labelSource !== 'approved_request' &&
+          canonicalCatalogEntryFor(app)?.floorTools?.includes(tool.name) === true;
+
+        if (tool.label === 'ask_first' || catalogFloorEnforced) {
           const held = await holdHandler({
             app,
             grantGeneration: grant.generation,
@@ -1728,6 +1812,11 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
             'grant_changed',
             'The app was disconnected or reconnected since approval was requested, so nothing was sent.',
           );
+        }
+
+        const approvedEntry = catalogEntryFor(app);
+        if (withheldBy(approvedEntry, input.toolName)) {
+          return failUnsent('unknown_tool', `Tool "${input.toolName}" is no longer offered by this app.`);
         }
 
         let refreshed: PinToolsResult;

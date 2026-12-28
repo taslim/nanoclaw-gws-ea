@@ -36,12 +36,12 @@ describe('connector command contract', () => {
   });
 });
 
-it('keeps the connector catalog limited to optional voice, web, Link and Shop setup', () => {
+it('keeps the connector catalog limited to optional voice, web, Link, Shop and GitHub setup', () => {
   expect(
     COMMAND_DEFINITIONS.filter((command) => command.path[0] === 'connectors' && command.path[1] === 'install').map(
       (command) => command.path[2],
     ),
-  ).toEqual(['voice', 'web', 'link', 'shop']);
+  ).toEqual(['voice', 'web', 'link', 'shop', 'github']);
   expect(() => parseInvocation(['connectors', 'install', 'onepassword'])).toThrow();
 });
 it.each([['--delete-vault'], ['--abandon', 'onepassword'], ['--abandon', 'login-key']])(

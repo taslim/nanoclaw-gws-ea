@@ -15,7 +15,7 @@ import type { Session } from '../../types.js';
 import { getExternalEmailAgentGroupId } from '../gws-ea-external-email/index.js';
 import { notifyMainToolsChanged } from './apply.js';
 import type { ToolDefinition } from './canonical.js';
-import { catalogEntryFor, type CatalogEntry } from './catalog.js';
+import { catalogEntryFor, isCanonicalCatalogEndpoint, type CatalogEntry } from './catalog.js';
 import {
   buildSortPrompt,
   normalizeToolSummary,
@@ -115,6 +115,7 @@ interface PendingSort {
   readonly sorterVersion: string;
   readonly expected: ReadonlyMap<string, { readonly definitionHash: string; readonly definition: ToolDefinition }>;
   readonly entry: CatalogEntry | undefined;
+  readonly allowReadOnlyExemption: boolean;
   readonly waiters: Array<() => void>;
   readonly isActive: () => boolean;
   readonly claim: () => boolean;
@@ -200,6 +201,7 @@ export function createAppToolSorter(dependencies: AppToolSorterDependencies): Ap
     let allTools: readonly PinnedAppTool[];
     let grantGeneration: number | undefined;
     let entry: CatalogEntry | undefined;
+    let allowReadOnlyExemption = false;
     try {
       const snapshot = await store.readAppTools(job.appId);
       if (!snapshot || snapshot.app.status !== 'connected' || !snapshot.pin || snapshot.grantGeneration === undefined) {
@@ -209,6 +211,7 @@ export function createAppToolSorter(dependencies: AppToolSorterDependencies): Ap
       allTools = snapshot.tools;
       grantGeneration = snapshot.grantGeneration;
       entry = catalogEntryFor(snapshot.app);
+      allowReadOnlyExemption = entry !== undefined && isCanonicalCatalogEndpoint(snapshot.app, entry);
     } catch (error) {
       if (error instanceof ConnectionsStoreError) return;
       throw error;
@@ -276,6 +279,7 @@ export function createAppToolSorter(dependencies: AppToolSorterDependencies): Ap
         sorterVersion: version,
         expected,
         entry,
+        allowReadOnlyExemption,
         waiters,
         isActive: () => !claimed && !stopped && !dependencies.signal?.aborted,
         claim: () => {
@@ -402,6 +406,44 @@ export function createAppToolSorter(dependencies: AppToolSorterDependencies): Ap
       if (stopped || dependencies.signal?.aborted) return;
       let pendingApps: readonly { readonly appId: string; readonly listHash: string }[];
       try {
+        // Immediately enforce any newly added catalog floorTools on existing non-user `just_do` rows.
+        const [apps, allTools] = await Promise.all([store.apps(), store.listAllTools()]);
+        const toolsByApp = new Map<string, PinnedAppTool[]>();
+        for (const tool of allTools) {
+          const list = toolsByApp.get(tool.appId) ?? [];
+          list.push(tool);
+          toolsByApp.set(tool.appId, list);
+        }
+        let floorsUpdated = false;
+        for (const app of apps) {
+          if (app.status !== 'connected') continue;
+          const entry = catalogEntryFor(app);
+          if (!entry || !isCanonicalCatalogEndpoint(app, entry) || !entry.floorTools?.length) continue;
+          const floorSet = new Set(entry.floorTools);
+          const staleFloorUpdates = (toolsByApp.get(app.id) ?? [])
+            .filter(
+              (tool) =>
+                floorSet.has(tool.name) &&
+                tool.label === 'just_do' &&
+                tool.labelSource !== 'principal' &&
+                tool.labelSource !== 'approved_request',
+            )
+            .map((tool) => ({
+              name: tool.name,
+              definitionHash: tool.definitionHash,
+              label: 'ask_first' as const,
+              source: 'floor' as const,
+              reason: 'Catalog marks this write tool to ask first',
+            }));
+          if (staleFloorUpdates.length > 0) {
+            const applied = await store.applyToolLabels(app.id, staleFloorUpdates, {
+              at: new Date(now()).toISOString(),
+            });
+            if (applied > 0) floorsUpdated = true;
+          }
+        }
+        if (floorsUpdated) await notifyMainToolsChanged(store).catch(() => undefined);
+
         const groupId = await getExternalEmailAgentGroupId();
         const currentVersion = groupId ? sorterVersion(await resolveExternalEmailModel(groupId)) : undefined;
         pendingApps = await store.appsNeedingSort(currentVersion);
@@ -462,7 +504,9 @@ export function createAppToolSorter(dependencies: AppToolSorterDependencies): Ap
       }
 
       const at = new Date(now()).toISOString();
-      const { updates, missing } = resolveFinalToolUpdates(pending.expected, entries, pending.entry);
+      const { updates, missing } = resolveFinalToolUpdates(pending.expected, entries, pending.entry, {
+        allowReadOnlyExemption: pending.allowReadOnlyExemption,
+      });
       let labelsCommitted = false;
       let sortFinished = false;
       try {

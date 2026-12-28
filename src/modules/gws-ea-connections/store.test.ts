@@ -1213,4 +1213,86 @@ describe('catalog apps and the store schema', () => {
       raw((db) => db.prepare("UPDATE apps SET catalog_id = 'notion' WHERE id = ?").run(plain.id), { writable: true }),
     ).toThrow(/UNIQUE/u);
   });
+
+  it('persists non-expiring OAuth grants rollback-safely and clears OAuth client state when switching to a pasted token', async () => {
+    const github = await store.create({
+      name: 'GitHub',
+      url: 'https://api.githubcopilot.com/mcp/',
+      auth: 'oauth',
+      issuer: 'https://github.com/login/oauth',
+      catalogId: 'github',
+    });
+    const withClient = await store.setClient(github.id, github.version, {
+      issuer: 'https://github.com/login/oauth',
+      client: { clientId: 'gh-client', clientSecret: 'gh-secret', tokenEndpointAuthMethod: 'client_secret_post' },
+      entered: true,
+    });
+    const pending = await store.startSignIn(withClient.id, withClient.version, {
+      principalId: 'gchat:morgan',
+      verifier: 'v'.repeat(48),
+      issuer: 'https://github.com/login/oauth',
+      redirectUri: 'https://juno.example.test/connections/callback/api.githubcopilot.com',
+      resource: 'https://api.githubcopilot.com/mcp/',
+    });
+    const claim = await store.claimSignIn(pending.state, {
+      host: withClient.host,
+      principalId: 'gchat:morgan',
+    });
+    if (!claim) throw new Error('Expected sign-in claim');
+    const oauthCompleted = await store.completeSignIn(claim, {
+      kind: 'oauth',
+      accessToken: 'gho_non_expiring_sentinel',
+      accessIssuedAt: '2030-01-01T00:00:00.000Z',
+      accessExpiresAt: null,
+    });
+    expect(oauthCompleted.status).toBe('connected');
+    expect(await store.currentGrant(github.id)).toMatchObject({
+      kind: 'oauth',
+      renewable: false,
+      accessExpiresAt: null,
+    });
+    expect(
+      raw((db) =>
+        db.prepare('SELECT access_expires_at, access_non_expiring FROM grants WHERE app_id = ?').get(github.id),
+      ),
+    ).toEqual({
+      access_expires_at: '9999-12-31T23:59:59.000Z',
+      access_non_expiring: 1,
+    });
+
+    // Reopen fresh store with the same keychain key to verify persistence across restarts.
+    const savedKey = keychain.key;
+    await store.close();
+    ({ store, keychain } = testConnectionsStore(root));
+    keychain.key = savedKey;
+    expect(await store.currentGrant(github.id)).toMatchObject({
+      kind: 'oauth',
+      accessExpiresAt: null,
+    });
+
+    // Start a pending sign-in, then disconnect and connect with a pasted token: stale OAuth metadata must be cleared.
+    const current = await store.get(github.id);
+    const { app: disconnected } = await store.disconnect(current.id, current.version);
+    await store.startSignIn(disconnected.id, disconnected.version, {
+      principalId: 'gchat:morgan',
+      verifier: 'w'.repeat(48),
+      issuer: 'https://github.com/login/oauth',
+      redirectUri: 'https://juno.example.test/connections/callback/api.githubcopilot.com',
+      resource: 'https://api.githubcopilot.com/mcp/',
+    });
+    const switched = await store.connect(disconnected.id, disconnected.version, {
+      kind: 'token',
+      token: 'ghp_pasted_pat_sentinel',
+    });
+    expect(switched.app).toMatchObject({
+      auth: 'token',
+      issuer: null,
+      hasClient: false,
+      clientEntered: false,
+      status: 'connected',
+    });
+    expect(raw((db) => db.prepare('SELECT COUNT(*) AS n FROM sign_ins WHERE app_id = ?').get(github.id))).toEqual({
+      n: 0,
+    });
+  });
 });

@@ -14,7 +14,7 @@ remain errors even with `--help`.
 
 A connector provides optional functionality that gws-ea sets up outside the
 base install: downloaded programs or models, or provisioned accounts
-and services. The catalog contains `voice`, `web`, `link` and `shop`.
+and services. The catalog contains `voice`, `web`, `link`, `shop` and `github`.
 Each has four commands:
 
 ```sh
@@ -28,7 +28,8 @@ gws-ea connectors check <name> [--id <instance_id>]
 Installation and configuration belong to the operator host. Voice shares
 immutable programs and models; web keeps separate resources
 for each assistant in the operator's selected account; link shares the pinned
-Link program; shop records the operator's Shopify client. Access remains a
+Link program; shop records the operator's Shopify client; github records an
+optional operator GitHub OAuth app. Access remains a
 separate decision: agent permissions, the principal's confirmed addresses, and
 artifact reader grants retain their own boundaries. Installing a connector
 makes its supported functionality available without a second switch.
@@ -49,7 +50,7 @@ or operator approval becomes pending with the next action; optional setup never
 fails a committed update. Rollback does not provision connectors.
 
 See [voice](gws-ea-voice.md) and [HTML artifacts](gws-ea-artifacts.md) for their lifecycle details, and
-[catalog apps](#catalog-apps-link-and-shop) for `link` and `shop`. The
+[catalog apps](#catalog-apps-link-and-shop) for `link`, `shop` and `github`. The
 [built-in browser](#browser-access) detects Chrome; the [web alias](#web-alias)
 is optional assistant identity.
 
@@ -279,12 +280,36 @@ the new redirect URL to allow. Rerun install to change the client; principals
 reconnect once their sign-in stops renewing. `check` verifies the stored secret
 and that every assistant has a redirect URL.
 
-Uninstalling either connector first stops new connections, then asks every
-running assistant to disconnect its apps of that kind; main gets a note that the
+Uninstalling Link or Shop first stops new connections, then asks every running
+assistant to disconnect its apps of that kind; main gets a note that the
 operator turned the app off, and the app stays on the page as Not connected.
 Stopped assistants disconnect when they next start. The installed Link versions
 or the stored Shop secret are removed only once every running assistant confirms;
 until then the result is pending, and rerunning uninstall continues.
+
+```sh
+gws-ea connectors install github --client-id CLIENT_ID \
+  --client-secret-file ~/.config/gws-ea/github-client-secret
+gws-ea connectors show github --id <instance_id>
+gws-ea connectors check github
+gws-ea connectors uninstall github
+```
+
+GitHub is available in every assistant's catalog immediately with a pasted
+personal access token (classic PAT with `repo` and `project` scopes, plus
+`read:org` for teams, for a bot account or user-owned Projects). Installing the
+optional GitHub connector adds browser OAuth sign-in using a confidential GitHub
+App / OAuth app registered by the operator; `--client-secret-file` is required
+and must be an owner-only file under the operator config root. Install and
+`show github` list each assistant's callback URL,
+`https://<assistant hostname>/connections/callback/api.githubcopilot.com`: add
+each one to the GitHub app (GitHub allows at most 10 callback URLs per app, so
+deployments with more than 10 distinct assistant hostnames cannot all share one
+app and can use pasted PAT connections or separate apps instead). Disconnecting a non-expiring GitHub token removes it
+locally (revoke it in GitHub settings if you also want to invalidate the token
+upstream). Uninstalling `github` cancels pending operator OAuth sign-ins and
+disconnects operator-OAuth GitHub apps while leaving personal-access-token
+connections intact.
 
 ## Find and inspect an assistant
 

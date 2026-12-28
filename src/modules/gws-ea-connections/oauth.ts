@@ -23,6 +23,7 @@ import {
 
 import { isRecord } from '../../gws-ea/validation.js';
 import { EgressError, publicFetch, type EgressDependencies, type PublicFetch } from '../gws-ea-egress/fetch.js';
+import type { CatalogOAuthProfile } from './catalog.js';
 import type { ClientRegistration, GrantCredentials } from './store.js';
 
 const MCP_PROTOCOL_VERSION = '2025-11-25';
@@ -83,6 +84,8 @@ export interface ConnectionOAuthOptions {
   /** The assistant's own web hostname: no sign-in endpoint may sit on it. */
   readonly assistantHost?: string;
   readonly now?: () => number;
+  /** Reviewed OAuth profile for catalog apps whose server omits discovery fields or needs pinned scopes/headers. */
+  readonly oauthProfile?: CatalogOAuthProfile;
 }
 
 /** What an authorization server says about itself, after every check. */
@@ -122,7 +125,8 @@ export interface IssuedTokens {
   /** Present when the server issued a refresh token, or rotated the one it had issued. */
   readonly refreshToken?: string;
   readonly accessIssuedAt: string;
-  readonly accessExpiresAt: string;
+  /** Null when a reviewed OAuth profile issues non-expiring access tokens without `expires_in` or `refresh_token`. */
+  readonly accessExpiresAt: string | null;
 }
 
 /** What a claimed sign-in holds for its return. */
@@ -212,21 +216,37 @@ function malformedOrRefused(error: unknown): boolean {
   );
 }
 
+function mapOAuthErrorCode(
+  code: string,
+  fallback: ConnectionOAuthCode,
+  profile: CatalogOAuthProfile | undefined,
+): ConnectionOAuthCode {
+  if (code === 'temporarily_unavailable' || code === 'too_many_requests') return 'unreachable';
+  if (code === 'invalid_grant' || profile?.tokenErrorCodes?.grantRefused?.includes(code)) return 'grant_refused';
+  if (
+    code === 'invalid_client' ||
+    code === 'unauthorized_client' ||
+    code === 'invalid_client_metadata' ||
+    profile?.tokenErrorCodes?.clientRefused?.includes(code)
+  ) {
+    return 'client_refused';
+  }
+  return fallback;
+}
+
 /** Only the code survives: the error's message may quote the server. */
-function failure(error: unknown, watch: Watched | undefined, fallback: ConnectionOAuthCode): ConnectionOAuthError {
+function failure(
+  error: unknown,
+  watch: Watched | undefined,
+  fallback: ConnectionOAuthCode,
+  profile?: CatalogOAuthProfile,
+): ConnectionOAuthError {
   if (error instanceof ConnectionOAuthError) return error;
   if (error instanceof EgressError)
     return new ConnectionOAuthError(error.code === 'refused' ? fallback : 'unreachable');
   if (watch?.transient()) return new ConnectionOAuthError('unreachable');
   const code = oauthErrorCode(error);
-  if (code !== undefined) {
-    if (code === 'temporarily_unavailable' || code === 'too_many_requests')
-      return new ConnectionOAuthError('unreachable');
-    if (code === 'invalid_grant') return new ConnectionOAuthError('grant_refused');
-    if (code === 'invalid_client' || code === 'unauthorized_client' || code === 'invalid_client_metadata')
-      return new ConnectionOAuthError('client_refused');
-    return new ConnectionOAuthError(fallback);
-  }
+  if (code !== undefined) return new ConnectionOAuthError(mapOAuthErrorCode(code, fallback, profile));
   if (malformedOrRefused(error)) return new ConnectionOAuthError(fallback);
   throw error;
 }
@@ -235,11 +255,12 @@ async function guarded<T>(
   fallback: ConnectionOAuthCode,
   watch: Watched | undefined,
   run: () => Promise<T>,
+  profile?: CatalogOAuthProfile,
 ): Promise<T> {
   try {
     return await run();
   } catch (error) {
-    throw failure(error, watch, fallback);
+    throw failure(error, watch, fallback, profile);
   }
 }
 
@@ -273,18 +294,36 @@ function optionalEndpoint(value: unknown, assistantHost: string | undefined): st
   return value === undefined ? undefined : endpoint(value, assistantHost);
 }
 
-function readServerMetadata(document: unknown, issuer: string, assistantHost: string | undefined): AuthorizationServer {
+function readServerMetadata(
+  document: unknown,
+  issuer: string,
+  assistantHost: string | undefined,
+  profile: CatalogOAuthProfile | undefined,
+): AuthorizationServer {
   if (!isRecord(document) || typeof document.issuer !== 'string' || !sameUrl(document.issuer, issuer))
     return fail('unsupported');
   if (!strings(document.response_types_supported).includes('code')) return fail('unsupported');
-  if (!strings(document.code_challenge_methods_supported).includes('S256')) return fail('unsupported');
+  const pkceAdvertised = strings(document.code_challenge_methods_supported).includes('S256');
+  const profileMatchesIssuer = profile !== undefined && sameUrl(profile.issuer, issuer);
+  if (!pkceAdvertised && !(profileMatchesIssuer && profile.pkceS256Supported)) return fail('unsupported');
+  const authorizationEndpoint = endpoint(document.authorization_endpoint, assistantHost);
+  const tokenEndpoint = endpoint(document.token_endpoint, assistantHost);
+  if (
+    profileMatchesIssuer &&
+    (!sameUrl(authorizationEndpoint, profile.authorizationEndpoint) || !sameUrl(tokenEndpoint, profile.tokenEndpoint))
+  ) {
+    return fail('unsupported');
+  }
+  const advertisedMethods = strings(document.token_endpoint_auth_methods_supported);
+  const tokenAuthMethods =
+    advertisedMethods.length > 0 ? advertisedMethods : profileMatchesIssuer ? [profile.clientAuthMethod] : [];
   return {
     issuer,
-    authorizationEndpoint: endpoint(document.authorization_endpoint, assistantHost),
-    tokenEndpoint: endpoint(document.token_endpoint, assistantHost),
+    authorizationEndpoint,
+    tokenEndpoint,
     registrationEndpoint: optionalEndpoint(document.registration_endpoint, assistantHost),
     revocationEndpoint: optionalEndpoint(document.revocation_endpoint, assistantHost),
-    tokenAuthMethods: strings(document.token_endpoint_auth_methods_supported),
+    tokenAuthMethods,
     revocationAuthMethods: strings(document.revocation_endpoint_auth_methods_supported),
     issParameterSupported: document.authorization_response_iss_parameter_supported === true,
     clientDocumentsSupported: document.client_id_metadata_document_supported === true,
@@ -300,6 +339,8 @@ export async function discoverAuthorizationServer(
   options: ConnectionOAuthOptions = {},
 ): Promise<AuthorizationServer> {
   const identifier = issuerOf(issuer, options.assistantHost);
+  const profile = options.oauthProfile;
+  if (profile && !sameUrl(profile.issuer, identifier)) return fail('issuer_changed');
   const watch = watched((options.fetches ?? connectionFetches()).metadata);
   for (const { url } of buildDiscoveryUrls(identifier)) {
     const response = await guarded('unsupported', watch, () =>
@@ -308,7 +349,7 @@ export async function discoverAuthorizationServer(
     if (watch.transient()) return fail('unreachable');
     if (!response.ok) continue;
     const document: unknown = await guarded('unsupported', watch, () => response.json());
-    return readServerMetadata(document, identifier, options.assistantHost);
+    return readServerMetadata(document, identifier, options.assistantHost, profile);
   }
   return fail('unsupported');
 }
@@ -344,14 +385,20 @@ export async function readProtectedResource(
   };
 }
 
-/** The scope a 401 asked for, else every scope the resource lists, else none (the server's default). */
+/** The reviewed profile's scopes, else the scope a 401 asked for, else every scope the resource lists, else none. */
 export async function signInServer(
   resource: ProtectedResource,
   scopeHint: string | undefined,
   options: ConnectionOAuthOptions = {},
 ): Promise<SignInServer> {
+  const profile = options.oauthProfile;
+  if (profile && !sameUrl(resource.resource, profile.resource)) return fail('resource_mismatch');
+  if (profile && !sameUrl(resource.issuer, profile.issuer)) return fail('issuer_changed');
   const server = await discoverAuthorizationServer(resource.issuer, options);
-  const scope = scopeHint || (resource.scopes.length > 0 ? resource.scopes.join(' ') : undefined);
+  const scope =
+    profile && profile.scopes.length > 0
+      ? profile.scopes.join(' ')
+      : scopeHint || (resource.scopes.length > 0 ? resource.scopes.join(' ') : undefined);
   return { resource: resource.resource, scope, server };
 }
 
@@ -492,7 +539,37 @@ export async function prepareAuthorization(
   };
 }
 
-function issued(tokens: SdkTokens, previousRefreshToken: string | undefined, now: number): IssuedTokens {
+function tokenFetchFor(base: PublicFetch, profile: CatalogOAuthProfile | undefined): PublicFetch {
+  if (!profile?.tokenAcceptJson && !profile?.tokenErrorCodes) return base;
+  return async (input, init) => {
+    const headers = new Headers(init?.headers);
+    if (profile.tokenAcceptJson) headers.set('accept', 'application/json');
+    const response = await base(input, { ...init, headers });
+    // Providers like GitHub return OAuth token errors (e.g. `bad_refresh_token`, `incorrect_client_credentials`)
+    // in a JSON body with HTTP 200; classify them before the SDK treats them as generic schema parse failures.
+    if (profile.tokenErrorCodes && response.status >= 200 && response.status < 500 && response.status !== 429) {
+      let bodyText: string;
+      try {
+        bodyText = await response.clone().text();
+        // eslint-disable-next-line no-catch-all/no-catch-all -- unreadable clone body falls through to the SDK's own parser
+      } catch {
+        return response;
+      }
+      const code = registrationErrorCode(bodyText);
+      if (code !== undefined) {
+        throw new ConnectionOAuthError(mapOAuthErrorCode(code, 'failed', profile));
+      }
+    }
+    return response;
+  };
+}
+
+function issued(
+  tokens: SdkTokens,
+  previousRefreshToken: string | undefined,
+  now: number,
+  profile: CatalogOAuthProfile | undefined,
+): IssuedTokens {
   if (tokens.token_type.toLowerCase() !== 'bearer' || !ACCESS_TOKEN.test(tokens.access_token)) return fail('failed');
   const refreshToken =
     tokens.refresh_token !== undefined && tokens.refresh_token !== previousRefreshToken
@@ -500,15 +577,18 @@ function issued(tokens: SdkTokens, previousRefreshToken: string | undefined, now
       : undefined;
   if (refreshToken !== undefined && !VSCHAR.test(refreshToken)) return fail('failed');
   const seconds = tokens.expires_in;
-  const lifetime =
-    seconds !== undefined && Number.isFinite(seconds) && seconds > 0
-      ? seconds * 1000
-      : ACCESS_LIFETIME_WITHOUT_EXPIRY_MS;
+  const hasExpiry = seconds !== undefined && Number.isFinite(seconds) && seconds > 0;
+  const nonExpiring =
+    seconds === undefined &&
+    refreshToken === undefined &&
+    previousRefreshToken === undefined &&
+    profile?.allowNonExpiringAccessToken === true;
+  const lifetime = hasExpiry ? seconds * 1000 : ACCESS_LIFETIME_WITHOUT_EXPIRY_MS;
   return {
     accessToken: tokens.access_token,
     ...(refreshToken === undefined ? {} : { refreshToken }),
     accessIssuedAt: new Date(now).toISOString(),
-    accessExpiresAt: new Date(now + lifetime).toISOString(),
+    accessExpiresAt: nonExpiring ? null : new Date(now + lifetime).toISOString(),
   };
 }
 
@@ -541,19 +621,23 @@ export async function completeAuthorization(
   const server = await discoverAuthorizationServer(pending.issuer, options);
   if (iss === undefined && server.issParameterSupported) return fail('issuer_mismatch');
   const information = sdkClient(client);
-  const watch = watched((options.fetches ?? connectionFetches()).token);
-  const tokens = await guarded('failed', watch, () =>
-    exchangeAuthorization(server.issuer, {
-      metadata: sdkMetadata(server),
-      clientInformation: information,
-      authorizationCode: code,
-      codeVerifier: pending.verifier,
-      redirectUri: pending.redirectUri,
-      resource: pending.resource,
-      fetchFn: watch.fetch,
-    }),
+  const watch = watched(tokenFetchFor((options.fetches ?? connectionFetches()).token, options.oauthProfile));
+  const tokens = await guarded(
+    'failed',
+    watch,
+    () =>
+      exchangeAuthorization(server.issuer, {
+        metadata: sdkMetadata(server),
+        clientInformation: information,
+        authorizationCode: code,
+        codeVerifier: pending.verifier,
+        redirectUri: pending.redirectUri,
+        resource: pending.resource,
+        fetchFn: watch.fetch,
+      }),
+    options.oauthProfile,
   );
-  return issued(tokens, undefined, (options.now ?? Date.now)());
+  return issued(tokens, undefined, (options.now ?? Date.now)(), options.oauthProfile);
 }
 
 /**
@@ -571,18 +655,22 @@ export async function refreshAccess(
   if (resource && !sameUrl(resource.issuer, app.issuer)) return fail('issuer_changed');
   const server = await discoverAuthorizationServer(app.issuer, options);
   const information = sdkClient(grant.client);
-  const watch = watched((options.fetches ?? connectionFetches()).token);
+  const watch = watched(tokenFetchFor((options.fetches ?? connectionFetches()).token, options.oauthProfile));
   options.signal?.throwIfAborted();
-  const tokens = await guarded('failed', watch, () =>
-    refreshAuthorization(server.issuer, {
-      metadata: sdkMetadata(server),
-      clientInformation: information,
-      refreshToken: grant.refreshToken,
-      resource: resource?.resource ?? app.url,
-      fetchFn: watch.fetch,
-    }),
+  const tokens = await guarded(
+    'failed',
+    watch,
+    () =>
+      refreshAuthorization(server.issuer, {
+        metadata: sdkMetadata(server),
+        clientInformation: information,
+        refreshToken: grant.refreshToken,
+        resource: resource?.resource ?? app.url,
+        fetchFn: watch.fetch,
+      }),
+    options.oauthProfile,
   );
-  return issued(tokens, grant.refreshToken, (options.now ?? Date.now)());
+  return issued(tokens, grant.refreshToken, (options.now ?? Date.now)(), options.oauthProfile);
 }
 
 function revocationRequest(

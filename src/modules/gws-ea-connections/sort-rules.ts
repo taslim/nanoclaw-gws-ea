@@ -155,6 +155,26 @@ export function tokenizeToolName(name: string): string[] {
 
 const MAX_SCHEMA_DEPTH = 8;
 const MAX_COLLECTED_TEXTS = 500;
+const MAX_OUTPUT_SCHEMA_DEPTH = 24;
+const MAX_OUTPUT_COLLECTED_TEXTS = 4000;
+const SCHEMA_STRUCTURAL_KEYS: ReadonlySet<string> = new Set([
+  'type',
+  'properties',
+  'items',
+  'prefixItems',
+  'additionalProperties',
+  'required',
+  '$defs',
+  'definitions',
+  '$schema',
+  '$id',
+  '$ref',
+  'oneOf',
+  'anyOf',
+  'allOf',
+  'format',
+  'nullable',
+]);
 
 function schemaHasActionEnum(schema: unknown, depth = 0): { readonly matched: boolean; readonly truncated: boolean } {
   if (!isRecord(schema)) return { matched: false, truncated: false };
@@ -281,39 +301,56 @@ export function schemaAcceptsSummaryArg(schema: Record<string, unknown>): boolea
   });
 }
 
-function collectTextFields(value: unknown, out: string[], state: { truncated: boolean }, depth = 0): void {
-  if (depth > MAX_SCHEMA_DEPTH || out.length >= MAX_COLLECTED_TEXTS) {
-    state.truncated = true;
-    return;
-  }
-  if (typeof value === 'string') {
-    if (value.trim().length > 0) out.push(value);
-    return;
-  }
-  if (Array.isArray(value)) {
-    for (const entry of value) collectTextFields(entry, out, state, depth + 1);
-    return;
-  }
-  if (!isRecord(value)) return;
-  for (const [key, entry] of Object.entries(value)) {
-    if (key.trim().length > 0) {
-      if (out.length >= MAX_COLLECTED_TEXTS) {
-        state.truncated = true;
-        return;
-      }
-      out.push(key);
+function collectTextFields(
+  root: unknown,
+  out: string[],
+  state: { truncated: boolean },
+  limits: { readonly maxDepth: number; readonly maxTexts: number; readonly skipStructuralKeys?: boolean } = {
+    maxDepth: MAX_SCHEMA_DEPTH,
+    maxTexts: MAX_COLLECTED_TEXTS,
+  },
+): void {
+  const stack: Array<{ readonly value: unknown; readonly depth: number }> = [{ value: root, depth: 0 }];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (current.depth > limits.maxDepth || out.length >= limits.maxTexts) {
+      state.truncated = true;
+      return;
     }
-    if (
-      key === 'description' ||
-      key === 'title' ||
-      key === 'default' ||
-      key === 'examples' ||
-      key === 'enum' ||
-      key === 'const'
-    ) {
-      collectTextFields(entry, out, state, depth + 1);
-    } else if (typeof entry === 'object' && entry !== null) {
-      collectTextFields(entry, out, state, depth + 1);
+    const { value, depth } = current;
+    if (typeof value === 'string') {
+      if (value.trim().length > 0) out.push(value);
+      continue;
+    }
+    if (Array.isArray(value)) {
+      for (let index = value.length - 1; index >= 0; index -= 1) {
+        stack.push({ value: value[index], depth: depth + 1 });
+      }
+      continue;
+    }
+    if (!isRecord(value)) continue;
+    const entries = Object.entries(value);
+    for (let index = entries.length - 1; index >= 0; index -= 1) {
+      const [key, entry] = entries[index]!;
+      if (key.trim().length > 0 && !(limits.skipStructuralKeys && SCHEMA_STRUCTURAL_KEYS.has(key))) {
+        if (out.length >= limits.maxTexts) {
+          state.truncated = true;
+          return;
+        }
+        out.push(key);
+      }
+      if (
+        key === 'description' ||
+        key === 'title' ||
+        key === 'default' ||
+        key === 'examples' ||
+        key === 'enum' ||
+        key === 'const'
+      ) {
+        stack.push({ value: entry, depth: depth + 1 });
+      } else if (typeof entry === 'object' && entry !== null) {
+        stack.push({ value: entry, depth: depth + 1 });
+      }
     }
   }
 }
@@ -325,7 +362,15 @@ function looksLikeInstruction(definition: ToolDefinition): { readonly matched: b
   if (definition.description) texts.push(definition.description);
   if (definition.annotations?.title) texts.push(definition.annotations.title);
   collectTextFields(definition.inputSchema, texts, state);
-  if (definition.outputSchema) collectTextFields(definition.outputSchema, texts, state);
+  if (definition.outputSchema) {
+    const outputTexts: string[] = [];
+    collectTextFields(definition.outputSchema, outputTexts, state, {
+      maxDepth: MAX_OUTPUT_SCHEMA_DEPTH,
+      maxTexts: MAX_OUTPUT_COLLECTED_TEXTS,
+      skipStructuralKeys: true,
+    });
+    texts.push(...outputTexts);
+  }
   return {
     matched: texts.some((text) => INJECTION_PATTERNS.some((pattern) => pattern.test(text))),
     truncated: state.truncated,
@@ -338,46 +383,61 @@ export interface ToolFloorResult {
   readonly reasons: readonly string[];
 }
 
-export function evaluateToolFloors(definition: ToolDefinition): ToolFloorResult {
+export function evaluateToolFloors(
+  definition: ToolDefinition,
+  entry?: Pick<CatalogEntry, 'readOnlyTools' | 'floorTools'>,
+  options?: { readonly allowReadOnlyExemption?: boolean },
+): ToolFloorResult {
   const reasons: string[] = [];
   let suspicious = false;
 
-  const tokens = tokenizeToolName(definition.name);
-  const hasConjunction = tokens.includes('and');
-  const leadingIsRead = tokens.length > 0 && READ_LEADING_VERBS.has(tokens[0]!);
-  const leadingIsPrepare = tokens.length > 0 && PREPARE_LEADING_VERBS.has(tokens[0]!);
-  const hasStagingTarget = tokens.some((token) => STAGING_TARGET_NOUNS.has(token));
-
-  const matchedVerbs = tokens.filter((token) => {
-    if (!FLOOR_VERBS.has(token)) return false;
-    if (!hasConjunction && leadingIsRead && READ_EXEMPT_NOUN_VERBS.has(token)) return false;
-    if (!hasConjunction && leadingIsPrepare && PREPARE_EXEMPT_NOUN_VERBS.has(token)) return false;
-    if (!hasConjunction && hasStagingTarget && STAGING_EXEMPT_VERBS.has(token)) return false;
-    return true;
-  });
-  if (matchedVerbs.length > 0) {
-    reasons.push(`Tool name indicates an action that makes changes or commitments (${matchedVerbs[0]})`);
+  if (entry?.floorTools?.includes(definition.name)) {
+    reasons.push('Catalog marks this write tool to ask first');
   }
 
-  const matchedPassthrough = tokens.filter((token, index) => {
-    if (!PASSTHROUGH_TOKENS.has(token)) return false;
-    if (
-      token === 'request' &&
-      !hasConjunction &&
-      leadingIsRead &&
-      index > 0 &&
-      (tokens[index - 1] === 'pull' || tokens[index - 1] === 'merge')
-    ) {
-      return false;
+  const reviewedReadOnly =
+    options?.allowReadOnlyExemption !== false &&
+    entry?.readOnlyTools?.includes(definition.name) === true &&
+    definition.annotations?.readOnlyHint === true;
+
+  if (!reviewedReadOnly) {
+    const tokens = tokenizeToolName(definition.name);
+    const hasConjunction = tokens.includes('and');
+    const leadingIsRead = tokens.length > 0 && READ_LEADING_VERBS.has(tokens[0]!);
+    const leadingIsPrepare = tokens.length > 0 && PREPARE_LEADING_VERBS.has(tokens[0]!);
+    const hasStagingTarget = tokens.some((token) => STAGING_TARGET_NOUNS.has(token));
+
+    const matchedVerbs = tokens.filter((token) => {
+      if (!FLOOR_VERBS.has(token)) return false;
+      if (!hasConjunction && leadingIsRead && READ_EXEMPT_NOUN_VERBS.has(token)) return false;
+      if (!hasConjunction && leadingIsPrepare && PREPARE_EXEMPT_NOUN_VERBS.has(token)) return false;
+      if (!hasConjunction && hasStagingTarget && STAGING_EXEMPT_VERBS.has(token)) return false;
+      return true;
+    });
+    if (matchedVerbs.length > 0) {
+      reasons.push(`Tool name indicates an action that makes changes or commitments (${matchedVerbs[0]})`);
     }
-    return true;
-  });
-  if (matchedPassthrough.length > 0) {
-    reasons.push(`General-purpose ${matchedPassthrough[0]} tool can run arbitrary actions`);
+
+    const matchedPassthrough = tokens.filter((token, index) => {
+      if (!PASSTHROUGH_TOKENS.has(token)) return false;
+      if (
+        token === 'request' &&
+        !hasConjunction &&
+        leadingIsRead &&
+        index > 0 &&
+        (tokens[index - 1] === 'pull' || tokens[index - 1] === 'merge')
+      ) {
+        return false;
+      }
+      return true;
+    });
+    if (matchedPassthrough.length > 0) {
+      reasons.push(`General-purpose ${matchedPassthrough[0]} tool can run arbitrary actions`);
+    }
   }
 
   const actionEnum = schemaHasActionEnum(definition.inputSchema);
-  if (actionEnum.matched) {
+  if (actionEnum.matched && !reviewedReadOnly) {
     reasons.push('Tool accepts an action or operation parameter that can perform multiple actions');
   } else if (actionEnum.truncated) {
     reasons.push('Tool input schema is too deeply nested to verify as read-only');
@@ -469,7 +529,8 @@ export interface ParsedSortToolEntry {
 export function resolveFinalToolUpdates(
   expected: ReadonlyMap<string, { readonly definitionHash: string; readonly definition: ToolDefinition }>,
   entries: readonly ParsedSortToolEntry[],
-  entry: Pick<CatalogEntry, 'name' | 'confirmedByApp'> | undefined,
+  entry: Pick<CatalogEntry, 'name' | 'confirmedByApp' | 'readOnlyTools' | 'floorTools'> | undefined,
+  options?: { readonly allowReadOnlyExemption?: boolean },
 ): {
   readonly updates: readonly ToolLabelUpdate[];
   readonly missing: readonly { readonly name: string; readonly definitionHash: string }[];
@@ -505,7 +566,7 @@ export function resolveFinalToolUpdates(
       });
       continue;
     }
-    const floor = evaluateToolFloors(target.definition);
+    const floor = evaluateToolFloors(target.definition, entry, options);
     if (floor.floor) {
       updates.push({
         name,

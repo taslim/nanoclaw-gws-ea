@@ -67,7 +67,12 @@ let heldCalls: HoldCallInput[];
 let sortNotifications: { appId: string; listHash: string }[];
 
 beforeAll(async () => {
-  endpoints = await startFakeEndpoints(['mcp.bistro.example.test', 'recipes.example.test', 'mcp.shop.com']);
+  endpoints = await startFakeEndpoints([
+    'mcp.bistro.example.test',
+    'recipes.example.test',
+    'mcp.shop.com',
+    'api.githubcopilot.com',
+  ]);
 });
 afterAll(async () => {
   await endpoints.close();
@@ -2334,6 +2339,234 @@ describe('catalog rules at the relay', () => {
       await store.disconnect(app.id, current.version);
       await syncAppManifests(store);
       expect(fs.existsSync(manifestPath)).toBe(false);
+    });
+  });
+
+  describe('GitHub catalog relay headers, offered allowlist, and terminal 401 handling', () => {
+    const GITHUB_URL = 'https://api.githubcopilot.com/mcp/';
+
+    it('sends X-MCP-Toolsets on canonical GitHub only and enforces the positive offered allowlist', async () => {
+      const seenHeaders: (string | undefined)[] = [];
+      const fake = new FakeMcpApp({
+        appUrl: GITHUB_URL,
+        issuer: 'https://github.com/login/oauth',
+        tools: [
+          {
+            name: 'issue_read',
+            description: 'Read an issue',
+            annotations: { readOnlyHint: true },
+            inputSchema: { type: 'object', properties: { owner: { type: 'string' }, repo: { type: 'string' } } },
+          },
+          {
+            name: 'delete_repository',
+            description: 'Delete a repository',
+            inputSchema: { type: 'object', properties: { owner: { type: 'string' }, repo: { type: 'string' } } },
+          },
+        ],
+      });
+      fake.accessTokens.add('ghp_valid_sentinel');
+      endpoints.use((request) => {
+        if (request.host === 'api.githubcopilot.com') {
+          const header = request.headers['x-mcp-toolsets'];
+          seenHeaders.push(Array.isArray(header) ? header.join(',') : header);
+        }
+        return fake.handle(request);
+      });
+
+      const created = await store.create({
+        name: 'GitHub',
+        url: GITHUB_URL,
+        auth: 'token',
+        catalogId: 'github',
+      });
+      const { app } = await store.connect(created.id, created.version, { kind: 'token', token: 'ghp_valid_sentinel' });
+
+      await relay.pinApp(app.id);
+      expect(seenHeaders.some((value) => value === 'context,repos,issues,pull_requests,projects')).toBe(true);
+      const pinned = await store.listTools(app.id);
+      expect(pinned.map((t) => t.name)).toEqual(['issue_read']);
+
+      const listed = await relay.listToolsForSession(app.serverKey);
+      expect(listed.tools.map((t) => t.name)).toEqual(['issue_read']);
+
+      const refused = await relay.callTool({
+        serverKey: app.serverKey,
+        toolName: 'delete_repository',
+        args: { owner: 'haanta', repo: 'tracker' },
+        session,
+        requestId: 'req-gh-disallowed',
+      });
+      expect(refused).toMatchObject({ status: 'unsent' });
+      expect(fake.toolCalls).toEqual([]);
+    });
+
+    it('marks a pasted-token app as needs_reconnecting on terminal 401 without breaking newer grants', async () => {
+      let rejectWith401 = false;
+      const fake = new FakeMcpApp({
+        appUrl: GITHUB_URL,
+        issuer: 'https://github.com/login/oauth',
+        tools: [
+          {
+            name: 'issue_read',
+            description: 'Read an issue',
+            annotations: { readOnlyHint: true },
+            inputSchema: { type: 'object', properties: { owner: { type: 'string' }, repo: { type: 'string' } } },
+          },
+        ],
+      });
+      fake.accessTokens.add('ghp_gen1_sentinel');
+      endpoints.use((request) => {
+        if (rejectWith401 && request.host === 'api.githubcopilot.com' && request.path === '/mcp/') {
+          return { status: 401, headers: { 'content-type': 'text/plain' }, body: 'Bad credentials' };
+        }
+        return fake.handle(request);
+      });
+
+      const created = await store.create({
+        name: 'GitHub',
+        url: GITHUB_URL,
+        auth: 'token',
+        catalogId: 'github',
+      });
+      const { app } = await store.connect(created.id, created.version, { kind: 'token', token: 'ghp_gen1_sentinel' });
+      await relay.pinApp(app.id);
+      const tool = (await store.listTools(app.id))[0]!;
+      await store.applyToolLabels(app.id, [
+        {
+          name: 'issue_read',
+          definitionHash: tool.definitionHash,
+          label: 'just_do',
+          source: 'sorter',
+          reason: 'Read-only issue lookup',
+        },
+      ]);
+
+      rejectWith401 = true;
+      const outcome = await relay.callTool({
+        serverKey: app.serverKey,
+        toolName: 'issue_read',
+        args: { owner: 'haanta', repo: 'tracker' },
+        session,
+        requestId: 'req-gh-401',
+      });
+      expect(outcome).toMatchObject({ status: 'unknown' });
+      expect((await store.get(app.id)).status).toBe('needs_reconnecting');
+
+      // Reconnecting establishes generation 2; a stale generation-1 refusal does not affect generation 2.
+      const latest = await store.get(app.id);
+      rejectWith401 = false;
+      fake.accessTokens.add('ghp_gen2_sentinel');
+      const reconnected = await store.connect(latest.id, latest.version, { kind: 'token', token: 'ghp_gen2_sentinel' });
+      expect(reconnected.generation).toBe(2);
+      expect(await store.markRefused(app.id, 1)).toBe(false);
+      expect((await store.get(app.id)).status).toBe('connected');
+    });
+
+    it('marks a non-renewable OAuth app as needs_reconnecting on terminal 401 during pinApp', async () => {
+      endpoints.use((request) => {
+        if (request.host === 'api.githubcopilot.com' && request.path === '/mcp/') {
+          return { status: 401, headers: { 'content-type': 'text/plain' }, body: 'Bad credentials' };
+        }
+        return undefined;
+      });
+      const created = await store.create({
+        name: 'GitHub',
+        url: GITHUB_URL,
+        auth: 'oauth',
+        issuer: 'https://github.com/login/oauth',
+        catalogId: 'github',
+      });
+      const withClient = await store.setClient(created.id, created.version, {
+        issuer: 'https://github.com/login/oauth',
+        client: { clientId: 'Iv1.gh', clientSecret: 'gh-secret', tokenEndpointAuthMethod: 'client_secret_post' },
+        entered: false,
+      });
+      const pending = await store.startSignIn(withClient.id, withClient.version, {
+        principalId: 'gchat:morgan',
+        verifier: 'v'.repeat(48),
+        issuer: 'https://github.com/login/oauth',
+        redirectUri: 'https://ea.example.test/connections/callback/api.githubcopilot.com',
+        resource: GITHUB_URL,
+      });
+      const claim = await store.claimSignIn(pending.state, {
+        host: 'api.githubcopilot.com',
+        principalId: 'gchat:morgan',
+      });
+      if (!claim) throw new Error('Expected sign-in claim');
+      await store.completeSignIn(claim, {
+        kind: 'oauth',
+        accessToken: 'gho_revoked_sentinel',
+        accessIssuedAt: new Date(START).toISOString(),
+        accessExpiresAt: null,
+      });
+
+      await expect(relay.pinApp(created.id)).rejects.toThrow();
+      expect((await store.get(created.id)).status).toBe('needs_reconnecting');
+    });
+
+    it('enforces catalog floorTools on pre-existing sorter-owned just_do labels at dispatch and on re-pin', async () => {
+      const fake = new FakeMcpApp({
+        appUrl: GITHUB_URL,
+        issuer: 'https://github.com/login/oauth',
+        tools: [
+          {
+            name: 'push_files',
+            description: 'Push files to a repository branch',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                owner: { type: 'string' },
+                repo: { type: 'string' },
+                branch: { type: 'string' },
+                message: { type: 'string' },
+              },
+            },
+          },
+        ],
+      });
+      fake.accessTokens.add('ghp_floor_sentinel');
+      endpoints.use(fake.handle);
+
+      const created = await store.create({
+        name: 'GitHub',
+        url: GITHUB_URL,
+        auth: 'token',
+        catalogId: 'github',
+      });
+      const { app } = await store.connect(created.id, created.version, { kind: 'token', token: 'ghp_floor_sentinel' });
+      await relay.pinApp(app.id);
+
+      // Simulate a pre-upgrade sorter-owned `just_do` label on `push_files`.
+      const pinnedTool = (await store.listTools(app.id))[0]!;
+      await store.applyToolLabels(app.id, [
+        {
+          name: 'push_files',
+          definitionHash: pinnedTool.definitionHash,
+          label: 'just_do',
+          source: 'sorter',
+          reason: 'Pre-upgrade sorter label',
+        },
+      ]);
+      expect((await store.listTools(app.id))[0]?.label).toBe('just_do');
+
+      // Even before a re-pin, dispatch must hold `push_files` for approval rather than invoking it directly.
+      const held = await relay.callTool({
+        serverKey: app.serverKey,
+        toolName: 'push_files',
+        args: { owner: 'acme', repo: 'widget', branch: 'main', message: 'test' },
+        session,
+        requestId: 'req-gh-push-floor',
+      });
+      expect(held).toMatchObject({ status: 'held' });
+      expect(fake.toolCalls).toEqual([]);
+
+      // Re-pinning also upgrades the persisted sorter-owned label back to `ask_first` with source `'floor'`.
+      await relay.pinApp(app.id);
+      expect((await store.listTools(app.id))[0]).toMatchObject({
+        name: 'push_files',
+        label: 'ask_first',
+        labelSource: 'floor',
+      });
     });
   });
 });

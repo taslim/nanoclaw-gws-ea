@@ -5,6 +5,7 @@ import { log as hostLog } from '../../log.js';
 import { retriedWork } from '../../retried-work.js';
 import { APP_CREDENTIAL_PREFIX, webHostname } from './admit.js';
 import { applyMainServers, MainServersUnreadableError } from './apply.js';
+import { canonicalCatalogEntryFor } from './catalog.js';
 import { withAppLock } from './locks.js';
 import { ConnectionOAuthError, refreshAccess, type ConnectionFetches, type ConnectionOAuthCode } from './oauth.js';
 import { gatewayHostCredentials, type OperatorCredentials } from './operator.js';
@@ -113,7 +114,12 @@ function refusedForGood(code: ConnectionOAuthCode): boolean {
   }
 }
 
+function accessTokenExpired(expiresAt: string | null, at: number): boolean {
+  return expiresAt !== null && Date.parse(expiresAt) <= at;
+}
+
 export function renewalDue(grant: Pick<OAuthGrant, 'accessIssuedAt' | 'accessExpiresAt'>, now: number): boolean {
+  if (grant.accessExpiresAt === null) return false;
   const issued = Date.parse(grant.accessIssuedAt);
   const expires = Date.parse(grant.accessExpiresAt);
   return expires - (now + REFRESH_TICK_MS) < Math.min(RENEW_WITHIN_MS, (expires - issued) / 2);
@@ -131,9 +137,9 @@ export async function readStoredUsableToken(
     const creds = await store.readGrant(appId, grant.generation);
     return creds?.kind === 'token' ? { generation: creds.generation, token: creds.token } : undefined;
   }
-  if (!grant.hasAccessToken || Date.parse(grant.accessExpiresAt) <= now()) return undefined;
+  if (!grant.hasAccessToken || accessTokenExpired(grant.accessExpiresAt, now())) return undefined;
   const stored = await store.readAccessToken(appId, grant.generation);
-  return stored && Date.parse(stored.expiresAt) > now()
+  return stored && !accessTokenExpired(stored.expiresAt, now())
     ? { generation: stored.generation, token: stored.token }
     : undefined;
 }
@@ -206,7 +212,7 @@ export function createConnectionsRefresher(dependencies: ConnectionsRefresherDep
     if (!stored) return undefined;
     onTokenRotated?.(app.id);
     log.info('Renewed app access', { appId: app.id });
-    if (Date.parse(renewal.rotation.accessExpiresAt) <= now()) return undefined;
+    if (accessTokenExpired(renewal.rotation.accessExpiresAt, now())) return undefined;
     return { generation: renewal.generation, token: renewal.rotation.accessToken };
   }
 
@@ -221,6 +227,7 @@ export function createConnectionsRefresher(dependencies: ConnectionsRefresherDep
     const credentials = await store.readGrant(app.id, grant.generation);
     if (credentials?.kind !== 'oauth' || credentials.refreshToken === undefined) return undefined;
     if (app.issuer === null) throw new ConnectionsStoreError('store_unavailable');
+    const oauthProfile = canonicalCatalogEntryFor(app)?.oauthProfile;
     let issued: Awaited<ReturnType<typeof refreshAccess>>;
     const servedBefore = dependencies.clientDocumentsServed();
     try {
@@ -231,6 +238,7 @@ export function createConnectionsRefresher(dependencies: ConnectionsRefresherDep
           ...(dependencies.fetches ? { fetches: dependencies.fetches } : {}),
           ...(host === undefined ? {} : { assistantHost: host }),
           ...(dependencies.signal ? { signal: dependencies.signal } : {}),
+          ...(oauthProfile ? { oauthProfile } : {}),
           now,
         },
       );
@@ -259,7 +267,7 @@ export function createConnectionsRefresher(dependencies: ConnectionsRefresherDep
     const at = now();
     if (!grant.renewable) {
       if (!grant.hasAccessToken) return endRefused(app, grant.generation, 'access_missing');
-      if (Date.parse(grant.accessExpiresAt) <= at) return endRefused(app, grant.generation, 'access_expired');
+      if (accessTokenExpired(grant.accessExpiresAt, at)) return endRefused(app, grant.generation, 'access_expired');
       return;
     }
     const hasPendingRotation = unstored.get(app.id)?.generation === grant.generation;
@@ -419,7 +427,7 @@ export function createConnectionsRefresher(dependencies: ConnectionsRefresherDep
         }
         if (!grant.renewable) {
           if (!grant.hasAccessToken) await endRefused(app, grant.generation, 'access_missing');
-          else if (Date.parse(grant.accessExpiresAt) <= now())
+          else if (accessTokenExpired(grant.accessExpiresAt, now()))
             await endRefused(app, grant.generation, 'access_expired');
           return undefined;
         }
