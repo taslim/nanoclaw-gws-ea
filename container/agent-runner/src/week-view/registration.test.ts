@@ -22,7 +22,7 @@ describe('main-only week hook registration', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'week-registration-'));
     roots.push(root);
     process.env.CLAUDE_CONFIG_DIR = root;
-    const capabilities = spyOn(config, 'runnerCapabilities').mockReturnValue(new Set(['gws-ea-main-context']));
+    const capabilities = spyOn(config, 'runnerCapabilities').mockReturnValue(new Set(['gws-ea-main-context', 'shell']));
     const provider = createProvider('claude');
     const register = () => registerProviderMemorySessionHook('claude', provider, MEMORY_SESSION_HOOK);
     register();

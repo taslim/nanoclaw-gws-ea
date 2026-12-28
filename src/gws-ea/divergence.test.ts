@@ -82,7 +82,9 @@ describe('recorded divergence: canonical main receives coming-days hooks on ever
     vi.stubEnv('CLAUDE_CONFIG_DIR', directory);
     const runner = (file: string) => path.join(originalCwd, 'container/agent-runner/src', file);
     const config = (await import(runner('config.ts'))) as { runnerCapabilities(): ReadonlySet<string> };
-    const capability = vi.spyOn(config, 'runnerCapabilities').mockReturnValue(new Set(['gws-ea-main-context']));
+    const capability = vi
+      .spyOn(config, 'runnerCapabilities')
+      .mockReturnValue(new Set(['gws-ea-main-context', 'shell']));
     const contract = (await import(runner('provider-contracts/claude.ts'))) as {
       claudeRuntimeContract: {
         lifecycle: {

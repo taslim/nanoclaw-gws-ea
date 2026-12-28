@@ -1415,7 +1415,7 @@ export async function resolveProviderContribution(
       composeProjectDocument: (spec) =>
         composeGroupProjectDoc(agentGroup, context.groupDir, spec, context.selectedSkills),
     },
-    !containerConfig.capabilities.includes('shell'),
+    Array.isArray(containerConfig.capabilities) && !containerConfig.capabilities.includes('shell'),
   );
   return { provider, contribution: surfaces.contribution, surfaces };
 }
@@ -1492,6 +1492,7 @@ export async function buildMounts(
   let lateProjectDocumentMount: VolumeMount | undefined;
   const lateStateVolumeMounts = new Map<string, VolumeMount>();
   const lateSkillViewMounts = new Map<string, VolumeMount[]>();
+  const shellFree = Array.isArray(containerConfig.capabilities) && !containerConfig.capabilities.includes('shell');
   let skillBackingPaths = new Map<string, string>();
   if (contract) {
     providerSurfaces ??= await realizeSessionSurfaces(
@@ -1506,12 +1507,12 @@ export async function buildMounts(
         composeProjectDocument: (spec) =>
           composeGroupProjectDoc(agentGroup, groupDir, spec, selectedSkillNames(containerConfig)),
       },
-      !containerConfig.capabilities.includes('shell'),
+      shellFree,
     );
     skillBackingPaths = providerSurfaces.skillBackingPaths;
   } else if (defaultSurfaces) {
     const selected = selectedSkillNames(containerConfig);
-    if (!containerConfig.capabilities.includes('shell')) {
+    if (shellFree) {
       sanitizeShellFreeClaudeState(path.join(DATA_DIR, 'v2-sessions', agentGroup.id), ['.claude-shared'], selected);
     }
     syncSkillSymlinks(claudeDir, containerConfig);
