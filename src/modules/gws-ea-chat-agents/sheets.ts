@@ -58,12 +58,12 @@ import { getJobAgent } from './jobs.js';
 import {
   canonicalFileUrl,
   ensureJobFolder,
-  getOwnedJobFile,
   markFileChatClearedHistory,
   recordOwnedJobFile,
+  requireJobWorkspaceFile,
   requireOwnedJobFile,
 } from './workspace-folders.js';
-import { assertOutsideFileReadable, enforceFileSafety, registerFilePrivacyReader } from './workspace-policy.js';
+import { enforceFileSafety, registerFilePrivacyReader } from './workspace-policy.js';
 
 const driveOptions = { token: () => hostGoogleAccessToken('drive-host') };
 const drive = createDriveApi(driveOptions);
@@ -1126,7 +1126,7 @@ const sheetCreate: ActionAnswer = async (content, session, requestId) => {
 
 const sheetRead: ActionAnswer = async (content, session) => {
   fields(content, ['file', 'range', 'include_formulas', 'max_rows']);
-  const file = fileId(content.file);
+  const requestedFile = fileId(content.file);
   const requestedRange = content.range === undefined ? undefined : parseRangeField(content.range);
   const includeFormulas = content.include_formulas === undefined ? false : content.include_formulas;
   if (typeof includeFormulas !== 'boolean') throw invalidArgs('include_formulas must be true or false.');
@@ -1136,23 +1136,11 @@ const sheetRead: ActionAnswer = async (content, session) => {
       : positiveInt(content.max_rows, 'max_rows', MAX_SHEET_READ_ROWS);
 
   const chat = await requireJob(session);
-  const ownedFile = await getOwnedJobFile(file, session.agent_group_id);
-  if (ownedFile && ownedFile.kind !== 'sheet') {
-    throw invalidArgs(`File ${file} is a ${ownedFile.kind}, not a sheet.`);
-  }
-  if (!ownedFile) await refreshChatMembership(chat.messaging_group_id);
 
   return inChatConversation(chat.messaging_group_id, async () => {
     await requireJob(session);
-    if (!ownedFile) {
-      await assertOutsideFileReadable({
-        drive,
-        fileId: file,
-        kind: 'sheet',
-        chatId: chat.messaging_group_id,
-        agentGroupId: session.agent_group_id,
-      });
-    }
+    const workspaceFile = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id, 'sheet');
+    const file = workspaceFile.fileId;
 
     const metadata = await sheets.readMetadata(file);
     let rangeToRead: string | undefined;
@@ -1178,7 +1166,7 @@ const sheetRead: ActionAnswer = async (content, session) => {
             maxRows,
           });
 
-    if (ownedFile) {
+    if (workspaceFile.source === 'owned') {
       const privacySnapshot = await sheets.readAllForPrivacy(file);
       await markIfPriorContentPrivate(file, [...privacySnapshot.texts, ...privacySnapshot.references]);
     }
@@ -1215,7 +1203,7 @@ const sheetRead: ActionAnswer = async (content, session) => {
 
 const sheetWrite: ActionAnswer = async (content, session, requestId) => {
   fields(content, ['file', 'range', 'rows', 'mode', 'input']);
-  const file = fileId(content.file);
+  const requestedFile = fileId(content.file);
   const range = parseRangeField(content.range);
   const rows = parseRowsField(content.rows, 'rows', false);
   const mode = content.mode ?? 'update';
@@ -1225,7 +1213,8 @@ const sheetWrite: ActionAnswer = async (content, session, requestId) => {
 
   const formulaLinks = validateFormulaRows(rows, input);
   const chat = await requireJob(session);
-  await requireOwnedJobFile(file, session.agent_group_id, 'sheet');
+  const initialFile = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id, 'sheet');
+  const file = initialFile.fileId;
 
   const fingerprint = digest(['sheet_write', file, range, mode, input, rows]);
   const earlier = await savedRequest(session, requestId, 'edit', fingerprint);
@@ -1247,7 +1236,8 @@ const sheetWrite: ActionAnswer = async (content, session, requestId) => {
   await refreshForWrite(combinedTexts, chat.messaging_group_id);
   return inChatConversation(chat.messaging_group_id, async () => {
     await requireJob(session);
-    await requireOwnedJobFile(file, session.agent_group_id, 'sheet');
+    const liveFile = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id, 'sheet');
+    if (liveFile.fileId !== file) throw forbidden('The spreadsheet reference changed while writing.');
     const pending = await savedRequest(session, requestId, 'edit', fingerprint);
     const done = savedResult(pending);
     if (done) return done;
@@ -1293,10 +1283,11 @@ const sheetWrite: ActionAnswer = async (content, session, requestId) => {
 
 const sheetFormat: ActionAnswer = async (content, session, requestId) => {
   fields(content, ['file', 'sheet', 'operations']);
-  const file = fileId(content.file);
+  const requestedFile = fileId(content.file);
   if (content.sheet === undefined) throw invalidArgs('sheet is required.');
   const chat = await requireJob(session);
-  await requireOwnedJobFile(file, session.agent_group_id, 'sheet');
+  const initialFile = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id, 'sheet');
+  const file = initialFile.fileId;
 
   const fingerprint = digest(['sheet_format', file, content.sheet, content.operations]);
   const earlier = await savedRequest(session, requestId, 'edit', fingerprint);
@@ -1321,7 +1312,8 @@ const sheetFormat: ActionAnswer = async (content, session, requestId) => {
   await refreshForWrite(combinedTexts, chat.messaging_group_id);
   return inChatConversation(chat.messaging_group_id, async () => {
     await requireJob(session);
-    await requireOwnedJobFile(file, session.agent_group_id, 'sheet');
+    const liveFile = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id, 'sheet');
+    if (liveFile.fileId !== file) throw forbidden('The spreadsheet reference changed while formatting.');
     const pending = await savedRequest(session, requestId, 'edit', fingerprint);
     const done = savedResult(pending);
     if (done) return done;
@@ -1364,7 +1356,7 @@ const sheetFormat: ActionAnswer = async (content, session, requestId) => {
 
 const sheetTab: ActionAnswer = async (content, session, requestId) => {
   fields(content, ['file', 'operation', 'title', 'sheet', 'new_title', 'index']);
-  const file = fileId(content.file);
+  const requestedFile = fileId(content.file);
   const operation = content.operation;
   if (operation !== 'add' && operation !== 'rename' && operation !== 'delete' && operation !== 'duplicate') {
     throw invalidArgs('operation must be add, rename, delete or duplicate.');
@@ -1400,7 +1392,8 @@ const sheetTab: ActionAnswer = async (content, session, requestId) => {
   }
 
   const chat = await requireJob(session);
-  await requireOwnedJobFile(file, session.agent_group_id, 'sheet');
+  const initialFile = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id, 'sheet');
+  const file = initialFile.fileId;
 
   const fingerprint = digest([
     'sheet_tab',
@@ -1470,7 +1463,8 @@ const sheetTab: ActionAnswer = async (content, session, requestId) => {
 
   return inChatConversation(chat.messaging_group_id, async () => {
     await requireJob(session);
-    await requireOwnedJobFile(file, session.agent_group_id, 'sheet');
+    const liveFile = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id, 'sheet');
+    if (liveFile.fileId !== file) throw forbidden('The spreadsheet reference changed while updating tabs.');
     const pending = await savedRequest(session, requestId, 'edit', fingerprint);
     const done = savedResult(pending);
     if (done) return done;

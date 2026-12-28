@@ -50,18 +50,13 @@ import {
   canonicalFileUrl,
   DRIVE_ROLE_RANK,
   ensureJobFolder,
-  getOwnedJobFile,
   isActivePermission,
   markFileChatClearedHistory,
   recordOwnedJobFile,
+  requireJobWorkspaceFile,
   requireOwnedJobFile,
 } from './workspace-folders.js';
-import {
-  assertOutsideFileReadable,
-  commentTexts,
-  enforceFileSafety,
-  registerFilePrivacyReader,
-} from './workspace-policy.js';
+import { commentTexts, enforceFileSafety, registerFilePrivacyReader } from './workspace-policy.js';
 
 const driveOptions = { token: () => hostGoogleAccessToken('drive-host') };
 const drive = createDriveApi(driveOptions);
@@ -910,27 +905,15 @@ const formCreate: ActionAnswer = async (content, session, requestId) => {
 
 const formRead: ActionAnswer = async (content, session) => {
   fields(content, ['file']);
-  const file = fileId(content.file);
+  const requestedFile = fileId(content.file);
   const chat = await requireJob(session);
-  const ownedFile = await getOwnedJobFile(file, session.agent_group_id);
-  if (ownedFile && ownedFile.kind !== 'form') {
-    throw invalidArgs(`File ${file} is a ${ownedFile.kind}, not a form.`);
-  }
-  if (!ownedFile) await refreshChatMembership(chat.messaging_group_id);
 
   return inChatConversation(chat.messaging_group_id, async () => {
     await requireJob(session);
-    if (!ownedFile) {
-      await assertOutsideFileReadable({
-        drive,
-        fileId: file,
-        kind: 'form',
-        chatId: chat.messaging_group_id,
-        agentGroupId: session.agent_group_id,
-      });
-    }
+    const workspaceFile = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id, 'form');
+    const file = workspaceFile.fileId;
     const form = await forms.read(file);
-    if (ownedFile) {
+    if (workspaceFile.source === 'owned') {
       await markIfPriorContentPrivate(file, formSafetyTexts(form));
     }
     return {
@@ -969,11 +952,12 @@ const formRead: ActionAnswer = async (content, session) => {
 
 const formEdit: ActionAnswer = async (content, session, requestId) => {
   fields(content, ['file', 'revision', 'operations']);
-  const file = fileId(content.file);
+  const requestedFile = fileId(content.file);
   const revision = singleLineText(content.revision, 'revision');
   const compiled = compileFormOperations(content.operations);
   const chat = await requireJob(session);
-  await requireOwnedJobFile(file, session.agent_group_id, 'form');
+  const initialFile = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id, 'form');
+  const file = initialFile.fileId;
 
   const fingerprint = digest(['form_edit', file, revision, content.operations]);
   const earlier = await savedRequest(session, requestId, 'edit', fingerprint);
@@ -999,7 +983,8 @@ const formEdit: ActionAnswer = async (content, session, requestId) => {
 
   return inChatConversation(chat.messaging_group_id, async () => {
     await requireJob(session);
-    await requireOwnedJobFile(file, session.agent_group_id, 'form');
+    const liveFile = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id, 'form');
+    if (liveFile.fileId !== file) throw forbidden('The form reference changed while editing.');
     const pending = await savedRequest(session, requestId, 'edit', fingerprint);
     const done = savedResult(pending);
     if (done) return done;
@@ -1039,7 +1024,7 @@ const formEdit: ActionAnswer = async (content, session, requestId) => {
           : `Updated form ${file} (${count} ${count === 1 ? 'operation' : 'operations'}). Use form_read before making another edit.`,
     };
     await getDb().transaction(async () => {
-      if (compiled.updatedTitle !== undefined) {
+      if (compiled.updatedTitle !== undefined && liveFile.source === 'owned') {
         await recordOwnedJobFile({
           fileId: file,
           agentGroupId: session.agent_group_id,
@@ -1056,7 +1041,7 @@ const formEdit: ActionAnswer = async (content, session, requestId) => {
 
 const formPublish: ActionAnswer = async (content, session, requestId) => {
   fields(content, ['file', 'is_published', 'is_accepting_responses', 'public_responders']);
-  const file = fileId(content.file);
+  const requestedFile = fileId(content.file);
   const isPublished = requiredBoolean(content.is_published, 'is_published');
   const isAcceptingResponses = requiredBoolean(content.is_accepting_responses, 'is_accepting_responses');
   const publicRespondersArg = optionalBoolean(content.public_responders, 'public_responders');
@@ -1069,7 +1054,8 @@ const formPublish: ActionAnswer = async (content, session, requestId) => {
   }
 
   const chat = await requireJob(session);
-  await requireOwnedJobFile(file, session.agent_group_id, 'form');
+  const initialFile = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id, 'form');
+  const file = initialFile.fileId;
 
   const fingerprint = digest(['form_publish', file, isPublished, isAcceptingResponses, publicRespondersArg ?? null]);
   const earlier = await savedRequest(session, requestId, 'edit', fingerprint);
@@ -1082,7 +1068,8 @@ const formPublish: ActionAnswer = async (content, session, requestId) => {
 
   return inChatConversation(chat.messaging_group_id, async () => {
     await requireJob(session);
-    await requireOwnedJobFile(file, session.agent_group_id, 'form');
+    const liveFile = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id, 'form');
+    if (liveFile.fileId !== file) throw forbidden('The form reference changed while updating publish settings.');
     const pending = await savedRequest(session, requestId, 'edit', fingerprint);
     const done = savedResult(pending);
     if (done) return done;
@@ -1395,7 +1382,7 @@ function fitSingleOversizedResponse(
 
 const formResponses: ActionAnswer = async (content, session) => {
   fields(content, ['file', 'max_responses', 'page_token']);
-  const file = fileId(content.file);
+  const requestedFile = fileId(content.file);
   const maxResponses = content.max_responses === undefined ? DEFAULT_FORM_RESPONSES_LIMIT : content.max_responses;
   if (
     typeof maxResponses !== 'number' ||
@@ -1408,11 +1395,11 @@ const formResponses: ActionAnswer = async (content, session) => {
   const pageToken = content.page_token === undefined ? undefined : singleLineText(content.page_token, 'page_token');
 
   const chat = await requireJob(session);
-  await requireOwnedJobFile(file, session.agent_group_id, 'form');
 
   return inChatConversation(chat.messaging_group_id, async () => {
     await requireJob(session);
-    await requireOwnedJobFile(file, session.agent_group_id, 'form');
+    const workspaceFile = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id, 'form');
+    const file = workspaceFile.fileId;
 
     const form = await forms.read(file);
     const questions: Record<string, string> = Object.fromEntries(buildQuestionTitleMap(form));

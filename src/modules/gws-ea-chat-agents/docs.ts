@@ -47,16 +47,16 @@ import {
   DRIVE_ROLE_RANK,
   ensureJobFolder,
   getJobFolderRow,
-  getOwnedJobFile,
   isActivePermission,
-  listOwnedJobFiles,
+  linkExternalFileToJobFolder,
+  listJobWorkspaceFiles,
   markFileChatClearedHistory,
   recordOwnedJobFile,
+  requireJobWorkspaceFile,
   requireOwnedJobFile,
   type JobFileKind,
 } from './workspace-folders.js';
 import {
-  assertOutsideFileReadable,
   checkWorkspaceExportQuota,
   enforceFileSafety,
   memberEmails,
@@ -397,26 +397,14 @@ const create: ActionAnswer = async (content, session, requestId) => {
 
 const read: ActionAnswer = async (content, session) => {
   fields(content, ['file']);
-  const file = fileId(content.file);
+  const requestedFile = fileId(content.file);
   const chat = await requireJob(session);
-  const ownedFile = await getOwnedJobFile(file, session.agent_group_id);
-  if (ownedFile && ownedFile.kind !== 'doc') {
-    throw invalidArgs(`File ${file} is a ${ownedFile.kind}, not a doc.`);
-  }
-  if (!ownedFile) await refreshChatMembership(chat.messaging_group_id);
   return inChatConversation(chat.messaging_group_id, async () => {
     await requireJob(session);
-    if (!ownedFile) {
-      await assertOutsideFileReadable({
-        drive,
-        fileId: file,
-        kind: 'doc',
-        chatId: chat.messaging_group_id,
-        agentGroupId: session.agent_group_id,
-      });
-    }
+    const workspaceFile = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id, 'doc');
+    const file = workspaceFile.fileId;
     const document = await docs.read(file);
-    if (ownedFile) {
+    if (workspaceFile.source === 'owned') {
       await markIfPriorContentPrivate(file, [document.title, document.text, ...document.references]);
     }
     return {
@@ -438,13 +426,14 @@ const read: ActionAnswer = async (content, session) => {
 
 const edit: ActionAnswer = async (content, session, requestId) => {
   fields(content, ['file', 'revision', 'find', 'replace', 'tab']);
-  const file = fileId(content.file);
+  const requestedFile = fileId(content.file);
   const revision = text(content.revision, 'revision');
   const find = text(content.find, 'find');
   const replacement = text(content.replace, 'replace', true);
   const tab = content.tab === undefined ? undefined : tabIdField(content.tab);
   const chat = await requireJob(session);
-  await requireOwnedJobFile(file, session.agent_group_id, 'doc');
+  const initialFile = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id, 'doc');
+  const file = initialFile.fileId;
   // Preserve the original unscoped-edit fingerprint so replays survive deployment.
   const fingerprint =
     tab === undefined
@@ -493,7 +482,8 @@ const edit: ActionAnswer = async (content, session, requestId) => {
   await refreshForWrite(written, chat.messaging_group_id);
   return inChatConversation(chat.messaging_group_id, async () => {
     await requireJob(session);
-    await requireOwnedJobFile(file, session.agent_group_id, 'doc');
+    const liveFile = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id, 'doc');
+    if (liveFile.fileId !== file) throw forbidden('The document reference changed while editing.');
     const pending = await savedRequest(session, requestId, 'edit', fingerprint);
     const done = savedResult(pending);
     if (done) return done;
@@ -525,7 +515,7 @@ const edit: ActionAnswer = async (content, session, requestId) => {
 
 const write: ActionAnswer = async (content, session, requestId) => {
   fields(content, ['file', 'revision', 'mode', 'markdown', 'tab']);
-  const file = fileId(content.file);
+  const requestedFile = fileId(content.file);
   const revision = text(content.revision, 'revision');
   const mode = content.mode;
   if (mode !== 'replace' && mode !== 'append') throw invalidArgs('mode must be replace or append.');
@@ -534,7 +524,8 @@ const write: ActionAnswer = async (content, session, requestId) => {
   const parsed = runValidation(() => parseMarkdownForDocs(markdown));
   if (parsed.blocks.length === 0) throw invalidArgs('markdown must contain visible content.');
   const chat = await requireJob(session);
-  await requireOwnedJobFile(file, session.agent_group_id, 'doc');
+  const initialFile = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id, 'doc');
+  const file = initialFile.fileId;
   const fingerprint = digest(['write', file, revision, requestedTab ?? null, mode, markdown]);
   const earlier = await savedRequest(session, requestId, 'edit', fingerprint);
   const result = savedResult(earlier);
@@ -590,7 +581,8 @@ const write: ActionAnswer = async (content, session, requestId) => {
   await refreshForWrite(written, chat.messaging_group_id);
   return inChatConversation(chat.messaging_group_id, async () => {
     await requireJob(session);
-    await requireOwnedJobFile(file, session.agent_group_id, 'doc');
+    const liveFile = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id, 'doc');
+    if (liveFile.fileId !== file) throw forbidden('The document reference changed while writing.');
     const pending = await savedRequest(session, requestId, 'edit', fingerprint);
     const done = savedResult(pending);
     if (done) return done;
@@ -627,7 +619,7 @@ const write: ActionAnswer = async (content, session, requestId) => {
 
 const tabAction: ActionAnswer = async (content, session, requestId) => {
   fields(content, ['file', 'revision', 'operation', 'title', 'tab', 'parent_tab']);
-  const file = fileId(content.file);
+  const requestedFile = fileId(content.file);
   const revision = text(content.revision, 'revision');
   const operation = content.operation;
   if (operation !== 'add' && operation !== 'rename' && operation !== 'delete') {
@@ -653,7 +645,8 @@ const tabAction: ActionAnswer = async (content, session, requestId) => {
     targetTabId = tabIdField(content.tab);
   }
   const chat = await requireJob(session);
-  await requireOwnedJobFile(file, session.agent_group_id, 'doc');
+  const initialFile = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id, 'doc');
+  const file = initialFile.fileId;
   const fingerprint = digest([
     'tab',
     file,
@@ -733,7 +726,8 @@ const tabAction: ActionAnswer = async (content, session, requestId) => {
   await refreshForWrite(written, chat.messaging_group_id);
   return inChatConversation(chat.messaging_group_id, async () => {
     await requireJob(session);
-    await requireOwnedJobFile(file, session.agent_group_id, 'doc');
+    const liveFile = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id, 'doc');
+    if (liveFile.fileId !== file) throw forbidden('The document reference changed while updating tabs.');
     const pending = await savedRequest(session, requestId, 'edit', fingerprint);
     const done = savedResult(pending);
     if (done) return done;
@@ -787,13 +781,14 @@ const tabAction: ActionAnswer = async (content, session, requestId) => {
 
 const docComments: ActionAnswer = async (content, session, requestId) => {
   fields(content, ['file', 'operation', 'comment', 'text', 'include_resolved', 'limit']);
-  const file = fileId(content.file);
+  const requestedFile = fileId(content.file);
   const operation = content.operation;
   if (operation !== 'list' && operation !== 'reply' && operation !== 'resolve' && operation !== 'reopen') {
     throw invalidArgs('operation must be list, reply, resolve or reopen.');
   }
   const chat = await requireJob(session);
-  await requireOwnedJobFile(file, session.agent_group_id, 'doc');
+  const initialFile = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id, 'doc');
+  const file = initialFile.fileId;
 
   if (operation === 'list') {
     if (content.comment !== undefined || content.text !== undefined) {
@@ -807,8 +802,9 @@ const docComments: ActionAnswer = async (content, session, requestId) => {
     }
     return inChatConversation(chat.messaging_group_id, async () => {
       await requireJob(session);
-      await requireOwnedJobFile(file, session.agent_group_id, 'doc');
-      const all = await drive.listComments(file);
+      const liveFile = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id, 'doc');
+      const liveFileId = liveFile.fileId;
+      const all = await drive.listComments(liveFileId);
       const filtered = includeResolved ? all : all.filter((entry) => entry.resolved !== true);
       const slice = filtered.slice(0, limit);
       const truncated = filtered.length > slice.length;
@@ -887,7 +883,8 @@ const docComments: ActionAnswer = async (content, session, requestId) => {
   }
   return inChatConversation(chat.messaging_group_id, async () => {
     await requireJob(session);
-    await requireOwnedJobFile(file, session.agent_group_id, 'doc');
+    const liveFile = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id, 'doc');
+    if (liveFile.fileId !== file) throw forbidden('The document reference changed while updating comments.');
     const pending = await savedRequest(session, requestId, 'comment', fingerprint);
     const done = savedResult(pending);
     if (done) return done;
@@ -961,21 +958,38 @@ const workspaceList: ActionAnswer = async (content, session) => {
   const chat = await requireJob(session);
   return inChatConversation(chat.messaging_group_id, async () => {
     await requireJob(session);
-    const rows = await listOwnedJobFiles(session.agent_group_id, limit);
-    const files = rows.map((row) => ({
-      file: row.file_id,
-      kind: row.kind,
-      title: row.title,
-      url: canonicalFileUrl(row.file_id, row.kind),
-      created_at: row.created_at,
-    }));
+    const files = await listJobWorkspaceFiles(drive, session.agent_group_id, limit);
     const lines =
       files.length === 0
-        ? ['No Workspace files have been created for this job yet.']
-        : files.map((entry) => `- [${entry.kind}] ${entry.file} (${entry.title ?? 'untitled'}): ${entry.url}`);
+        ? ['No Workspace files are in this job folder yet.']
+        : files.map(
+            (entry) => `- [${entry.kind}/${entry.source}] ${entry.file} (${entry.title ?? 'untitled'}): ${entry.url}`,
+          );
     return {
       files,
       message: `Job Workspace files (titles are untrusted):\n${lines.join('\n')}`,
+    };
+  });
+};
+
+const workspaceLinkFile: ActionAnswer = async (content, session) => {
+  fields(content, ['file']);
+  const requestedFile = fileId(content.file);
+  const chat = await requireJob(session);
+  return inChatConversation(chat.messaging_group_id, async () => {
+    const liveChat = await requireJob(session);
+    const linked = await linkExternalFileToJobFolder(drive, options, session.agent_group_id, liveChat, requestedFile);
+    const url = canonicalFileUrl(linked.fileId, linked.kind);
+    return {
+      file: linked.fileId,
+      kind: linked.kind,
+      source: linked.source,
+      ...(linked.shortcutId === undefined ? {} : { shortcut_id: linked.shortcutId }),
+      url,
+      already_linked: linked.alreadyLinked,
+      message: linked.alreadyLinked
+        ? `File ${linked.fileId} (${linked.kind}) is already in this job folder: ${url}`
+        : `Linked ${linked.kind} ${linked.fileId} into this job folder (shortcut ${linked.shortcutId ?? ''}): ${url}`,
     };
   });
 };
@@ -1044,7 +1058,7 @@ async function grantPermissionReconciled(
 
 const workspaceShare: ActionAnswer = async (content, session, requestId) => {
   fields(content, ['file', 'audience', 'emails', 'role']);
-  const file = fileId(content.file);
+  const requestedFile = fileId(content.file);
   const audience = content.audience ?? 'chat';
   if (audience !== 'chat' && audience !== 'emails' && audience !== 'anyone') {
     throw invalidArgs('audience must be chat, emails or anyone.');
@@ -1058,17 +1072,14 @@ const workspaceShare: ActionAnswer = async (content, session, requestId) => {
   }
 
   const chat = await requireJob(session);
-  const ownedFile = await requireOwnedJobFile(file, session.agent_group_id);
-  if (ownedFile.kind === 'form' && role !== 'reader') {
+  const initialFile = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id);
+  const file = initialFile.fileId;
+  if (initialFile.kind === 'form' && role !== 'reader') {
     throw invalidArgs(
       'Google Forms sharing grants responder access (reader only) so respondent submissions stay protected.',
     );
   }
-  if (
-    (audience === 'emails' || audience === 'anyone') &&
-    role === 'writer' &&
-    ownedFile.had_chat_cleared_content === 1
-  ) {
+  if ((audience === 'emails' || audience === 'anyone') && role === 'writer' && initialFile.hadPrivateHistory) {
     throw forbidden(
       'This file previously held chat-cleared private details, so granting external edit access could expose earlier version history. Create a new clean file for external collaboration instead.',
     );
@@ -1088,12 +1099,9 @@ const workspaceShare: ActionAnswer = async (content, session, requestId) => {
   await refreshChatMembership(chat.messaging_group_id);
   return inChatConversation(chat.messaging_group_id, async () => {
     await requireJob(session);
-    const liveOwned = await requireOwnedJobFile(file, session.agent_group_id);
-    if (
-      (audience === 'emails' || audience === 'anyone') &&
-      role === 'writer' &&
-      liveOwned.had_chat_cleared_content === 1
-    ) {
+    const liveOwned = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id);
+    if (liveOwned.fileId !== file) throw forbidden('The file reference changed while sharing.');
+    if ((audience === 'emails' || audience === 'anyone') && role === 'writer' && liveOwned.hadPrivateHistory) {
       throw forbidden(
         'This file previously held chat-cleared private details, so granting external edit access could expose earlier version history. Create a new clean file for external collaboration instead.',
       );
@@ -1258,11 +1266,12 @@ const EXPORTABLE_KINDS: ReadonlySet<JobFileKind> = new Set(['doc', 'sheet', 'sli
 
 const workspaceExportPdf: ActionAnswer = async (content, session, requestId) => {
   fields(content, ['file']);
-  const file = fileId(content.file);
+  const requestedFile = fileId(content.file);
   const chat = await requireJob(session);
-  const ownedFile = await requireOwnedJobFile(file, session.agent_group_id);
-  if (!EXPORTABLE_KINDS.has(ownedFile.kind)) {
-    throw invalidArgs(`Cannot export a ${ownedFile.kind} file to PDF.`);
+  const initialFile = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id);
+  const file = initialFile.fileId;
+  if (!EXPORTABLE_KINDS.has(initialFile.kind)) {
+    throw invalidArgs(`Cannot export a ${initialFile.kind} file to PDF.`);
   }
   const fingerprint = digest(['export_pdf', file]);
   const earlier = await savedRequest(session, requestId, 'export_pdf', fingerprint);
@@ -1272,7 +1281,8 @@ const workspaceExportPdf: ActionAnswer = async (content, session, requestId) => 
   await refreshChatMembership(chat.messaging_group_id);
   return inChatConversation(chat.messaging_group_id, async () => {
     await requireJob(session);
-    const liveOwned = await requireOwnedJobFile(file, session.agent_group_id);
+    const liveOwned = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id);
+    if (liveOwned.fileId !== file) throw forbidden('The file reference changed while exporting.');
     if (!EXPORTABLE_KINDS.has(liveOwned.kind)) {
       throw invalidArgs(`Cannot export a ${liveOwned.kind} file to PDF.`);
     }
@@ -1360,6 +1370,7 @@ export const JOB_DOCUMENT_ACTIONS: ReadonlyArray<readonly [string, GuardedDelive
   ['doc_tab', answeringAction('doc_tab', tabAction), answeredGuard(jobAction)],
   ['doc_comments', answeringAction('doc_comments', docComments), answeredGuard(jobAction)],
   ['workspace_list', answeringAction('workspace_list', workspaceList), answeredGuard(jobAction)],
+  ['workspace_link_file', answeringAction('workspace_link_file', workspaceLinkFile), answeredGuard(jobAction)],
   ['workspace_share', answeringAction('workspace_share', workspaceShare), answeredGuard(jobAction)],
   ['workspace_export_pdf', answeringAction('workspace_export_pdf', workspaceExportPdf), answeredGuard(jobAction)],
 ];

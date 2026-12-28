@@ -12,6 +12,12 @@ import { isRecord } from '../../gws-ea/validation.js';
 import { GoogleApiError, googleJson, type GoogleClientOptions } from '../gws-ea-inbox/gmail-api.js';
 
 export const FOLDER_MIME_TYPE = 'application/vnd.google-apps.folder';
+export const SHORTCUT_MIME_TYPE = 'application/vnd.google-apps.shortcut';
+
+export interface DriveShortcutDetails {
+  readonly targetId?: string;
+  readonly targetMimeType?: string;
+}
 
 export interface DriveUser {
   readonly emailAddress?: string;
@@ -36,6 +42,8 @@ export interface DriveFile {
   readonly lastModifyingUser?: DriveUser;
   /** Monotonically increasing server-side version counter returned by Drive v3. */
   readonly version?: string;
+  /** Present on `application/vnd.google-apps.shortcut` entries. */
+  readonly shortcutDetails?: DriveShortcutDetails;
 }
 
 export interface DriveCommentReply {
@@ -115,6 +123,8 @@ export interface DriveAccessProposal {
 export interface DriveApi {
   /** Undefined when the file no longer exists, or the assistant cannot see it. A trashed file still exists. */
   getFile(fileId: string): Promise<DriveFile | undefined>;
+  /** Direct non-trashed children inside `folderId` (including shortcuts). */
+  listChildren(folderId: string): Promise<DriveFile[]>;
   createFile(input: {
     /** A pre-generated native Drive ID. Supported for folders, not Google Docs documents. */
     readonly id?: string;
@@ -122,6 +132,13 @@ export interface DriveApi {
     readonly mimeType: string;
     readonly parents?: readonly string[];
     readonly writersCanShare?: boolean;
+    readonly ignoreDefaultVisibility?: boolean;
+  }): Promise<DriveFile>;
+  /** Create a Google Drive shortcut inside `parents` pointing to `targetId`. */
+  createShortcut(input: {
+    readonly name: string;
+    readonly targetId: string;
+    readonly parents: readonly string[];
     readonly ignoreDefaultVisibility?: boolean;
   }): Promise<DriveFile>;
   updateFile(
@@ -206,6 +223,12 @@ function toFile(value: unknown): DriveFile {
   const sharingUser = toUser(value.sharingUser)[0];
   const lastModifyingUser = toUser(value.lastModifyingUser)[0];
   const canShare = isRecord(value.capabilities) ? booleanField(value.capabilities, 'canShare') : {};
+  const shortcutDetails: DriveShortcutDetails | undefined = isRecord(value.shortcutDetails)
+    ? {
+        ...textField(value.shortcutDetails, 'targetId'),
+        ...textField(value.shortcutDetails, 'targetMimeType'),
+      }
+    : undefined;
   return {
     id: value.id,
     ...textField(value, 'name'),
@@ -219,6 +242,7 @@ function toFile(value: unknown): DriveFile {
     ...textField(value, 'modifiedTime'),
     ...(lastModifyingUser === undefined ? {} : { lastModifyingUser }),
     ...textField(value, 'version'),
+    ...(shortcutDetails === undefined ? {} : { shortcutDetails }),
   };
 }
 
@@ -334,7 +358,7 @@ function toComment(value: unknown): DriveComment[] {
 const DRIVE = 'https://www.googleapis.com/drive/v3';
 const DRIVE_V2 = 'https://www.googleapis.com/drive/v2';
 const FILE_FIELDS =
-  'id,name,mimeType,trashed,parents,owners(emailAddress,permissionId),sharingUser(emailAddress,permissionId),sharedWithMeTime,capabilities(canShare),modifiedTime,lastModifyingUser(emailAddress,permissionId),version';
+  'id,name,mimeType,trashed,parents,owners(emailAddress,permissionId),sharingUser(emailAddress,permissionId),sharedWithMeTime,capabilities(canShare),modifiedTime,lastModifyingUser(emailAddress,permissionId),version,shortcutDetails(targetId,targetMimeType)';
 const REPLY_FIELDS = 'id,content,htmlContent,deleted,action,modifiedTime,assigneeEmailAddress,mentionedEmailAddresses';
 const COMMENT_FIELDS = `id,content,htmlContent,quotedFileContent(mimeType,value),replies(${REPLY_FIELDS}),resolved,createdTime,modifiedTime,assigneeEmailAddress,mentionedEmailAddresses`;
 const PERMISSION_FIELDS =
@@ -387,6 +411,27 @@ export function createDriveApi(options: GoogleClientOptions): DriveApi {
       return payload === undefined ? undefined : toFile(payload);
     },
 
+    async listChildren(folderId) {
+      const escaped = folderId.replace(/\\/gu, '\\\\').replace(/'/gu, "\\'");
+      return listPages(
+        options,
+        (pageToken) => {
+          const search = new URLSearchParams({
+            q: `'${escaped}' in parents and trashed = false`,
+            supportsAllDrives: 'true',
+            includeItemsFromAllDrives: 'true',
+            fields: `nextPageToken,files(${FILE_FIELDS})`,
+            pageSize: '100',
+            ...(pageToken === undefined ? {} : { pageToken }),
+          });
+          return `${DRIVE}/files?${search.toString()}`;
+        },
+        'files',
+        (value) => [toFile(value)],
+        'folder listing',
+      );
+    },
+
     async createFile(input) {
       const search = new URLSearchParams({
         supportsAllDrives: 'true',
@@ -401,6 +446,24 @@ export function createDriveApi(options: GoogleClientOptions): DriveApi {
           mimeType: input.mimeType,
           ...(input.parents === undefined ? {} : { parents: [...input.parents] }),
           ...(input.writersCanShare === undefined ? {} : { writersCanShare: input.writersCanShare }),
+        },
+      });
+      return toFile(payload);
+    },
+
+    async createShortcut(input) {
+      const search = new URLSearchParams({
+        supportsAllDrives: 'true',
+        fields: FILE_FIELDS,
+        ...(input.ignoreDefaultVisibility ? { ignoreDefaultVisibility: 'true' } : {}),
+      });
+      const payload = await googleJson(options, `${DRIVE}/files?${search.toString()}`, {
+        method: 'POST',
+        body: {
+          name: input.name,
+          mimeType: SHORTCUT_MIME_TYPE,
+          parents: [...input.parents],
+          shortcutDetails: { targetId: input.targetId },
         },
       });
       return toFile(payload);

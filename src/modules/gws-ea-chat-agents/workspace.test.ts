@@ -47,13 +47,13 @@ import { refreshChatRoster, setChatMemberEmail } from '../gws-ea-chats/roster.js
 import { addPrivateValue } from '../gws-ea-privacy/db.js';
 import { addPrincipalAddress } from '../gws-ea-profile/db.js';
 import { getJobsRootFolder } from '../gws-ea-workspace/db.js';
-import { MAX_DRIVE_EXPORT_BYTES } from '../gws-ea-workspace/drive-api.js';
+import { FOLDER_MIME_TYPE, MAX_DRIVE_EXPORT_BYTES, SHORTCUT_MIME_TYPE } from '../gws-ea-workspace/drive-api.js';
 import { FakeDrive } from '../gws-ea-workspace/testing/fake-drive.js';
 import { GoogleApiError } from '../gws-ea-inbox/gmail-api.js';
 import { JOB_DOCUMENT_ACTIONS } from './docs.js';
 import { jobDocumentsMigration, jobFilesMigration } from './docs-migration.js';
-import { ensureJobsRootFolder } from './workspace-folders.js';
-import { assertOutsideFileReadable, checkWorkspaceExportQuota, registerFilePrivacyReader } from './workspace-policy.js';
+import { ensureJobsRootFolder, getJobFolderRow } from './workspace-folders.js';
+import { checkWorkspaceExportQuota, registerFilePrivacyReader } from './workspace-policy.js';
 
 let drive: FakeDrive;
 let job: Session;
@@ -257,12 +257,33 @@ beforeEach(async () => {
       if (url.pathname === '/drive/v3/files/generateIds') {
         return Response.json({ ids: [`native-${++generatedIds}`] });
       }
+      if (url.pathname === '/drive/v3/files' && (init?.method ?? 'GET') === 'GET') {
+        const q = url.searchParams.get('q') ?? '';
+        const parentMatch = /^'([^']+)' in parents and trashed = false$/u.exec(q);
+        if (parentMatch) {
+          const children = await drive.listChildren(parentMatch[1]!);
+          return Response.json({
+            files: children.map((child) => ({ ...child, capabilities: { canShare: child.canShare } })),
+          });
+        }
+        return Response.json({ files: [] });
+      }
       if (
         (url.pathname === '/drive/v3/files' || url.pathname === '/upload/drive/v3/files') &&
         init?.method === 'POST'
       ) {
-        const payload = body as Parameters<FakeDrive['createFile']>[0];
+        const rawPayload = body as Record<string, unknown>;
         try {
+          if (rawPayload.mimeType === SHORTCUT_MIME_TYPE) {
+            const scDetails = rawPayload.shortcutDetails as { targetId: string };
+            const made = await drive.createShortcut({
+              name: String(rawPayload.name ?? ''),
+              targetId: scDetails.targetId,
+              parents: (rawPayload.parents as string[]) ?? [],
+            });
+            return Response.json({ ...made, capabilities: { canShare: true } });
+          }
+          const payload = body as Parameters<FakeDrive['createFile']>[0];
           const made = await drive.createFile(payload);
           if (made.mimeType === 'application/vnd.google-apps.document') {
             const text = boundary ? parts[2].slice(parts[2].indexOf('\r\n\r\n') + 4, -2) : '';
@@ -1004,65 +1025,137 @@ it('upgrades legacy dogfood job document tables cleanly, preserves old-fingerpri
   expect(
     refused(await request(job, 'workspace_share', { file: legacyDoc.id, audience: 'anyone', role: 'writer' })),
   ).toContain('version history');
+
+  // Direct file placed inside a legacy job folder is readable even when some chat members lack emails!
+  await refreshChatRoster('launch', [...members, { key: 'whatsapp:44', isPrincipal: false }]);
+  const legacyDroppedId = drive.shareWithAssistant({
+    name: 'Dropped In Legacy Folder',
+    owner: 'principal@example.com',
+    role: 'writer',
+    mimeType: 'application/vnd.google-apps.document',
+    parents: [legacyFolder.id],
+  });
+  documents.set(legacyDroppedId, { title: 'Dropped In Legacy Folder', text: 'Legacy folder doc', revision: 1 });
+  expect(accepted(await request(job, 'doc_read', { file: legacyDroppedId })).text).toBe('Legacy folder doc\n');
 });
 
-it('enforces affirmative principal access and cross-job isolation on outside-file reads in principal-only chats (Codex P0 #1)', async () => {
-  // Switch chat to principal-only.
-  await refreshChatRoster('launch', [{ key: 'whatsapp:11', isPrincipal: true }]);
+it('grants folder-scoped access to direct folder files and Drive shortcuts, supports workspace_link_file for external files, revokes on shortcut removal, and preserves cross-job and principal isolation', async () => {
+  // Add a chat member with NO email on file (the exact real-world group chat case) — must NOT block job-folder reads!
+  await refreshChatRoster('launch', [...members, { key: 'whatsapp:33', isPrincipal: false }]);
 
-  // An unshared file in the assistant's Drive must NOT be readable by a principal-only chat!
-  const privateToAssistant = await drive.createFile({
+  // Create one owned doc so the isolated job folder exists.
+  const ownedDoc = accepted(await request(job, 'doc_create', { title: 'Owned Doc', text: 'Owned text' }));
+  const folderRow = await getJobFolderRow('job');
+  expect(folderRow?.state).toBe('ready');
+
+  // 1. Direct file placed in the job folder by the principal (NOT in gws_ea_job_files)
+  const principalFolderDocId = drive.shareWithAssistant({
+    name: 'Principal Brief',
+    owner: 'principal@example.com',
+    role: 'writer',
+    mimeType: 'application/vnd.google-apps.document',
+    parents: [folderRow!.folder_id],
+  });
+  documents.set(principalFolderDocId, { title: 'Principal Brief', text: 'Folder handoff notes', revision: 1 });
+
+  // Readable and editable WITHOUT requiring the missing member's email!
+  const readFolderDoc = accepted(await request(job, 'doc_read', { file: principalFolderDocId }));
+  expect(readFolderDoc.text).toBe('Folder handoff notes\n');
+  accepted(
+    await request(job, 'doc_edit', {
+      file: principalFolderDocId,
+      revision: String(readFolderDoc.revision),
+      find: 'handoff',
+      replace: 'updated',
+    }),
+  );
+  expect(documents.get(principalFolderDocId)?.text).toBe('Folder updated notes');
+  // Pre-existing revision history is unknown on folder-placed files -> external writer share stays refused!
+  expect(
+    refused(await request(job, 'workspace_share', { file: principalFolderDocId, audience: 'anyone', role: 'writer' })),
+  ).toContain('version history');
+
+  // 2. External third-party file shared with the assistant (NOT owned by principal or assistant)
+  drive.addAccount('vendor@external.example');
+  const vendorDocId = drive.shareWithAssistant({
+    name: 'Vendor Proposal',
+    owner: 'vendor@external.example',
+    role: 'writer',
+    mimeType: 'application/vnd.google-apps.document',
+  });
+  documents.set(vendorDocId, { title: 'Vendor Proposal', text: 'Initial vendor draft', revision: 1 });
+
+  // Cannot read before linking into the job folder
+  expect(refused(await request(job, 'doc_read', { file: vendorDocId }))).toContain('workspace_link_file');
+
+  // Job agent links external file into its folder via workspace_link_file (idempotent on replay)
+  const linked = accepted(await request(job, 'workspace_link_file', { file: vendorDocId }));
+  expect(linked).toMatchObject({ file: vendorDocId, kind: 'doc', source: 'shortcut', already_linked: false });
+  const shortcutId = String(linked.shortcut_id);
+  const linkedAgain = accepted(await request(job, 'workspace_link_file', { file: vendorDocId }));
+  expect(linkedAgain).toMatchObject({ file: vendorDocId, shortcut_id: shortcutId, already_linked: true });
+
+  // Appears in workspace_list alongside owned and direct folder files
+  const listed = accepted(await request(job, 'workspace_list', {}));
+  expect(listed.files).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ file: ownedDoc.file, source: 'owned' }),
+      expect.objectContaining({ file: principalFolderDocId, source: 'folder' }),
+      expect.objectContaining({ file: vendorDocId, source: 'shortcut', shortcut_id: shortcutId }),
+    ]),
+  );
+
+  // Readable and editable via either target ID or shortcut ID
+  const readByTarget = accepted(await request(job, 'doc_read', { file: vendorDocId }));
+  expect(readByTarget.text).toBe('Initial vendor draft\n');
+  const readByShortcut = accepted(await request(job, 'doc_read', { file: shortcutId }));
+  expect(readByShortcut.file).toBe(vendorDocId);
+  expect(readByShortcut.text).toBe('Initial vendor draft\n');
+
+  // Deleting/trashing the shortcut in Drive revokes access immediately!
+  drive.trash(shortcutId);
+  expect(refused(await request(job, 'doc_read', { file: vendorDocId }))).toContain("not in this job's folder");
+  expect(refused(await request(job, 'doc_read', { file: shortcutId }))).toContain("not in this job's folder");
+
+  // 3. Principal-owned and assistant-owned outside files CANNOT be read or linked by the job agent
+  const assistantPrivate = await drive.createFile({
     name: 'Assistant Internal',
     mimeType: 'application/vnd.google-apps.document',
   });
-  await expect(
-    assertOutsideFileReadable({
-      drive,
-      fileId: privateToAssistant.id,
-      kind: 'doc',
-      chatId: 'launch',
-      agentGroupId: 'job',
-    }),
-  ).rejects.toThrow(/principal has access/u);
+  documents.set(assistantPrivate.id, { title: 'Assistant Internal', text: 'Internal', revision: 1 });
+  expect(refused(await request(job, 'doc_read', { file: assistantPrivate.id }))).toContain("not in this job's folder");
+  expect(refused(await request(job, 'workspace_link_file', { file: assistantPrivate.id }))).toContain(
+    'owned by the principal or assistant',
+  );
 
-  // A responder-only (view='published') permission on an outside form does NOT grant full form_read access (M9).
-  const publishedOnlyForm = await drive.createFile({
-    name: 'Responder Only Form',
-    mimeType: 'application/vnd.google-apps.form',
-  });
-  await drive.createPermission(publishedOnlyForm.id, {
-    type: 'user',
-    emailAddress: 'principal@example.com',
+  const principalOutsideId = drive.shareWithAssistant({
+    name: 'Personal Taxes',
+    owner: 'principal@example.com',
     role: 'reader',
-    view: 'published',
+    mimeType: 'application/vnd.google-apps.document',
   });
-  await expect(
-    assertOutsideFileReadable({
-      drive,
-      fileId: publishedOnlyForm.id,
-      kind: 'form',
-      chatId: 'launch',
-      agentGroupId: 'job',
-    }),
-  ).rejects.toThrow(/principal has access/u);
+  documents.set(principalOutsideId, { title: 'Personal Taxes', text: 'Private return', revision: 1 });
+  expect(refused(await request(job, 'doc_read', { file: principalOutsideId }))).toContain("not in this job's folder");
+  expect(refused(await request(job, 'workspace_link_file', { file: principalOutsideId }))).toContain(
+    'owned by the principal or assistant',
+  );
 
-  // Sharing it explicitly with the pinned principal permits reading.
-  await drive.createPermission(privateToAssistant.id, {
-    type: 'user',
-    emailAddress: 'principal@example.com',
-    role: 'reader',
+  // Once the principal or main adds a shortcut to that file in the job folder, it becomes readable immediately!
+  drive.addShortcut({
+    name: 'Shared Brief Shortcut',
+    targetId: principalOutsideId,
+    folderId: folderRow!.folder_id,
+    owner: 'principal@example.com',
   });
-  await expect(
-    assertOutsideFileReadable({
-      drive,
-      fileId: privateToAssistant.id,
-      kind: 'doc',
-      chatId: 'launch',
-      agentGroupId: 'job',
-    }),
-  ).resolves.toBeUndefined();
+  expect(accepted(await request(job, 'doc_read', { file: principalOutsideId })).text).toBe('Private return\n');
 
-  // A file belonging to ANOTHER job is ALWAYS rejected even if shared with the principal!
+  // 4. Non-Workspace files (folders) cannot be linked
+  const outsideFolder = await drive.createFile({ name: 'Random Folder', mimeType: FOLDER_MIME_TYPE });
+  expect(refused(await request(job, 'workspace_link_file', { file: outsideFolder.id }))).toContain(
+    'Only Google Docs, Sheets, Slides, and Forms',
+  );
+
+  // 5. Another job's file is ALWAYS blocked — even if a shortcut to it sits in this job's folder!
   const now = new Date().toISOString();
   await createAgentGroup({
     id: 'other-job',
@@ -1091,20 +1184,29 @@ it('enforces affirmative principal access and cross-job isolation on outside-fil
     now,
     now,
   );
+  const otherJobDocId = drive.shareWithAssistant({
+    name: 'Other Job Secret',
+    owner: 'vendor@external.example',
+    role: 'writer',
+    mimeType: 'application/vnd.google-apps.document',
+  });
   await getDb().run(
-    "INSERT INTO gws_ea_job_files(file_id,agent_group_id,kind,title,had_chat_cleared_content,created_at) VALUES(?,'other-job','doc','Secret',0,?)",
-    privateToAssistant.id,
+    "INSERT INTO gws_ea_job_files(file_id,agent_group_id,kind,title,had_chat_cleared_content,created_at) VALUES(?,'other-job','doc','Other Job Secret',0,?)",
+    otherJobDocId,
     now,
   );
-  await expect(
-    assertOutsideFileReadable({
-      drive,
-      fileId: privateToAssistant.id,
-      kind: 'doc',
-      chatId: 'launch',
-      agentGroupId: 'job',
-    }),
-  ).rejects.toThrow(/belongs to another job/u);
+  const crossJobShortcut = drive.addShortcut({
+    name: 'Sneaky Shortcut',
+    targetId: otherJobDocId,
+    folderId: folderRow!.folder_id,
+  });
+  expect(refused(await request(job, 'doc_read', { file: otherJobDocId }))).toContain('belongs to another job');
+  expect(refused(await request(job, 'doc_read', { file: crossJobShortcut }))).toContain('belongs to another job');
+  expect(refused(await request(job, 'workspace_link_file', { file: otherJobDocId }))).toContain(
+    'belongs to another job',
+  );
+  const listAfter = accepted(await request(job, 'workspace_list', {}));
+  expect((listAfter.files as Array<{ file: string }>).some((f) => f.file === otherJobDocId)).toBe(false);
 });
 
 it('grants named Form responders view=published reader access with responderUrl and blocks Form collaborator roles (Codex P0 #5)', async () => {

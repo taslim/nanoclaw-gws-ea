@@ -46,14 +46,13 @@ import {
   canonicalFileUrl,
   ensureJobFolder,
   getJobFolderRow,
-  getOwnedJobFile,
   markFileChatClearedHistory,
   recordOwnedJobFile,
+  requireJobWorkspaceFile,
   requireOwnedJobFile,
   type JobFolderRow,
 } from './workspace-folders.js';
 import {
-  assertOutsideFileReadable,
   checkWorkspaceExportQuota,
   commentTexts,
   enforceFileSafety,
@@ -660,10 +659,7 @@ const create: ActionAnswer = async (content, session, requestId) => {
 
   if (!previous || replacementRequests.length > 0) {
     if (templateFile !== undefined) {
-      const ownedTemplate = await getOwnedJobFile(templateFile, session.agent_group_id);
-      if (ownedTemplate && ownedTemplate.kind !== 'slide') {
-        throw invalidArgs(`File ${templateFile} is a ${ownedTemplate.kind}, not a slide.`);
-      }
+      if (!previous) await requireJobWorkspaceFile(drive, templateFile, session.agent_group_id, 'slide');
       await refreshChatMembership(chat.messaging_group_id);
     } else if (!previous) {
       await refreshForWrite([title], chat.messaging_group_id);
@@ -717,24 +713,21 @@ const create: ActionAnswer = async (content, session, requestId) => {
       const parentFolder = await ensureJobFolder(drive, driveOptions, session.agent_group_id, liveChat);
       let checkTexts: string[];
       let templateHadPrivateContent = false;
+      let resolvedTemplateId: string | undefined;
       if (templateFile !== undefined) {
-        const ownedTemplate = await getOwnedJobFile(templateFile, session.agent_group_id);
-        if (ownedTemplate && ownedTemplate.kind !== 'slide') {
-          throw invalidArgs(`File ${templateFile} is a ${ownedTemplate.kind}, not a slide.`);
-        }
-        if (!ownedTemplate) {
-          await assertOutsideFileReadable({
-            drive,
-            fileId: templateFile,
-            kind: 'slide',
-            chatId: liveChat.messaging_group_id,
-            agentGroupId: session.agent_group_id,
-          });
-        }
-        const templatePres = await slides.read(templateFile);
+        const templateWorkspaceFile = await requireJobWorkspaceFile(
+          drive,
+          templateFile,
+          session.agent_group_id,
+          'slide',
+        );
+        resolvedTemplateId = templateWorkspaceFile.fileId;
+        const templatePres = await slides.read(resolvedTemplateId);
         const templateRawTexts = presentationTexts(templatePres);
         templateHadPrivateContent = !(await checkOutbound(templateRawTexts, 'others')).allowed;
-        if (ownedTemplate && templateHadPrivateContent) await markFileChatClearedHistory(templateFile);
+        if (templateWorkspaceFile.source === 'owned' && templateHadPrivateContent) {
+          await markFileChatClearedHistory(resolvedTemplateId);
+        }
         checkTexts = [
           title,
           ...templateRawTexts,
@@ -758,9 +751,9 @@ const create: ActionAnswer = async (content, session, requestId) => {
       await recordRequest(session, requestId, 'create', fingerprint);
       try {
         file =
-          templateFile !== undefined
+          resolvedTemplateId !== undefined
             ? await slides.createFromTemplate({
-                templateFileId: templateFile,
+                templateFileId: resolvedTemplateId,
                 title,
                 folder: parentFolder.folder_id,
                 requestKey,
@@ -836,26 +829,14 @@ const create: ActionAnswer = async (content, session, requestId) => {
 
 const read: ActionAnswer = async (content, session) => {
   fields(content, ['file']);
-  const file = fileId(content.file);
+  const requestedFile = fileId(content.file);
   const chat = await requireJob(session);
-  const ownedFile = await getOwnedJobFile(file, session.agent_group_id);
-  if (ownedFile && ownedFile.kind !== 'slide') {
-    throw invalidArgs(`File ${file} is a ${ownedFile.kind}, not a slide.`);
-  }
-  if (!ownedFile) await refreshChatMembership(chat.messaging_group_id);
   return inChatConversation(chat.messaging_group_id, async () => {
     await requireJob(session);
-    if (!ownedFile) {
-      await assertOutsideFileReadable({
-        drive,
-        fileId: file,
-        kind: 'slide',
-        chatId: chat.messaging_group_id,
-        agentGroupId: session.agent_group_id,
-      });
-    }
+    const workspaceFile = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id, 'slide');
+    const file = workspaceFile.fileId;
     const presentation = await slides.read(file);
-    if (ownedFile) {
+    if (workspaceFile.source === 'owned') {
       await markIfPriorContentPrivate(file, presentationTexts(presentation));
     }
     return {
@@ -1256,11 +1237,12 @@ function compileSlideOperations(
 
 const edit: ActionAnswer = async (content, session, requestId) => {
   fields(content, ['file', 'revision', 'operations']);
-  const file = fileId(content.file);
+  const requestedFile = fileId(content.file);
   const revision = text(content.revision, 'revision');
   const operations = parseOperations(content.operations);
   const chat = await requireJob(session);
-  await requireOwnedJobFile(file, session.agent_group_id, 'slide');
+  const initialFile = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id, 'slide');
+  const file = initialFile.fileId;
 
   const fingerprint = digest(['slides_edit', file, revision, operations]);
   const earlier = await savedRequest(session, requestId, 'edit', fingerprint);
@@ -1284,7 +1266,8 @@ const edit: ActionAnswer = async (content, session, requestId) => {
 
   return inChatConversation(chat.messaging_group_id, async () => {
     await requireJob(session);
-    await requireOwnedJobFile(file, session.agent_group_id, 'slide');
+    const liveFile = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id, 'slide');
+    if (liveFile.fileId !== file) throw forbidden('The presentation reference changed while editing.');
     const pending = await savedRequest(session, requestId, 'edit', fingerprint);
     const done = savedResult(pending);
     if (done) return done;
@@ -1334,7 +1317,7 @@ const edit: ActionAnswer = async (content, session, requestId) => {
 
 const thumbnail: ActionAnswer = async (content, session, requestId) => {
   fields(content, ['file', 'slide_id', 'size']);
-  const file = fileId(content.file);
+  const requestedFile = fileId(content.file);
   const slideId = slideIdentifier(content.slide_id, 'slide_id');
   const rawSize = content.size ?? 'LARGE';
   if (typeof rawSize !== 'string' || !THUMBNAIL_SIZE_SET.has(rawSize)) {
@@ -1343,7 +1326,8 @@ const thumbnail: ActionAnswer = async (content, session, requestId) => {
   const size = rawSize as SlideThumbnailSize;
 
   const chat = await requireJob(session);
-  await requireOwnedJobFile(file, session.agent_group_id, 'slide');
+  const initialFile = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id, 'slide');
+  const file = initialFile.fileId;
 
   const fingerprint = digest(['slides_thumbnail', file, slideId, size]);
   const earlier = await savedRequest(session, requestId, 'export_pdf', fingerprint);
@@ -1353,7 +1337,8 @@ const thumbnail: ActionAnswer = async (content, session, requestId) => {
   await refreshChatMembership(chat.messaging_group_id);
   return inChatConversation(chat.messaging_group_id, async () => {
     await requireJob(session);
-    await requireOwnedJobFile(file, session.agent_group_id, 'slide');
+    const liveFile = await requireJobWorkspaceFile(drive, requestedFile, session.agent_group_id, 'slide');
+    if (liveFile.fileId !== file) throw forbidden('The presentation reference changed while rendering a thumbnail.');
     const pending = await savedRequest(session, requestId, 'export_pdf', fingerprint);
     const done = savedResult(pending);
     if (done) return done;

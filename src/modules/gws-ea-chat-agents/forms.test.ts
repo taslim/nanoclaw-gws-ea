@@ -471,6 +471,13 @@ beforeEach(async () => {
       }
       if (url.pathname === '/drive/v3/files' && method === 'GET') {
         const q = url.searchParams.get('q') ?? '';
+        const parentMatch = /^'([^']+)' in parents and trashed = false$/u.exec(q);
+        if (parentMatch) {
+          const children = await drive.listChildren(parentMatch[1]!);
+          return Response.json({
+            files: children.map((child) => ({ ...child, capabilities: { canShare: child.canShare } })),
+          });
+        }
         const matchKey = new RegExp(`key='${FORM_REQUEST_KEY_PROPERTY}' and value='([^']+)'`, 'u').exec(q)?.[1];
         const found: Array<{ id: string }> = [];
         for (const [id, props] of formAppProperties.entries()) {
@@ -481,6 +488,16 @@ beforeEach(async () => {
         return Response.json({ files: found });
       }
       if (url.pathname === '/drive/v3/files' && method === 'POST') {
+        const rawPayload = body as Record<string, unknown>;
+        if (rawPayload.mimeType === 'application/vnd.google-apps.shortcut') {
+          const scDetails = rawPayload.shortcutDetails as { targetId: string };
+          const made = await drive.createShortcut({
+            name: String(rawPayload.name ?? ''),
+            targetId: scDetails.targetId,
+            parents: (rawPayload.parents as string[]) ?? [],
+          });
+          return Response.json({ ...made, capabilities: { canShare: true } });
+        }
         const payload = body as Parameters<FakeDrive['createFile']>[0];
         const made = await drive.createFile(payload);
         return Response.json({ ...made, capabilities: { canShare: true } });
@@ -833,10 +850,10 @@ it('reads owned forms with untrusted notice, marks private history, and enforces
   );
   expect(row?.had_chat_cleared_content).toBe(1);
 
-  // Outside form: refused when chat member cannot open it, allowed once member has access
+  // Outside form: refused until placed or shortcutted into this job's folder
   const outsideId = drive.shareWithAssistant({
     name: 'Outside Survey',
-    owner: 'principal@example.com',
+    owner: 'vendor@external.example',
     role: 'writer',
     mimeType: FORM_MIME_TYPE,
   });
@@ -851,9 +868,10 @@ it('reads owned forms with untrusted notice, marks private history, and enforces
     items: [],
     responses: [],
   });
-  expect(refused(await runAction(job, 'form_read', { file: outsideId }))).toMatch(/mira@example\.com|open/iu);
+  expect(refused(await runAction(job, 'form_read', { file: outsideId }))).toMatch(/not in this job's folder/iu);
 
-  await drive.createPermission(outsideId, { type: 'user', emailAddress: 'mira@example.com', role: 'reader' });
+  // Linking the external form into the job folder via workspace_link_file grants access
+  accepted(await runAction(job, 'workspace_link_file', { file: outsideId }));
   const readOutside = accepted(await runAction(job, 'form_read', { file: outsideId }));
   expect(readOutside).toMatchObject({
     file: outsideId,
@@ -955,7 +973,7 @@ it('reads owned forms with untrusted notice, marks private history, and enforces
     responses: [],
   });
   expect(refused(await runAction(soloSession, 'form_read', { file: unsharedAssistantForm.id }))).toMatch(
-    /principal has access/iu,
+    /not in this job's folder/iu,
   );
   // Restore default 2-member roster for subsequent tests
   members.splice(
@@ -1968,13 +1986,11 @@ it('refuses all 5 form actions from external-chat and refuses mutations and resp
         operations: [{ op: 'update_info', title: 'Hijack' }],
       }),
     ),
-  ).toMatch(/Only files made for this job/iu);
+  ).toMatch(/not in this job's folder/iu);
   expect(
     refused(
       await runAction(job, 'form_publish', { file: outsideId, is_published: true, is_accepting_responses: true }),
     ),
-  ).toMatch(/Only files made for this job/iu);
-  expect(refused(await runAction(job, 'form_responses', { file: outsideId }))).toMatch(
-    /Only files made for this job/iu,
-  );
+  ).toMatch(/not in this job's folder/iu);
+  expect(refused(await runAction(job, 'form_responses', { file: outsideId }))).toMatch(/not in this job's folder/iu);
 });

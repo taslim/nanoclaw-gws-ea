@@ -26,6 +26,7 @@
 import { GoogleApiError } from '../../gws-ea-inbox/gmail-api.js';
 import {
   MAX_DRIVE_EXPORT_BYTES,
+  SHORTCUT_MIME_TYPE,
   type CreatePermissionInput,
   type DriveAccessProposal,
   type DriveApi,
@@ -34,6 +35,7 @@ import {
   type DriveFile,
   type DrivePermission,
   type DrivePermissionDetail,
+  type DriveShortcutDetails,
   type DriveUser,
   type ShareRole,
 } from '../drive-api.js';
@@ -48,6 +50,7 @@ export interface DriveCall {
 
 const WRITES: ReadonlySet<DriveOp> = new Set([
   'createFile',
+  'createShortcut',
   'updateFile',
   'createPermission',
   'updatePermission',
@@ -78,6 +81,7 @@ interface StoredFile {
   writersCanShare: boolean;
   version: number;
   exportBytes?: Buffer;
+  readonly shortcutDetails?: DriveShortcutDetails;
 }
 
 interface Account {
@@ -184,22 +188,25 @@ export class FakeDrive implements DriveApi {
    * Both owner and sharer must be accounts. Returns the file's id.
    */
   shareWithAssistant(input: {
+    readonly id?: string;
     readonly name: string;
     readonly owner: string;
     readonly role: ShareRole;
     readonly sharedBy?: string;
     readonly sharedAt?: string;
     readonly mimeType?: string;
+    readonly parents?: readonly string[];
     readonly access?: readonly DrivePermission[];
   }): string {
     const owner = this.account(input.owner);
     const sharer = this.account(input.sharedBy ?? input.owner);
     const assistant = this.account(this.owner);
+    const id = input.id ?? `file-${String(this.nextFile++)}`;
     const file: StoredFile = {
-      id: `file-${String(this.nextFile++)}`,
+      id,
       name: input.name,
       mimeType: input.mimeType ?? 'application/vnd.google-apps.document',
-      parents: [],
+      parents: [...(input.parents ?? [])],
       trashed: false,
       deleted: false,
       permissions: [
@@ -219,6 +226,36 @@ export class FakeDrive implements DriveApi {
     return file.id;
   }
 
+  /** Someone places a shortcut inside `folderId` pointing to `targetId`. */
+  addShortcut(input: {
+    readonly name: string;
+    readonly targetId: string;
+    readonly folderId: string;
+    readonly owner?: string;
+  }): string {
+    this.live(input.folderId);
+    const target = this.live(input.targetId);
+    const owner = this.account(input.owner ?? this.owner);
+    const id = `shortcut-${String(this.nextFile++)}`;
+    const file: StoredFile = {
+      id,
+      name: input.name,
+      mimeType: SHORTCUT_MIME_TYPE,
+      parents: [input.folderId],
+      trashed: false,
+      deleted: false,
+      permissions: [{ id: owner.permissionId, type: 'user', role: 'owner', emailAddress: owner.email }],
+      proposals: [],
+      comments: [],
+      writersCanShare: true,
+      version: 1,
+      owner: { emailAddress: owner.email, permissionId: owner.permissionId },
+      shortcutDetails: { targetId: target.id, targetMimeType: target.mimeType },
+    };
+    this.files.set(file.id, file);
+    return file.id;
+  }
+
   // -------------------------------------------------------------------------
   // DriveApi
   // -------------------------------------------------------------------------
@@ -227,6 +264,17 @@ export class FakeDrive implements DriveApi {
     this.begin('getFile', fileId);
     const file = this.files.get(fileId);
     return file === undefined || file.deleted ? undefined : this.view(file);
+  }
+
+  async listChildren(folderId: string): Promise<DriveFile[]> {
+    this.begin('listChildren', folderId);
+    this.live(folderId);
+    const results: DriveFile[] = [];
+    for (const file of this.files.values()) {
+      if (file.deleted || file.trashed) continue;
+      if (file.parents.includes(folderId)) results.push(this.view(file));
+    }
+    return results;
   }
 
   async createFile(input: {
@@ -257,6 +305,36 @@ export class FakeDrive implements DriveApi {
       writersCanShare: input.writersCanShare ?? true,
       version: 1,
       owner: { emailAddress: owner.email, permissionId: owner.permissionId },
+    };
+    this.files.set(file.id, file);
+    return this.view(file);
+  }
+
+  async createShortcut(input: {
+    readonly name: string;
+    readonly targetId: string;
+    readonly parents: readonly string[];
+    readonly ignoreDefaultVisibility?: boolean;
+  }): Promise<DriveFile> {
+    this.begin('createShortcut', input.targetId, input);
+    for (const parent of input.parents) this.live(parent);
+    const target = this.live(input.targetId);
+    const id = `shortcut-${String(this.nextFile++)}`;
+    const owner = this.account(this.owner);
+    const file: StoredFile = {
+      id,
+      name: input.name,
+      mimeType: SHORTCUT_MIME_TYPE,
+      parents: [...input.parents],
+      trashed: false,
+      deleted: false,
+      permissions: [{ id: owner.permissionId, type: 'user', role: 'owner', emailAddress: owner.email }],
+      proposals: [],
+      comments: [],
+      writersCanShare: true,
+      version: 1,
+      owner: { emailAddress: owner.email, permissionId: owner.permissionId },
+      shortcutDetails: { targetId: target.id, targetMimeType: target.mimeType },
     };
     this.files.set(file.id, file);
     return this.view(file);
@@ -501,6 +579,7 @@ export class FakeDrive implements DriveApi {
         ? {}
         : { modifiedTime: file.lastChange.at, lastModifyingUser: file.lastChange.by }),
       version: String(file.version),
+      ...(file.shortcutDetails === undefined ? {} : { shortcutDetails: file.shortcutDetails }),
     };
   }
 }
@@ -513,7 +592,9 @@ export class FakeDrive implements DriveApi {
 export function delegatingDriveApi(current: () => DriveApi): DriveApi {
   return {
     getFile: (fileId) => current().getFile(fileId),
+    listChildren: (folderId) => current().listChildren(folderId),
     createFile: (input) => current().createFile(input),
+    createShortcut: (input) => current().createShortcut(input),
     updateFile: (fileId, changes) => current().updateFile(fileId, changes),
     listPermissions: (fileId) => current().listPermissions(fileId),
     createPermission: (fileId, input) => current().createPermission(fileId, input),

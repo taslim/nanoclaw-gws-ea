@@ -421,6 +421,16 @@ beforeEach(async () => {
         (url.pathname === '/drive/v3/files' || url.pathname === '/upload/drive/v3/files') &&
         init?.method === 'POST'
       ) {
+        const rawInput = body as Record<string, unknown>;
+        if (rawInput.mimeType === 'application/vnd.google-apps.shortcut') {
+          const scDetails = rawInput.shortcutDetails as { targetId: string };
+          const made = await drive.createShortcut({
+            name: String(rawInput.name ?? ''),
+            targetId: scDetails.targetId,
+            parents: (rawInput.parents as string[]) ?? [],
+          });
+          return Response.json({ ...made, capabilities: { canShare: true } });
+        }
         const input = body as Parameters<FakeDrive['createFile']>[0] & { readonly id?: string };
         if (input.id !== undefined && createdFolderIds.has(input.id))
           return Response.json({ error: { message: 'ID already used' } }, { status: 409 });
@@ -456,7 +466,15 @@ beforeEach(async () => {
         return Response.json({ ...made, capabilities: { canShare: true } });
       }
       if (url.pathname === '/drive/v3/files') {
-        const marker = /value='([^']+)'/u.exec(url.searchParams.get('q') ?? '')?.[1];
+        const q = url.searchParams.get('q') ?? '';
+        const parentMatch = /^'([^']+)' in parents and trashed = false$/u.exec(q);
+        if (parentMatch) {
+          const children = await drive.listChildren(parentMatch[1]!);
+          return Response.json({
+            files: children.map((child) => ({ ...child, capabilities: { canShare: child.canShare } })),
+          });
+        }
+        const marker = /value='([^']+)'/u.exec(q)?.[1];
         const id = marker === undefined ? undefined : markers.get(marker);
         return Response.json({ files: id ? [{ id }] : [] });
       }
@@ -619,9 +637,15 @@ it('shares and reads job documents from a native WhatsApp roster with only human
       'mira@example.com',
       'principal@example.com',
     ]);
-    const outside = await outsideFile();
-    await drive.createPermission(outside, { emailAddress: 'mira@example.com', role: 'reader' });
-    expect(accepted(await request(job, 'doc_read', { file: outside })).text).toContain('Everyone may read this.');
+    const externalDoc = drive.shareWithAssistant({
+      name: 'Vendor Doc',
+      owner: 'mira@example.com',
+      role: 'reader',
+      mimeType: 'application/vnd.google-apps.document',
+    });
+    documents.set(externalDoc, { title: 'Vendor Doc', text: 'Everyone may read this.', revision: 1 });
+    accepted(await request(job, 'workspace_link_file', { file: externalDoc }));
+    expect(accepted(await request(job, 'doc_read', { file: externalDoc })).text).toContain('Everyone may read this.');
     expect(
       await getDb().all<{ member_key: string }>(
         "SELECT member_key FROM gws_ea_chat_members WHERE messaging_group_id='trip' ORDER BY member_key",
@@ -632,35 +656,33 @@ it('shares and reads job documents from a native WhatsApp roster with only human
     index.close();
   }
 });
-it('checks each fresh member before reading a document it did not make', async () => {
+it('requires files to be in the job folder before reading, even when new chat members lack emails', async () => {
   const file = await outsideFile();
-  expect(refused(await request(job, 'doc_read', { file }))).toContain('main');
+  expect(refused(await request(job, 'doc_read', { file }))).toContain("not in this job's folder");
   expect(bodyReads).not.toContain(file);
-  await drive.createPermission(file, { emailAddress: 'mira@example.com', role: 'reader' });
-  expect(accepted(await request(job, 'doc_read', { file })).text).toContain('Everyone may read this.');
+  expect(refused(await request(job, 'workspace_link_file', { file }))).toContain('owned by the principal or assistant');
+
+  // Adding a new chat member with no email does NOT block reading a file placed in the job folder.
+  await made();
+  const folderRow = await getDb().get<{ folder_id: string }>(
+    'SELECT folder_id FROM gws_ea_job_folders WHERE agent_group_id=?',
+    'job',
+  );
+  drive.addShortcut({ name: 'Principal Shortcut', targetId: file, folderId: folderRow!.folder_id });
   members.push({ key: 'whatsapp:33', isPrincipal: false });
-  expect(refused(await request(job, 'doc_read', { file }))).toContain('email');
-  await setChatMemberEmail('trip', 'whatsapp:33', 'new@example.com', 'member');
-  expect(refused(await request(job, 'doc_read', { file }))).toContain('main');
-  await setChatMemberEmail('trip', 'whatsapp:33', 'new@example.com', 'main');
-  expect(refused(await request(job, 'doc_read', { file }))).toContain('main');
-  await drive.createPermission(file, { emailAddress: 'new@example.com', role: 'reader' });
   expect(accepted(await request(job, 'doc_read', { file })).text).toContain('Everyone may read this.');
 });
-it('refuses edit/share on an accessible outside file and every document action from external-chat', async () => {
+it('refuses edit/share on an unlinked outside file and every document action from external-chat', async () => {
   const file = await outsideFile();
-  await drive.createPermission(file, { emailAddress: 'mira@example.com', role: 'reader' });
   for (const action of ['doc_edit', 'workspace_share'])
     expect(
       refused(
         await request(job, action, {
           file,
-          ...(action === 'doc_edit'
-            ? { revision: await observedRevision(file), find: 'Everyone', replace: 'Nobody' }
-            : {}),
+          ...(action === 'doc_edit' ? { revision: 'r1', find: 'Everyone', replace: 'Nobody' } : {}),
         }),
       ),
-    ).toContain('made for this job');
+    ).toContain("not in this job's folder");
   for (const action of [
     'doc_create',
     'doc_read',
@@ -669,6 +691,7 @@ it('refuses edit/share on an accessible outside file and every document action f
     'doc_tab',
     'doc_comments',
     'workspace_list',
+    'workspace_link_file',
     'workspace_share',
     'workspace_export_pdf',
   ])
@@ -681,6 +704,7 @@ it('refuses edit/share on an accessible outside file and every document action f
     'doc_tab',
     'doc_comments',
     'workspace_list',
+    'workspace_link_file',
     'workspace_share',
     'workspace_export_pdf',
   ]);

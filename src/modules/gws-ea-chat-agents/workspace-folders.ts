@@ -25,14 +25,58 @@ import {
 } from '../gws-ea-workspace/db.js';
 import {
   FOLDER_MIME_TYPE,
+  SHORTCUT_MIME_TYPE,
   generateDriveFileId,
   isShareRefusal,
   type DriveApi,
+  type DriveFile,
   type DrivePermission,
 } from '../gws-ea-workspace/drive-api.js';
 
 export type JobFileKind = 'doc' | 'sheet' | 'slide' | 'form';
 export type JobFolderState = 'legacy' | 'reserved' | 'grant_pending' | 'ready' | 'refused' | 'blocked';
+export type JobFileSource = 'owned' | 'folder' | 'shortcut';
+
+export interface JobWorkspaceFile {
+  /** Canonical target Drive file ID (resolved through a Drive shortcut if a shortcut ID was supplied). */
+  readonly fileId: string;
+  readonly kind: JobFileKind;
+  readonly source: JobFileSource;
+  readonly title: string | null;
+  /** True when the file has recorded chat-cleared private history OR unknown pre-existing history (folder/shortcut files). */
+  readonly hadPrivateHistory: boolean;
+  readonly shortcutId?: string;
+}
+
+export interface ListedJobWorkspaceFile {
+  readonly file: string;
+  readonly kind: JobFileKind;
+  readonly title: string | null;
+  readonly url: string;
+  readonly source: JobFileSource;
+  readonly shortcut_id?: string;
+  readonly created_at: string | null;
+}
+
+export interface LinkedJobFileResult {
+  readonly fileId: string;
+  readonly kind: JobFileKind;
+  readonly source: JobFileSource;
+  readonly title: string | null;
+  readonly alreadyLinked: boolean;
+  readonly shortcutId?: string;
+}
+
+const MIME_TYPE_TO_KIND: Readonly<Record<string, JobFileKind>> = {
+  'application/vnd.google-apps.document': 'doc',
+  'application/vnd.google-apps.spreadsheet': 'sheet',
+  'application/vnd.google-apps.presentation': 'slide',
+  'application/vnd.google-apps.form': 'form',
+};
+
+export function mimeTypeToJobFileKind(mimeType: string | undefined): JobFileKind | undefined {
+  return mimeType === undefined ? undefined : MIME_TYPE_TO_KIND[mimeType];
+}
 
 export interface JobFolderRow {
   readonly agent_group_id: string;
@@ -95,6 +139,16 @@ export async function getOwnedJobFile(fileId: string, agentGroupId: string): Pro
   );
 }
 
+export async function assertNotOtherJobFile(fileId: string, agentGroupId: string): Promise<void> {
+  const ownerRow = await getDb().get<{ agent_group_id: string }>(
+    'SELECT agent_group_id FROM gws_ea_job_files WHERE file_id=?',
+    fileId,
+  );
+  if (ownerRow && ownerRow.agent_group_id !== agentGroupId) {
+    throw forbidden('That file belongs to another job and cannot be opened from this chat.');
+  }
+}
+
 export async function requireOwnedJobFile(
   fileId: string,
   agentGroupId: string,
@@ -106,6 +160,326 @@ export async function requireOwnedJobFile(
     throw invalidArgs(`File ${fileId} is a ${row.kind}, not a ${expectedKind}.`);
   }
   return row;
+}
+
+function isEstablishedFolder(folder: JobFolderRow | undefined): folder is JobFolderRow {
+  return folder !== undefined && (folder.state === 'ready' || folder.state === 'legacy');
+}
+
+function checkExpectedKind(fileId: string, actual: JobFileKind, expectedKind: JobFileKind | undefined): void {
+  if (expectedKind !== undefined && actual !== expectedKind) {
+    throw invalidArgs(`File ${fileId} is a ${actual}, not a ${expectedKind}.`);
+  }
+}
+
+/**
+ * Resolves a Drive file ID against this job's Workspace boundary:
+ * 1. Always refuses files registered to another job (`gws_ea_job_files`).
+ * 2. Matches files created by this job (`source: 'owned'`).
+ * 3. Matches direct Workspace files and Drive shortcuts currently living inside
+ *    this job's Drive folder (`state: 'ready' | 'legacy'`, non-trashed folder).
+ * Returns `undefined` when the file is outside this job's folder.
+ */
+export async function resolveJobWorkspaceFile(
+  drive: DriveApi,
+  requestedFileId: string,
+  agentGroupId: string,
+  expectedKind?: JobFileKind,
+): Promise<JobWorkspaceFile | undefined> {
+  await assertNotOtherJobFile(requestedFileId, agentGroupId);
+  const owned = await getOwnedJobFile(requestedFileId, agentGroupId);
+  if (owned) {
+    checkExpectedKind(requestedFileId, owned.kind, expectedKind);
+    return {
+      fileId: owned.file_id,
+      kind: owned.kind,
+      source: 'owned',
+      title: owned.title,
+      hadPrivateHistory: owned.had_chat_cleared_content === 1,
+    };
+  }
+
+  const folder = await getJobFolderRow(agentGroupId);
+  if (!isEstablishedFolder(folder)) return undefined;
+
+  const folderFile = await drive.getFile(folder.folder_id);
+  if (!folderFile || folderFile.trashed === true || folderFile.mimeType !== FOLDER_MIME_TYPE) {
+    return undefined;
+  }
+
+  const live = await drive.getFile(requestedFileId);
+  if (!live || live.trashed === true) return undefined;
+
+  // Caller passed the Drive ID of a shortcut sitting directly inside this job's folder.
+  if (live.mimeType === SHORTCUT_MIME_TYPE) {
+    if (!live.parents?.includes(folder.folder_id)) return undefined;
+    const targetId = live.shortcutDetails?.targetId;
+    if (!targetId) return undefined;
+    await assertNotOtherJobFile(targetId, agentGroupId);
+    const ownedTarget = await getOwnedJobFile(targetId, agentGroupId);
+    if (ownedTarget) {
+      checkExpectedKind(targetId, ownedTarget.kind, expectedKind);
+      return {
+        fileId: ownedTarget.file_id,
+        kind: ownedTarget.kind,
+        source: 'owned',
+        title: ownedTarget.title,
+        hadPrivateHistory: ownedTarget.had_chat_cleared_content === 1,
+      };
+    }
+    const target = await drive.getFile(targetId);
+    if (!target || target.trashed === true || target.mimeType === SHORTCUT_MIME_TYPE) return undefined;
+    const targetKind = mimeTypeToJobFileKind(target.mimeType);
+    if (!targetKind) return undefined;
+    checkExpectedKind(targetId, targetKind, expectedKind);
+    return {
+      fileId: target.id,
+      kind: targetKind,
+      source: 'shortcut',
+      title: target.name ?? live.name ?? null,
+      hadPrivateHistory: true,
+      shortcutId: live.id,
+    };
+  }
+
+  const kind = mimeTypeToJobFileKind(live.mimeType);
+  if (!kind) return undefined;
+
+  // Direct file placed inside this job's folder (e.g. by the principal or main).
+  if (live.parents?.includes(folder.folder_id)) {
+    checkExpectedKind(live.id, kind, expectedKind);
+    return {
+      fileId: live.id,
+      kind,
+      source: 'folder',
+      title: live.name ?? null,
+      hadPrivateHistory: true,
+    };
+  }
+
+  // Target file linked via a Drive shortcut inside this job's folder.
+  const children = await drive.listChildren(folder.folder_id);
+  const shortcut = children.find(
+    (child) =>
+      child.mimeType === SHORTCUT_MIME_TYPE && child.trashed !== true && child.shortcutDetails?.targetId === live.id,
+  );
+  if (!shortcut) return undefined;
+  checkExpectedKind(live.id, kind, expectedKind);
+  return {
+    fileId: live.id,
+    kind,
+    source: 'shortcut',
+    title: live.name ?? shortcut.name ?? null,
+    hadPrivateHistory: true,
+    shortcutId: shortcut.id,
+  };
+}
+
+/**
+ * Requires `fileId` to be accessible in this job's Workspace folder (created by this job,
+ * placed directly in its job folder, or linked via a Drive shortcut inside its job folder).
+ */
+export async function requireJobWorkspaceFile(
+  drive: DriveApi,
+  fileId: string,
+  agentGroupId: string,
+  expectedKind?: JobFileKind,
+): Promise<JobWorkspaceFile> {
+  const resolved = await resolveJobWorkspaceFile(drive, fileId, agentGroupId, expectedKind);
+  if (!resolved) {
+    throw forbidden(
+      "That file is not in this job's folder. For an external file shared with the assistant, use workspace_link_file to add a shortcut to the job folder first; for a file owned by the principal or assistant, ask main or the principal to add it or a shortcut to this job's folder in Google Drive.",
+    );
+  }
+  return resolved;
+}
+
+/**
+ * True when `file` is owned by the assistant or any principal address (or when Drive did not
+ * supply an owner list, failing closed so principal/assistant files can never be auto-linked).
+ */
+export async function isOwnedByPrincipalOrAssistant(drive: DriveApi, file: DriveFile): Promise<boolean> {
+  if (!file.owners || file.owners.length === 0) return true;
+  const [profile, principal] = await Promise.all([getGwsEaProfile(), loadPrincipalRecognizer()]);
+  const protectedAddresses = new Set(
+    [...assistantOwnAddresses(profile), ...principal.listed].map((address) => address.toLowerCase()),
+  );
+  const protectedPermIds = new Set(
+    (await Promise.all([...protectedAddresses].map((email) => drive.permissionId(email)))).filter(
+      (id): id is string => id !== undefined,
+    ),
+  );
+  return file.owners.some(
+    (owner) =>
+      (owner.permissionId !== undefined && protectedPermIds.has(owner.permissionId)) ||
+      (owner.emailAddress !== undefined && protectedAddresses.has(owner.emailAddress.toLowerCase())),
+  );
+}
+
+/**
+ * Lists every Workspace file accessible in this job's folder: job-created files (`gws_ea_job_files`)
+ * merged with live direct files and Drive shortcuts inside the job folder, excluding trashed
+ * entries and files owned by other jobs.
+ */
+export async function listJobWorkspaceFiles(
+  drive: DriveApi,
+  agentGroupId: string,
+  limit: number,
+): Promise<ListedJobWorkspaceFile[]> {
+  const ownedRows = await listOwnedJobFiles(agentGroupId, limit);
+  const results: ListedJobWorkspaceFile[] = [];
+  const seen = new Set<string>();
+  for (const row of ownedRows) {
+    seen.add(row.file_id);
+    results.push({
+      file: row.file_id,
+      kind: row.kind,
+      title: row.title,
+      url: canonicalFileUrl(row.file_id, row.kind),
+      source: 'owned',
+      created_at: row.created_at,
+    });
+  }
+  if (results.length >= limit) return results.slice(0, limit);
+
+  const folder = await getJobFolderRow(agentGroupId);
+  if (!isEstablishedFolder(folder)) return results;
+
+  const folderFile = await drive.getFile(folder.folder_id);
+  if (!folderFile || folderFile.trashed === true || folderFile.mimeType !== FOLDER_MIME_TYPE) {
+    return results;
+  }
+
+  const [children, otherJobRows] = await Promise.all([
+    drive.listChildren(folder.folder_id),
+    getDb().all<{ file_id: string }>('SELECT file_id FROM gws_ea_job_files WHERE agent_group_id != ?', agentGroupId),
+  ]);
+  const otherJobIds = new Set(otherJobRows.map((row) => row.file_id));
+
+  for (const child of children) {
+    if (results.length >= limit) break;
+    if (child.trashed === true) continue;
+    if (child.mimeType === SHORTCUT_MIME_TYPE) {
+      const targetId = child.shortcutDetails?.targetId;
+      if (!targetId || otherJobIds.has(targetId) || seen.has(targetId)) continue;
+      const target = await drive.getFile(targetId);
+      if (!target || target.trashed === true || target.mimeType === SHORTCUT_MIME_TYPE) continue;
+      const targetKind = mimeTypeToJobFileKind(target.mimeType);
+      if (!targetKind) continue;
+      seen.add(target.id);
+      results.push({
+        file: target.id,
+        kind: targetKind,
+        title: target.name ?? child.name ?? null,
+        url: canonicalFileUrl(target.id, targetKind),
+        source: 'shortcut',
+        shortcut_id: child.id,
+        created_at: target.modifiedTime ?? null,
+      });
+      continue;
+    }
+    if (otherJobIds.has(child.id) || seen.has(child.id)) continue;
+    const childKind = mimeTypeToJobFileKind(child.mimeType);
+    if (!childKind) continue;
+    seen.add(child.id);
+    results.push({
+      file: child.id,
+      kind: childKind,
+      title: child.name ?? null,
+      url: canonicalFileUrl(child.id, childKind),
+      source: 'folder',
+      created_at: child.modifiedTime ?? null,
+    });
+  }
+  return results;
+}
+
+/**
+ * Adds a Drive shortcut inside this job's folder pointing to an external Workspace file
+ * (Doc, Sheet, Slide, or Form) that is NOT owned by the principal, the assistant, or another job.
+ * Idempotent if the file is already owned or already present/linked in the job folder.
+ */
+export async function linkExternalFileToJobFolder(
+  drive: DriveApi,
+  options: GoogleClientOptions,
+  agentGroupId: string,
+  chat: Chat,
+  requestedFileId: string,
+): Promise<LinkedJobFileResult> {
+  const existing = await resolveJobWorkspaceFile(drive, requestedFileId, agentGroupId);
+  if (existing) {
+    return {
+      fileId: existing.fileId,
+      kind: existing.kind,
+      source: existing.source,
+      title: existing.title,
+      alreadyLinked: true,
+      ...(existing.shortcutId === undefined ? {} : { shortcutId: existing.shortcutId }),
+    };
+  }
+
+  const live = await drive.getFile(requestedFileId);
+  if (!live || live.trashed === true) {
+    throw forbidden(
+      'That file could not be opened in Google Drive. Ask the owner to share it with the assistant first.',
+    );
+  }
+  if (live.mimeType === SHORTCUT_MIME_TYPE) {
+    throw invalidArgs('Pass the target Google Workspace file ID, not a Drive shortcut.');
+  }
+  const kind = mimeTypeToJobFileKind(live.mimeType);
+  if (!kind) {
+    throw invalidArgs('Only Google Docs, Sheets, Slides, and Forms can be linked to this job folder.');
+  }
+
+  if (await isOwnedByPrincipalOrAssistant(drive, live)) {
+    throw forbidden(
+      'Files owned by the principal or assistant cannot be linked by a job agent. Ask main or the principal to add the file or a shortcut to this job folder in Google Drive.',
+    );
+  }
+
+  const folder = await ensureJobFolder(drive, options, agentGroupId, chat);
+  // Re-check idempotently after ensureJobFolder in case a parallel call or user added it.
+  if (live.parents?.includes(folder.folder_id)) {
+    return {
+      fileId: live.id,
+      kind,
+      source: 'folder',
+      title: live.name ?? null,
+      alreadyLinked: true,
+    };
+  }
+  const children = await drive.listChildren(folder.folder_id);
+  const existingShortcut = children.find(
+    (child) =>
+      child.mimeType === SHORTCUT_MIME_TYPE && child.trashed !== true && child.shortcutDetails?.targetId === live.id,
+  );
+  if (existingShortcut) {
+    return {
+      fileId: live.id,
+      kind,
+      source: 'shortcut',
+      title: live.name ?? existingShortcut.name ?? null,
+      alreadyLinked: true,
+      shortcutId: existingShortcut.id,
+    };
+  }
+
+  const shortcutName = (live.name?.replace(/[\r\n\t]+/gu, ' ').trim() || `Linked ${kind}`).slice(0, 120);
+  const created = await drive.createShortcut({
+    name: shortcutName,
+    targetId: live.id,
+    parents: [folder.folder_id],
+    ignoreDefaultVisibility: true,
+  });
+  return {
+    fileId: live.id,
+    kind,
+    source: 'shortcut',
+    title: live.name ?? null,
+    alreadyLinked: false,
+    shortcutId: created.id,
+  };
 }
 
 export async function listOwnedJobFiles(agentGroupId: string, limit: number): Promise<JobFileRow[]> {
