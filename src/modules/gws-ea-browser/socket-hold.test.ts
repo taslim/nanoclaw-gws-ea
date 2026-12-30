@@ -28,14 +28,18 @@ function target() {
 }
 
 /** A page whose sessions open as `open` says, given each frame. */
-function pageOf(frames: Frame[], main: ReturnType<typeof target>, open: (frame: Frame) => unknown): Page {
+function pageOf(
+  frames: Frame[],
+  main: ReturnType<typeof target>,
+  open: (frame: Frame) => unknown,
+): Page & EventEmitter {
   return Object.assign(new EventEmitter(), {
     frames: () => frames.slice(),
     mainFrame: () => frames[0],
     context: () => ({
       newCDPSession: async (owner: unknown) => (frames.includes(owner as Frame) ? open(owner as Frame) : main.session),
     }),
-  }) as unknown as Page;
+  }) as unknown as Page & EventEmitter;
 }
 const frame = (): Frame => ({ isDetached: () => false }) as unknown as Frame;
 
@@ -58,9 +62,13 @@ it('refuses a hold when a frame that attached during its last check cannot be li
   const frames = [frame(), frame()];
   const inProcess = frames[1];
   let probes = 0;
-  const page = pageOf(frames, target(), (owner) => {
+  const page: Page & EventEmitter = pageOf(frames, target(), (owner) => {
     if (owner !== inProcess) return late.session;
-    if (++probes === 2) frames.push(frame());
+    if (++probes === 2) {
+      const arrived = frame();
+      frames.push(arrived);
+      page.emit('frameattached', arrived);
+    }
     throw new Error('This frame does not have a separate CDP session');
   });
   await expect(new SocketHold(page).place('fill', new Set(['shop.example']))).rejects.toThrow('cannot be limited');

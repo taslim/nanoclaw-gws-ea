@@ -1852,24 +1852,46 @@ describe('payment-orchestrator', () => {
     }
   });
 
-  it('withdraws a card payment whose page could not be held, before its commit is claimed', async () => {
+  it.each([
+    {
+      kind: 'card' as const,
+      credential: { kind: 'card' as const, pan: '4242424242424242', cvc: '123', expMonth: 12, expYear: 2030 },
+      surface: sampleSurface(),
+    },
+    {
+      kind: 'steering_token' as const,
+      credential: { kind: 'steering_token' as const, protocol: 'link_pay_token' as const, token: 'lpt_test_123' },
+      surface: {
+        kind: 'steering_token' as const,
+        protocol: 'link_pay_token' as const,
+        merchantAccountId: 'acct_123',
+        checkoutOrigin: 'https://shop.example',
+        checkoutSite: 'shop.example',
+        frameId: 'frame-1',
+        loaderId: 'loader-1',
+        frameUrl: 'https://shop.example/checkout',
+        origin: 'https://shop.example',
+        inputBackendNodeId: 42,
+      },
+    },
+  ])('withdraws a $kind payment whose page could not be held, before its commit is claimed', async (payment) => {
+    const { surface } = payment;
     registerPaymentOrchestratorHandlers(() => makeFakeQueue());
     const { provider } = makeExternalProvider({
       issueCredential: vi.fn(async () => ({
         ok: true as const,
-        credential: { kind: 'card' as const, pan: '4242424242424242', cvc: '123', expMonth: 12, expYear: 2030 },
+        credential: payment.credential,
       })),
     });
     useProvider(provider);
     const intentStore = new PaymentIntentStore(getDb());
-    const surface = sampleSurface();
     await intentStore.claimCreating({
       id: 'intent-unheld',
       jobId: job.id,
       requestId: 'req-unheld',
       site: 'shop.example',
       providerId: 'link',
-      instrumentKind: 'card',
+      instrumentKind: payment.kind,
       factsJson: JSON.stringify(sampleFacts({ totalMinor: 2499 })),
       boundsJson: '{}',
       surfaceJson: JSON.stringify(surface),
@@ -1883,6 +1905,7 @@ describe('payment-orchestrator', () => {
     const privacyMod = await import('./page-privacy.js');
     const submitMod = await import('./payment-submit.js');
     let stateWhenHeld: string | undefined;
+    const registered = vi.spyOn(privacyMod, 'registerPagePaymentSecrets').mockResolvedValue([]);
     const spies = [
       vi.spyOn(navMod, 'ensureLeanNavigationGuard').mockResolvedValue({
         holdSubmissions: async () => {
@@ -1890,7 +1913,7 @@ describe('payment-orchestrator', () => {
           throw new Error('A frame of this page cannot be limited');
         },
       } as unknown as Awaited<ReturnType<typeof navMod.ensureLeanNavigationGuard>>),
-      vi.spyOn(privacyMod, 'registerPagePaymentSecrets').mockResolvedValue(['4242424242424242']),
+      registered,
       vi.spyOn(submitMod, 'settleFilledPaymentSecrets').mockResolvedValue(true),
     ];
     const page = {
@@ -1911,6 +1934,7 @@ describe('payment-orchestrator', () => {
           }),
         }),
       ).rejects.toThrow('cannot be limited');
+      expect(registered).not.toHaveBeenCalled();
     } finally {
       for (const spy of spies) spy.mockRestore();
     }

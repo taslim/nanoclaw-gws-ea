@@ -1024,6 +1024,7 @@ export class BrowserRuntime {
    * rest of the host then handles as it would a crash.
    */
   async discardPage(jobId: string, page: Page): Promise<void> {
+    if (page.isClosed()) return;
     const browser = page.context().browser();
     await waitBestEffort(this.closeJob(jobId), DISCARD_WAIT_MS);
     if (page.isClosed()) return;

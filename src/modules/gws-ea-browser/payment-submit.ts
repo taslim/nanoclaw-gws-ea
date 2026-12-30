@@ -18,6 +18,7 @@ import {
   openTargetSessions,
   PROTOCOL_READ_TIMEOUT_MS,
   type TreeFrame,
+  withinTime,
 } from './page-targets.js';
 import type { IssuedCardCredential } from './payment-provider.js';
 
@@ -25,6 +26,7 @@ const WORLD_NAME = 'gws-ea-native-payment';
 const MERCHANT_ACCOUNT_RE = /^acct_[A-Za-z0-9]+$/u;
 const DEFAULT_STEERING_TIMEOUT_MS = 8_000;
 const STEERING_POLL_MS = 150;
+const FIELD_READ_WAIT_MS = 5_000;
 
 export function assertPaymentDiagnosticsSafe(): void {
   if (browserDiagnosticsUnsafe())
@@ -1484,7 +1486,7 @@ export async function settleFilledPaymentSecrets(
       }
     }
 
-    if (clean && (await pageFieldHoldsHostSecret(page))) {
+    if (clean && (await withinTime(pageFieldHoldsHostSecret(page), FIELD_READ_WAIT_MS).catch(() => true))) {
       clean = false;
     }
     if (!clean && !(await discardPage())) return false;

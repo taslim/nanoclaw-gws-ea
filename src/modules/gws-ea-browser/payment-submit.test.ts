@@ -9,6 +9,7 @@ import { chromium, type Browser, type Page } from 'playwright-core';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { prepareAuthenticationIsolation } from './authentication-submit.js';
+import * as pagePrivacy from './page-privacy.js';
 import { registerPagePaymentSecrets } from './page-privacy.js';
 import type { IssuedCardCredential } from './payment-provider.js';
 import {
@@ -681,6 +682,23 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
       expect(await settleFilledPaymentSecrets(page, undefined, registeredSticky, closeSticky)).toBe(true);
       expect(closeSticky).toHaveBeenCalledTimes(1);
     } finally {
+      await page.close();
+    }
+  }, 30_000);
+
+  it('discards a page whose fields cannot be read back after they were cleared', async () => {
+    fixture.serve('https://merchant.example/unreadable', '<input id="card" value="4242424242424242">');
+    const page = await fixture.newPage();
+    const read = vi.spyOn(pagePrivacy, 'pageFieldHoldsHostSecret').mockReturnValue(new Promise(() => undefined));
+    try {
+      await page.goto('https://merchant.example/unreadable');
+      const registered = await registerPagePaymentSecrets(page, { pan: TEST_CARD.pan });
+      const discard = vi.fn(async () => true);
+      expect(await settleFilledPaymentSecrets(page, undefined, registered, discard)).toBe(true);
+      expect(read).toHaveBeenCalledOnce();
+      expect(discard).toHaveBeenCalledOnce();
+    } finally {
+      read.mockRestore();
       await page.close();
     }
   }, 30_000);

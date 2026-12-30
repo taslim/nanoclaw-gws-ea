@@ -36,11 +36,6 @@ export class BrowserOperation {
     if (this.signal.aborted || !this.remaining()) throw new Error('Browser operation is no longer active');
   };
 
-  /** True until a page is owned: its Chrome is not known yet. */
-  lostBrowser(): boolean {
-    return !this.page?.context().browser()?.isConnected();
-  }
-
   ownPage(page: Page): void {
     this.page = page;
     if (this.signal.aborted && !this.yielded)

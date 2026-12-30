@@ -3,13 +3,15 @@ import type { CDPSession, Frame, Page } from 'playwright-core';
 interface PageTargetSettings {
   covered: Array<() => Promise<boolean>>;
   frameHosts: Array<() => Promise<Map<string, string> | undefined>>;
+  /** Counts what can leave a finished check out of date: a frame arriving, navigating or losing its target. */
+  changes: number;
   targetId?: string;
 }
 const settingsByPage = new WeakMap<Page, PageTargetSettings>();
 function settingsFor(page: Page): PageTargetSettings {
   let settings = settingsByPage.get(page);
   if (!settings) {
-    settings = { covered: [], frameHosts: [] };
+    settings = { covered: [], frameHosts: [], changes: 0 };
     settingsByPage.set(page, settings);
   }
   return settings;
@@ -17,12 +19,12 @@ function settingsFor(page: Page): PageTargetSettings {
 
 /** Whether every installed page-target setting covers every live out-of-process frame on `page`. */
 export async function pageTargetsReady(page: Page): Promise<boolean> {
-  const checked = new Set<Frame>();
-  // One setting can finish while a frame attaches during another's check, so every setting looks again.
+  const settings = settingsFor(page);
+  // A frame can arrive or move to another process while a setting waits on its other frames, so look again.
   for (let pass = 0; pass < 5; pass++) {
-    for (const frame of page.frames()) checked.add(frame);
-    if (!(await Promise.all(settingsFor(page).covered.map((covered) => covered()))).every(Boolean)) return false;
-    if (page.frames().every((frame) => checked.has(frame))) return true;
+    const before = settings.changes;
+    if (!(await Promise.all(settings.covered.map((covered) => covered()))).every(Boolean)) return false;
+    if (settings.changes === before) return true;
   }
   return false;
 }
@@ -168,7 +170,8 @@ export async function coverPageTargets(page: Page, setup: (session: CDPSession) 
     settings.targetId ??= (await pageSession.send('Target.getTargetInfo')).targetInfo.targetId;
     await setup(pageSession);
   } catch (error) {
-    await pageSession.detach().catch(() => undefined);
+    // The page that left the setup unanswered may leave this unanswered too.
+    void pageSession.detach().catch(() => undefined);
     throw error;
   }
   let closed = false;
@@ -204,7 +207,7 @@ export async function coverPageTargets(page: Page, setup: (session: CDPSession) 
       }
       const lost = !live || closed;
       frameSessions.delete(frameSession);
-      await frameSession.detach().catch(() => undefined);
+      void frameSession.detach().catch(() => undefined);
       if (lost) return 'gone';
     }
     return closed || frame.isDetached() ? 'gone' : 'uncovered';
@@ -214,6 +217,7 @@ export async function coverPageTargets(page: Page, setup: (session: CDPSession) 
     const existing = frames.get(frame);
     if (existing) return existing;
     const covering: Promise<boolean> = attach(frame, () => {
+      settings.changes++;
       if (frames.get(frame) === covering) frames.delete(frame);
       if (!closed && !frame.isDetached()) void cover(frame);
     }).then((coverage) => {
@@ -225,6 +229,7 @@ export async function coverPageTargets(page: Page, setup: (session: CDPSession) 
   };
   const covered = async (): Promise<boolean> => (await Promise.all(page.frames().map(cover))).every(Boolean);
   const coverChanged = (frame: Frame): void => {
+    settings.changes++;
     void cover(frame);
   };
   page.on('frameattached', coverChanged);

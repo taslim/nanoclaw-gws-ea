@@ -1031,17 +1031,7 @@ it('bounds a real watch check with its own provenance and keeps late work quaran
 
 it('interrupts only the requests whose Chrome ended', async () => {
   let disconnected: () => void = () => undefined;
-  const chrome = { principal: true, assistant: true };
-  const pageOn = (profile: keyof typeof chrome): Page =>
-    Object.assign(new EventEmitter(), {
-      isClosed: () => false,
-      url: () => 'about:blank',
-      close: async () => undefined,
-      context: () =>
-        Object.assign(new EventEmitter(), {
-          browser: () => ({ version: () => '150', isConnected: () => chrome[profile] }),
-        }),
-    }) as unknown as Page;
+  let ended = false;
   const other = (await resolveSystemSession('browser-q', 'system:a2a:main-q:healthy-profile')).session;
   let release!: () => void;
   const released = new Promise<void>((resolve) => {
@@ -1053,7 +1043,6 @@ it('interrupts only the requests whose Chrome ended', async () => {
     browser: {
       validate: () => ({}),
       async execute(context) {
-        await context.page();
         executing++;
         await Promise.race([
           released,
@@ -1066,7 +1055,7 @@ it('interrupts only the requests whose Chrome ended', async () => {
   };
   const queue = createQueue({
     ...runtime,
-    pageForJob: async (jobId) => pageOn(jobId === session.thread_id ? 'principal' : 'assistant'),
+    existingPageForJob: (jobId) => (ended && jobId === session.thread_id ? undefined : ({} as Page)),
     onDisconnected: (listener) => {
       disconnected = listener;
       return () => undefined;
@@ -1076,7 +1065,7 @@ it('interrupts only the requests whose Chrome ended', async () => {
   await queue.accept('browser', {}, session, 'on-ended-chrome');
   await queue.accept('browser', {}, other, 'on-healthy-chrome');
   await vi.waitFor(() => expect(executing).toBe(2));
-  chrome.principal = false;
+  ended = true;
   disconnected();
   await vi.waitFor(async () =>
     expect(await store.request(browserRequestId(session.id, 'on-ended-chrome'))).toMatchObject({

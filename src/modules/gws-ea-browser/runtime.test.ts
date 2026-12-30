@@ -1353,6 +1353,16 @@ describe('BrowserRuntime page lookup and stop disconnect notifications', () => {
     runtime.setErrandPageHooks({});
   });
 
+  it('leaves the errand its other pages when the one to discard is already gone', async () => {
+    setupOwnedChrome();
+    const gone = await runtime.pageForErrand('job-1', 'principal');
+    await gone.close();
+    const current = await runtime.pageForErrand('job-1', 'principal');
+    expect(current).not.toBe(gone);
+    await runtime.discardPage('job-1', gone);
+    expect(current.isClosed()).toBe(false);
+  });
+
   it('refuses to call a page discarded when its Chrome cannot be stopped', async () => {
     setupOwnedChrome();
     const page = await runtime.pageForErrand('job-1', 'principal');

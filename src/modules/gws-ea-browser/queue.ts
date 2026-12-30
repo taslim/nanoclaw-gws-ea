@@ -155,8 +155,8 @@ export class BrowserQueue {
     if (this.ready) return;
     this.stopping = false;
     this.disconnect = this.runtime.onDisconnected(() => {
-      // The other profile's Chrome keeps running, and its requests with it.
-      void this.interruptRunning((operation) => operation.lostBrowser()).catch(() =>
+      // The other profile's Chrome keeps running, and the requests of jobs with a page in it.
+      void this.interruptRunning((jobId) => !this.runtime.existingPageForJob?.(jobId)).catch(() =>
         log.warn('Browser requests could not be interrupted', { reason: 'interruption_failed' }),
       );
     });
@@ -591,10 +591,11 @@ export class BrowserQueue {
     }
   }
 
-  async interruptRunning(affected: (operation: BrowserOperation) => boolean = () => true): Promise<void> {
+  async interruptRunning(affected: (jobId: string) => boolean = () => true): Promise<void> {
+    const operations = new Set([...this.runningByJob].flatMap(([jobId, ops]) => (affected(jobId) ? [...ops] : [])));
     const interrupted = await Promise.allSettled(
       [...this.running].map(async ([id, operation]) => {
-        if (!affected(operation)) return;
+        if (!operations.has(operation)) return;
         operation.abort('interrupted');
         const request = await this.store.request(id);
         if (!request) return;
