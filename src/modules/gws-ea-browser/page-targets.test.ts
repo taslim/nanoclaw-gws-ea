@@ -118,6 +118,7 @@ it('sets up the new process of a frame that moved while its old one was still be
   const main = {} as Frame;
   const moving = { isDetached: () => false } as unknown as Frame;
   const opened: EventEmitter[] = [];
+  let betweenProcesses = true;
   const page: Page = Object.assign(new EventEmitter(), {
     frames: () => [main, moving],
     mainFrame: () => main,
@@ -127,7 +128,12 @@ it('sets up the new process of a frame that moved while its old one was still be
           send: async () => ({ targetInfo: { targetId: 'page' } }),
           detach: async () => undefined,
         });
-        if (target === moving) opened.push(session);
+        if (target !== moving) return session;
+        if (opened.length === 1 && betweenProcesses) {
+          betweenProcesses = false;
+          throw new Error('Protocol error (Target.attachToTarget): No target with given id found');
+        }
+        opened.push(session);
         return session;
       },
     }),

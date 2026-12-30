@@ -182,7 +182,11 @@ export async function coverPageTargets(page: Page, setup: (session: CDPSession) 
         // eslint-disable-next-line no-catch-all/no-catch-all -- Any other attach failure is retried, then reported uncovered.
       } catch (error) {
         if (sharesTargetSession(error)) return 'shared';
-        if (error instanceof Error && error.message.includes('No target with given id found')) return 'gone';
+        if (error instanceof Error && error.message.includes('No target with given id found')) {
+          // Removed or moving to another process, and its event may not have arrived: a check under way looks again.
+          settings.changes++;
+          return 'gone';
+        }
         continue;
       }
       let live = true;
