@@ -1279,6 +1279,48 @@ describe('BrowserRuntime page lookup and stop disconnect notifications', () => {
     }
   });
 
+  it('ends only the Chrome whose page will not close, and lets the next errand start a new one', async () => {
+    const { spawn, browsers, createPage } = setupOwnedChrome();
+    keptJobs = new Set(['stuck', 'other', 'next']);
+    const other = await runtime.pageForErrand('other', 'assistant');
+    let stopped = false;
+    createPage.mockImplementation(
+      async (attached) =>
+        Object.assign(new EventEmitter(), {
+          isClosed: () => false,
+          close: async () => {
+            throw new Error('No answer from this page');
+          },
+          context: () => ({ browser: () => attached.browser }),
+        }) as unknown as Page,
+    );
+    const page = await runtime.pageForErrand('stuck', 'principal');
+    browsers[1].once('disconnected', () => {
+      stopped = true;
+    });
+    await runtime.discardPage('stuck', page);
+    expect(stopped).toBe(true);
+    expect(runtime.state().profiles).toMatchObject({
+      principal: { state: 'stopped' },
+      assistant: { state: 'running' },
+    });
+    expect(other.isClosed()).toBe(false);
+    await runtime.pageForErrand('next', 'principal');
+    expect(spawn).toHaveBeenCalledTimes(3);
+  });
+
+  it('refuses to call a page discarded when its Chrome cannot be stopped', async () => {
+    setupOwnedChrome();
+    const page = await runtime.pageForErrand('job-1', 'principal');
+    const attached = await vi.mocked(connection.connectChrome).mock.results[0]?.value;
+    Object.assign(page, {
+      close: async () => undefined,
+      context: () => ({ browser: () => attached.browser }),
+    });
+    vi.spyOn(attached, 'close').mockRejectedValueOnce(new Error('Chrome process did not stop'));
+    await expect(runtime.discardPage('job-1', page)).rejects.toThrow('Chrome process did not stop');
+  });
+
   it('defaults idle grace to 15 minutes, closes guest contexts immediately while keeping Chrome warm, then stops it', async () => {
     expect(CHROME_IDLE_GRACE_MS).toBe(15 * 60_000);
     const shortRuntime = new BrowserRuntime(

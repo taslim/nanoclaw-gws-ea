@@ -1,6 +1,7 @@
 import type { ElementHandle, Frame, Page } from 'playwright-core';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { ActionRefusal, forbidden, invalidArgs } from '../../cli/delivery-action.js';
+import { log } from '../../log.js';
 import {
   browserDiagnosticsUnsafe,
   codeFieldFits,
@@ -31,6 +32,7 @@ import {
 } from './observe.js';
 import {
   bindPageSecretDocuments,
+  pageFieldHoldsHostSecret,
   registerPageAccount,
   registerPageRedaction,
   registerPageSecret,
@@ -236,20 +238,39 @@ async function clearValueEverywhere(page: Page, value: string): Promise<boolean>
   return complete;
 }
 
+/** Resolves to whether `page` is gone for good, taking its Chrome with it if it will not close. */
+export async function discardSecretPage(
+  runtime: Pick<BrowserExecutionContext['runtime'], 'discardPage'>,
+  jobId: string,
+  page: Page,
+): Promise<boolean> {
+  return runtime.discardPage(jobId, page).then(
+    () => true,
+    () => {
+      log.error('A page holding a filled secret could not be closed', { reason: 'browser_unavailable' });
+      return false;
+    },
+  );
+}
+
 /**
  * After a host fill: clear every field still holding one of the values, then
  * release their active taint. Redaction and document taint stay for the
- * page's lifetime. A page that cannot be cleared is closed instead.
+ * page's lifetime. A page that cannot be cleared is discarded instead. False
+ * means a value may still be on a live page, so its hold must stay.
  */
 export async function settleFilledSecrets(
   context: BrowserExecutionContext,
   page: Page,
   values: readonly string[],
-): Promise<void> {
+): Promise<boolean> {
   let cleared = true;
   for (const value of values) if (!(await clearValueEverywhere(page, value))) cleared = false;
-  if (!cleared && !page.isClosed()) await context.runtime.closeJob(context.job.id).catch(() => undefined);
-  if (cleared || page.isClosed()) for (const value of values) releasePageSecret(page, value);
+  // A page's own script can put one value back while the next is cleared.
+  if (cleared && !page.isClosed() && (await pageFieldHoldsHostSecret(page))) cleared = false;
+  if (!cleared && !page.isClosed() && !(await discardSecretPage(context.runtime, context.job.id, page))) return false;
+  for (const value of values) releasePageSecret(page, value);
+  return true;
 }
 
 /** Activate only within the caller's guarded action window. */
@@ -397,8 +418,7 @@ export async function fillBoundBrowserSecrets(
     // a refused fill has no next step to preserve.
     const clearUsername = nativeFilled && (submit ? !activationCompleted && !navigated : !fillCompleted);
     const secrets = values.filter((_value, index) => fields[index]?.field !== 'username' || clearUsername);
-    if (secrets.length) await settleFilledSecrets(context, page, secrets);
-    releaseHold?.();
+    if (!secrets.length || (await settleFilledSecrets(context, page, secrets))) releaseHold?.();
   }
 }
 

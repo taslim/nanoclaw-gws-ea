@@ -103,6 +103,7 @@ const runtime = {
   async connection(): Promise<never> {
     throw new Error('This test must not launch Chrome');
   },
+  async discardPage() {},
   async closeJob(): Promise<void> {},
   withActivity: <T>(operation: () => Promise<T>): Promise<T> => operation(),
   onDisconnected(): () => void {

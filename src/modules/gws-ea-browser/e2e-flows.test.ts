@@ -447,6 +447,7 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
         connection: async () => {
           throw new Error('Unused in local E2E fixture');
         },
+        discardPage: async () => undefined,
         closeJob: async () => undefined,
         onDisconnected: () => () => undefined,
         withActivity: (op) => op(),

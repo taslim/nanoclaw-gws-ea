@@ -1278,14 +1278,14 @@ const CLEAR_BOUND_FIELD_FN = `function() {
  * Sweeps and clears all filled payment fields and any live inputs/textareas/contenteditable elements across every
  * frame in isolated worlds. Already-navigated or detached frames (`loaderId` changed or frame removed after a
  * post-commit navigation) are treated as cleared so confirmation tabs are preserved; if any live non-navigated field
- * retains a secret (or `pageFieldHoldsHostSecret` stays true), closes the job's page fail-closed before releasing
- * active secret tracking.
+ * retains a secret (or `pageFieldHoldsHostSecret` stays true), discards the page before releasing active secret
+ * tracking, and answers false when the page could not be discarded.
  */
 export async function settleFilledPaymentSecrets(
   page: Page,
   surface: BoundPaymentSurface | undefined,
   secretValues: readonly string[],
-  closeJobPage: () => Promise<void>,
+  discardPage: () => Promise<boolean>,
   options: {
     readonly writtenFields?: ReadonlySet<number>;
     readonly cvcValue?: string;
@@ -1487,15 +1487,7 @@ export async function settleFilledPaymentSecrets(
     if (clean && (await pageFieldHoldsHostSecret(page))) {
       clean = false;
     }
-    if (!clean) {
-      await closeJobPage();
-      if (!page.isClosed()) {
-        await page.close().catch(() => undefined);
-      }
-    }
-  }
-  if (!clean && !page.isClosed()) {
-    return false;
+    if (!clean && !(await discardPage())) return false;
   }
   releasePagePaymentSecrets(page, secretValues);
   return true;
@@ -1505,6 +1497,6 @@ export async function settleFilledPaymentSecrets(
  * Sweeps any live payment/token fields across all frames before granting manual takeover or after
  * mandate narrowing, closing the page fail-closed if any live frame is unreadable or uncleared.
  */
-export async function cleanErrandPaymentDomOnPage(page: Page, closeJobPage: () => Promise<void>): Promise<boolean> {
-  return settleFilledPaymentSecrets(page, undefined, [], closeJobPage);
+export async function cleanErrandPaymentDomOnPage(page: Page, discardPage: () => Promise<boolean>): Promise<boolean> {
+  return settleFilledPaymentSecrets(page, undefined, [], discardPage);
 }

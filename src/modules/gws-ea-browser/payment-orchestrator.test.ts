@@ -115,6 +115,7 @@ function makeFakeQueue(db = getDb()): BrowserQueue {
     store: new BrowserStore(db),
     leases: new SiteLeaseStore(db),
     runtime: {
+      discardPage: async () => undefined,
       closeJob: vi.fn(async () => undefined),
       existingPageForJob: vi.fn(() => undefined),
     },
@@ -242,6 +243,7 @@ describe('payment-orchestrator', () => {
       request: req,
       store,
       runtime: {
+        discardPage: async () => undefined,
         closeJob: vi.fn(async () => undefined),
         existingPageForJob: vi.fn(() => undefined),
       } as unknown as BrowserExecutionContext['runtime'],

@@ -93,6 +93,7 @@ import {
   type ResolvedPaymentAuthorizationTerms,
 } from './payment-types.js';
 import type { BrowserQueue } from './queue.js';
+import { discardSecretPage } from './fill.js';
 import { holdOnPaymentDestinations } from './submission-hold.js';
 import { attachModalController } from './vendor/modal-state.js';
 import { settleAfterAction } from './vendor/settling.js';
@@ -780,7 +781,7 @@ export async function revokeIntentInProvider(
 
 export async function cleanErrandPaymentDom(
   errandId: string,
-  runtime?: Pick<BrowserExecutionContext['runtime'], 'existingPageForJob' | 'existingPagesForErrand' | 'closeJob'>,
+  runtime?: Pick<BrowserExecutionContext['runtime'], 'existingPageForJob' | 'existingPagesForErrand' | 'discardPage'>,
 ): Promise<boolean> {
   const activeRuntime = runtime ?? orchestratorQueue?.()?.runtime;
   const pages = activeRuntime?.existingPagesForErrand
@@ -792,7 +793,10 @@ export async function cleanErrandPaymentDom(
   let allClean = true;
   for (const page of pages) {
     if (page.isClosed()) continue;
-    const ok = await cleanErrandPaymentDomOnPage(page, () => activeRuntime?.closeJob?.(errandId) ?? Promise.resolve());
+    const ok = await cleanErrandPaymentDomOnPage(
+      page,
+      async () => activeRuntime !== undefined && (await discardSecretPage(activeRuntime, errandId, page)),
+    );
     if (!ok) allClean = false;
   }
   return allClean;
@@ -1571,7 +1575,7 @@ export async function executeProviderPaymentCommit(
         page,
         activeSurface,
         registeredSecrets,
-        () => context.runtime.closeJob(context.job.id),
+        () => discardSecretPage(context.runtime, context.job.id, page),
         {
           ...(activeSurface.kind === 'card_form' ? { writtenFields, preExistingCvcNodes, checkoutFrameLoaders } : {}),
           ...(activeCvc && cvcId !== undefined && writtenFields.has(cvcId) ? { cvcValue: activeCvc } : {}),

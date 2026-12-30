@@ -1015,6 +1015,21 @@ export class BrowserRuntime {
     }
   }
 
+  /**
+   * Closes the job's pages and resolves only once `page` is gone. One that will not close ends its Chrome, which the
+   * rest of the host then handles as it would a crash.
+   */
+  async discardPage(jobId: string, page: Page): Promise<void> {
+    const browser = page.context().browser();
+    await this.closeJob(jobId).catch(() => undefined);
+    if (page.isClosed()) return;
+    const attached = PERSISTENT_PROFILES.map((profile) => this.slots[profile].attached).find(
+      (connection) => connection?.browser === browser,
+    );
+    if (!attached) throw new BrowserUnavailableError();
+    await this.exclusive(() => attached.close());
+  }
+
   async withActivity<T>(operation: () => Promise<T>): Promise<T> {
     if (this.stopped) throw new BrowserUnavailableError();
     ++this.activityVersion;

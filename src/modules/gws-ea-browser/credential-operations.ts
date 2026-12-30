@@ -1507,9 +1507,10 @@ async function disclosingStep(
     );
   } finally {
     page.off('framenavigated', navigation);
-    await settleFilledSecrets(context, page, secrets);
-    releaseOnSite?.();
-    if (uninserted) await releaseCredentialSubmissions(saved.id);
+    if (await settleFilledSecrets(context, page, secrets)) {
+      releaseOnSite?.();
+      if (uninserted) await releaseCredentialSubmissions(saved.id);
+    }
     // The wait stays open while the site may still send its verification email: asked for, or unknown.
     if (verifying) {
       const phase = (await attempts.get(saved.id))?.phase;
@@ -1776,8 +1777,7 @@ async function enterCode(
     await finishSignupVerification(attempt.id);
     return await unknownAfterCode({ signal: 'interrupted', via: 'code' });
   } finally {
-    await settleFilledSecrets(context, page, [code]);
-    releaseOnSite?.();
+    if (await settleFilledSecrets(context, page, [code])) releaseOnSite?.();
   }
 }
 

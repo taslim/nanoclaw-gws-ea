@@ -282,7 +282,7 @@ function fixture(current = '') {
     signal: new AbortController().signal,
     deadline: Date.now() + 90_000,
     store: new BrowserStore(),
-    runtime: { closeJob: vi.fn(async () => undefined) },
+    runtime: { discardPage: vi.fn(async () => undefined) },
     page: async () => page,
     assertActive: async () => undefined,
     wakeWaiters: async () => undefined,
@@ -559,7 +559,7 @@ it('refuses insecure or foreign redirects before following them and scrubs failu
       message: 'The host could not safely open this verification link.',
     });
     expect(f.network.find((request) => request.url === redirect)?.allowed).toBe(false);
-    expect(f.context.runtime.closeJob).toHaveBeenCalledWith('job');
+    expect(f.context.runtime.discardPage).toHaveBeenCalledWith('job', f.page);
     expect(JSON.stringify(await observePage(f.page))).not.toContain('magic-bearer');
     expect(await pageHasSecret(f.page)).toBe(true);
   }

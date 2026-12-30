@@ -138,16 +138,17 @@ function fixture(origin = 'https://www.shop.example') {
     page: async () => page,
     assertActive: vi.fn(async () => undefined),
     remaining: () => 10_000,
-    runtime: { closeJob: vi.fn(async () => undefined) },
+    runtime: { discardPage: vi.fn(async () => undefined) },
     job: { id: 'job' },
     kind: 'request',
     request: { id: 'fixture-sign-in' },
     wakeWaiters: vi.fn(async () => undefined),
     store: new BrowserStore(getDb()),
   } as unknown as BrowserExecutionContext;
+  const allowSubmissions = vi.fn(() => undefined);
   vi.spyOn(navigation, 'ensureLeanNavigationGuard').mockResolvedValue({
     holdSubmissions: () => undefined,
-    allowSubmissions: () => undefined,
+    allowSubmissions,
     hasSubmissionHold: () => false,
     setTakeoverActive: () => undefined,
     setLeaseContext: () => undefined,
@@ -222,6 +223,7 @@ function fixture(origin = 'https://www.shop.example') {
     nodes,
     nativeSubmit,
     nativeFill,
+    allowSubmissions,
     setUrl: (value: string) => {
       url = value;
     },
@@ -324,7 +326,10 @@ it('detects a changed target value and clears every field holding the value, inc
   expect(f.nodes.map((node) => node.value)).toEqual(['', '']);
 });
 
-it('closes the job when a filled value cannot be cleared, and keeps refusing agent presses until it closes', async () => {
+it.each([
+  { case: 'gone', gone: true },
+  { case: 'still open', gone: false },
+])('discards a page that keeps a filled value and holds its submissions while it is $case', async ({ gone }) => {
   const f = fixture();
   const binding = await bindBrowserSecretFields(f.page, [{ field: 'password', target: f.target }], f.submit, f.site);
   // A page copy of the value whose setter ignores clearing.
@@ -343,11 +348,35 @@ it('closes the job when a filled value cannot be cleared, and keeps refusing age
     stuck.value = value;
     return true;
   });
+  if (!gone) vi.mocked(f.context.runtime.discardPage).mockRejectedValue(new Error('Chrome did not stop'));
   expect(await fillBoundBrowserSecrets(f.context, binding, async () => [SECRET])).toEqual({
     status: 'cleared_after_submit',
   });
-  expect(f.context.runtime.closeJob).toHaveBeenCalledWith('job');
-  expect(await pageFieldHoldsHostSecret(f.page)).toBe(true);
+  expect(f.context.runtime.discardPage).toHaveBeenCalledExactlyOnceWith('job', f.page);
+  expect(f.allowSubmissions).toHaveBeenCalledTimes(gone ? 1 : 0);
+  expect(await pageFieldHoldsHostSecret(f.page)).toBe(!gone);
+});
+
+it('discards a page whose script puts the value back while another field is cleared', async () => {
+  const f = fixture();
+  const binding = await bindBrowserSecretFields(f.page, [{ field: 'password', target: f.target }], f.submit, f.site);
+  let copy = '';
+  f.nodes.push({
+    get value(): string {
+      return copy;
+    },
+    set value(value: string) {
+      if (!value) f.field.value = copy;
+      copy = value;
+    },
+  });
+  f.nativeFill.mockImplementation(async (value) => {
+    f.field.value = value;
+    copy = value;
+    return true;
+  });
+  await fillBoundBrowserSecrets(f.context, binding, async () => [SECRET]);
+  expect(f.context.runtime.discardPage).toHaveBeenCalledOnce();
 });
 
 it('sanitizes browser and resolver failures and accepts no raw values or references', async () => {

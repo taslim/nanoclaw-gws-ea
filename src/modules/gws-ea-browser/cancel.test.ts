@@ -89,6 +89,7 @@ beforeEach(async () => {
     connection: async () => {
       throw new Error('Cancellation must not launch Chrome');
     },
+    discardPage: async () => undefined,
     closeJob: async () => undefined,
     withActivity: <T>(operation: () => Promise<T>): Promise<T> => operation(),
     onDisconnected: () => () => undefined,
@@ -341,6 +342,7 @@ describe('cancelling a job with credential attempts', () => {
       connection: async () => {
         throw new Error('This test must not launch Chrome');
       },
+      discardPage: async () => undefined,
       closeJob: async (jobId: string) => {
         closed.push(jobId);
       },
@@ -590,6 +592,7 @@ describe('an explicitly granted second agent group', () => {
       connection: async () => {
         throw new Error('Cancellation must not launch Chrome');
       },
+      discardPage: async () => undefined,
       closeJob: async () => undefined,
       withActivity: <T>(operation: () => Promise<T>): Promise<T> => operation(),
       onDisconnected: () => () => undefined,
@@ -717,6 +720,7 @@ describe('errand delegation, cancellation, and hold settlement invariants', () =
       connection: async () => {
         throw new Error('unused');
       },
+      discardPage: async () => undefined,
       closeJob: async (id) => {
         closedJobs.push(id);
       },
@@ -1036,6 +1040,7 @@ describe('errand delegation, cancellation, and hold settlement invariants', () =
       connection: async () => {
         throw new Error('unused');
       },
+      discardPage: async () => undefined,
       closeJob: async (jobId) => {
         closed.push(jobId);
       },
@@ -1083,6 +1088,7 @@ describe('errand delegation, cancellation, and hold settlement invariants', () =
       connection: async () => {
         throw new Error('unused');
       },
+      discardPage: async () => undefined,
       closeJob: async (jobId) => {
         closed.push(jobId);
       },
@@ -1143,6 +1149,7 @@ describe('errand delegation, cancellation, and hold settlement invariants', () =
         connection: async () => {
           throw new Error('unused');
         },
+        discardPage: async () => undefined,
         closeJob: async (jobId) => {
           closed.push(jobId);
         },
@@ -1231,6 +1238,7 @@ describe('errand delegation, cancellation, and hold settlement invariants', () =
       connection: async () => {
         throw new Error('unused');
       },
+      discardPage: async () => undefined,
       closeJob: async () => undefined,
       withActivity: <T>(op: () => Promise<T>): Promise<T> => op(),
       onDisconnected: () => () => undefined,

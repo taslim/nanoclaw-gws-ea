@@ -513,7 +513,7 @@ describe.skipIf(!chromePath)('native authorized signup and password change', { t
     return {
       page: async () => page,
       assertActive: async () => undefined,
-      runtime: { closeJob: async () => page.close() },
+      runtime: { discardPage: async () => page.close() },
       job: { id: JOB },
       request: { id: 'native-credential-request' },
       store: { db: getDb() },
