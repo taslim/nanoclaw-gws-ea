@@ -155,6 +155,34 @@ it('sets up the new process of a frame that moved while its old one was still be
   expect(setUp).toContain(opened[1]);
 });
 
+it('never takes a frame as covered while its target is missing, whenever the check starts', async () => {
+  for (let delay = 0; delay < 12; delay++) {
+    const main = {} as Frame;
+    const moving = { isDetached: () => false } as unknown as Frame;
+    const frames = [main];
+    let attempts = 0;
+    const page: Page = Object.assign(new EventEmitter(), {
+      frames: () => frames,
+      mainFrame: () => main,
+      context: () => ({
+        newCDPSession: async (target: unknown) => {
+          if (target === moving && ++attempts === 1) throw new Error('No target with given id found');
+          return Object.assign(new EventEmitter(), {
+            send: async () => ({ targetInfo: { targetId: 'page' } }),
+            detach: async () => undefined,
+          });
+        },
+      }),
+    }) as unknown as Page;
+    await coverPageTargets(page, async () => undefined);
+    frames.push(moving);
+    (page as unknown as EventEmitter).emit('frameattached', moving);
+    for (let step = 0; step < delay; step++) await Promise.resolve();
+    await expect(pageTargetsReady(page)).resolves.toBe(true);
+    expect(attempts).toBe(2);
+  }
+});
+
 it('gives up on a page that answers neither its setup nor the detach', async () => {
   vi.useFakeTimers();
   const silent = new Promise<never>(() => undefined);

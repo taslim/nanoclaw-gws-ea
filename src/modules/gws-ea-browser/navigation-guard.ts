@@ -12,6 +12,7 @@ import {
   headerTexts,
   holdRefusesDocument,
   holdRefusesRequest,
+  isAllowedSite,
   readTexts,
   type PlacedHold,
   type SubmissionHoldGuard,
@@ -71,7 +72,7 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
   let disposed = false;
 
   const capturePlacedHolds = (
-    recordDeparture: (document: PausedDocument) => void,
+    recordRefusedDocument: (document: PausedDocument, rule?: string) => void,
   ):
     | {
         readonly hold: CapturedHold;
@@ -91,7 +92,8 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
         for (const placed of holds) {
           if (holdRefusesDocument(placed, document, site, read)) {
             if (placed) {
-              recordDeparture(document);
+              // On an allowed site it was refused for carrying the value in its address or headers.
+              recordRefusedDocument(document, isAllowedSite(placed.onSite, site) ? undefined : 'origin_mismatch');
               placed.onSite.departed?.();
             }
             return true;
@@ -120,13 +122,9 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
         const snapshot = [...stack];
         const top = snapshot.at(-1);
         const recordRefusal = captureBrowserDiagnosticRefusal(page);
-        const recordDeparture = (document: PausedDocument): void =>
-          recordRefusal(
-            'document',
-            { url: document.url, method: document.method, resource: 'document' },
-            'origin_mismatch',
-          );
-        const placed = capturePlacedHolds(recordDeparture);
+        const recordRefusedDocument = (document: PausedDocument, rule?: string): void =>
+          recordRefusal('document', { url: document.url, method: document.method, resource: 'document' }, rule);
+        const placed = capturePlacedHolds(recordRefusedDocument);
         const hold = placed?.hold ?? [...snapshot].reverse().find((entry) => entry.hold !== undefined)?.hold;
         const scriptHold =
           placed?.hold ?? [...snapshot].reverse().find((entry) => entry.scriptHold !== undefined)?.scriptHold;
@@ -176,7 +174,7 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
             }
             if (top.beforeNavigate && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
               const verdict = await top.beforeNavigate(parsed, document);
-              if (verdict === 'deny') recordDeparture(document);
+              if (verdict === 'deny') recordRefusedDocument(document, 'origin_mismatch');
               if (verdict !== 'allow') return { allow: false };
             }
             if (

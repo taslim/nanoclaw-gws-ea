@@ -53,14 +53,24 @@ function setupOwnedChrome() {
       owned.child.emit('exit', 0, null);
       events.emit('disconnected');
     });
+    const contextIds = ['default'];
     return {
       child: owned.child,
       debuggerPort: owned.debuggerPort,
-      browser: Object.assign(events, { isConnected: () => connected, version: () => 'fixture' }),
+      session: { send: async () => ({ browserContextIds: [...contextIds] }) },
+      browser: Object.assign(events, {
+        isConnected: () => connected,
+        version: () => 'fixture',
+        newContext: async () => {
+          contextIds.push(`guest-${contextIds.length}`);
+          return { close: async () => undefined, addInitScript: async () => undefined };
+        },
+      }),
       close,
     } as unknown as connection.ChromeConnection;
   });
   vi.spyOn(connection, 'verifyChromePolicy').mockResolvedValue();
+  vi.spyOn(connection, 'applyChromeContextPolicy').mockResolvedValue();
   const createPage = vi.spyOn(connection, 'createBackgroundPage').mockImplementation(async () => {
     const pageEvents = new EventEmitter();
     let closed = false;
@@ -1351,6 +1361,17 @@ describe('BrowserRuntime page lookup and stop disconnect notifications', () => {
     expect(replacement.isClosed()).toBe(false);
     expect(runtime.existingPageForJob('job-1')).toBe(replacement);
     runtime.setErrandPageHooks({});
+  });
+
+  it('clears a guest whose Chrome ended while the errand view was letting go', async () => {
+    keptJobs.add('errand-g');
+    const { browsers } = setupOwnedChrome();
+    await runtime.pageForErrand('errand-g', 'guest');
+    runtime.setErrandPageHooks({ onDetach: () => void browsers[0].emit('disconnected') });
+    await runtime.closeJob('errand-g');
+    runtime.setErrandPageHooks({});
+    expect(runtime.isGuestPageLost('errand-g')).toBe(false);
+    await expect(runtime.pageForErrand('errand-g', 'guest')).resolves.toBeDefined();
   });
 
   it('leaves the errand its other pages when the one to discard is already gone', async () => {

@@ -19,7 +19,8 @@ function conditions(urlPattern: string, offline: boolean) {
  * tunnel, so the limit is placed in the page's own targets.
  *
  * Chrome queues what a page sends on a limited socket and delivers it once the limit lifts, so an ended hold keeps
- * its limit until the document it was placed on has been replaced and has had time to unload.
+ * its limit until the document it was placed on has been replaced and has had time to unload. A cross-site frame's
+ * limit ends with its target, so what such a frame queued can still leave while the frame unloads.
  */
 export class SocketHold {
   private readonly sessions = new Set<CDPSession>();

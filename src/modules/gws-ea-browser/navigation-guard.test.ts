@@ -242,6 +242,21 @@ describe('LeanNavigationGuard profile-scoped site leases between operations and 
     expect(JSON.stringify(events)).not.toContain('secret-path');
   });
 
+  it('does not call a value carried in an allowed address a site mismatch', async () => {
+    const { browser, page, pause } = makeNavigationFixture({ main: { type: 'page' } }, 'https://shop.example/checkout');
+    await documentGate(browser);
+    const guard = await ensureLeanNavigationGuard(page);
+    const attempt = new BrowserDiagnosticAttempt({ jobId: 'job', requestId: 'request', action: 'browser' });
+    attempt.observe(page);
+    await guard.holdSubmissions('pay', { sites: new Set(['pay.example']), values: ['4242424242424242'] });
+    expect(await pause('main', 'https://pay.example/take?card=4242424242424242')).toBe('refused');
+    const { events } = attempt.finish();
+    expect(events).toEqual([
+      expect.objectContaining({ source: 'host_refusal', category: 'document', site: 'pay.example' }),
+    ]);
+    expect(events[0]).not.toHaveProperty('rule');
+  });
+
   it('records a document its own action refused', async () => {
     const { browser, page, pause } = makeNavigationFixture({ main: { type: 'page' } }, 'https://shop.example/sign-in');
     await documentGate(browser);

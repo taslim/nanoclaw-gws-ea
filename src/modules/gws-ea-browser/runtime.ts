@@ -994,9 +994,11 @@ export class BrowserRuntime {
       .then(() => this.errandPageHooks.onDetach?.(jobId))
       .catch(() => undefined);
     let closedGuest = false;
-    if (guest && this.guestContexts.get(jobId) === guest) {
+    const currentGuest = this.guestContexts.get(jobId);
+    // Chrome ending meanwhile leaves the same guest under a new record.
+    if (guest && currentGuest && currentGuest.context === guest.context) {
       this.guestContexts.delete(jobId);
-      await this.trackGuestDisposal(jobId, guest);
+      await this.trackGuestDisposal(jobId, currentGuest);
       closedGuest = true;
     }
     if (await this.disposeOrphanedGuestContextsForErrand(jobId)) {

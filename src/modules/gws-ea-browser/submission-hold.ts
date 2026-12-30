@@ -97,7 +97,7 @@ export function allowedSitesOf(onSite: SubmissionSite): ReadonlySet<string> {
   return onSite.sites ?? new Set(onSite.site === undefined ? [] : [onSite.site]);
 }
 
-function isAllowedSite(onSite: SubmissionSite, site: string | undefined): boolean {
+export function isAllowedSite(onSite: SubmissionSite, site: string | undefined): boolean {
   return site !== undefined && site !== '' && allowedSitesOf(onSite).has(site);
 }
 

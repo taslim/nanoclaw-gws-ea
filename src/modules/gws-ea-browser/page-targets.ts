@@ -173,7 +173,10 @@ export async function coverPageTargets(page: Page, setup: (session: CDPSession) 
   let closed = false;
   const frameSessions = new Set<CDPSession>();
   const frames = new Map<Frame, Promise<boolean>>();
-  const attach = async (frame: Frame, ended: () => void): Promise<'own' | 'shared' | 'gone' | 'uncovered'> => {
+  const attach = async (
+    frame: Frame,
+    ended: () => void,
+  ): Promise<'own' | 'shared' | 'gone' | 'missing' | 'uncovered'> => {
     for (let attempt = 0; attempt < 2; attempt++) {
       if (closed || frame.isDetached()) return 'gone';
       let frameSession: CDPSession;
@@ -182,11 +185,7 @@ export async function coverPageTargets(page: Page, setup: (session: CDPSession) 
         // eslint-disable-next-line no-catch-all/no-catch-all -- Any other attach failure is retried, then reported uncovered.
       } catch (error) {
         if (sharesTargetSession(error)) return 'shared';
-        if (error instanceof Error && error.message.includes('No target with given id found')) {
-          // Removed or moving to another process, and its event may not have arrived: a check under way looks again.
-          settings.changes++;
-          return 'gone';
-        }
+        if (error instanceof Error && error.message.includes('No target with given id found')) return 'missing';
         continue;
       }
       let live = true;
@@ -221,6 +220,8 @@ export async function coverPageTargets(page: Page, setup: (session: CDPSession) 
       if (!closed && !frame.isDetached()) void cover(frame);
     }).then((coverage) => {
       if (coverage !== 'own' && frames.get(frame) === covering) frames.delete(frame);
+      // Removed or moving to another process, and its event may not have arrived: a check under way looks again.
+      if (coverage === 'missing') settings.changes++;
       return coverage !== 'uncovered';
     });
     frames.set(frame, covering);
