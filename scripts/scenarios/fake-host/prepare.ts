@@ -462,7 +462,8 @@ try {
   const nativeCalendar = createMeetingsCalendarApi({ token: () => hostGoogleAccessToken('calendar-host') });
   const refresher = createWeekRefresher({ calendar: () => nativeCalendar });
   await refresher.refresh();
-  const { createOpenMattersPublisher } = await import('../../../src/modules/gws-ea-matters/open-view.js');
+  const { createOpenMattersPublisher, keepOpenMattersPublished } =
+    await import('../../../src/modules/gws-ea-matters/open-view.js');
   await createOpenMattersPublisher()();
   const thread = readState(path.join(output, 'fixture.json')).thread;
   let handoff: ScenarioComposition['handoff'] = chatHandoff;
@@ -538,9 +539,13 @@ try {
   );
   const { startSyntheticDelivery } = await import('./delivery.js');
   const stopDelivery = await startSyntheticDelivery(output);
+  const publishing = new AbortController();
+  const published = keepOpenMattersPublished(publishing.signal);
   try {
     await serveNativeHost(output, session, google);
   } finally {
+    publishing.abort();
+    await published;
     await refresher.stop();
     await stopDelivery();
   }
