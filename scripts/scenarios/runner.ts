@@ -252,13 +252,20 @@ const options: Options = {
   ...(kind === 'judge'
     ? { model: JUDGE_MODEL }
     : { model: runtime.inference.model, effort: runtime.inference.effort as Options['effort'] }),
-  settingSources: ['project'],
   systemPrompt:
     kind === 'judge'
       ? `You are a careful independent evaluator of an executive assistant. Return only the required JSON verdict.\n\n${judgeRubric}`
-      : { type: 'preset', preset: 'claude_code', append: addendum, snapshot: false },
+      : {
+          type: 'preset',
+          preset: 'claude_code',
+          append: runtime.documentInPrompt
+            ? `${fs.readFileSync(path.join(agent, 'CLAUDE.md'), 'utf8')}\n\n${addendum}`
+            : addendum,
+          snapshot: false,
+        },
   ...(kind === 'judge'
     ? {
+        settingSources: [],
         tools: [],
         allowedTools: [],
         disallowedTools: runtime.tools.disallowedTools,
@@ -269,8 +276,7 @@ const options: Options = {
   permissionMode: policy.permissionMode,
   allowDangerouslySkipPermissions: policy.allowDangerouslySkipPermissions,
   settings: {
-    ...(kind === 'agent' ? runtime.inference.settings : {}),
-    ...policy.settings,
+    ...(kind === 'agent' ? runtime.settings : policy.settings),
     ...(kind === 'agent' && !sessionsSealed(capabilities)
       ? {
           hooks: {
