@@ -689,7 +689,7 @@ describe('optional host browser lifecycle', () => {
     30_000,
   );
   it.skipIf(!process.env.GWS_EA_BROWSER_TEST_CHROME)(
-    'starts under the service PATH, isolates job pages, and keeps sign-in cookies but no tabs across restart',
+    'starts under the service PATH and isolates job pages',
     async () => {
       vi.stubEnv('PATH', '/usr/local/bin:/usr/bin:/bin');
       await ensureBrowserPaths(browserPaths(file));
@@ -705,8 +705,14 @@ describe('optional host browser lifecycle', () => {
       expect(firstPage.isClosed()).toBe(true);
       expect(await secondPage.evaluate('21 * 2')).toBe(42);
       expect(await runtime.pageForJob('second')).toBe(secondPage);
-
-      const first = await runtime.connection();
+    },
+    30_000,
+  );
+  it.skipIf(!process.env.GWS_EA_BROWSER_TEST_CHROME).each(['principal', 'assistant'] as const)(
+    'keeps the %s sign-in cookies but no tabs across a restart',
+    async (profile) => {
+      await ensureBrowserPaths(browserPaths(file));
+      const first = await runtime.connection(profile);
       await first.context.addCookies([
         {
           name: 'fixture-session',
@@ -720,7 +726,7 @@ describe('optional host browser lifecycle', () => {
       ]);
       await runtime.stop();
       expect(first.child.exitCode !== null || first.child.signalCode !== null).toBe(true);
-      const second = await runtime.connection();
+      const second = await runtime.connection(profile);
       expect(second.child.pid).not.toBe(first.child.pid);
       expect(await second.context.cookies('https://fixture.example')).toEqual(
         expect.arrayContaining([

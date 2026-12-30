@@ -268,8 +268,8 @@ and fills. A code sent to the principal reaches browser in main's message and
 is typed as ordinary text. The host alone reads, generates, saves and fills
 credentials; agents see opaque handles and outcomes only.
 While a filled secret is on a page, its submissions, navigations and WebSockets
-stay on the login's domain. That hold ends only when the host has seen the value
-gone or the page closed; a page that will not close takes its Chrome with it.
+stay on the login's domain. That hold ends only when the host has seen the page's
+fields clear or the page closed; a page that will not close takes its Chrome with it.
 
 Each assistant keeps its built-in store at `browser/logins.db` under its instance
 root, outside NanoClaw update snapshots and container mounts. Only passwords are

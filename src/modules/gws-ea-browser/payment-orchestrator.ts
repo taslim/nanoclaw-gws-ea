@@ -1832,6 +1832,18 @@ export async function executeProviderPaymentCommit(
     const baseline = await readPaymentBaseline(page, approvedFacts);
     const { confirmations: beforeConfirmations, progress: beforePayment } = baseline;
 
+    // Held before the commit is claimed: a wait cut short here leaves an attempt that placed nothing.
+    if (credential.kind === 'card' && activeSurface.kind === 'card_form') {
+      registeredSecrets = await registerPagePaymentSecrets(page, { pan: credential.pan });
+      activeCvc = credential.cvc;
+      releaseHold = await holdOnPaymentDestinations(
+        guard,
+        new Set(activeSurface.allowedDestinationSites),
+        registeredSecrets,
+        { cvcValue: credential.cvc },
+      );
+    }
+
     await db.transaction(async () => {
       if (
         (await hasPaymentRejection(db, issuing)) ||
@@ -1861,14 +1873,6 @@ export async function executeProviderPaymentCommit(
     if (credential.kind === 'card') {
       if (activeSurface.kind !== 'card_form') return await notPlaced('surface_changed');
       for (const site of activeSurface.allowedDestinationSites) allowedPressSites.add(site);
-      registeredSecrets = await registerPagePaymentSecrets(page, { pan: credential.pan });
-      activeCvc = credential.cvc;
-      releaseHold = await holdOnPaymentDestinations(
-        guard,
-        new Set(activeSurface.allowedDestinationSites),
-        registeredSecrets,
-        { cvcValue: credential.cvc },
-      );
       preExistingCvcNodes = [];
       checkoutFrameLoaders = new Map();
       const fillResult = await fillNativePaymentGroup(page, activeSurface, credential, context.assertActive, {

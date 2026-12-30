@@ -83,6 +83,13 @@ export function assertBrowserSecretDiagnosticsSafe(): void {
     );
 }
 
+/** The page could not be held, so no value was offered to it. */
+export class BrowserFillNotStartedError extends ActionRefusal {
+  constructor() {
+    super('forbidden', 'The host could not prepare this page for a sign-in. Take a fresh observation and try again.');
+  }
+}
+
 const unsupported = (): ActionRefusal =>
   forbidden('The sign-in controls changed or include another action. Take a fresh observation.');
 const unfit: Record<BrowserSecretField, string> = {
@@ -376,6 +383,8 @@ export async function fillBoundBrowserSecrets(
     // From the first input callback until the values are cleared, page script cannot send them to another site.
     releaseHold = await holdOnSite(guard, binding.site, secrets, () => {
       departed = true;
+    }).catch(() => {
+      throw new BrowserFillNotStartedError();
     });
     await guard.runWithPolicy(
       {

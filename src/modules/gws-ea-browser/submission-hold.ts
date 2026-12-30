@@ -4,7 +4,8 @@ import type { HeldRequest } from './document-gate.js';
 export interface SubmissionHoldGuard {
   /**
    * Refuses submissions at once. With `onSite` it also limits the page's WebSockets, so no value may reach the page
-   * before this resolves; if it rejects, nothing is held.
+   * before this resolves; if it rejects, nothing is held. Bind the fields to fill first: the limit is kept for the
+   * document this was called on, so a value put into a later one could outlive it.
    */
   holdSubmissions(authority: string, onSite?: SubmissionSite): Promise<void>;
   allowSubmissions(authority: string): void;

@@ -1852,6 +1852,72 @@ describe('payment-orchestrator', () => {
     }
   });
 
+  it('withdraws a card payment whose page could not be held, before its commit is claimed', async () => {
+    registerPaymentOrchestratorHandlers(() => makeFakeQueue());
+    const { provider } = makeExternalProvider({
+      issueCredential: vi.fn(async () => ({
+        ok: true as const,
+        credential: { kind: 'card' as const, pan: '4242424242424242', cvc: '123', expMonth: 12, expYear: 2030 },
+      })),
+    });
+    useProvider(provider);
+    const intentStore = new PaymentIntentStore(getDb());
+    const surface = sampleSurface();
+    await intentStore.claimCreating({
+      id: 'intent-unheld',
+      jobId: job.id,
+      requestId: 'req-unheld',
+      site: 'shop.example',
+      providerId: 'link',
+      instrumentKind: 'card',
+      factsJson: JSON.stringify(sampleFacts({ totalMinor: 2499 })),
+      boundsJson: '{}',
+      surfaceJson: JSON.stringify(surface),
+    });
+    await intentStore.finishCreate('intent-unheld', {
+      outcome: 'created',
+      externalRequestId: 'sr_unheld',
+      status: 'approved',
+    });
+    const navMod = await import('./navigation-guard.js');
+    const privacyMod = await import('./page-privacy.js');
+    const submitMod = await import('./payment-submit.js');
+    let stateWhenHeld: string | undefined;
+    const spies = [
+      vi.spyOn(navMod, 'ensureLeanNavigationGuard').mockResolvedValue({
+        holdSubmissions: async () => {
+          stateWhenHeld = (await intentStore.get('intent-unheld'))?.state;
+          throw new Error('A frame of this page cannot be limited');
+        },
+      } as unknown as Awaited<ReturnType<typeof navMod.ensureLeanNavigationGuard>>),
+      vi.spyOn(privacyMod, 'registerPagePaymentSecrets').mockResolvedValue(['4242424242424242']),
+      vi.spyOn(submitMod, 'settleFilledPaymentSecrets').mockResolvedValue(true),
+    ];
+    const page = {
+      url: () => 'https://shop.example/checkout',
+      isClosed: () => false,
+      frames: () => [],
+      on: () => undefined,
+      once: () => undefined,
+    } as unknown as Parameters<typeof executeProviderPaymentCommit>[1];
+    try {
+      await expect(
+        executeProviderPaymentCommit(makeContext('req-unheld'), page, (await intentStore.get('intent-unheld'))!, {
+          verifyCheckout: async () => ({
+            ok: true,
+            press: { evaluate: async () => true, dispose: async () => undefined } as never,
+            surface,
+            digest: {} as never,
+          }),
+        }),
+      ).rejects.toThrow('cannot be limited');
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+    expect(stateWhenHeld).toBe('issuing');
+    expect((await intentStore.get('intent-unheld'))?.state).toBe('aborted');
+  });
+
   it('notifies the principal when withdrawing a settled browser hold approval card fails or throws', async () => {
     const approvalsLifecycle = await import('../approvals/lifecycle.js');
     const withdrawSpy = vi

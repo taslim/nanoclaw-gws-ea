@@ -12,6 +12,7 @@ import type { Page } from 'playwright-core';
 import {
   readVaultSiteInfo,
   bindBrowserSecretFields,
+  BrowserFillNotStartedError,
   BrowserOriginMismatchError,
   executeFillSecret,
   fillBoundBrowserSecrets,
@@ -355,6 +356,18 @@ it.each([
   expect(f.context.runtime.discardPage).toHaveBeenCalledExactlyOnceWith('job', f.page);
   expect(f.allowSubmissions).toHaveBeenCalledTimes(gone ? 1 : 0);
   expect(await pageFieldHoldsHostSecret(f.page)).toBe(!gone);
+});
+
+it('offers no value to a page that could not be held', async () => {
+  const f = fixture();
+  const binding = await bindBrowserSecretFields(f.page, [{ field: 'password', target: f.target }], f.submit, f.site);
+  const guard = await navigation.ensureLeanNavigationGuard(f.page);
+  vi.spyOn(guard, 'holdSubmissions').mockRejectedValue(new Error('Not limited'));
+  await expect(fillBoundBrowserSecrets(f.context, binding, async () => [SECRET])).rejects.toBeInstanceOf(
+    BrowserFillNotStartedError,
+  );
+  expect(f.nativeFill).not.toHaveBeenCalled();
+  expect(await pageFieldHoldsHostSecret(f.page)).toBe(false);
 });
 
 it('discards a page whose script puts the value back while another field is cleared', async () => {

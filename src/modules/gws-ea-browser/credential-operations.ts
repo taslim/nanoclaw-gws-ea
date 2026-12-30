@@ -1750,7 +1750,6 @@ async function enterCode(
   const before = await readSite(page, group);
   await context.assertActive();
   assertBrowserSecretDiagnosticsSafe();
-  registerPageSecret(page, code);
   // Once the code is in the page the site may have taken it: only its late response can settle the signup.
   const unknownAfterCode = (proof: CredentialEvidence): Promise<Outcome> =>
     interruptedOutcome(attempts, attempt, proof, () =>
@@ -1760,6 +1759,7 @@ async function enterCode(
   let releaseOnSite: (() => void) | undefined;
   try {
     releaseOnSite = await holdOnSite(await ensureLeanNavigationGuard(page), group.site, [code]);
+    registerPageSecret(page, code);
     await bindPageSecretDocuments(page, code);
     const filled = await fillNativeCredentialGroup(group.frame, group.native, [code], context.assertActive);
     // Nothing reached the page: the answer stays for the next verify.

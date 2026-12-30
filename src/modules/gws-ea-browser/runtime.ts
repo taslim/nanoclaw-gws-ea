@@ -30,6 +30,8 @@ import { ErrandTabManager } from './windows.js';
 export const CHROME_IDLE_GRACE_MS = 15 * 60_000;
 const CDP_PROBE_TIMEOUT_MS = 2_000;
 const GUEST_SHUTDOWN_WAIT_MS = 2_500;
+/** Outlasts one bounded page close. */
+const DISCARD_WAIT_MS = 7_500;
 const GUEST_CONTEXT_LIST_TIMEOUT_MS = 10_000;
 const PERSISTENT_PROFILES: readonly PersistentIdentityContext[] = ['principal', 'assistant'];
 
@@ -1021,7 +1023,7 @@ export class BrowserRuntime {
    */
   async discardPage(jobId: string, page: Page): Promise<void> {
     const browser = page.context().browser();
-    await this.closeJob(jobId).catch(() => undefined);
+    await waitBestEffort(this.closeJob(jobId), DISCARD_WAIT_MS);
     if (page.isClosed()) return;
     const attached = PERSISTENT_PROFILES.map((profile) => this.slots[profile].attached).find(
       (connection) => connection?.browser === browser,

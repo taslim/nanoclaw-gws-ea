@@ -24,6 +24,7 @@ import {
   fillBoundBrowserSecrets,
   resolveErrandIdentityContext,
   withCredentialPageGuard,
+  BrowserFillNotStartedError,
   BrowserOriginMismatchError,
   type BrowserSecretFillResult,
   discardSecretPage,
@@ -526,7 +527,7 @@ async function finishSignIn(
     try {
       filled = await fillBoundBrowserSecrets(context, binding, async () => [reply.value]);
     } catch (error) {
-      await finishMailWait(key);
+      if (!(error instanceof BrowserFillNotStartedError)) await finishMailWait(key);
       throw error;
     }
     if (filled.status === 'submitted' || filled.status === 'cleared_after_submit') {

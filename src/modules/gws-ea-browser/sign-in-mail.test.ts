@@ -38,7 +38,12 @@ import {
   takeSignupVerification,
   validateSignInCode,
 } from './sign-in-mail.js';
-import { bindBrowserSecretFields, fillBoundBrowserSecrets, type BoundBrowserSecretFields } from './fill.js';
+import {
+  bindBrowserSecretFields,
+  BrowserFillNotStartedError,
+  fillBoundBrowserSecrets,
+  type BoundBrowserSecretFields,
+} from './fill.js';
 import { observePage, type PinnedBrowserRef } from './observe.js';
 import { pageHasSecret, pageSecretHooks } from './page-privacy.js';
 import type { BrowserExecutionContext } from './actions.js';
@@ -400,6 +405,16 @@ it('keeps a code until a step names its field, then fills it', async () => {
   receive('Code 642981', { to: ALIAS });
   await interpret();
   expect(await executeSignInCode(f.context, {})).toEqual({ status: 'code_field_needed' });
+  expect(await executeSignInCode(f.context, finish)).toEqual({ status: 'code_filled' });
+});
+
+it('keeps the code when the page could not be held for it', async () => {
+  const f = fixture();
+  await started(f);
+  receive('Code 642981', { to: ALIAS });
+  await interpret();
+  vi.mocked(fillBoundBrowserSecrets).mockRejectedValueOnce(new BrowserFillNotStartedError());
+  await expect(executeSignInCode(f.context, finish)).rejects.toBeInstanceOf(BrowserFillNotStartedError);
   expect(await executeSignInCode(f.context, finish)).toEqual({ status: 'code_filled' });
 });
 

@@ -216,7 +216,15 @@ export async function coverPageTargets(page: Page, setup: (session: CDPSession) 
     frames.set(frame, covering);
     return covering;
   };
-  const covered = async (): Promise<boolean> => (await Promise.all(page.frames().map(cover))).every(Boolean);
+  const covered = async (): Promise<boolean> => {
+    const checked = new Set<Frame>();
+    // A frame can attach while the others are being checked.
+    for (let fresh = page.frames(); fresh.length; fresh = page.frames().filter((frame) => !checked.has(frame))) {
+      for (const frame of fresh) checked.add(frame);
+      if (!(await Promise.all(fresh.map(cover))).every(Boolean)) return false;
+    }
+    return true;
+  };
   const coverChanged = (frame: Frame): void => {
     void cover(frame);
   };
