@@ -7,6 +7,7 @@ import type { BrowserIdentityContext } from './errands.js';
 import { SiteLeaseStore } from './leases.js';
 import { ensurePageTargets, pageTargetId, pageTargetsReady } from './page-targets.js';
 import {
+  allowedSitesOf,
   createPlacedHold,
   headerTexts,
   holdRefusesDocument,
@@ -210,7 +211,7 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
       submissionHolds.set(authority, onSite ? createPlacedHold(onSite) : undefined);
       if (!onSite) return;
       try {
-        await sockets.place(authority, onSite.sites ?? new Set(onSite.site === undefined ? [] : [onSite.site]));
+        await sockets.place(authority, allowedSitesOf(onSite));
       } catch (error) {
         submissionHolds.delete(authority);
         throw error;

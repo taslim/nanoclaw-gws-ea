@@ -1371,7 +1371,6 @@ describe('BrowserRuntime page lookup and stop disconnect notifications', () => {
       await shortRuntime.closeJob('job-2');
       expect(shortRuntime.state().profiles.principal.state).toBe('running');
 
-      // With no further errand, the injected idleGraceMs timer stops Chrome cleanly.
       await vi.waitFor(() => {
         expect(shortRuntime.state().profiles.principal.state).toBe('stopped');
       });

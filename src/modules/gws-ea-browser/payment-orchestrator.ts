@@ -784,19 +784,17 @@ export async function cleanErrandPaymentDom(
   runtime?: Pick<BrowserExecutionContext['runtime'], 'existingPageForJob' | 'existingPagesForErrand' | 'discardPage'>,
 ): Promise<boolean> {
   const activeRuntime = runtime ?? orchestratorQueue?.()?.runtime;
-  const pages = activeRuntime?.existingPagesForErrand
+  if (!activeRuntime) return true;
+  const pages = activeRuntime.existingPagesForErrand
     ? activeRuntime.existingPagesForErrand(errandId)
     : (() => {
-        const single = activeRuntime?.existingPageForJob?.(errandId);
+        const single = activeRuntime.existingPageForJob?.(errandId);
         return single ? [single] : [];
       })();
   let allClean = true;
   for (const page of pages) {
     if (page.isClosed()) continue;
-    const ok = await cleanErrandPaymentDomOnPage(
-      page,
-      async () => activeRuntime !== undefined && (await discardSecretPage(activeRuntime, errandId, page)),
-    );
+    const ok = await cleanErrandPaymentDomOnPage(page, () => discardSecretPage(activeRuntime, errandId, page));
     if (!ok) allClean = false;
   }
   return allClean;

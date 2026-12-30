@@ -1080,7 +1080,7 @@ describe('quiet job windows', () => {
     const attaching = windows.attachPopup('errand-refused-concurrent', popup);
     await firstCloseStarted;
 
-    // Popup is already tracked before closeRefusedPopup finishes.
+    // Popup is already tracked before its close finishes.
     expect(windows.allPagesForErrand('errand-refused-concurrent')).toEqual([mainPage, popup]);
 
     // Concurrent closeJob finds the popup while the initial close is still pending.

@@ -225,7 +225,6 @@ describe('dedicated Chrome profile and launch', () => {
     const workers = path.join(paths.profileDir, 'Default', 'Service Worker');
     await mkdir(path.join(workers, 'Database'), { recursive: true });
     await writeFile(path.join(workers, 'Database', 'CURRENT'), 'MANIFEST-000001');
-    // Session files would reopen their tabs before the gate exists.
     const sessions = path.join(paths.profileDir, 'Default', 'Sessions');
     await mkdir(sessions);
     await writeFile(path.join(sessions, 'Tabs_13400000000000000'), 'tabs');

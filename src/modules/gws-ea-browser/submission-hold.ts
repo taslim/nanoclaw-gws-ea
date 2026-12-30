@@ -91,10 +91,12 @@ function carriesHoldSecret(read: readonly string[], hold: PlacedHold): boolean {
   return cvcPattern ? read.some((text) => cvcPattern.test(text)) : false;
 }
 
+export function allowedSitesOf(onSite: SubmissionSite): ReadonlySet<string> {
+  return onSite.sites ?? new Set(onSite.site === undefined ? [] : [onSite.site]);
+}
+
 function isAllowedSite(onSite: SubmissionSite, site: string | undefined): boolean {
-  if (!site) return false;
-  if (onSite.sites) return onSite.sites.has(site);
-  return site === onSite.site;
+  return site !== undefined && site !== '' && allowedSitesOf(onSite).has(site);
 }
 
 /** Extracts header names, values, and `name: value` pairs so header-name leaks and structured CVC headers are inspected. */

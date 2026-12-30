@@ -25,13 +25,12 @@ import {
 import type { BrowserIdentityContext, PersistentIdentityContext } from './errands.js';
 import { ensurePrivateDirectory, legacyBrowserPaths, profileBrowserPaths, type BrowserPaths } from './paths.js';
 import { startPublicBrowserProxy, type PublicBrowserProxy } from './proxy.js';
-import { ErrandTabManager } from './windows.js';
+import { ErrandTabManager, PAGE_CLOSE_TIMEOUT_MS } from './windows.js';
 
 export const CHROME_IDLE_GRACE_MS = 15 * 60_000;
 const CDP_PROBE_TIMEOUT_MS = 2_000;
 const GUEST_SHUTDOWN_WAIT_MS = 2_500;
-/** Outlasts one bounded page close. */
-const DISCARD_WAIT_MS = 7_500;
+const DISCARD_WAIT_MS = PAGE_CLOSE_TIMEOUT_MS + 2_500;
 const GUEST_CONTEXT_LIST_TIMEOUT_MS = 10_000;
 const PERSISTENT_PROFILES: readonly PersistentIdentityContext[] = ['principal', 'assistant'];
 

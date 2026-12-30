@@ -10,6 +10,7 @@ import {
   type BrowserDiagnosticEvent,
 } from './diagnostics.js';
 import { getDb } from '../../db/connection.js';
+import { canonicalTimestamp } from '../../gws-ea/validation.js';
 import type { MailboxSession } from '../../mailbox/types.js';
 import { withExistingMailboxSession } from '../../session-manager.js';
 import { errandSource, hasBrowserAccess } from './access.js';
@@ -128,11 +129,6 @@ function runtimeVersion(value: unknown): string | undefined {
     ? value
     : undefined;
 }
-function instant(value: unknown): string | undefined {
-  if (typeof value !== 'string' || value.length !== 24) return undefined;
-  const at = Date.parse(value);
-  return Number.isFinite(at) && new Date(at).toISOString() === value ? value : undefined;
-}
 function diagnosticSite(value: unknown): string | undefined {
   return typeof value === 'string' &&
     value.length <= 253 &&
@@ -220,7 +216,7 @@ function diagnosticMetadata(raw: unknown, request: EvidenceRequest, job: Evidenc
     return undefined;
   const playwright = runtimeVersion(runtime?.playwright);
   const chrome = runtimeVersion(runtime?.chrome);
-  const chromeStartedAt = instant(runtime?.chrome_started_at);
+  const chromeStartedAt = canonicalTimestamp(runtime?.chrome_started_at);
   return {
     schema_version: 1,
     job_id: job.id,

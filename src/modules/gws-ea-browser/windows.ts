@@ -7,7 +7,7 @@ import { hasLeanSubmissionHold, hasLeanSubmissionHoldSync } from './navigation-g
 import { pageHostnameIsPrivate, sanitizeBrowserUrl } from './page-privacy.js';
 import { pageTargetId } from './page-targets.js';
 
-const PAGE_CLOSE_TIMEOUT_MS = 5_000;
+export const PAGE_CLOSE_TIMEOUT_MS = 5_000;
 export const MAX_TABS_PER_ERRAND = 8;
 
 export interface ErrandTabInfo {
