@@ -648,7 +648,7 @@ it('links an open matter on chat_reach_out so external-chat sees the matter on t
     `Open matter keys: ${matter.id}.`,
   );
   expect(rows.find((row) => row.id.startsWith('chat-outreach-'))?.content.text).toContain(
-    `From main for matter ${matter.id}:`,
+    `From main for matter ${matter.id} (context and goals, not wording to send):`,
   );
   const tell = getDeliveryAction('chat_tell_main');
   if (!tell) throw new Error('chat_tell_main is not registered');

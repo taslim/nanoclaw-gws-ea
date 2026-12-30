@@ -85,7 +85,7 @@ import { inboundDbPath } from '../../mailbox/sqlite/paths.js';
 import { registerReconcileEnqueue } from '../../reconcile-feeds.js';
 import { requestWake } from '../../request-wake.js';
 import { resolveSystemSession, resolveSession, sessionDir, writeSessionMessage } from '../../session-manager.js';
-import { formatLocalTime } from '../../timezone.js';
+import { formatLocalStamp, formatLocalTime } from '../../timezone.js';
 import type { Session } from '../../types.js';
 import '../permissions/index.js';
 import { upsertUserDm } from '../permissions/db/user-dms.js';
@@ -96,6 +96,8 @@ import {
   bindVerifiedPrincipalUser,
   recordExternalEmailAgentGroupId,
 } from '../gws-ea-profile/db.js';
+import { GOOGLE_GRANT_FILE_ENV } from '../gws-ea-google/grant.js';
+import { addPerson, forgetPerson } from '../gws-ea-people/db.js';
 import { addPrivateValue } from '../gws-ea-privacy/db.js';
 import '../gws-ea-preferences/index.js';
 import { ensureInbox, ensurePrincipalConversation, INBOX_PLATFORM_ID } from '../gws-ea-inbox/index.js';
@@ -112,6 +114,7 @@ import {
   recordThreadAddresses,
   recordThreadMessage,
   releaseThread,
+  setThreadAccount,
   threadAccount,
   threadAddresses,
   threadPlacement,
@@ -370,6 +373,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   registerReconcileEnqueue(null);
   await closeDb();
   dataDir.path = TEST_DIR;
@@ -415,7 +419,8 @@ describe('email_handoff', () => {
     // document holds that) is repeated here.
     expect(row.content.text).toBe(
       `From main: a new conversation with ${REMY} and ${PRINCIPAL} (the principal's) — nothing has been sent yet.\n` +
-        "main's words:\n" +
+        `No earlier email from you to ${REMY} is on record.\n` +
+        "main's notes to you (context and goals, not wording to send):\n" +
         'Pat forwarded Remy’s lunch invitation and said to reply: yes to Thursday, and ask where.',
     );
     // No mail waits in a new thread, so the handoff starts the short settle window so rapid corrections coalesce.
@@ -429,7 +434,7 @@ describe('email_handoff', () => {
   });
 
   it('coalesces a rapid follow-up handoff into the same settle window and notes prior contact and unanswered outbound sends', async () => {
-    // Prior released thread with Remy so a new thread to Remy gets the met-before signal.
+    // Prior released thread with Remy so a new thread to Remy is told as someone already written to.
     const prior = await createThread('g-prior', now(), 'mail-prior');
     await placeThread(prior.threadKey, 'nowhere');
     await releaseThread(prior.threadKey);
@@ -440,17 +445,17 @@ describe('email_handoff', () => {
     );
 
     const first = await handoff(
-      { people: [REMY], message: 'Offer noon Friday.', matter: 'nowhere' },
+      { people: [REMY], apart_from: ['mail-prior'], message: 'Offer noon Friday.', matter: 'nowhere' },
       undefined,
       'act-first',
     );
     const key = keyOf(first);
     const session = await requireThreadSession(key);
     expect(rows(session)[0].content.text).toContain(
-      `You have emailed ${REMY} in an earlier thread, so they already know who you are — skip the cold introduction.`,
+      `Your last email on a thread with ${REMY} went out on ${formatLocalStamp(new Date(), 'America/New_York').slice(0, 10)}, under a minute ago.`,
     );
 
-    // An incoming-only released thread (assistant never replied) does not suppress the cold introduction.
+    // An incoming-only released thread (assistant never replied) is no email from the assistant.
     const inboundOnly = await createThread('g-inbound-only', now(), 'mail-inbound-only');
     await placeThread(inboundOnly.threadKey, 'nowhere');
     await releaseThread(inboundOnly.threadKey);
@@ -461,13 +466,18 @@ describe('email_handoff', () => {
     );
     const janeKey = keyOf(
       await handoff(
-        { people: [JANE], message: 'Introduce yourself to Jane.', matter: 'nowhere' },
+        {
+          people: [JANE],
+          apart_from: ['mail-inbound-only'],
+          message: 'Introduce yourself to Jane.',
+          matter: 'nowhere',
+        },
         undefined,
         'act-jane',
       ),
     );
     const janeSession = await requireThreadSession(janeKey);
-    expect(rows(janeSession)[0].content.text).not.toContain('skip the cold introduction');
+    expect(rows(janeSession)[0].content.text).toContain(`No earlier email from you to ${JANE} is on record.`);
 
     // Rapid correction joins the first handoff's settle window instead of firing a second email.
     await handoff({ thread_key: key, message: 'Actually make it 12:30 Friday.' }, undefined, 'act-second');
@@ -487,7 +497,12 @@ describe('email_handoff', () => {
       await handoff({ people: [REMY], message: 'Find 30 minutes with Remy next week.', matter: 'nowhere' }),
     );
     const second = keyOf(
-      await handoff({ people: [REMY], message: 'Ask Remy for the signed lease.', matter: 'nowhere' }),
+      await handoff({
+        people: [REMY],
+        apart_from: [first],
+        message: 'Ask Remy for the signed lease.',
+        matter: 'nowhere',
+      }),
     );
     expect(first).not.toBe(second);
 
@@ -507,6 +522,157 @@ describe('email_handoff', () => {
     expect(secondTexts).not.toMatch(/30 minutes|mornings/u);
   });
 
+  describe('with someone it already has a thread with', () => {
+    const DAY_MS = 24 * 60 * 60_000;
+    const ago = (days: number): string => new Date(Date.now() - days * DAY_MS).toISOString();
+    const ask = (fields: Record<string, unknown> = {}) =>
+      handoff({ people: [JANE], message: 'Ask about May rates.', matter: 'nowhere', ...fields });
+
+    /** A thread Jane is on whose latest mail came `days` ago. */
+    async function thread(id: string, days: number, origin: 'sent' | 'received' = 'sent'): Promise<string> {
+      const { threadKey } = await createThread(`g-${id}`, ago(days), `mail-${id}`);
+      await recordThreadAddresses(threadKey, [JANE], 'message', ago(days));
+      await recordThreadMessage({ threadKey, side: 'outside', gmailMessageId: `gm-${id}`, origin }, ago(days));
+      return threadKey;
+    }
+    function shown(frame: ResponseFrame): Record<string, unknown>[] {
+      if (frame.ok) return [];
+      return (frame.error.metadata?.threads ?? []) as Record<string, unknown>[];
+    }
+    const keys = (frame: ResponseFrame) => shown(frame).map((entry) => entry.thread_key);
+
+    it('shows main the thread before asking for a matter, and starts a new one once main sets it apart', async () => {
+      const key = await thread('rates', 14);
+      const matter = (await openMatter({ title: 'Remy’s garden party', openLoop: 'Rates.', links: [] })).matter;
+      await placeInMatter(matter.id, [{ kind: 'thread', reference: key }]);
+      await closeMatter({ id: matter.id, outcome: 'Parked until spring.' });
+      const gmail = new FakeGmailThreads();
+      gmail.put('g-rates', { id: 'gm-rates', from: JUNO, at: ago(14), subject: 'May stays', sent: true });
+      vi.spyOn(hostSources().gmail, 'getThread').mockImplementation((id) => gmail.getThread(id));
+
+      const refused = await ask({ matter: undefined });
+      expect(refusal(refused)).toMatch(/already have email with someone named here.*thread_key.*apart_from/su);
+      expect(shown(refused)).toEqual([
+        expect.objectContaining({
+          thread_key: key,
+          people: [JANE],
+          sits_in: 'no open matter',
+          matter: `${matter.id} "Remy’s garden party", closed`,
+          now: expect.stringContaining('May stays'),
+        }),
+      ]);
+      expect(await count('gws_ea_threads')).toBe(1);
+
+      expect(keyOf(await ask({ apart_from: [key] }))).not.toBe(key);
+    });
+
+    it('continues a closed matter’s thread by its key, which stays in no matter', async () => {
+      const key = await thread('closed', 14);
+      const matter = (await openMatter({ title: 'Lodge', openLoop: 'Rates.', links: [] })).matter;
+      await placeInMatter(matter.id, [{ kind: 'thread', reference: key }]);
+      await closeMatter({ id: matter.id, outcome: 'Parked.' });
+
+      expect(keyOf(await handoff({ thread_key: key, message: 'Pat is ready to look at August.' }))).toBe(key);
+      expect(await threadPlacement(key)).toEqual({ placement: 'nowhere', released: true });
+    });
+
+    it('leaves an old thread out unless an open matter still holds it', async () => {
+      const old = await thread('old', 90);
+      expect((await ask()).ok).toBe(true);
+      await getDb().run('DELETE FROM gws_ea_threads WHERE thread_key <> ?', old);
+      const matter = (await openMatter({ title: 'Lodge', openLoop: 'Rates.', links: [] })).matter;
+      await placeInMatter(matter.id, [{ kind: 'thread', reference: old }]);
+      expect(keys(await ask())).toEqual([old]);
+    });
+
+    it('counts a thread whose first email has not gone out yet, and mail still waiting for main to place', async () => {
+      const first = keyOf(await ask());
+      const waiting = await thread('waiting', 1, 'received');
+      const again = await ask();
+      expect(keys(again)).toEqual([first, waiting]);
+      expect(shown(again)[0].now).toContain('nothing sent yet');
+      expect(shown(again)[1].sits_in).toContain('not placed yet');
+      expect(keyOf(await handoff({ thread_key: waiting, message: 'Answer her.', matter: 'nowhere' }))).toBe(waiting);
+    });
+
+    it('names the latest three, and asks again when a newer thread has come meanwhile', async () => {
+      for (const [id, days] of [
+        ['a', 40],
+        ['b', 30],
+        ['c', 20],
+        ['d', 10],
+      ] as const)
+        await thread(id, days);
+      const seen = keys(await ask());
+      expect(seen).toEqual(['mail-d', 'mail-c', 'mail-b']);
+      expect(keys(await ask({ apart_from: seen.slice(1) }))).toEqual(seen);
+      await thread('e', 0, 'received');
+      expect(keys(await ask({ apart_from: seen }))).toEqual(['mail-e', 'mail-d', 'mail-c']);
+      expect((await ask({ apart_from: ['mail-e', ...seen] })).ok).toBe(true);
+    });
+
+    it('lets only one of two handoffs to the same person made at once start a thread', async () => {
+      const elsewhere = (await resolveSession('ag-main', null, 'system:close', 'per-thread')).session;
+      const fields = { people: [JANE], message: 'Ask about May rates.', matter: 'nowhere' };
+      const frames = await Promise.all([
+        request(main, 'email_handoff', fields),
+        request(elsewhere, 'email_handoff', fields),
+      ]);
+      const [started] = frames.filter((frame) => frame.ok);
+      expect(frames.flatMap(keys)).toEqual([keyOf(started)]);
+      expect(await count('gws_ea_threads')).toBe(1);
+    });
+
+    it('leaves out someone the principal had forgotten, whom a later copy brought back', async () => {
+      vi.stubEnv(
+        GOOGLE_GRANT_FILE_ENV,
+        path.join(fs.mkdtempSync(path.join(TEST_DIR, 'secrets-')), 'google-grant.json'),
+      );
+      const dana = await addPerson({
+        name: 'Dana',
+        level: 'known',
+        source: 'principal',
+        basis: 'Told.',
+        identity: `email:${STRANGER}`,
+        identitySource: 'principal',
+      });
+      await forgetPerson({ id: dana.id });
+      const key = await thread('copied', 2, 'received');
+      await recordThreadAddresses(key, [STRANGER], 'message', now());
+      expect(shown(await ask())[0].people).toEqual([JANE]);
+    });
+
+    it('ignores someone only mentioned in it, and the principal, who is on many', async () => {
+      const { threadKey } = await createThread('g-mention', now(), 'mail-mention');
+      await recordThreadAddresses(threadKey, [JANE], 'written', now());
+      await recordThreadAddresses(threadKey, [REMY, PRINCIPAL], 'message', now());
+      await recordThreadMessage({ threadKey, side: 'outside', gmailMessageId: 'gm-mention' }, now());
+      expect((await ask({ people: [JANE, PRINCIPAL] })).ok).toBe(true);
+    });
+
+    it('keeps the correspondence out of the message the host logs', async () => {
+      const key = await thread('private', 3);
+      await setThreadAccount(key, 'Jane is moving house.', now());
+      const frame = await ask();
+      expect(JSON.stringify(shown(frame))).toContain('Jane is moving house.');
+      expect(refusal(frame)).not.toMatch(/jane|mail-private|moving/iu);
+    });
+
+    it('replays a handoff already made without asking about threads that came after it', async () => {
+      const request = { people: [JANE], message: 'Ask about May rates.', matter: 'nowhere' };
+      const key = keyOf(await handoff(request, undefined, 'act-replayed'));
+      await thread('later', 0);
+      dropAnswer(main, 'act-replayed');
+      expect(keyOf(await handoff(request, undefined, 'act-replayed'))).toBe(key);
+    });
+
+    it('refuses apart_from that names no thread key, or beside a thread_key', async () => {
+      const key = await thread('one', 3);
+      expect(refusal(await ask({ apart_from: ['Jane'] }))).toMatch(/apart_from must list/u);
+      expect(refusal(await handoff({ thread_key: key, apart_from: [key], message: 'Hi.' }))).toMatch(/not both/u);
+    });
+  });
+
   it('lands a handoff naming a thread main was told of in the session that thread already has', async () => {
     const { key, session } = await inboundThread('g-coffee', JANE);
 
@@ -514,7 +680,9 @@ describe('email_handoff', () => {
 
     expect(data(frame).thread_key).toBe(key);
     expect(await externalEmailSessions()).toBe(1);
-    expect(texts(session)).toEqual(['From main, about this conversation:\nPat is glad to meet Jane; offer next week.']);
+    expect(texts(session)).toEqual([
+      'From main, about this conversation (context and goals, not wording to send):\nPat is glad to meet Jane; offer next week.',
+    ]);
     // Nothing waits in the thread's session, so main's handoff starts the settle window.
     expect(rows(session)[0]).toMatchObject({ platform_id: INBOX_PLATFORM_ID, thread_id: key });
     expect(rows(session)[0].process_after).not.toBeNull();
@@ -557,7 +725,7 @@ describe('email_handoff', () => {
       cc: [REMY],
     });
     expect(texts(session)).toEqual([
-      `You may now write to ${REMY} here.\nFrom main, about this conversation:\nPat wants Remy on this one too.`,
+      `You may now write to ${REMY} here.\nFrom main, about this conversation (context and goals, not wording to send):\nPat wants Remy on this one too.`,
     ]);
   });
 
@@ -643,8 +811,9 @@ describe('email_handoff', () => {
     expect(attachments.map((file) => file.name)).toEqual(['agenda.pdf', 'notes.txt']);
     expect(rows(session)[0].content.text).toBe(
       `From main: a new conversation with ${REMY} — nothing has been sent yet.\n` +
+        `No earlier email from you to ${REMY} is on record.\n` +
         'You may send agenda.pdf and notes.txt in it.\n' +
-        "main's words:\nSend Remy the agenda and notes.",
+        "main's notes to you (context and goals, not wording to send):\nSend Remy the agenda and notes.",
     );
     for (const [name, bytes] of [
       ['agenda.pdf', agenda],
@@ -949,7 +1118,9 @@ describe('email_handoff and placement', () => {
     const { matter } = await openMatter({ title: 'Lunch with Remy', openLoop: 'Pat owes Remy lunch.', links: [] });
 
     const alone = keyOf(await handoff({ people: [REMY], message: 'Thank Remy for the book.', matter: 'nowhere' }));
-    const kept = keyOf(await handoff({ people: [REMY], message: 'Find a lunch slot.', matter: matter.id }));
+    const kept = keyOf(
+      await handoff({ people: [REMY], apart_from: [alone], message: 'Find a lunch slot.', matter: matter.id }),
+    );
 
     expect(await threadPlacement(alone)).toEqual({ placement: 'nowhere', released: true });
     expect(await threadPlacement(kept)).toEqual({ placement: 'matter', released: true });

@@ -6,7 +6,7 @@ import { withExistingMailboxSession, writeSessionMessage } from '../../session-m
 import { formatLocalStamp } from '../../timezone.js';
 import type { MessagingGroup, Session } from '../../types.js';
 import { untrustedLine } from '../gws-ea-inbox/untrusted.js';
-import { previouslyContactedAddresses } from '../gws-ea-inbox/thread-map.js';
+import { lastSentWith } from '../gws-ea-inbox/thread-map.js';
 import { isDuplicateNote } from '../gws-ea-profile/main-note.js';
 import { getChat } from './db.js';
 import { chatMatterIds, getChatCalendar } from './handoffs.js';
@@ -49,7 +49,7 @@ async function membersMetByEmail(members: readonly ChatMember[]): Promise<Set<st
   }
   const allEmails = [...new Set([...byMember.values()].flat())];
   if (allEmails.length === 0) return new Set();
-  const contacted = new Set(await previouslyContactedAddresses(allEmails));
+  const contacted = await lastSentWith(allEmails);
   const met = new Set<string>();
   for (const [key, emails] of byMember) {
     if (emails.some((address) => contacted.has(address))) met.add(key);

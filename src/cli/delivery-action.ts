@@ -63,6 +63,8 @@ export class ActionRefusal extends Error {
   constructor(
     readonly code: Extract<ErrorCode, 'invalid-args' | 'forbidden' | 'claimed_email_not_sent'>,
     message: string,
+    /** What only the asking agent may read, since the host logs the message. */
+    readonly metadata?: Readonly<Record<string, unknown>>,
   ) {
     super(message);
     this.name = 'ActionRefusal';
@@ -113,7 +115,8 @@ export type DeferredActionAnswer = (
 
 function errorFrame(requestId: string, error: unknown): ResponseFrame {
   if (error instanceof ActionRefusal) {
-    return { id: requestId, ok: false, error: { code: error.code, message: error.message } };
+    const { code, message, metadata } = error;
+    return { id: requestId, ok: false, error: { code, message, ...(metadata && { metadata }) } };
   }
   const reason = error instanceof Error ? error.message : String(error);
   return { id: requestId, ok: false, error: { code: 'handler-error', message: `The host could not do it: ${reason}` } };

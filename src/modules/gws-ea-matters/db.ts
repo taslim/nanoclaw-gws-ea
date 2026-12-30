@@ -484,6 +484,21 @@ export async function openMatterOfThread(
   return first === undefined ? undefined : { matterId: first.matter_id, threads: rows.map((row) => row.reference) };
 }
 
+/** The open matter the thread sits in, or the last closed one it sat in. */
+export async function latestMatterOfThread(
+  threadKey: string,
+): Promise<{ readonly id: string; readonly title: string; readonly open: boolean } | undefined> {
+  const row = await getDb().get<{ id: string; title: string; matter_open: number }>(
+    `SELECT matter.id, matter.title, link.matter_open
+       FROM gws_ea_matter_links link
+       JOIN gws_ea_matters matter ON matter.id = link.matter_id
+      WHERE link.kind = 'thread' AND link.reference = ?
+      ORDER BY link.matter_open DESC, matter.closed_at DESC, matter.id LIMIT 1`,
+    threadKey,
+  );
+  return row && { id: row.id, title: row.title, open: row.matter_open === 1 };
+}
+
 export async function listClosedMatters(): Promise<ClosedMatterSummary[]> {
   return getDb().all<ClosedMatterSummary>(
     `SELECT id, title, outcome, parent_id, closed_at FROM gws_ea_matters

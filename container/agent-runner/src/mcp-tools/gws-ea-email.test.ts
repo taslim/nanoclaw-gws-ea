@@ -68,6 +68,10 @@ function text(result: { readonly content: readonly unknown[] }): string {
 }
 
 describe('the email tools', () => {
+  it('lets main name the threads a new one is apart from, which the host may require', () => {
+    expect(emailHandoff.tool.inputSchema.properties).toHaveProperty('apart_from');
+  });
+
   it('keeps sign-in replies typed and quiet without marking them as sent mail', async () => {
     expect(signInReply.tool.inputSchema.required).toEqual(['kind']);
     expect(signInReply.tool.inputSchema.properties).toMatchObject({ kind: { enum: ['code', 'link', 'unavailable'] } });
@@ -93,6 +97,7 @@ describe('the email tools', () => {
         'email_handoff',
         {
           people: ['remy@acme.example'],
+          apart_from: ['mail-inbound-1'],
           message: 'Tell Remy the renewal call is being set with Juno.',
           matter: 'm-1a2b3c4d5e6f',
         },

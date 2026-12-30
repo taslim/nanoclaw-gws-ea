@@ -18,8 +18,8 @@ import {
   findThreadFor,
   getThread,
   insertPendingSend,
+  lastSentWith,
   placeThread,
-  previouslyContactedAddresses,
   recordRefusal,
   recordSent,
   recordThreadAddresses,
@@ -365,7 +365,7 @@ describe('the send ledger', () => {
     expect(await visibleMessageIds(threadKey, 'outside')).toEqual([]);
   });
 
-  it('identifies previously contacted addresses only when an outbound email was sent while they were on a released thread', async () => {
+  it('dates the last email sent on a thread with each address, whatever became of its thread, and nobody only mentioned, heard from or added since', async () => {
     const exchanged = await createThread('g-old', AT, 'mail-old');
     await placeThread(exchanged.threadKey, 'nowhere');
     await releaseThread(exchanged.threadKey);
@@ -401,7 +401,7 @@ describe('the send ledger', () => {
     await recordThreadAddresses(unsent.threadKey, ['unsent@example.test'], 'main', AT);
 
     expect(
-      await previouslyContactedAddresses(
+      await lastSentWith(
         [
           'Remy@Example.test',
           'mentioned@example.test',
@@ -412,8 +412,13 @@ describe('the send ledger', () => {
         ],
         'mail-current',
       ),
-    ).toEqual(['remy@example.test']);
-    expect(await previouslyContactedAddresses(['remy@example.test'], exchanged.threadKey)).toEqual([]);
+    ).toEqual(
+      new Map([
+        ['remy@example.test', AT],
+        ['unplaced@example.test', AT],
+      ]),
+    );
+    expect(await lastSentWith(['remy@example.test'], exchanged.threadKey)).toEqual(new Map());
   });
 
   it('tracks when the latest outside message on a thread is an unanswered outbound send, even if a reply arrives before recordSent finishes', async () => {
