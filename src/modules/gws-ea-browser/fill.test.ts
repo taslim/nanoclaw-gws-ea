@@ -147,7 +147,7 @@ function fixture(origin = 'https://www.shop.example') {
   } as unknown as BrowserExecutionContext;
   const allowSubmissions = vi.fn(() => undefined);
   vi.spyOn(navigation, 'ensureLeanNavigationGuard').mockResolvedValue({
-    holdSubmissions: () => undefined,
+    holdSubmissions: async () => undefined,
     allowSubmissions,
     hasSubmissionHold: () => false,
     setTakeoverActive: () => undefined,

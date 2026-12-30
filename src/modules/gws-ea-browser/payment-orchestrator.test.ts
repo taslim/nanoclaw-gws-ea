@@ -1710,7 +1710,7 @@ describe('payment-orchestrator', () => {
     const lptSpy = vi.spyOn(submitMod, 'injectSteeringToken').mockResolvedValue({ status: 'exchanged' });
     const settleSecretsSpy = vi.spyOn(submitMod, 'settleFilledPaymentSecrets').mockResolvedValue(true);
     const secretsSpy = vi.spyOn(privacyMod, 'registerPagePaymentSecrets').mockResolvedValue(['lpt_test_123']);
-    const holdSpy = vi.spyOn(holdMod, 'holdOnPaymentDestinations').mockReturnValue(() => undefined);
+    const holdSpy = vi.spyOn(holdMod, 'holdOnPaymentDestinations').mockResolvedValue(() => undefined);
     const settleActionSpy = vi.spyOn(settlingMod, 'settleAfterAction').mockImplementation((async (
       _p: unknown,
       action: () => Promise<unknown>,

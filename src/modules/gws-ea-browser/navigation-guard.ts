@@ -16,6 +16,7 @@ import {
   type SubmissionHoldGuard,
   type SubmissionSite,
 } from './submission-hold.js';
+import { SocketHold } from './socket-hold.js';
 
 /** The registrable domain an address belongs to, or undefined for anything other than HTTP(S). */
 export function registrableSite(raw: string): string | undefined {
@@ -62,6 +63,7 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
 
   const stack: LeanNavigationPolicy[] = [];
   const submissionHolds = new Map<string, PlacedHold | undefined>();
+  const sockets = new SocketHold(page);
   let leaseContext: ErrandLeaseContext | undefined;
   let admittedSite: string | undefined;
   let takeoverActive = false;
@@ -204,11 +206,19 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
   page.once('close', dispose);
 
   const guard: LeanNavigationGuard = {
-    holdSubmissions(authority: string, onSite?: SubmissionSite): void {
+    async holdSubmissions(authority: string, onSite?: SubmissionSite): Promise<void> {
       submissionHolds.set(authority, onSite ? createPlacedHold(onSite) : undefined);
+      if (!onSite) return;
+      try {
+        await sockets.place(authority, onSite.sites ?? new Set(onSite.site === undefined ? [] : [onSite.site]));
+      } catch (error) {
+        submissionHolds.delete(authority);
+        throw error;
+      }
     },
     allowSubmissions(authority: string): void {
       submissionHolds.delete(authority);
+      sockets.release(authority);
     },
     hasSubmissionHold(): boolean {
       return submissionHolds.size > 0 || stack.some((entry) => entry.hold !== undefined);

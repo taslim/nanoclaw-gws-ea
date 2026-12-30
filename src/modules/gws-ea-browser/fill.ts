@@ -374,7 +374,7 @@ export async function fillBoundBrowserSecrets(
     }
     const secrets = values.filter((_value, index) => fields[index].field !== 'username');
     // From the first input callback until the values are cleared, page script cannot send them to another site.
-    releaseHold = holdOnSite(guard, binding.site, secrets, () => {
+    releaseHold = await holdOnSite(guard, binding.site, secrets, () => {
       departed = true;
     });
     await guard.runWithPolicy(

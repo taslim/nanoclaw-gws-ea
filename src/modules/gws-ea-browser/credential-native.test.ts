@@ -1004,13 +1004,25 @@ describe.skipIf(!chromePath)('native authorized signup and password change', { t
     }, 30_000);
   });
 
+  it('records a signup as never sent when the page cannot be limited to its site', async () => {
+    await page.goto(`${SITE}/native-signup`);
+    const guard = await ensureLeanNavigationGuard(page);
+    vi.spyOn(guard, 'holdSubmissions').mockRejectedValue(new Error('A frame of this page cannot be limited'));
+    const authority = await signupAuthority();
+    expect(
+      await executeCredentialForm(context(), { authority: authority.id, ...(await refs(SIGNUP)) }, { attempts }),
+    ).toEqual({ status: 'refused', reason: 'form_changed' });
+    expect(await attempts.get(authority.id)).toMatchObject({ phase: 'rejected' });
+    expect(await page.locator('input[name=password]').inputValue()).toBe('');
+  });
+
   it('releases only its own uninserted hold whether or not another authority is held', async () => {
     for (const [index, otherHeld] of [false, true].entries()) {
       if (index > 0) await freshPage();
       posts.length = 0;
       await page.goto(`${SITE}/native-signup`);
       const guard = await ensureLeanNavigationGuard(page);
-      if (otherHeld) guard.holdSubmissions('other-authority');
+      if (otherHeld) await guard.holdSubmissions('other-authority');
       const authority = await signupAuthority();
       let changed = false;
       const active = context();

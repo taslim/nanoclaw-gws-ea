@@ -2,7 +2,11 @@ import { randomUUID } from 'node:crypto';
 import type { HeldRequest } from './document-gate.js';
 
 export interface SubmissionHoldGuard {
-  holdSubmissions(authority: string, onSite?: SubmissionSite): void;
+  /**
+   * Refuses submissions at once. With `onSite` it also limits the page's WebSockets, so no value may reach the page
+   * before this resolves; if it rejects, nothing is held.
+   */
+  holdSubmissions(authority: string, onSite?: SubmissionSite): Promise<void>;
   allowSubmissions(authority: string): void;
 }
 
@@ -108,16 +112,17 @@ export function carriesSecret(url: URL, values: readonly string[]): boolean {
 
 /**
  * Holds `guard`'s page to `site` from before `values` reach it until the returned release: no document but a GET
- * leaves the site and no request carries a value to another site, whatever any other hold allows meanwhile.
+ * leaves the site, no request carries a value to another site and no WebSocket reaches one, whatever any other hold
+ * allows meanwhile.
  */
-export function holdOnSite(
+export async function holdOnSite(
   guard: SubmissionHoldGuard,
   site: string,
   values: readonly string[],
   departed?: () => void,
-): () => void {
+): Promise<() => void> {
   const authority = `on-site:${randomUUID()}`;
-  guard.holdSubmissions(authority, { site, values, ...(departed ? { departed } : {}) });
+  await guard.holdSubmissions(authority, { site, values, ...(departed ? { departed } : {}) });
   return () => guard.allowSubmissions(authority);
 }
 
@@ -126,14 +131,14 @@ export function holdOnSite(
  * non-GET bodies to `allowedSites`, are refused unconditionally in any URL or header (even to allowed sites), and
  * secret-free merchant form submissions outside `allowedSites` remain allowed when their full body is verified clean.
  */
-export function holdOnPaymentDestinations(
+export async function holdOnPaymentDestinations(
   guard: SubmissionHoldGuard,
   allowedSites: ReadonlySet<string>,
   values: readonly string[],
   options: { readonly cvcValue?: string; readonly departed?: () => void } = {},
-): () => void {
+): Promise<() => void> {
   const authority = `payment-dest:${randomUUID()}`;
-  guard.holdSubmissions(authority, {
+  await guard.holdSubmissions(authority, {
     sites: allowedSites,
     values,
     allowSecretFreeDocuments: true,

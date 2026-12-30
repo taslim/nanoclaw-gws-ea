@@ -712,7 +712,11 @@ in its field, and browser presses the site's own Next; a password is filled,
 submitted and cleared in one host step. While a host-filled password is on the
 page, its submission, the page's non-GET requests and its navigations must stay
 on that domain, or the host answers `origin_mismatch`; it also cancels native
-GET submissions. Sign-in hosted on another registrable domain, such as an
+GET submissions. WebSockets to other domains stay offline from the fill until the
+page loads its next document. The limits end only once the host has seen the
+value gone from the page. If it cannot confirm that, it closes the page, and
+quits Chrome when the page does not close; the next errand starts it again with
+its sign-ins. Sign-in hosted on another registrable domain, such as an
 identity provider's own, is refused. Sign-in does not depend on a catalog of
 website login URLs or on form markup. The host keeps the values out of agent
 observations; the intended site's JavaScript receives them.

@@ -1777,7 +1777,7 @@ export async function executeProviderPaymentCommit(
           credential = retry.credential;
         }
         registeredSecrets = await registerPagePaymentSecrets(page, { lpt: credential.token });
-        releaseHold = holdOnPaymentDestinations(guard, STRIPE_LPT_SITES, registeredSecrets);
+        releaseHold = await holdOnPaymentDestinations(guard, STRIPE_LPT_SITES, registeredSecrets);
         let cleared = false;
         try {
           await assertIssuingActive();
@@ -1863,7 +1863,7 @@ export async function executeProviderPaymentCommit(
       for (const site of activeSurface.allowedDestinationSites) allowedPressSites.add(site);
       registeredSecrets = await registerPagePaymentSecrets(page, { pan: credential.pan });
       activeCvc = credential.cvc;
-      releaseHold = holdOnPaymentDestinations(
+      releaseHold = await holdOnPaymentDestinations(
         guard,
         new Set(activeSurface.allowedDestinationSites),
         registeredSecrets,

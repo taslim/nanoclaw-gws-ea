@@ -975,7 +975,7 @@ it('bounds a real watch check with its own provenance and keeps late work quaran
     }),
   } as unknown as Page;
   const guardSpy = vi.spyOn(navigationGuard, 'ensureLeanNavigationGuard').mockResolvedValue({
-    holdSubmissions: () => undefined,
+    holdSubmissions: async () => undefined,
     allowSubmissions: () => undefined,
     hasSubmissionHold: () => false,
     setTakeoverActive: () => undefined,

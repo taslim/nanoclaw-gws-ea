@@ -64,11 +64,13 @@ function makeNavigationFixture(targets: Record<string, TargetSpec>, initialUrl: 
   let currentUrl = initialUrl;
   const pageEvents = new EventEmitter();
   const mainFrame = { isDetached: () => false };
+  const socketLimit = { fails: false };
   const pageSession = {
     on: () => undefined,
     once: () => undefined,
     detach: async () => undefined,
     send: async (method: string) => {
+      if (method === 'Network.emulateNetworkConditionsByRule' && socketLimit.fails) throw new Error('Not limited');
       if (method === 'Target.getTargetInfo') return { targetInfo: { targetId: 'main' } };
       if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
       return {};
@@ -119,6 +121,7 @@ function makeNavigationFixture(targets: Record<string, TargetSpec>, initialUrl: 
     browser,
     page,
     pause,
+    socketLimit,
     setUrl(next: string) {
       currentUrl = next;
     },
@@ -224,7 +227,7 @@ describe('LeanNavigationGuard profile-scoped site leases between operations and 
     const guard = await ensureLeanNavigationGuard(page);
     const attempt = new BrowserDiagnosticAttempt({ jobId: 'job', requestId: 'request', action: 'browser' });
     attempt.observe(page);
-    guard.holdSubmissions('fill', { site: 'shop.example', values: ['correct horse'] });
+    await guard.holdSubmissions('fill', { site: 'shop.example', values: ['correct horse'] });
     expect(await pause('main', 'https://collector.test-other.example/take?next=secret-path', 'POST')).toBe('refused');
     const { events } = attempt.finish();
     expect(events).toEqual([
@@ -237,5 +240,20 @@ describe('LeanNavigationGuard profile-scoped site leases between operations and 
       }),
     ]);
     expect(JSON.stringify(events)).not.toContain('secret-path');
+  });
+
+  it('keeps an earlier hold and drops the new one when its sockets cannot be limited', async () => {
+    const { browser, page, pause, socketLimit } = makeNavigationFixture(
+      { main: { type: 'page' } },
+      'https://shop.example/sign-in',
+    );
+    await documentGate(browser);
+    const guard = await ensureLeanNavigationGuard(page);
+    guard.setTakeoverActive(true);
+    await guard.holdSubmissions('first', { site: 'shop.example', values: ['correct horse'] });
+    socketLimit.fails = true;
+    await expect(guard.holdSubmissions('second', { site: 'pay.example', values: ['other'] })).rejects.toThrow();
+    expect(await pause('main', 'https://shop.example/sign-in', 'POST')).toBe('continued');
+    expect(await pause('main', 'https://pay.example/take', 'POST')).toBe('refused');
   });
 });

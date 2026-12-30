@@ -124,7 +124,7 @@ const refused = (reason: string, cause?: BrowserStopCause): Outcome => ({
 const credentialHeldPages = new Map<string, Page>();
 
 async function holdCredentialSubmissions(page: Page, authority: string): Promise<void> {
-  (await ensureLeanNavigationGuard(page)).holdSubmissions(authority);
+  await (await ensureLeanNavigationGuard(page)).holdSubmissions(authority);
   credentialHeldPages.set(authority, page);
   page.once('close', () => {
     if (credentialHeldPages.get(authority) === page) credentialHeldPages.delete(authority);
@@ -1454,7 +1454,11 @@ async function disclosingStep(
   let releaseOnSite: (() => void) | undefined;
   page.on('framenavigated', navigation);
   try {
-    releaseOnSite = holdOnSite(await ensureLeanNavigationGuard(page), group.site, secrets);
+    releaseOnSite = await holdOnSite(await ensureLeanNavigationGuard(page), group.site, secrets).catch(() => undefined);
+    if (!releaseOnSite) {
+      await rejectExposed(attempts, saved.id, evidence('none', 'not_inserted', 'none'));
+      return refused('form_changed');
+    }
     for (const secret of secrets) {
       registerPageSecret(page, secret);
       await bindPageSecretDocuments(page, secret);
@@ -1755,7 +1759,7 @@ async function enterCode(
   let inserted = false;
   let releaseOnSite: (() => void) | undefined;
   try {
-    releaseOnSite = holdOnSite(await ensureLeanNavigationGuard(page), group.site, [code]);
+    releaseOnSite = await holdOnSite(await ensureLeanNavigationGuard(page), group.site, [code]);
     await bindPageSecretDocuments(page, code);
     const filled = await fillNativeCredentialGroup(group.frame, group.native, [code], context.assertActive);
     // Nothing reached the page: the answer stays for the next verify.
