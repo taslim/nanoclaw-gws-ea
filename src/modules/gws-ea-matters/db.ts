@@ -467,6 +467,31 @@ export async function listOpenMatterLinks(): Promise<OpenMatterLink[]> {
   );
 }
 
+const RELATED_SHOWN = 5;
+
+/**
+ * Other open matters linking a person, chat or memory file this one links, most recently changed first. Its own
+ * project and the project's other strands share those by design, so they are left out.
+ */
+export async function openMattersSharing(id: string): Promise<{ readonly id: string; readonly title: string }[]> {
+  const rows = await getDb().all<{ id: string; title: string; updated_at: string }>(
+    `SELECT DISTINCT other.id, other.title, other.updated_at
+       FROM gws_ea_matters mine
+       JOIN gws_ea_matter_links link ON link.matter_id = mine.id AND link.kind IN ('person', 'chat', 'memory')
+       JOIN gws_ea_matter_links shared
+         ON shared.kind = link.kind AND shared.reference = link.reference
+        AND shared.matter_open = 1 AND shared.matter_id <> mine.id
+       JOIN gws_ea_matters other ON other.id = shared.matter_id
+      WHERE mine.id = ?
+        AND (mine.parent_id IS NULL
+          OR (other.id <> mine.parent_id AND COALESCE(other.parent_id, '') <> mine.parent_id))
+      ORDER BY other.updated_at DESC, other.id
+      LIMIT ${RELATED_SHOWN}`,
+    id,
+  );
+  return rows.map(({ id: other, title }) => ({ id: other, title }));
+}
+
 /** With that matter's threads in the order they were placed, this one among them; undefined while it sits in none. */
 export async function openMatterOfThread(
   threadKey: string,

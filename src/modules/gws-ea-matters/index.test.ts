@@ -122,6 +122,24 @@ afterEach(async () => {
 });
 
 describe('GWS-EA matters ncl resource', () => {
+  it('names the open matters a new one shares a person, chat or memory file with, outside its own project', async () => {
+    const opening = (title: string, args: Record<string, unknown> = {}) =>
+      run('matters-open', { title, open_loop: 'Waiting.', look: '2026-10-14T09:00', ...args });
+    const trip = (await data<Placed>(opening('Lake lodge', { person: remy }))).matter.id;
+    const dinner = await opening('Dinner', { memory: 'memory/dinner.md' });
+    expect(dinner).toMatchObject({ ok: true, data: { also_open: [] } });
+    expect(dinner.ok && dinner.human).not.toContain('already open');
+
+    const again = await opening('Lodge pricing', { person: remy });
+    expect(again.ok && again.data).toHaveProperty('also_open', [{ id: trip, title: 'Lake lodge' }]);
+    expect(again.ok && again.human).toContain(`already open with the same person, chat or memory file: ${trip}`);
+
+    const strand = await data<Placed & { also_open: { id: string }[] }>(
+      opening('Rates', { person: remy, parent: trip }),
+    );
+    expect(strand.also_open.map(({ id }) => id)).not.toContain(trip);
+  });
+
   it('links the same chat to two matters through native place, and unlinks only the named matter', async () => {
     await createMessagingGroup({
       id: 'mg-trip',

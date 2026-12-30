@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { runnerCapabilities } from '../config.js';
 import { WEEK_VIEW_HOOK_COMMAND } from '../week-view/hook.js';
+import { OPEN_MATTERS_HOOK_COMMAND } from '../week-view/matters-hook.js';
 
 import {
   allowsBuiltinTool,
@@ -67,6 +68,8 @@ export const claudeRuntimeContract: ProviderRuntimeContract = {
 registerProviderContract(provider, claudeRuntimeContract);
 
 const HARDENED_PRE_COMPACT_COMMAND = 'bun --config=/dev/null --no-env-file /app/src/compact-instructions.ts';
+/** Separate commands, because Claude Code limits each hook's output on its own. */
+const MAIN_CONTEXT_HOOK_COMMANDS = [WEEK_VIEW_HOOK_COMMAND, OPEN_MATTERS_HOOK_COMMAND] as const;
 const TRUSTED_SHARED_SKILLS_ROOT = '/app/skills';
 
 /** Top-level `~/.claude` entries Claude Code loads as instructions, hooks, plugins, or agents. */
@@ -150,9 +153,9 @@ export function updateMemorySessionHook(
   if (!Array.isArray(sessionStart)) throw new Error(`${filePath} hooks.SessionStart must be an array`);
 
   const memoryCommands = new Set([...allHardenedForms(hook.command), ...hook.legacyCommands]);
-  const weekViewCommands = new Set(allHardenedForms(WEEK_VIEW_HOOK_COMMAND));
+  const mainContextCommands = new Set(MAIN_CONTEXT_HOOK_COMMANDS.flatMap(allHardenedForms));
   const nextSessionStart = sessionStart
-    .map((entry) => removeMemoryCommands(entry, new Set([...memoryCommands, ...weekViewCommands])))
+    .map((entry) => removeMemoryCommands(entry, new Set([...memoryCommands, ...mainContextCommands])))
     .filter((entry) => entry !== undefined);
   // A registration with no sources keeps memory off: the hook is only removed.
   if (hook.sources.length > 0) {
@@ -166,12 +169,12 @@ export function updateMemorySessionHook(
   const promptSubmit = hooks.UserPromptSubmit ?? [];
   if (!Array.isArray(promptSubmit)) throw new Error(`${filePath} hooks.UserPromptSubmit must be an array`);
   const nextPromptSubmit = promptSubmit
-    .map((entry) => removeMemoryCommands(entry, weekViewCommands))
+    .map((entry) => removeMemoryCommands(entry, mainContextCommands))
     .filter((entry) => entry !== undefined);
   if (mainContext) {
-    const command = { type: 'command', command: WEEK_VIEW_HOOK_COMMAND, timeout: 10 };
-    nextSessionStart.push({ matcher: 'startup|resume|clear|compact', hooks: [command] });
-    nextPromptSubmit.push({ hooks: [command] });
+    const commands = MAIN_CONTEXT_HOOK_COMMANDS.map((command) => ({ type: 'command', command, timeout: 10 }));
+    nextSessionStart.push({ matcher: 'startup|resume|clear|compact', hooks: commands });
+    nextPromptSubmit.push({ hooks: commands });
   }
   if (nextPromptSubmit.length) hooks.UserPromptSubmit = nextPromptSubmit;
   else delete hooks.UserPromptSubmit;
@@ -232,12 +235,16 @@ function writeTrustedRestrictedSettings(
     PreCompact: [{ hooks: [{ type: 'command', command: HARDENED_PRE_COMPACT_COMMAND }] }],
   };
   if (mainContext) {
-    // Harden the week-view hook on the shell-free path so a leftover workspace
+    // Harden the main-context hooks on the shell-free path so a leftover workspace
     // bunfig.toml or .env cannot inject into hook execution. (Unrestricted main
     // takes the branch above and keeps the canonical command verbatim.)
-    const command = { type: 'command' as const, command: hardenBunHookCommand(WEEK_VIEW_HOOK_COMMAND), timeout: 10 };
-    sessionStart.push({ matcher: 'startup|resume|clear|compact', hooks: [command] });
-    hooks.UserPromptSubmit = [{ hooks: [command] }];
+    const commands = MAIN_CONTEXT_HOOK_COMMANDS.map((command) => ({
+      type: 'command' as const,
+      command: hardenBunHookCommand(command),
+      timeout: 10,
+    }));
+    sessionStart.push({ matcher: 'startup|resume|clear|compact', hooks: commands });
+    hooks.UserPromptSubmit = [{ hooks: commands }];
   }
   if (sessionStart.length > 0) hooks.SessionStart = sessionStart;
   const settings = {

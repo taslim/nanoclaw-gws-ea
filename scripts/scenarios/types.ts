@@ -103,6 +103,7 @@ export interface ScenarioComposition {
     readonly threadId?: string | null;
   };
   readonly weekViewFile?: string;
+  readonly openMattersFile?: string;
   /** The model, effort and speed the materialized container.json gives the runner. */
   readonly inference: RuntimeInferenceInput;
   readonly db: string;

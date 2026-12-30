@@ -128,9 +128,10 @@ interface Policy {
 
 const POLICY: Policy = {
   readers: {
-    // `ncl matters` help and answers, and the notes of matters' looks and daily sync.
+    // `ncl matters` help and answers, its open list, and the notes of matters' looks and daily sync.
     'gws-ea-matters/index.ts': 'main',
     'gws-ea-matters/looks.ts': 'main',
+    'gws-ea-matters/open-view.ts': 'main',
     'gws-ea-matters/sync.ts': 'main',
     'gws-ea-matters/tool-matter.ts': 'main',
     // The answers of main's calendar tools.
