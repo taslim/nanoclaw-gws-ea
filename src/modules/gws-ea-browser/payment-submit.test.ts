@@ -703,6 +703,27 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
     }
   }, 30_000);
 
+  it('discards a page that stops answering during its clean-up', async () => {
+    const silent = new Promise<never>(() => undefined);
+    const session = {
+      send: (method: string) =>
+        method === 'Page.getFrameTree'
+          ? Promise.resolve({ frameTree: { frame: { id: 'main', loaderId: 'one', url: 'https://merchant.example/' } } })
+          : silent,
+      detach: () => silent,
+    };
+    const main = { isDetached: () => false };
+    const page = {
+      isClosed: () => false,
+      frames: () => [main],
+      mainFrame: () => main,
+      context: () => ({ newCDPSession: async () => session }),
+    } as unknown as Page;
+    const discard = vi.fn(async () => true);
+    expect(await settleFilledPaymentSecrets(page, undefined, [TEST_CARD.pan], discard)).toBe(true);
+    expect(discard).toHaveBeenCalledOnce();
+  }, 10_000);
+
   it('sweeps CVC copies in first-party merchant contenteditable elements while preserving unrelated confirmation inputs after navigation', async () => {
     fixture.serve(
       'https://analytics.thirdparty.example/widget',

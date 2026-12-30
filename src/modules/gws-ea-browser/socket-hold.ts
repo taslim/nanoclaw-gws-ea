@@ -3,6 +3,12 @@ import type { CDPSession, Page } from 'playwright-core';
 import { bounded, coverPageTargets, pageTargetsReady } from './page-targets.js';
 
 type Sites = ReadonlySet<string>;
+interface Hold {
+  readonly sites: Sites;
+  readonly document: number;
+}
+/** Chrome says nothing when a replaced document's scripts, frames and workers have ended. */
+const UNLOAD_WAIT_MS = 2_000;
 
 function conditions(urlPattern: string, offline: boolean) {
   return { urlPattern, offline, latency: 0, downloadThroughput: -1, uploadThroughput: -1 };
@@ -13,12 +19,12 @@ function conditions(urlPattern: string, offline: boolean) {
  * tunnel, so the limit is placed in the page's own targets.
  *
  * Chrome queues what a page sends on a limited socket and delivers it once the limit lifts, so an ended hold keeps
- * its limit until the document it was placed on is replaced.
+ * its limit until the document it was placed on has been replaced and has had time to unload.
  */
 export class SocketHold {
   private readonly sessions = new Set<CDPSession>();
-  private readonly active = new Map<string, { readonly sites: Sites; readonly document: number }>();
-  private lingering: Sites[] = [];
+  private readonly active = new Map<string, Hold>();
+  private readonly ended = new Set<Hold>();
   private document = 0;
   private covering: Promise<void> | undefined;
 
@@ -46,8 +52,15 @@ export class SocketHold {
     const hold = this.active.get(authority);
     if (!hold) return;
     this.active.delete(authority);
-    if (hold.document === this.document) this.lingering.push(hold.sites);
-    else this.refresh();
+    this.ended.add(hold);
+    if (hold.document !== this.document) this.liftAfterUnload([hold]);
+  }
+
+  private liftAfterUnload(holds: readonly Hold[]): void {
+    setTimeout(() => {
+      for (const hold of holds) this.ended.delete(hold);
+      this.refresh();
+    }, UNLOAD_WAIT_MS).unref();
   }
 
   private async cover(session: CDPSession): Promise<void> {
@@ -56,8 +69,7 @@ export class SocketHold {
       session.on('Page.frameNavigated', ({ frame }) => {
         if (frame.parentId) return;
         this.document++;
-        this.lingering = [];
-        this.refresh();
+        this.liftAfterUnload([...this.ended]);
       });
       await bounded(session.send('Page.enable'));
     }
@@ -72,7 +84,7 @@ export class SocketHold {
   }
 
   private limit(session: CDPSession): Promise<unknown> {
-    const [first, ...rest] = [...[...this.active.values()].map(({ sites }) => sites), ...this.lingering];
+    const [first, ...rest] = [...this.active.values(), ...this.ended].map(({ sites }) => sites);
     const allowed = first ? [...first].filter((site) => rest.every((sites) => sites.has(site))) : [];
     return bounded(
       session.send('Network.emulateNetworkConditionsByRule', {

@@ -732,7 +732,10 @@ describe('optional host browser lifecycle', () => {
       expect(await second.context.cookies('https://fixture.example')).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ name: 'fixture-session', value: 'saved-sign-in', secure: true, httpOnly: true }),
-          expect.objectContaining({ name: 'until-closed', value: 'session-only', expires: -1 }),
+          // Elsewhere Chrome drops these as soon as its last window closes, restart or not.
+          ...(process.platform === 'darwin'
+            ? [expect.objectContaining({ name: 'until-closed', value: 'session-only', expires: -1 })]
+            : []),
         ]),
       );
       expect(second.context.pages()).toEqual([]);

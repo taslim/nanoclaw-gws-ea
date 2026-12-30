@@ -18,6 +18,7 @@ import { testLoginStore } from './testing/login-store.js';
 const chromePath = process.env.GWS_EA_BROWSER_TEST_CHROME;
 const SECRET = 'correct horse battery';
 const PAGE = `<body><iframe src="https://widget.example/frame"></iframe><script>
+  addEventListener('pagehide', () => { const until = performance.now() + 300; while (performance.now() < until); });
   const opened = {};
   globalThis.dial = (name, url) => new Promise((resolve) => {
     const socket = new WebSocket(url);
@@ -134,43 +135,47 @@ describe.skipIf(!chromePath)('WebSockets of a page holding a secret', () => {
   const navigate = (url: string): Promise<unknown> =>
     guard.runWithPolicy({ leasedSite: 'shop.example', beforeNavigate: async () => 'allow' }, () => page.goto(url));
 
-  it('keeps every socket of the page on its site until its document is replaced', async () => {
-    await run(`dial('tracker', 'wss://tracker.example/')`);
-    await run(`dial('own', 'wss://live.shop.example/')`);
-    await run(`workerDial('wss://tracker.example/')`);
-    await run(`dial('tracker', 'wss://tracker.example/')`, widget());
+  it.each(['shop.example', 'elsewhere.example'])(
+    'keeps every socket of the page on its site until it has been replaced by %s and is gone',
+    async (next) => {
+      await run(`dial('tracker', 'wss://tracker.example/')`);
+      await run(`dial('own', 'wss://live.shop.example/')`);
+      await run(`workerDial('wss://tracker.example/')`);
+      await run(`dial('tracker', 'wss://tracker.example/')`, widget());
 
-    const release = await holdOnSite(guard, 'shop.example', [SECRET]);
-    await run(`say('tracker', 'page ${SECRET}')`);
-    await run(`workerSay('worker ${SECRET}')`);
-    await run(`say('tracker', 'frame ${SECRET}')`, widget());
-    await run(`say('own', 'own')`);
-    expect(await run(`dial('late', 'wss://other.example/')`)).toBe('refused');
-    expect(await run(`dial('late', 'wss://notshop.example/')`)).toBe('refused');
-    expect(await run(`dial('late', 'wss://other.example/')`, widget())).toBe('refused');
-    expect(await run(`dial('apex', 'wss://shop.example/')`)).toBe('open');
-    expect(await run(`fetch('https://widget.example/ping').then((response) => response.text())`)).toBe('pong');
-    await settle();
-    expect(heard).toEqual(['live.shop.example own']);
+      const release = await holdOnSite(guard, 'shop.example', [SECRET]);
+      await run(`say('tracker', 'page ${SECRET}')`);
+      await run(`workerSay('worker ${SECRET}')`);
+      await run(`say('tracker', 'frame ${SECRET}')`, widget());
+      await run(`say('own', 'own')`);
+      expect(await run(`dial('late', 'wss://other.example/')`)).toBe('refused');
+      expect(await run(`dial('late', 'wss://notshop.example/')`)).toBe('refused');
+      expect(await run(`dial('late', 'wss://other.example/')`, widget())).toBe('refused');
+      expect(await run(`dial('apex', 'wss://shop.example/')`)).toBe('open');
+      expect(await run(`fetch('https://widget.example/ping').then((response) => response.text())`)).toBe('pong');
+      await settle();
+      expect(heard).toEqual(['live.shop.example own']);
 
-    release();
-    await run(`history.pushState({}, '', '/account')`);
-    await settle();
-    expect(await run(`dial('late', 'wss://other.example/')`)).toBe('refused');
+      release();
+      await run(`history.pushState({}, '', '/account')`);
+      await settle();
+      expect(await run(`dial('late', 'wss://other.example/')`)).toBe('refused');
 
-    await navigate('https://shop.example/home');
-    expect(await run(`dial('chat', 'wss://chat.example/')`)).toBe('open');
-    await run(`say('chat', 'hello')`);
-    await settle();
-    expect(heard).toEqual(['live.shop.example own', 'chat.example hello']);
-  }, 30_000);
+      await navigate(`https://${next}/home`);
+      await expect.poll(() => run(`dial('chat', 'wss://chat.example/')`), { timeout: 10_000 }).toBe('open');
+      await run(`say('chat', 'hello')`);
+      await settle();
+      expect(heard).toEqual(['live.shop.example own', 'chat.example hello']);
+    },
+    30_000,
+  );
 
-  it('lifts at once when the held document is already gone', async () => {
+  it('lifts once a document replaced during the hold is gone', async () => {
     const release = await holdOnSite(guard, 'shop.example', [SECRET]);
     await navigate('https://shop.example/home');
     expect(await run(`dial('chat', 'wss://chat.example/')`)).toBe('refused');
     release();
-    await expect.poll(() => run(`dial('chat', 'wss://chat.example/')`)).toBe('open');
+    await expect.poll(() => run(`dial('chat', 'wss://chat.example/')`), { timeout: 10_000 }).toBe('open');
   }, 30_000);
 
   it('allows a socket only where every hold on the document allows it', async () => {

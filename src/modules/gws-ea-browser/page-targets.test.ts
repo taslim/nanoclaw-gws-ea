@@ -114,6 +114,41 @@ it('is not ready while a frame it already checked is covered again in a new proc
   await expect(checking).resolves.toBe(true);
 });
 
+it('sets up the new process of a frame that moved while its old one was still being set up', async () => {
+  const main = {} as Frame;
+  const moving = { isDetached: () => false } as unknown as Frame;
+  const opened: EventEmitter[] = [];
+  const page: Page = Object.assign(new EventEmitter(), {
+    frames: () => [main, moving],
+    mainFrame: () => main,
+    context: () => ({
+      newCDPSession: async (target: unknown) => {
+        const session = Object.assign(new EventEmitter(), {
+          send: async () => ({ targetInfo: { targetId: 'page' } }),
+          detach: async () => undefined,
+        });
+        if (target === moving) opened.push(session);
+        return session;
+      },
+    }),
+  }) as unknown as Page;
+  const firstSetup = deferred();
+  const setUp = new Set<unknown>();
+  const covering = coverPageTargets(page, async (session) => {
+    if ((session as unknown) === opened[0]) await firstSetup.promise;
+    setUp.add(session);
+  });
+  await expect.poll(() => opened.length).toBe(1);
+  (page as unknown as EventEmitter).emit('framenavigated', moving);
+  const checking = pageTargetsReady(page);
+  opened[0].emit('close');
+  firstSetup.resolve();
+  await covering;
+  await expect(checking).resolves.toBe(true);
+  expect(opened).toHaveLength(2);
+  expect(setUp).toContain(opened[1]);
+});
+
 it('gives up on a page that answers neither its setup nor the detach', async () => {
   vi.useFakeTimers();
   const silent = new Promise<never>(() => undefined);

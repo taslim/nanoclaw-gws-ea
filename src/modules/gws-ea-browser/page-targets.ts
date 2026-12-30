@@ -150,12 +150,8 @@ export async function openTargetSessions(
     else if (index === 0 || !(sharesTargetSession(attempt.reason) || leaveOut(frame))) failed = true;
   });
   if (!failed) return sessions;
-  await detachSessions(sessions);
+  for (const session of sessions.values()) void session.detach().catch(() => undefined);
   return undefined;
-}
-
-async function detachSessions(sessions: ReadonlyMap<Frame, CDPSession>): Promise<void> {
-  await Promise.all([...sessions.values()].map((session) => session.detach().catch(() => undefined)));
 }
 
 /**
@@ -205,10 +201,9 @@ export async function coverPageTargets(page: Page, setup: (session: CDPSession) 
         ready = true;
         return 'own';
       }
-      const lost = !live || closed;
+      // A session lost here may mean the frame moved to another process, so ask again rather than take it as gone.
       frameSessions.delete(frameSession);
       void frameSession.detach().catch(() => undefined);
-      if (lost) return 'gone';
     }
     return closed || frame.isDetached() ? 'gone' : 'uncovered';
   };

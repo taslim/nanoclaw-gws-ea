@@ -153,7 +153,7 @@ async function collectFrameTargets(
     }),
   );
   if (liveFrameFailed) {
-    await Promise.all([...sessions.values()].map((session) => session.detach().catch(() => undefined)));
+    for (const session of sessions.values()) void session.detach().catch(() => undefined);
     return undefined;
   }
   const seen = new Set<string>();
@@ -168,13 +168,12 @@ async function collectFrameTargets(
   return { sessions, frames };
 }
 
-async function releaseAndDetachSessions(sessions: Map<Frame, CDPSession>, objectGroup: string): Promise<void> {
-  await Promise.all(
-    [...sessions.values()].map((session) =>
-      session.send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => undefined),
-    ),
-  );
-  await Promise.all([...sessions.values()].map((session) => session.detach().catch(() => undefined)));
+/** Waits for neither: a page that has stopped answering must not hold up the clean-up that closes it. */
+function releaseAndDetachSessions(sessions: Map<Frame, CDPSession>, objectGroup: string): void {
+  for (const session of sessions.values()) {
+    void session.send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => undefined);
+    void session.detach().catch(() => undefined);
+  }
 }
 
 const COLLECT_ROOTS_SNIPPET = `const roots = [document];
@@ -513,7 +512,7 @@ export async function inspectPaymentSurface(
       fields: boundFields,
     };
   } finally {
-    await releaseAndDetachSessions(sessions, objectGroup);
+    releaseAndDetachSessions(sessions, objectGroup);
   }
 }
 
@@ -995,7 +994,7 @@ export async function fillNativePaymentGroup(
 
     return 'filled';
   } finally {
-    await releaseAndDetachSessions(sessions, objectGroup);
+    releaseAndDetachSessions(sessions, objectGroup);
   }
 }
 
@@ -1175,7 +1174,7 @@ export async function injectSteeringToken(
         PROTOCOL_READ_TIMEOUT_MS,
       ).catch(() => undefined);
     }
-    await releaseAndDetachSessions(sessions, objectGroup);
+    releaseAndDetachSessions(sessions, objectGroup);
   }
 }
 
@@ -1441,7 +1440,7 @@ export async function settleFilledPaymentSecrets(
           }
         }
       } finally {
-        await releaseAndDetachSessions(sessions, objectGroup);
+        releaseAndDetachSessions(sessions, objectGroup);
       }
     }
 
@@ -1481,7 +1480,7 @@ export async function settleFilledPaymentSecrets(
             }
           }
         } finally {
-          await releaseAndDetachSessions(postSessions, postObjectGroup);
+          releaseAndDetachSessions(postSessions, postObjectGroup);
         }
       }
     }
