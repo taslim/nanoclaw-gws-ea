@@ -11,8 +11,6 @@ import * as chrome from './chrome.js';
 import * as connection from './connection.js';
 import { browserPaths, ensureBrowserPaths, legacyBrowserPaths, profileBrowserPaths } from './paths.js';
 import { CHROME_IDLE_GRACE_MS, BrowserRuntime, GuestContextLostError } from './runtime.js';
-import { onLoginRevoked } from './login-store.js';
-import { testLoginStore } from './testing/login-store.js';
 
 let root: string;
 let file: string;
@@ -1281,7 +1279,7 @@ describe('BrowserRuntime page lookup and stop disconnect notifications', () => {
     }
   });
 
-  it('defaults idle grace to 15 minutes, closes guest contexts immediately while keeping Chrome warm, and tears down idle Chrome on saved-login removal', async () => {
+  it('defaults idle grace to 15 minutes, closes guest contexts immediately while keeping Chrome warm, then stops it', async () => {
     expect(CHROME_IDLE_GRACE_MS).toBe(15 * 60_000);
     const shortRuntime = new BrowserRuntime(
       file,
@@ -1291,7 +1289,7 @@ describe('BrowserRuntime page lookup and stop disconnect notifications', () => {
       80,
     );
     const { spawn } = setupOwnedChrome();
-    const stopSpy = vi.spyOn(chrome, 'stopChrome').mockResolvedValue();
+    vi.spyOn(chrome, 'stopChrome').mockResolvedValue();
     try {
       // Launch principal Chrome for job-1, then close job-1; Chrome stays warm during grace window.
       await shortRuntime.pageForErrand('job-1', 'principal');
@@ -1306,29 +1304,7 @@ describe('BrowserRuntime page lookup and stop disconnect notifications', () => {
       await shortRuntime.closeJob('job-2');
       expect(shortRuntime.state().profiles.principal.state).toBe('running');
 
-      // Removing a saved login notifies onLoginRevoked and tears down idle Chrome immediately without waiting.
-      const detach = onLoginRevoked(() => shortRuntime.stopIdleChrome());
-      try {
-        const { store } = testLoginStore(path.join(root, 'vault'));
-        const created = await store.create({
-          title: 'Example',
-          site: 'https://example.test',
-          username: 'pat@example.test',
-          password: 'example-secret-password',
-        });
-        await store.remove(created.id, created.version);
-        expect(shortRuntime.state().profiles.principal.state).toBe('stopped');
-        expect(stopSpy).not.toHaveBeenCalled();
-      } finally {
-        detach();
-      }
-
-      // After a fresh launch and close without revocation, the injected idleGraceMs timer stops Chrome cleanly.
-      keptJobs.add('job-3');
-      await shortRuntime.pageForErrand('job-3', 'principal');
-      expect(spawn).toHaveBeenCalledTimes(2);
-      await shortRuntime.closeJob('job-3');
-      expect(shortRuntime.state().profiles.principal.state).toBe('running');
+      // With no further errand, the injected idleGraceMs timer stops Chrome cleanly.
       await vi.waitFor(() => {
         expect(shortRuntime.state().profiles.principal.state).toBe('stopped');
       });

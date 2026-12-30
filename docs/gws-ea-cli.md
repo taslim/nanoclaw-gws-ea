@@ -665,7 +665,9 @@ unsettled attempt keeps its generated password until confirmed, rejected or
 released. Releasing it discards that password and preserves the previous saved
 login; if the site took it, the assistant can reset it through its own email.
 The persistent browser profile keeps every sign-in, including the principal's
-accounts.
+accounts and sites that keep a sign-in only until the browser closes. Chrome
+stops when idle and starts again without its old tabs. Removing a saved login
+does not sign the browser out of that site.
 
 Main sends the principal their private `https://<assistant-host>/logins` link
 when a login is missing or they ask. Cloudflare Access admits the principal and

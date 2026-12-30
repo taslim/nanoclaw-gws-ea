@@ -689,7 +689,7 @@ describe('optional host browser lifecycle', () => {
     30_000,
   );
   it.skipIf(!process.env.GWS_EA_BROWSER_TEST_CHROME)(
-    'starts under the service PATH, isolates job pages, and preserves persistent sign-in cookies across restart',
+    'starts under the service PATH, isolates job pages, and keeps sign-in cookies but no tabs across restart',
     async () => {
       vi.stubEnv('PATH', '/usr/local/bin:/usr/bin:/bin');
       await ensureBrowserPaths(browserPaths(file));
@@ -716,6 +716,7 @@ describe('optional host browser lifecycle', () => {
           secure: true,
           httpOnly: true,
         },
+        { name: 'until-closed', value: 'session-only', url: 'https://fixture.example', secure: true, httpOnly: true },
       ]);
       await runtime.stop();
       expect(first.child.exitCode !== null || first.child.signalCode !== null).toBe(true);
@@ -724,8 +725,10 @@ describe('optional host browser lifecycle', () => {
       expect(await second.context.cookies('https://fixture.example')).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ name: 'fixture-session', value: 'saved-sign-in', secure: true, httpOnly: true }),
+          expect.objectContaining({ name: 'until-closed', value: 'session-only', expires: -1 }),
         ]),
       );
+      expect(second.context.pages()).toEqual([]);
     },
     30_000,
   );

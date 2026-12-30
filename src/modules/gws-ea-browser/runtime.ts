@@ -1099,21 +1099,6 @@ export class BrowserRuntime {
     timer.unref();
   }
 
-  /** Immediately tears down any warm idle Chrome profiles (e.g. after saved-login revocation). */
-  stopIdleChrome(): Promise<void> {
-    return this.exclusive(async () => {
-      if (this.activities) return;
-      await Promise.allSettled(
-        PERSISTENT_PROFILES.map(async (profile) => {
-          const slot = this.slots[profile];
-          if (slot.attached && !this.slotOccupancy(slot)) {
-            await this.stopSlotChrome(slot);
-          }
-        }),
-      );
-    });
-  }
-
   onDisconnected(listener: () => void): () => void {
     this.disconnectListeners.add(listener);
     return () => this.disconnectListeners.delete(listener);

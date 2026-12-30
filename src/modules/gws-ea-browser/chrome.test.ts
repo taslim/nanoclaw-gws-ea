@@ -51,6 +51,7 @@ describe('dedicated Chrome profile and launch', () => {
         '--proxy-bypass-list=<-loopback>',
         '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1',
         '--no-startup-window',
+        '--restore-last-session',
         '--disable-quic',
         '--deny-permission-prompts',
         '--disable-blink-features=FileSystemAccessLocal',
@@ -217,15 +218,20 @@ describe('dedicated Chrome profile and launch', () => {
     await expect(ensureBrowserPaths(paths)).rejects.toThrow(/symlink/iu);
   });
 
-  it('drops every service worker registration while Chrome is stopped', async () => {
+  it('drops service worker registrations and old tabs while Chrome is stopped', async () => {
     const paths = browserPaths(path.join(root, 'browser'));
     await prepareChromeProfile(paths);
     // A worker registered before would answer navigations without a request the gate sees.
     const workers = path.join(paths.profileDir, 'Default', 'Service Worker');
     await mkdir(path.join(workers, 'Database'), { recursive: true });
     await writeFile(path.join(workers, 'Database', 'CURRENT'), 'MANIFEST-000001');
+    // Session files would reopen their tabs before the gate exists.
+    const sessions = path.join(paths.profileDir, 'Default', 'Sessions');
+    await mkdir(sessions);
+    await writeFile(path.join(sessions, 'Tabs_13400000000000000'), 'tabs');
     await prepareChromeProfile(paths);
     await expect(lstat(workers)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(lstat(sessions)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
   it('removes orphaned upload copies while retaining unhanded downloads before a fresh Chrome launch', async () => {

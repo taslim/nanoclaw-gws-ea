@@ -302,7 +302,10 @@ way to a page edit or removal; once its password may have reached the site,
 the page answers `login_busy` until the attempt settles or is released. A saved
 change is ready for the next errand. Missing web setup means the principal asks
 their operator; installed web that cannot serve now means try again later.
-The persistent browser keeps every sign-in, the principal's included.
+The persistent browser keeps every sign-in, the principal's included: Chrome is
+started as if restoring a session, so cookies without an expiry survive its idle
+stops, while its session files are deleted first and any page present at startup
+fails the launch.
 
 The key is read fresh at each use and never cached or automatically replaced
 while saved or pending passwords remain. Missing, different or unavailable keys

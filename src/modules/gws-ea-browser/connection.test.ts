@@ -42,8 +42,10 @@ function childFixture() {
   return { child, owned: { child: child as unknown as ChildProcess, debuggerPort: port } };
 }
 
-function browserFixture() {
-  const send = vi.fn(async (_method: string, _params?: unknown): Promise<unknown> => undefined);
+function browserFixture(targets: readonly string[] = []) {
+  const send = vi.fn(async (method: string, _params?: unknown): Promise<unknown> =>
+    method === 'Target.getTargets' ? { targetInfos: targets.map((type) => ({ type })) } : undefined,
+  );
   const disconnect = vi.fn(async () => undefined);
   const context = {} as BrowserContext;
   const browser = {
@@ -113,6 +115,18 @@ describe('owned loopback Chrome attachment', () => {
       permission: { name: 'notifications' },
       setting: 'denied',
     });
+    child.exitCode = 0;
+    await connection.close();
+  });
+
+  it('stops a Chrome that started with a page, and accepts one with only workers', async () => {
+    const restored = childFixture();
+    vi.spyOn(chromium, 'connectOverCDP').mockResolvedValueOnce(browserFixture(['page']).browser);
+    await expect(connectChrome(restored.owned, paths)).rejects.toThrow('Chrome connection unavailable');
+    expect(restored.child.signalCode).toBe('SIGTERM');
+    const { child, owned } = childFixture();
+    vi.spyOn(chromium, 'connectOverCDP').mockResolvedValueOnce(browserFixture(['service_worker']).browser);
+    const connection = await connectChrome(owned, paths);
     child.exitCode = 0;
     await connection.close();
   });
@@ -325,8 +339,9 @@ it('waits for owned Chrome exit after a close reply without interrupting its pro
 it('forces an unresponsive child to exit even when close reply and client disposal never settle', async () => {
   const { child, owned } = childFixture();
   const { browser, send, disconnect } = browserFixture();
+  const answer = send.getMockImplementation();
   send.mockImplementation((method) =>
-    method === 'Browser.close' ? new Promise<never>(() => undefined) : Promise.resolve(undefined),
+    method === 'Browser.close' ? new Promise<never>(() => undefined) : (answer?.(method) ?? Promise.resolve(undefined)),
   );
   disconnect.mockImplementation(() => new Promise<never>(() => undefined));
   vi.spyOn(chromium, 'connectOverCDP').mockResolvedValue(browser);
