@@ -1,6 +1,7 @@
 import type { Page } from 'playwright-core';
 import { getDomain } from 'tldts';
 
+import { captureBrowserDiagnosticRefusal } from './diagnostics.js';
 import { documentGate, type CapturedHold, type DocumentDecision, type PausedDocument } from './document-gate.js';
 import type { BrowserIdentityContext } from './errands.js';
 import { SiteLeaseStore } from './leases.js';
@@ -73,6 +74,7 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
     | undefined => {
     if (submissionHolds.size === 0) return undefined;
     const holds = [...submissionHolds.values()];
+    const recordRefusal = captureBrowserDiagnosticRefusal(page);
     return {
       refusesDocument(document: PausedDocument): boolean {
         const site = registrableSite(document.url);
@@ -83,7 +85,14 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
         };
         for (const placed of holds) {
           if (holdRefusesDocument(placed, document, site, read)) {
-            placed?.onSite.departed?.();
+            if (placed) {
+              recordRefusal(
+                'document',
+                { url: document.url, method: document.method, resource: 'document' },
+                'origin_mismatch',
+              );
+              placed.onSite.departed?.();
+            }
             return true;
           }
         }

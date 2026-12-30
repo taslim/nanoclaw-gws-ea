@@ -5,6 +5,7 @@ import {
   BROWSER_DIAGNOSTIC_RESOURCES,
   BROWSER_DIAGNOSTIC_RULES,
   NON_PUBLIC_SITE_SUFFIX,
+  TRANSPORT_CATEGORIES,
   type BrowserDiagnostics,
   type BrowserDiagnosticEvent,
 } from './diagnostics.js';
@@ -127,6 +128,11 @@ function runtimeVersion(value: unknown): string | undefined {
     ? value
     : undefined;
 }
+function instant(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length !== 24) return undefined;
+  const at = Date.parse(value);
+  return Number.isFinite(at) && new Date(at).toISOString() === value ? value : undefined;
+}
 function diagnosticSite(value: unknown): string | undefined {
   return typeof value === 'string' &&
     value.length <= 253 &&
@@ -168,7 +174,7 @@ function diagnosticEvent(raw: unknown): BrowserDiagnosticEvent | undefined {
         ? { ...common, ...(site ? { site } : {}), method, resource, source: event.source, status: event.status }
         : undefined;
     case 'transport_failure': {
-      const category = member(event.category, ['dns', 'tls', 'aborted', 'connection', 'timeout', 'unknown']);
+      const category = member(event.category, TRANSPORT_CATEGORIES);
       return method && resource && category
         ? { ...common, ...(site ? { site } : {}), method, resource, source: event.source, category }
         : undefined;
@@ -214,13 +220,19 @@ function diagnosticMetadata(raw: unknown, request: EvidenceRequest, job: Evidenc
     return undefined;
   const playwright = runtimeVersion(runtime?.playwright);
   const chrome = runtimeVersion(runtime?.chrome);
+  const chromeStartedAt = instant(runtime?.chrome_started_at);
   return {
     schema_version: 1,
     job_id: job.id,
     request_id: request.id,
     action: request.action,
     ...(count(metadata.action_index) ? { action_index: metadata.action_index } : {}),
-    runtime: { node, ...(playwright ? { playwright } : {}), ...(chrome ? { chrome } : {}) },
+    runtime: {
+      node,
+      ...(playwright ? { playwright } : {}),
+      ...(chrome ? { chrome } : {}),
+      ...(chromeStartedAt ? { chrome_started_at: chromeStartedAt } : {}),
+    },
     events: metadata.events.slice(0, BROWSER_DIAGNOSTIC_EVENT_LIMIT).flatMap((event) => {
       const safe = diagnosticEvent(event);
       return safe ? [safe] : [];

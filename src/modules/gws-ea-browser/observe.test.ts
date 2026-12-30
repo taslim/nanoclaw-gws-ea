@@ -8,6 +8,7 @@ import {
   disposeBrowserRefs,
   invalidateBrowserRefs,
   observeErrandPage,
+  hasBrowserChallenge,
   observePage,
   pinBrowserRefs,
   resetPageObservation,
@@ -1015,4 +1016,22 @@ it('suppresses errand screenshots when the document navigates during capture and
   } finally {
     secretSpy.mockRestore();
   }
+});
+
+it.each([
+  'Enter the characters you see below',
+  "Sorry, we just need to make sure you're not a robot.",
+  'Let’s confirm you are human',
+  "In order to continue, we need to verify that you're not a robot.",
+  'Verify you are human by completing the action below',
+])('reads "%s" as a challenge', (text) => {
+  expect(hasBrowserChallenge(text)).toBe(true);
+});
+
+it.each([
+  'Shopping Cart. Subtotal (2 items): $41.98. Continue shopping',
+  'Robot vacuum and mop, not a robot lawn mower. Add to cart',
+  'Sign in. Keep me signed in. Protected by reCAPTCHA. Privacy Policy - Terms of Service',
+])('reads "%s" as an ordinary page', (text) => {
+  expect(hasBrowserChallenge(text)).toBe(false);
 });

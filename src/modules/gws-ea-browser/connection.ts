@@ -10,7 +10,7 @@ import { prepareAuthenticationIsolation } from './authentication-submit.js';
 import { documentGate } from './document-gate.js';
 import { coverPageTargets } from './page-targets.js';
 import { ensurePrivateDirectory, type BrowserPaths } from './paths.js';
-import { attachBrowserDiagnostics } from './diagnostics.js';
+import { attachBrowserDiagnostics, recordBrowserStart } from './diagnostics.js';
 import { attachModalController } from './vendor/modal-state.js';
 
 const allowedDownloads = new WeakSet<Page>();
@@ -156,6 +156,7 @@ export async function connectChrome(
         check();
       }
       const attached = browser;
+      recordBrowserStart(attached);
       const context = attached.contexts()[0];
       if (!context) throw new Error('Chrome default context unavailable');
       await prepareAuthenticationIsolation(context);

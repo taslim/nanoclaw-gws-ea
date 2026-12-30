@@ -55,7 +55,7 @@ const PASSIVE_CAPTCHA_FOOTER =
 /** True when a signed-out watch poll hits a challenge or access-denied page. */
 export function hasBrowserChallenge(snapshot: string): boolean {
   const cleaned = snapshot.replace(PASSIVE_CAPTCHA_FOOTER, '');
-  return /(?:captcha|verify (?:that )?you(?: are|'re|’re) human|access denied|unusual traffic|checking your browser)/iu.test(
+  return /captcha|(?:verify|confirm|make sure) (?:that )?you(?: are|'re|’re) (?:a )?(?:human|not a robot)|enter the characters you see|access denied|unusual traffic|checking your browser/iu.test(
     cleaned,
   );
 }

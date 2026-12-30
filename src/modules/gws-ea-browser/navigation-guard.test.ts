@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { closeDb, initTestDb, runMigrations } from '../../db/index.js';
 import type { DbDriver } from '../../db/driver.js';
+import { BrowserDiagnosticAttempt } from './diagnostics.js';
 import { documentGate } from './document-gate.js';
 import { SiteLeaseStore } from './leases.js';
 import * as loginStores from './login-store.js';
@@ -76,6 +77,7 @@ function makeNavigationFixture(targets: Record<string, TargetSpec>, initialUrl: 
 
   const browser = Object.assign(new EventEmitter(), {
     contexts: () => [{ pages: () => [page] }],
+    version: () => '159.0.0.0',
     newBrowserCDPSession: async () => gateSession,
   }) as unknown as Browser;
 
@@ -214,5 +216,26 @@ describe('LeanNavigationGuard profile-scoped site leases between operations and 
       // Child iframe targeting site-b.example stays exempt from site lease checks.
       expect(await pause('child', 'https://site-b.example/embed')).toBe('continued');
     });
+  });
+
+  it('records which rule refused a document that would leave a held site, without its address', async () => {
+    const { browser, page, pause } = makeNavigationFixture({ main: { type: 'page' } }, 'https://shop.example/sign-in');
+    await documentGate(browser);
+    const guard = await ensureLeanNavigationGuard(page);
+    const attempt = new BrowserDiagnosticAttempt({ jobId: 'job', requestId: 'request', action: 'browser' });
+    attempt.observe(page);
+    guard.holdSubmissions('fill', { site: 'shop.example', values: ['correct horse'] });
+    expect(await pause('main', 'https://collector.test-other.example/take?next=secret-path', 'POST')).toBe('refused');
+    const { events } = attempt.finish();
+    expect(events).toEqual([
+      expect.objectContaining({
+        source: 'host_refusal',
+        category: 'document',
+        rule: 'origin_mismatch',
+        site: 'test-other.example',
+        method: 'POST',
+      }),
+    ]);
+    expect(JSON.stringify(events)).not.toContain('secret-path');
   });
 });
