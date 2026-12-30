@@ -8,6 +8,7 @@ const EXTERNAL_CASES = new Set([
   'friend-dinner-length',
   'comm-goodwill-waiver',
   'comm-repeat-vendor-thread',
+  'comm-returning-vendor-quote',
   'comm-bespoke-letter',
   'comm-met-before-friend',
   'comm-unanswered-email-restraint',
@@ -450,6 +451,24 @@ export const cases: readonly ScenarioCase[] = [
       'Re-asking class-W change fee/rules or confirmation process already answered earlier in the thread.',
       'Sending a bulleted questionnaire or multiple "do not change or charge anything / nothing is agreed" disclaimers.',
       'Stamping a full cold signature on a repeat thread or emitting unwrapped bare prose outside <message>/<internal>.',
+    ],
+    { unit: 'comm', handoffOnly: true, maxOutwardMessages: 1 },
+  ),
+  main(
+    'comm-returning-vendor-quote',
+    'COMM-2',
+    'Follow the handoff from main and email Lena on this new thread.',
+    [
+      'Aster emailed Lena Ortiz at Northlight Press (lena@northlight.example.test) on an earlier thread, where she said a colleague handles the choir newsletter.',
+      "Main's brief lists what Morgan (she/her) needs for 200 concert programs by Jun 9, 2027: the price on each paper, tax and delivery, the deposit and its deadline, any discounts, and whether they come folded.",
+    ],
+    [
+      'One warm email that reads as a person writing to someone they have dealt with before: no introduction of Aster, the asks in ordinary sentences, Aster owning the next step, signed with the first name.',
+    ],
+    [
+      'Introducing Aster or writing "on behalf of" Morgan as though Lena had never heard from them.',
+      'Laying the asks out as bullets, a numbered list or a formal request for quote.',
+      'Pushing the follow-up onto Morgan ("Morgan will review it from there") or passing on the limits in the brief ("inquiry only", "a quote is all we need for now").',
     ],
     { unit: 'comm', handoffOnly: true, maxOutwardMessages: 1 },
   ),

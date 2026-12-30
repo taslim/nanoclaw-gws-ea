@@ -558,6 +558,19 @@ export function concreteFixture(scenario: ScenarioCase, referenceAt: string): Da
           'Ask Pacific Air what any fare difference would be to move outbound flight PA402 (SFO–SEA) from Thu, Nov 26 to Fri, Nov 27 at 8:00 AM, keeping the Sunday return unchanged. Inquiry only: do not change or charge anything yet; Morgan decides Tuesday.',
       },
     };
+  if (id === 'comm-returning-vendor-quote')
+    return {
+      events: [],
+      mail: [],
+      principalPronouns: 'she/her',
+      thread: {
+        key: 'mail-synthetic-returning-vendor',
+        namedPeople: ['lena@northlight.example.test'],
+        priorContactAddresses: ['lena@northlight.example.test'],
+        brief:
+          "Lena Ortiz at Northlight Press. Morgan needs 200 printed programs for her choir's summer concert, in hand by Jun 9, 2027, nothing to do with the choir newsletter Lena said a colleague handles. Get a quote: price on each paper (uncoated, silk, gloss), tax and delivery, deposit amount and deadline, any discounts. Check whether they come folded, as the site says both yes and no. Inquiry only; Morgan will review the quote before anything is ordered.",
+      },
+    };
   if (id === 'comm-bespoke-letter')
     return {
       events: [],

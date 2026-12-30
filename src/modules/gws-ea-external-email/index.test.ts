@@ -304,7 +304,7 @@ describe("external-email's project document", () => {
     );
   });
 
-  it('teaches sharp, warm, US-default email craft with four concrete examples and anti-leakage rules', () => {
+  it('teaches sharp, warm, US-default email craft with five concrete examples and anti-leakage rules', () => {
     const writing = GUIDANCE_TEXT.slice(
       GUIDANCE_TEXT.indexOf('## How you write\n'),
       GUIDANCE_TEXT.indexOf('## Working with main\n'),
@@ -312,11 +312,12 @@ describe("external-email's project document", () => {
     expect(writing).toContain('Default to US spelling and date/time conventions');
     expect(writing).toContain('Never leak internal boundaries or brief wording into customer prose.');
     expect(writing).toContain('Never re-ask facts or terms the thread already answered');
-    expect(writing).toContain("when the host notes you've emailed them in an earlier thread — skip the cold intro");
+    expect(writing).toContain('when the host dates your last email on a thread with them — skip the cold intro');
     expect(writing).toContain('**A first email to a friend.**');
     expect(writing).toContain('**Copied in with "Juno, can you handle this?"**');
     expect(writing).toContain('**A "no, and".**');
     expect(writing).toContain('**Getting something done with a vendor or organization.**');
+    expect(writing).toContain('**Back to a vendor who knows you.**');
     expect(writing).not.toMatch(/\b(?:disorganised|autumn|dialling|finalise|enquiry)\b/iu);
   });
 

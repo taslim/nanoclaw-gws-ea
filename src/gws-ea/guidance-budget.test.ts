@@ -55,9 +55,9 @@ const BUDGETS: Readonly<Record<Agent, { readonly tokens: number; readonly reason
       "9,320 tokens (37,279 characters): main's whole document with web connector enabled after trimming resident tool-schema repetition (interactive, artifacts, whatsapp-formatting) to deferred MCP descriptions and on-demand SKILL.md, automatic adaptive order/pickup tracking craft (with matter deduplication) across connected apps, browser and email, saved-login discovery via principal_page logins facts before choosing guest checkout, standing-authority autonomy, silence-is-never-consent fallback prohibition, live-link/fresh-source verification on matters, required matter on chat_reach_out and new email_handoff threads, truthful brief-queued vs sent reporting in first-person one-assistant voice, holistic scannable style with no restraint/boundary narration, and partial-reply non-nagging; rounded up.",
   },
   'external-email': {
-    tokens: 4_200,
+    tokens: 4_400,
     reason:
-      '4,141 tokens (16,564 characters): character, scannable email craft with four examples (friend, copied-in, no-and, vendor goodwill), first-person coordinator ownership and pronouns, met-before cold-intro skip, unanswered-outbound restraint, sealed-thread authority, and trimmed resident sign-in/calendar guidance; rounded up.',
+      '4,345 tokens (17,378 characters): character, email craft with five examples (friend, copied-in, no-and, vendor goodwill, and a vendor who already knows the assistant, since rules alone still produced a bulleted request from a stranger), first-person coordinator ownership and pronouns, dated-contact cold-intro skip, unanswered-outbound restraint, sealed-thread authority, and trimmed resident sign-in/calendar guidance; rounded up.',
   },
   'external-chat': {
     tokens: 3_900,
