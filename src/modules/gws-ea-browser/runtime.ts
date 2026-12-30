@@ -995,8 +995,8 @@ export class BrowserRuntime {
       .catch(() => undefined);
     let closedGuest = false;
     const currentGuest = this.guestContexts.get(jobId);
-    // Chrome ending meanwhile leaves the same guest under a new record.
-    if (guest && currentGuest && currentGuest.context === guest.context) {
+    // Chrome ending meanwhile puts a lost record in the guest's place, and no new guest opens while one is there.
+    if (guest && currentGuest && (currentGuest === guest || currentGuest.status === 'lost')) {
       this.guestContexts.delete(jobId);
       await this.trackGuestDisposal(jobId, currentGuest);
       closedGuest = true;

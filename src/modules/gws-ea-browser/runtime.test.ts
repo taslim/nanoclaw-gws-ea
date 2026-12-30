@@ -1367,7 +1367,12 @@ describe('BrowserRuntime page lookup and stop disconnect notifications', () => {
     keptJobs.add('errand-g');
     const { browsers } = setupOwnedChrome();
     await runtime.pageForErrand('errand-g', 'guest');
-    runtime.setErrandPageHooks({ onDetach: () => void browsers[0].emit('disconnected') });
+    runtime.setErrandPageHooks({
+      onDetach: async () => {
+        browsers[0].emit('disconnected');
+        await runtime.releaseUnusedPages();
+      },
+    });
     await runtime.closeJob('errand-g');
     runtime.setErrandPageHooks({});
     expect(runtime.isGuestPageLost('errand-g')).toBe(false);
