@@ -36,7 +36,7 @@ import {
 import { SiteLeaseStore } from './leases.js';
 import { ensureLeanNavigationGuard, registrableSite } from './navigation-guard.js';
 import { writeBrowserNotice } from './notices.js';
-import { pageMayShowSecret, redactPageText, registerPagePaymentSecrets } from './page-privacy.js';
+import { pageMayShowSecret, paymentSecretValues, redactPageText, registerPagePaymentSecrets } from './page-privacy.js';
 import { bounded } from './page-targets.js';
 import {
   isInFlightPaymentIntentState,
@@ -1774,8 +1774,11 @@ export async function executeProviderPaymentCommit(
           if (!retry.ok || retry.credential.kind !== 'steering_token') break;
           credential = retry.credential;
         }
-        registeredSecrets = await registerPagePaymentSecrets(page, { lpt: credential.token });
-        releaseHold = await holdOnPaymentDestinations(guard, STRIPE_LPT_SITES, registeredSecrets);
+        const lpt = { lpt: credential.token };
+        releaseHold = await holdOnPaymentDestinations(guard, STRIPE_LPT_SITES, paymentSecretValues(lpt), {
+          checkoutSite: approvedFacts.site,
+        });
+        registeredSecrets = await registerPagePaymentSecrets(page, lpt);
         let cleared = false;
         try {
           await assertIssuingActive();
@@ -1832,14 +1835,16 @@ export async function executeProviderPaymentCommit(
 
     // Held before the commit is claimed: a wait cut short here leaves an attempt that placed nothing.
     if (credential.kind === 'card' && activeSurface.kind === 'card_form') {
-      registeredSecrets = await registerPagePaymentSecrets(page, { pan: credential.pan });
-      activeCvc = credential.cvc;
+      const card = { pan: credential.pan };
       releaseHold = await holdOnPaymentDestinations(
         guard,
         new Set(activeSurface.allowedDestinationSites),
-        registeredSecrets,
-        { cvcValue: credential.cvc },
+        paymentSecretValues(card),
+        { checkoutSite: approvedFacts.site, cvcValue: credential.cvc },
       );
+      registeredSecrets = await registerPagePaymentSecrets(page, card);
+      activeCvc = credential.cvc;
+      await context.assertActive();
     }
 
     await db.transaction(async () => {
@@ -1879,7 +1884,7 @@ export async function executeProviderPaymentCommit(
         checkoutFrameLoaders,
       });
       if (fillResult !== 'filled') {
-        if (fillResult === 'focus_hijacked') await context.runtime.closeJob(context.job.id);
+        if (fillResult === 'focus_hijacked') await discardSecretPage(context.runtime, context.job.id, page);
         return await notPlaced(fillResult === 'focus_hijacked' ? 'focus_hijacked' : 'fill_failed');
       }
     } else if (credential.kind === 'steering_token') {

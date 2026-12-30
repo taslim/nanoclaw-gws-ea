@@ -12,7 +12,7 @@ import { WebSocketServer } from 'ws';
 
 import * as loginStoreModule from './login-store.js';
 import { ensureLeanNavigationGuard, type LeanNavigationGuard } from './navigation-guard.js';
-import { holdOnSite } from './submission-hold.js';
+import { holdOnPaymentDestinations, holdOnSite } from './submission-hold.js';
 import { testLoginStore } from './testing/login-store.js';
 
 const chromePath = process.env.GWS_EA_BROWSER_TEST_CHROME;
@@ -180,5 +180,17 @@ describe.skipIf(!chromePath)('WebSockets of a page holding a secret', () => {
     expect(await run(`dial('own', 'wss://shop.example/')`)).toBe('refused');
     expect(await run(`dial('pay', 'wss://pay.example/')`)).toBe('refused');
     second();
+  }, 30_000);
+
+  it('leaves a checkout its own socket while its payment is held', async () => {
+    const release = await holdOnPaymentDestinations(guard, new Set(['pay.example']), [SECRET], {
+      checkoutSite: 'shop.example',
+    });
+    expect(await run(`dial('order', 'wss://live.shop.example/')`)).toBe('open');
+    expect(await run(`dial('pay', 'wss://pay.example/')`)).toBe('open');
+    expect(await run(`dial('tracker', 'wss://tracker.example/')`)).toBe('refused');
+    release();
+    await run(`say('order', 'place order')`);
+    await expect.poll(() => heard).toEqual(['live.shop.example place order']);
   }, 30_000);
 });

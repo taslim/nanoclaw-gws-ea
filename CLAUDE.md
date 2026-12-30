@@ -270,6 +270,7 @@ credentials; agents see opaque handles and outcomes only.
 While a filled secret is on a page, its submissions, navigations and WebSockets
 stay on the login's domain. That hold ends only when the host has seen the page's
 fields clear or the page closed; a page that will not close takes its Chrome with it.
+The WebSocket limit lasts until the page's next document.
 
 Each assistant keeps its built-in store at `browser/logins.db` under its instance
 root, outside NanoClaw update snapshots and container mounts. Only passwords are

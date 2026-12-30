@@ -21,7 +21,7 @@ import {
 import type { BrowserExecutionContext } from './actions.js';
 import type { PinnedBrowserRef } from './observe.js';
 import { observePage, configureBrowserSiteInfo } from './observe.js';
-import { pageFieldHoldsHostSecret, pageHasSecret, pageSecretHooks } from './page-privacy.js';
+import { pageFieldHoldsHostSecret, pageHasSecret, pageSecretHooks, registerPageSecret } from './page-privacy.js';
 import * as navigation from './navigation-guard.js';
 import * as nativeAuthentication from './authentication-submit.js';
 import { credentialAttempts } from './credential-attempts.js';
@@ -368,6 +368,53 @@ it('offers no value to a page that could not be held', async () => {
   );
   expect(f.nativeFill).not.toHaveBeenCalled();
   expect(await pageFieldHoldsHostSecret(f.page)).toBe(false);
+});
+
+it('starts no fill on a page whose frames cannot be covered', async () => {
+  const f = fixture();
+  const binding = await bindBrowserSecretFields(f.page, [{ field: 'password', target: f.target }], f.submit, f.site);
+  const guard = await navigation.ensureLeanNavigationGuard(f.page);
+  vi.spyOn(guard, 'runWithPolicy').mockRejectedValue(new navigation.ErrandFramesUnreadyError());
+  await expect(fillBoundBrowserSecrets(f.context, binding, async () => [SECRET])).rejects.toBeInstanceOf(
+    BrowserFillNotStartedError,
+  );
+  expect(f.nativeFill).not.toHaveBeenCalled();
+});
+
+it('discards a page that stops answering while its fields are cleared', async () => {
+  const f = fixture();
+  const binding = await bindBrowserSecretFields(f.page, [{ field: 'password', target: f.target }], f.submit, f.site);
+  f.nativeFill.mockImplementation(async (value) => {
+    f.field.value = value;
+    vi.spyOn(f.page, 'frames').mockReturnValue([
+      { url: () => f.page.url(), locator: () => ({ elementHandles: () => new Promise(() => undefined) }) },
+    ] as unknown as ReturnType<Page['frames']>);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    return true;
+  });
+  try {
+    const filling = fillBoundBrowserSecrets(f.context, binding, async () => [SECRET]).catch(() => undefined);
+    await vi.waitFor(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(f.context.runtime.discardPage).toHaveBeenCalledOnce();
+    });
+    await filling;
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('ignores a frame that detaches while the fields are checked', async () => {
+  const f = fixture();
+  registerPageSecret(f.page, SECRET);
+  const frame = (detached: boolean) => ({
+    isDetached: () => detached,
+    locator: () => ({ elementHandles: async () => Promise.reject(new Error('Frame was detached')) }),
+  });
+  for (const detached of [true, false]) {
+    vi.spyOn(f.page, 'frames').mockReturnValue([frame(detached)] as unknown as ReturnType<Page['frames']>);
+    expect(await pageFieldHoldsHostSecret(f.page)).toBe(!detached);
+  }
 });
 
 it('discards a page whose script puts the value back while another field is cleared', async () => {

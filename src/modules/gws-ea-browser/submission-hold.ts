@@ -17,6 +17,8 @@ export interface SubmissionSite {
   readonly site?: string;
   /** Set of allowed registrable domains for payment processor tokenization / LPT exchange. */
   readonly sites?: ReadonlySet<string>;
+  /** Where WebSockets may go when that is wider than the values may. */
+  readonly socketSites?: ReadonlySet<string>;
   /** The values the host filled: a request carrying one outside allowed sites (or in URL/headers) is refused. */
   readonly values: readonly string[];
   /** Optional 3-4 digit CVC guarded via structured key-value context rather than bare substring matching. */
@@ -138,11 +140,13 @@ export async function holdOnPaymentDestinations(
   guard: SubmissionHoldGuard,
   allowedSites: ReadonlySet<string>,
   values: readonly string[],
-  options: { readonly cvcValue?: string; readonly departed?: () => void } = {},
+  options: { readonly checkoutSite: string; readonly cvcValue?: string; readonly departed?: () => void },
 ): Promise<() => void> {
   const authority = `payment-dest:${randomUUID()}`;
   await guard.holdSubmissions(authority, {
     sites: allowedSites,
+    // A checkout can place its order over its own socket, and Chrome cannot tell which message carries a value.
+    socketSites: new Set([...allowedSites, options.checkoutSite]),
     values,
     allowSecretFreeDocuments: true,
     ...(options.cvcValue ? { cvcValue: options.cvcValue } : {}),

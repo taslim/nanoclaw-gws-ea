@@ -1029,6 +1029,69 @@ it('bounds a real watch check with its own provenance and keeps late work quaran
   }
 });
 
+it('interrupts only the requests whose Chrome ended', async () => {
+  let disconnected: () => void = () => undefined;
+  const chrome = { principal: true, assistant: true };
+  const pageOn = (profile: keyof typeof chrome): Page =>
+    Object.assign(new EventEmitter(), {
+      isClosed: () => false,
+      url: () => 'about:blank',
+      close: async () => undefined,
+      context: () =>
+        Object.assign(new EventEmitter(), {
+          browser: () => ({ version: () => '150', isConnected: () => chrome[profile] }),
+        }),
+    }) as unknown as Page;
+  const other = (await resolveSystemSession('browser-q', 'system:a2a:main-q:healthy-profile')).session;
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let executing = 0;
+  actions = {
+    ...actions,
+    browser: {
+      validate: () => ({}),
+      async execute(context) {
+        await context.page();
+        executing++;
+        await Promise.race([
+          released,
+          new Promise<void>((resolve) => context.signal.addEventListener('abort', () => resolve(), { once: true })),
+        ]);
+        await context.assertActive();
+        return { status: 'completed' };
+      },
+    },
+  };
+  const queue = createQueue({
+    ...runtime,
+    pageForJob: async (jobId) => pageOn(jobId === session.thread_id ? 'principal' : 'assistant'),
+    onDisconnected: (listener) => {
+      disconnected = listener;
+      return () => undefined;
+    },
+  });
+  await recoverAndStartBrowserQueue(queue);
+  await queue.accept('browser', {}, session, 'on-ended-chrome');
+  await queue.accept('browser', {}, other, 'on-healthy-chrome');
+  await vi.waitFor(() => expect(executing).toBe(2));
+  chrome.principal = false;
+  disconnected();
+  await vi.waitFor(async () =>
+    expect(await store.request(browserRequestId(session.id, 'on-ended-chrome'))).toMatchObject({
+      answered_at: expect.any(String),
+    }),
+  );
+  expect(await store.request(browserRequestId(other.id, 'on-healthy-chrome'))).toMatchObject({ answered_at: null });
+  release();
+  await queue.idle();
+  const healthy = await store.request(browserRequestId(other.id, 'on-healthy-chrome'));
+  expect(healthy).toMatchObject({ answered_at: expect.any(String) });
+  expect(JSON.stringify(healthy)).toContain('completed');
+  await queue.stop();
+});
+
 it('settles another job when one feature cannot recover its interrupted request', async () => {
   let entered!: () => void;
   const bothRunning = new Promise<void>((resolve) => {

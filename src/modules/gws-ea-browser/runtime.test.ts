@@ -1334,6 +1334,25 @@ describe('BrowserRuntime page lookup and stop disconnect notifications', () => {
     expect(ended).toHaveBeenCalledOnce();
   });
 
+  it('leaves the new page alone when an old close finishes after its Chrome was replaced', async () => {
+    setupOwnedChrome();
+    const stuck = await runtime.pageForErrand('job-1', 'principal');
+    const attached = await vi.mocked(connection.connectChrome).mock.results[0]?.value;
+    Object.assign(stuck, { context: () => ({ browser: () => attached.browser }) });
+    let letGo!: () => void;
+    runtime.setErrandPageHooks({ onDetach: () => new Promise((resolve) => (letGo = resolve)) });
+    const closing = runtime.closeJob('job-1');
+    await vi.waitFor(() => expect(letGo).toBeTypeOf('function'));
+    await attached.close();
+    const replacement = await runtime.pageForErrand('job-1', 'principal');
+    expect(replacement).not.toBe(stuck);
+    letGo();
+    await closing;
+    expect(replacement.isClosed()).toBe(false);
+    expect(runtime.existingPageForJob('job-1')).toBe(replacement);
+    runtime.setErrandPageHooks({});
+  });
+
   it('refuses to call a page discarded when its Chrome cannot be stopped', async () => {
     setupOwnedChrome();
     const page = await runtime.pageForErrand('job-1', 'principal');

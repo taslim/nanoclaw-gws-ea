@@ -59,7 +59,7 @@ export class SocketHold {
         this.lingering = [];
         this.refresh();
       });
-      await session.send('Page.enable');
+      await bounded(session.send('Page.enable'));
     }
     this.sessions.add(session);
     session.once('close', () => this.sessions.delete(session));

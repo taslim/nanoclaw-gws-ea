@@ -6,7 +6,8 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
+import { readdirSync } from 'node:fs';
 import { execFile, type ChildProcess } from 'node:child_process';
 import { promisify } from 'node:util';
 
@@ -32,7 +33,7 @@ import * as chrome from './chrome.js';
 import * as connection from './connection.js';
 import * as proxy from './proxy.js';
 import { ErrandTabManager } from './windows.js';
-import { browserPaths, ensureBrowserPaths } from './paths.js';
+import { browserPaths, ensureBrowserPaths, profileBrowserPaths } from './paths.js';
 
 let root: string;
 let runtime: BrowserRuntime;
@@ -734,6 +735,22 @@ describe('optional host browser lifecycle', () => {
           expect.objectContaining({ name: 'until-closed', value: 'session-only', expires: -1 }),
         ]),
       );
+      expect(second.context.pages()).toEqual([]);
+    },
+    30_000,
+  );
+  it.skipIf(!process.env.GWS_EA_BROWSER_TEST_CHROME)(
+    'starts with no page after a Chrome that was killed with one open',
+    async () => {
+      await ensureBrowserPaths(browserPaths(file));
+      const first = await runtime.connection('assistant');
+      const page = await runtime.pageForErrand('open-when-killed', 'assistant');
+      await page.goto('data:text/html,<title>Open tab</title>');
+      const sessions = path.join(profileBrowserPaths(file, 'assistant').profileDir, 'Default', 'Sessions');
+      await vi.waitFor(() => expect(readdirSync(sessions).length).toBeGreaterThan(0), { timeout: 10_000 });
+      first.child.kill('SIGKILL');
+      await once(first.child, 'exit');
+      const second = await runtime.connection('assistant');
       expect(second.context.pages()).toEqual([]);
     },
     30_000,

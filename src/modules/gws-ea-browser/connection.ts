@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from 'playwright-core';
 
+import { log } from '../../log.js';
 import { prepareChromeRetirement, stopChrome, type OwnedChrome } from './chrome.js';
 import { prepareAuthenticationIsolation } from './authentication-submit.js';
 import { documentGate } from './document-gate.js';
@@ -166,7 +167,10 @@ export async function connectChrome(
       const session = await attached.newBrowserCDPSession();
       // Nothing has opened a page yet, so one that exists may already have run outside the gate.
       const { targetInfos } = await session.send('Target.getTargets');
-      if (targetInfos.some(({ type }) => type === 'page')) throw new Error('Chrome started with a page');
+      if (targetInfos.some(({ type }) => type === 'page')) {
+        log.warn('Chrome was refused because it started with a page open');
+        throw new Error('Chrome started with a page');
+      }
       check();
       await applyChromeContextPolicy(session, undefined, { signal });
       check();

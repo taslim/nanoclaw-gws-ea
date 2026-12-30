@@ -1016,6 +1016,29 @@ describe.skipIf(!chromePath)('native authorized signup and password change', { t
     expect(await page.locator('input[name=password]').inputValue()).toBe('');
   });
 
+  it('keeps a signup held to its site while the page still has the password and will not close', async () => {
+    await page.goto(`${SITE}/native-signup`);
+    const authority = await signupAuthority();
+    const names = await refs(SIGNUP);
+    // The page keeps putting the value back into a copy of the field.
+    await page.evaluate(`(() => {
+      const copy = document.createElement('input');
+      document.body.append(copy);
+      let held = '';
+      document.querySelector('input[name=password]').addEventListener('input', ({ target }) => { held ||= target.value; });
+      document.querySelector('form').addEventListener('submit', (event) => event.preventDefault());
+      const { port1, port2 } = new MessageChannel();
+      port1.onmessage = () => { copy.value = held; port2.postMessage(0); };
+      port2.postMessage(0);
+    })()`);
+    const stuck = context();
+    vi.spyOn(stuck.runtime, 'discardPage').mockRejectedValue(new Error('Chrome did not stop'));
+    remaining = 1_900;
+    await executeCredentialForm(stuck, { authority: authority.id, ...names }, { attempts });
+    expect(stuck.runtime.discardPage).toHaveBeenCalledOnce();
+    expect((await ensureLeanNavigationGuard(page)).hasSubmissionHold()).toBe(true);
+  }, 30_000);
+
   it('releases only its own uninserted hold whether or not another authority is held', async () => {
     for (const [index, otherHeld] of [false, true].entries()) {
       if (index > 0) await freshPage();

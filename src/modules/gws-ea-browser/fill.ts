@@ -21,7 +21,13 @@ import { ErrandControlCoordinator, type BrowserIdentityContext } from './errands
 import { getLoginStore, LoginStoreError, registrableDomain } from './login-store.js';
 import { credentialAttempts } from './credential-attempts.js';
 import { SiteLeaseStore } from './leases.js';
-import { ensureLeanNavigationGuard, ErrandSiteBusyError, withErrandNavigationGuard } from './navigation-guard.js';
+import {
+  ensureLeanNavigationGuard,
+  ErrandFramesUnreadyError,
+  ErrandSiteBusyError,
+  withErrandNavigationGuard,
+} from './navigation-guard.js';
+import { withinTime } from './page-targets.js';
 import {
   disposeBrowserRefs,
   pinBrowserRefs,
@@ -82,6 +88,8 @@ export function assertBrowserSecretDiagnosticsSafe(): void {
       'Signing in is unavailable while browser diagnostics could expose credentials. Stop here and tell the agent that sent this errand that sign-in is unavailable.',
     );
 }
+
+const CLEAR_WAIT_MS = 5_000;
 
 /** The page could not be held, so no value was offered to it. */
 export class BrowserFillNotStartedError extends ActionRefusal {
@@ -237,7 +245,7 @@ async function clearValueEverywhere(page: Page, value: string): Promise<boolean>
       }
       // eslint-disable-next-line no-catch-all/no-catch-all -- unreadable frame leaves clear incomplete so caller closes page fail-closed
     } catch (_error) {
-      complete = false;
+      if (!frame.isDetached()) complete = false;
     } finally {
       await Promise.all(elements.map((element) => element.dispose().catch(() => undefined)));
     }
@@ -271,10 +279,14 @@ export async function settleFilledSecrets(
   page: Page,
   values: readonly string[],
 ): Promise<boolean> {
-  let cleared = true;
-  for (const value of values) if (!(await clearValueEverywhere(page, value))) cleared = false;
-  // A page's own script can put one value back while the next is cleared.
-  if (cleared && !page.isClosed() && (await pageFieldHoldsHostSecret(page))) cleared = false;
+  const clear = async (): Promise<boolean> => {
+    let complete = true;
+    for (const value of values) if (!(await clearValueEverywhere(page, value))) complete = false;
+    // A page's own script can put one value back while the next is cleared.
+    return complete && (page.isClosed() || !(await pageFieldHoldsHostSecret(page)));
+  };
+  // A page whose script never yields answers no read.
+  const cleared = await withinTime(clear(), CLEAR_WAIT_MS).catch(() => false);
   if (!cleared && !page.isClosed() && !(await discardSecretPage(context.runtime, context.job.id, page))) return false;
   for (const value of values) releasePageSecret(page, value);
   return true;
@@ -419,6 +431,8 @@ export async function fillBoundBrowserSecrets(
     if (error instanceof BrowserOriginMismatchError) return { status: 'origin_mismatch' };
     if (error instanceof ErrandSiteBusyError) return { status: 'site_busy' };
     if (error instanceof LoginStoreError) return { status: error.reason };
+    // The guard refuses such a page before it runs the fill.
+    if (error instanceof ErrandFramesUnreadyError) throw new BrowserFillNotStartedError();
     if (error instanceof ActionRefusal && !nativeFilled) throw error;
     throw forbidden('The host could not safely complete this sign-in. Take a fresh observation.');
   } finally {

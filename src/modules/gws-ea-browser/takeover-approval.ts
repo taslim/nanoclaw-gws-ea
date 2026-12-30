@@ -909,6 +909,8 @@ async function finishTerminalErrandTeardown(
     if (!closed) {
       throw new Error('Unable to close remaining browser tabs during teardown');
     }
+    // The hook keeps the site leases while a tab is open, and nothing retries it once the teardown completes.
+    await errandControlHooks.onCloseErrandTabs?.(errandId);
   }
   const completed = await coordinator.completeTerminalTeardown(errandId, options.now);
   if (!completed.ok) {

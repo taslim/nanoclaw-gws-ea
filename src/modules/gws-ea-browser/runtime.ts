@@ -984,12 +984,17 @@ export class BrowserRuntime {
     if (existingDisposal) {
       await existingDisposal;
     }
+    // Letting go of the errand view can outlast this Chrome, and the errand may have a new page by then.
+    const guest = this.guestContexts.get(jobId);
+    const opened = PERSISTENT_PROFILES.map((profile) => ({
+      slot: this.slots[profile],
+      windows: this.slots[profile].windows,
+    }));
     await Promise.resolve()
       .then(() => this.errandPageHooks.onDetach?.(jobId))
       .catch(() => undefined);
     let closedGuest = false;
-    const guest = this.guestContexts.get(jobId);
-    if (guest) {
+    if (guest && this.guestContexts.get(jobId) === guest) {
       this.guestContexts.delete(jobId);
       await this.trackGuestDisposal(jobId, guest);
       closedGuest = true;
@@ -1001,9 +1006,7 @@ export class BrowserRuntime {
       this.scheduleIdleStop(this.slots.assistant);
       return;
     }
-    for (const profile of PERSISTENT_PROFILES) {
-      const slot = this.slots[profile];
-      const windows = slot.windows;
+    for (const { slot, windows } of opened) {
       if (
         windows &&
         (windows.existingPageForJob(jobId) ||
@@ -1028,7 +1031,9 @@ export class BrowserRuntime {
       (connection) => connection?.browser === browser,
     );
     if (!attached) throw new BrowserUnavailableError();
-    await this.exclusive(() => attached.close());
+    await this.exclusive(async () => {
+      if (!page.isClosed()) await attached.close();
+    });
   }
 
   async withActivity<T>(operation: () => Promise<T>): Promise<T> {

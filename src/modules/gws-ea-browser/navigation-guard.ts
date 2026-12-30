@@ -211,7 +211,7 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
       submissionHolds.set(authority, onSite ? createPlacedHold(onSite) : undefined);
       if (!onSite) return;
       try {
-        await sockets.place(authority, allowedSitesOf(onSite));
+        await sockets.place(authority, onSite.socketSites ?? allowedSitesOf(onSite));
       } catch (error) {
         submissionHolds.delete(authority);
         throw error;

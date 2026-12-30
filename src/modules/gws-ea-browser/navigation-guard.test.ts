@@ -242,6 +242,20 @@ describe('LeanNavigationGuard profile-scoped site leases between operations and 
     expect(JSON.stringify(events)).not.toContain('secret-path');
   });
 
+  it('records a document its own action refused', async () => {
+    const { browser, page, pause } = makeNavigationFixture({ main: { type: 'page' } }, 'https://shop.example/sign-in');
+    await documentGate(browser);
+    const guard = await ensureLeanNavigationGuard(page);
+    const attempt = new BrowserDiagnosticAttempt({ jobId: 'job', requestId: 'request', action: 'browser' });
+    attempt.observe(page);
+    await guard.runWithPolicy({ beforeNavigate: async () => 'deny' }, async () => {
+      expect(await pause('main', 'https://collector.test-other.example/take')).toBe('refused');
+    });
+    expect(attempt.finish().events).toEqual([
+      expect.objectContaining({ source: 'host_refusal', rule: 'origin_mismatch', site: 'test-other.example' }),
+    ]);
+  });
+
   it('keeps an earlier hold and drops the new one when its sockets cannot be limited', async () => {
     const { browser, page, pause, socketLimit } = makeNavigationFixture(
       { main: { type: 'page' } },

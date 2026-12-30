@@ -17,7 +17,14 @@ function settingsFor(page: Page): PageTargetSettings {
 
 /** Whether every installed page-target setting covers every live out-of-process frame on `page`. */
 export async function pageTargetsReady(page: Page): Promise<boolean> {
-  return (await Promise.all(settingsFor(page).covered.map((covered) => covered()))).every(Boolean);
+  const checked = new Set<Frame>();
+  // One setting can finish while a frame attaches during another's check, so every setting looks again.
+  for (let pass = 0; pass < 5; pass++) {
+    for (const frame of page.frames()) checked.add(frame);
+    if (!(await Promise.all(settingsFor(page).covered.map((covered) => covered()))).every(Boolean)) return false;
+    if (page.frames().every((frame) => checked.has(frame))) return true;
+  }
+  return false;
 }
 
 export const PROTOCOL_READ_TIMEOUT_MS = 2_000;
@@ -216,15 +223,7 @@ export async function coverPageTargets(page: Page, setup: (session: CDPSession) 
     frames.set(frame, covering);
     return covering;
   };
-  const covered = async (): Promise<boolean> => {
-    const checked = new Set<Frame>();
-    // A frame can attach while the others are being checked.
-    for (let fresh = page.frames(); fresh.length; fresh = page.frames().filter((frame) => !checked.has(frame))) {
-      for (const frame of fresh) checked.add(frame);
-      if (!(await Promise.all(fresh.map(cover))).every(Boolean)) return false;
-    }
-    return true;
-  };
+  const covered = async (): Promise<boolean> => (await Promise.all(page.frames().map(cover))).every(Boolean);
   const coverChanged = (frame: Frame): void => {
     void cover(frame);
   };

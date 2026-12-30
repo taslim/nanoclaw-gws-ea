@@ -47,6 +47,7 @@ export const CHROME_HEAVY_FILES = new Set<string>([
   'src/modules/gws-ea-browser/document-gate-native.test.ts',
   'src/modules/gws-ea-browser/credential-native.test.ts',
   'src/modules/gws-ea-browser/fill-native.test.ts',
+  'src/modules/gws-ea-browser/socket-hold-native.test.ts',
   'src/modules/gws-ea-browser/watch-runtime.test.ts',
   'src/modules/gws-ea-browser/web/page.test.ts',
   'src/modules/gws-ea-artifacts/web/view.test.ts',
