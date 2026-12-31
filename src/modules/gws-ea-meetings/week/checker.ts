@@ -275,7 +275,7 @@ export function checkWeek(week: Week): Finding[] {
     }
     finish();
   }
-  for (const item of week.matters) {
+  for (const item of new Set(week.days.flatMap((day) => day.matters))) {
     const m = item.matter;
     const linked = week.events.filter((e) => e.busy && !e.allDay && linksEvent(m, e));
     const allotted = linked
