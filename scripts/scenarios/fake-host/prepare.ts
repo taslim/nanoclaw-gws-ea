@@ -468,16 +468,18 @@ try {
   const { createMeetingsCalendarApi } = await import('../../../src/modules/gws-ea-meetings/calendar-api.js');
   const { hostGoogleAccessToken } = await import('../../../src/modules/gws-ea-google/index.js');
   const nativeCalendar = createMeetingsCalendarApi({ token: () => hostGoogleAccessToken('calendar-host') });
-  const refresher = createWeekRefresher({ calendar: () => nativeCalendar });
+  let readAt: Date | undefined;
+  const refresher = createWeekRefresher({ calendar: () => nativeCalendar, now: () => readAt ?? new Date() });
   const { calendarChange } = readState(path.join(output, 'fixture.json'));
-  if (calendarChange?.titleBefore !== undefined) {
+  if (calendarChange?.change === 'renamed') {
     const changed = google.calendar.events.find((e) => e.id === calendarChange.eventId);
     if (!changed) throw new Error(`No event ${calendarChange.eventId}`);
     google.calendar.put({ ...changed, summary: calendarChange.titleBefore });
+    readAt = new Date(Date.now() - 60 * 60_000);
     await refresher.refresh();
+    readAt = undefined;
     google.calendar.put(changed);
-  }
-  if (calendarChange) {
+  } else if (calendarChange) {
     const { recordPendingCalendarChange } =
       await import('../../../src/modules/gws-ea-meetings/week/pending-changes.js');
     await recordPendingCalendarChange(
@@ -505,7 +507,7 @@ try {
     try {
       const row = inbox
         .prepare(
-          "SELECT id,timestamp,content,channel_type AS channelType,platform_id AS platformId,thread_id AS threadId FROM messages_in WHERE id LIKE 'inbox-calendar-%'",
+          "SELECT id,timestamp,content,channel_type AS channelType,platform_id AS platformId,thread_id AS threadId FROM messages_in WHERE id LIKE 'inbox-calendar-%' OR id LIKE 'calendar-renamed-%'",
         )
         .get() as NonNullable<ScenarioComposition['handoff']> | undefined;
       if (!row) throw new Error('The host wrote no note for main');

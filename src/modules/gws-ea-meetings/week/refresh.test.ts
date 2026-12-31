@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 
 vi.mock('../../../config.js', async (original) => ({
   ...(await original<typeof import('../../../config.js')>()),
@@ -17,6 +17,7 @@ import {
 } from '../../../db/index.js';
 import { prepareInboundContent } from '../../../inbound-preparation.js';
 import { sessionDir, withMailboxSession } from '../../../session-manager.js';
+import { recordOwnCalendarChange } from '../../gws-ea-inbox/calendar-notifications.js';
 import { openMatter, recordLookTask } from '../../gws-ea-matters/db.js';
 import { addPrivateValue } from '../../gws-ea-privacy/db.js';
 import { addPerson } from '../../gws-ea-people/db.js';
@@ -643,41 +644,108 @@ describe('the independent week refresher', () => {
     expect(await settledCalendarChanges(new Date('2100-01-01'))).toEqual([]);
     expect(await flushPendingCalendarChanges(calendar, new Date('2026-10-05T16:03:00Z'))).toBe(0);
   });
-  it('gives the old title of an event the assistant wrote and someone renamed, not of a moved one or one it did not write', async () => {
-    const note = vi.spyOn(mainNotes, 'writeNoteForMain').mockResolvedValue('written');
-    const call = (summary: string, hour: number, tags: Record<string, string> = { [TAG_ROLE]: 'booking' }) =>
+  describe('when an event is renamed and Google sends no notice', () => {
+    const wordy = 'Intro call: Juno Hale and Morgan Ellery';
+    const booked = { [TAG_ROLE]: 'booking' };
+    let at: Date;
+    let note: MockInstance<typeof mainNotes.writeNoteForMain>;
+    const put = (summary: string, event: Partial<Parameters<FakeCalendar['put']>[0]> = {}) =>
       calendar.put({
         calendarId: principal,
         id: 'call',
-        tags,
+        tags: booked,
         summary,
-        start: { dateTime: `2026-10-07T${hour}:00:00-07:00` },
-        end: { dateTime: `2026-10-07T${hour}:30:00-07:00` },
+        start: { dateTime: '2026-10-07T10:00:00-07:00' },
+        end: { dateTime: '2026-10-07T10:30:00-07:00' },
+        ...event,
       });
-    const change = async (message: string) => {
-      note.mockClear();
-      await recordPendingCalendarChange(
-        message,
-        { calendarId: principal, eventId: 'call', change: 'changed' },
-        new Date('2020-01-01'),
-      );
+    const nextFullRead = async () => {
+      at = new Date(at.getTime() + 45 * 60_000);
+      await refresher.refresh();
+    };
+    beforeEach(async () => {
+      at = new Date(stamp);
+      note = vi.spyOn(mainNotes, 'writeNoteForMain').mockResolvedValue('written');
+      refresher = createWeekRefresher({ calendar: () => calendar, now: () => at });
+    });
+
+    it('wakes main once with both titles', async () => {
+      put(wordy);
+      await refresher.start();
+      put('Juno / Morgan');
+      await nextFullRead();
+      expect(note).toHaveBeenCalledOnce();
+      expect(note.mock.calls[0][0]).toMatchObject({
+        wake: true,
+        pieces: [{ kind: 'event', reference: `${principal}/call` }],
+      });
+      expect(note.mock.calls[0][0].text).toMatch(/when last read:[^]*Intro call: Juno Hale[^]*now:[^]*Juno \/ Morgan/u);
+      await nextFullRead();
+      expect(note).toHaveBeenCalledOnce();
+    });
+
+    it('says nothing of a moved event, or a renamed one the assistant did not write', async () => {
+      put(wordy);
+      put('Budget', { id: 'theirs', tags: {} });
+      await refresher.start();
+      put(wordy, { start: { dateTime: '2026-10-07T11:00:00-07:00' }, end: { dateTime: '2026-10-07T11:30:00-07:00' } });
+      put('Budget review', { id: 'theirs', tags: {} });
+      await nextFullRead();
+      expect(note).not.toHaveBeenCalled();
+    });
+
+    it("leaves out the assistant's own rename, but not one it finds while moving the event", async () => {
+      put(wordy);
+      await refresher.start();
+      put('Juno / Morgan');
+      recordOwnCalendarChange(principal, 'call', 'Juno / Morgan');
+      await refresher.refresh();
+      expect(note).not.toHaveBeenCalled();
+      put('Juno / Mo');
+      recordOwnCalendarChange(principal, 'call');
       await refresher.refresh();
       expect(note).toHaveBeenCalledOnce();
-      return note.mock.lastCall?.[0].text;
-    };
-    call('Intro call: Juno Hale and Morgan Ellery', 10);
-    await refresher.refresh();
-    call('Juno / Morgan', 10);
-    const renamed = await change('gmail-1');
-    expect(renamed).toMatch(/Its title when last read:[^]*Intro call: Juno Hale and Morgan Ellery/u);
-    call('Juno / Morgan', 11);
-    const moved = await change('gmail-2');
-    expect(moved).toContain('Juno / Morgan');
-    expect(moved).not.toContain('when last read');
-    call('Juno / Morgan', 11, {});
-    await change('gmail-3');
-    call('Budget review', 11, {});
-    expect(await change('gmail-4')).not.toContain('when last read');
+    });
+
+    it("still knows the assistant's own rename after a read that failed", async () => {
+      put(wordy);
+      await refresher.start();
+      put('Juno / Morgan');
+      recordOwnCalendarChange(principal, 'call', 'Juno / Morgan');
+      vi.spyOn(calendar, 'listEventDetails').mockRejectedValueOnce(new Error('Google unavailable'));
+      await expect(refresher.refresh()).rejects.toThrow('Google unavailable');
+      await refresher.refresh();
+      expect(note).not.toHaveBeenCalled();
+    });
+
+    it('names a renamed series once', async () => {
+      const meetings = (summary: string) => {
+        for (const day of ['07', '14'])
+          put(summary, {
+            id: `weekly_${day}`,
+            recurringEventId: 'weekly',
+            start: { dateTime: `2026-10-${day}T10:00:00-07:00` },
+            end: { dateTime: `2026-10-${day}T10:30:00-07:00` },
+          });
+      };
+      meetings(wordy);
+      await refresher.start();
+      meetings('Juno / Morgan [w]');
+      await nextFullRead();
+      expect(note).toHaveBeenCalledOnce();
+      expect(note.mock.calls[0][0].text.match(/when last read/gu)).toHaveLength(1);
+    });
+
+    it('writes the note at the next read when it could not be written', async () => {
+      put(wordy);
+      await refresher.start();
+      put('Juno / Morgan');
+      note.mockRejectedValueOnce(new Error('mailbox busy'));
+      await expect(nextFullRead()).rejects.toThrow('mailbox busy');
+      await refresher.refresh();
+      expect(note).toHaveBeenCalledTimes(2);
+      expect(note.mock.calls[1][0].id).toBe(note.mock.calls[0][0].id);
+    });
   });
   it('leads a change note with the event, then the findings of the days it left and joined', async () => {
     for (let day = 5; day <= 12; day++)

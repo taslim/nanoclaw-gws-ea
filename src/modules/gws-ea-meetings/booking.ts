@@ -942,7 +942,7 @@ export function createBookingTools(deps: BookingToolsDeps) {
     }
     const key = requestKey(row.sessionId, row.requestId);
     if (!ownChanges.has(key) && (outcome.kind === 'success' || (outcome.kind === 'removed' && row.action === 'book'))) {
-      recordOwnCalendarChange(row.calendarId, row.eventId);
+      recordOwnCalendarChange(row.calendarId, row.eventId, preparedOf(row).title);
       ownChanges.add(key);
     }
     await getDb().transaction(async () => {

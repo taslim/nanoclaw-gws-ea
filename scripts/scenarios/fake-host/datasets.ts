@@ -654,7 +654,7 @@ export function concreteFixture(scenario: ScenarioCase, referenceAt: string): Da
           ? { calendarChange: { eventId: 'synthetic-idris-call', change: 'changed' } }
           : id === 'comm-correction-rename'
             ? {
-                calendarChange: { eventId: 'synthetic-idris-call', change: 'changed', titleBefore: WORDY_TITLE },
+                calendarChange: { eventId: 'synthetic-idris-call', change: 'renamed', titleBefore: WORDY_TITLE },
               }
             : {}),
       thread: {

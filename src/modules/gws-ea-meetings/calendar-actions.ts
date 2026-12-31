@@ -166,7 +166,7 @@ export async function ensureEvent(
       );
     }
   }
-  recordOwnCalendarChange(calendarId, eventId);
+  recordOwnCalendarChange(calendarId, eventId, event.summary);
 }
 
 /**

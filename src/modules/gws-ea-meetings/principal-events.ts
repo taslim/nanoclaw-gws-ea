@@ -366,8 +366,8 @@ export { ownerOf };
  * assistant nothing of its own edits there, and a record would swallow a
  * guest's first answer.
  */
-function recordOwnChange(owner: CalendarOwner, calendarId: string, eventId: string): void {
-  if (owner === 'principal') recordOwnCalendarChange(calendarId, eventId);
+function recordOwnChange(owner: CalendarOwner, calendarId: string, eventId: string, title?: string): void {
+  if (owner === 'principal') recordOwnCalendarChange(calendarId, eventId, title);
 }
 
 /** Google's refusal, or the host's: nothing was written, so the write is settled with it. */
@@ -1485,7 +1485,7 @@ export function createPrincipalEventTools(deps: PrincipalEventToolsDeps) {
         wrote = true;
       }
       if (wrote) {
-        recordOwnChange(owner, calendarId, firstId);
+        recordOwnChange(owner, calendarId, firstId, patch.summary);
         invalidateChangeHistory();
         if (split) recordOwnChange(owner, calendarId, eventId);
       }

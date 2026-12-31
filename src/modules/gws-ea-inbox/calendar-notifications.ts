@@ -545,7 +545,7 @@ export function parseCalendarNotification(mail: ParsedMail): CalendarNotice | un
 const OWN_CHANGE_WINDOW_MS = 30 * 60_000;
 
 const ownChanges = new Map<string, number[]>();
-type OwnChangeListener = (calendarId: string, eventId: string) => void;
+type OwnChangeListener = (calendarId: string, eventId: string, title?: string) => void;
 const ownChangeListeners = new Set<OwnChangeListener>();
 
 function ownKey(calendarId: string, eventId: string): string {
@@ -556,9 +556,15 @@ function ownKey(calendarId: string, eventId: string): string {
  * The host's calendar actions record each event the assistant creates,
  * moves, or deletes, so the notification Google sends about that change
  * produces no note: the assistant already knows. Each record answers for one
- * notification within half an hour.
+ * notification within half an hour. A `title` it wrote tells its own rename
+ * from someone else's.
  */
-export function recordOwnCalendarChange(calendarId: string, eventId: string, at: Date = new Date()): void {
+export function recordOwnCalendarChange(
+  calendarId: string,
+  eventId: string,
+  title?: string,
+  at: Date = new Date(),
+): void {
   for (const [key, times] of ownChanges) {
     const live = times.filter((time) => at.getTime() - time <= OWN_CHANGE_WINDOW_MS);
     if (live.length === 0) ownChanges.delete(key);
@@ -566,7 +572,7 @@ export function recordOwnCalendarChange(calendarId: string, eventId: string, at:
   }
   const key = ownKey(calendarId, eventId);
   ownChanges.set(key, [...(ownChanges.get(key) ?? []), at.getTime()]);
-  for (const listener of ownChangeListeners) listener(calendarId, eventId);
+  for (const listener of ownChangeListeners) listener(calendarId, eventId, title);
 }
 
 /** The coming-days refresher hears of each own change here, since the notice it suppresses no longer will. */

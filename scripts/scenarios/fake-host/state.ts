@@ -55,13 +55,11 @@ export interface FixtureState {
     readonly accessRole: string;
   }[];
   readonly principalPronouns?: string;
-  /** A Google Calendar notice that wakes main in place of the principal's words. */
-  readonly calendarChange?: {
-    readonly eventId: string;
-    readonly change: 'created' | 'changed';
-    /** The title the host last read, when the change was a new one. */
-    readonly titleBefore?: string;
-  };
+  /** A calendar change whose note wakes main in place of the principal's words. */
+  readonly calendarChange?:
+    | { readonly eventId: string; readonly change: 'created' | 'changed' }
+    /** Without a notice from Google: the host finds it by reading the calendar again. */
+    | { readonly eventId: string; readonly change: 'renamed'; readonly titleBefore: string };
   readonly thread?: {
     readonly key: string;
     readonly namedPeople: readonly string[];

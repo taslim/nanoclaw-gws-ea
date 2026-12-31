@@ -108,17 +108,7 @@ async function changeFacts(
     text: boundedCalendarMessage(
       'Calendar facts:',
       [
-        ...affected.flatMap((e) => {
-          const before = context.previous?.find((copy) => copy.calendarId === e.calendarId && copy.event.id === e.id);
-          return [
-            renderSingleEvent(e, week.days.length),
-            ...(e.assistantWritten && before?.event.summary && before.event.summary !== e.event.summary
-              ? [
-                  `Its title when last read: ${calendarText(before.event.summary)}\nYou wrote this event, and Google doesn't say who renamed it. Unless you did, take it as how the principal wants titles: save the general pattern with \`ncl manual set --section style\`.`,
-                ]
-              : []),
-          ];
-        }),
+        ...affected.map((e) => renderSingleEvent(e, week.days.length)),
         ...(touched.length
           ? [
               `Findings for ${touched.join(', ')}:`,
@@ -141,6 +131,49 @@ async function changeFacts(
         : {}),
     })),
   };
+}
+
+interface OwnChange {
+  readonly calendarId: string;
+  readonly eventId: string;
+  readonly title?: string;
+}
+
+/** Google may send no notice when only a title changes, so a rename is found between two reads. */
+async function tellRenames(
+  week: Week,
+  previous: readonly EventCopy[],
+  own: readonly OwnChange[],
+  at: Date,
+): Promise<void> {
+  const renames = new Map<string, { readonly event: Week['events'][number]; readonly text: string }>();
+  for (const event of week.events) {
+    const before = previous.find((copy) => copy.calendarId === event.calendarId && copy.event.id === event.id)?.event
+      .summary;
+    const { summary, recurringEventId } = event.event;
+    if (!event.assistantWritten || !before || !summary || before === summary) continue;
+    const series = recurringEventId ?? event.id;
+    if (own.some(({ eventId, title }) => title === summary && (eventId === event.id || eventId === series))) continue;
+    // Renaming a series changes each of its meetings.
+    renames.set(JSON.stringify([series, before, summary]), {
+      event,
+      text: `Its title when last read: ${calendarText(before)}\nIts title now: ${calendarText(summary)}`,
+    });
+  }
+  if (!renames.size) return;
+  await writeNoteForMain({
+    id: `calendar-renamed-${digest([...renames.keys()].sort())}`,
+    timestamp: at.toISOString(),
+    wake: true,
+    text: boundedCalendarMessage(
+      "Someone renamed what you put on the calendar, and Google doesn't say who. Unless you did, take it as how the principal wants titles: save the general pattern with `ncl manual set --section style`.",
+      [...renames.values()].map(({ text }) => text),
+    ),
+    pieces: [...renames.values()].map(({ event }) => ({
+      kind: 'event',
+      reference: `${event.calendarId}/${event.id}`,
+    })),
+  });
 }
 
 export async function flushPendingCalendarChanges(
@@ -217,8 +250,8 @@ export function createWeekRefresher(deps: { readonly calendar: () => MeetingsCal
   let lastOwners: string | undefined;
   let published: { readonly fingerprint: string; readonly view: WeekView } | undefined;
   const knownWrites = new Set<string>();
-  // The assistant's own writes, whose notices no longer arrive. A cycle that fails rereads every day anyway.
-  const ownChanges = new Map<string, { readonly calendarId: string; readonly eventId: string }>();
+  // The assistant's own writes, whose notices no longer arrive, kept until a cycle has read them.
+  const ownChanges = new Map<string, OwnChange>();
   const unsubscribe: (() => void)[] = [];
   const now = deps.now ?? (() => new Date());
 
@@ -318,8 +351,7 @@ export function createWeekRefresher(deps: { readonly calendar: () => MeetingsCal
       await publish(copies, timeline, { at, asOf: published.view.asOf, version, owners, idle: false });
     }
     const writes = version !== writeVersion ? await appliedCalendarWrites() : [];
-    const own = [...ownChanges.values()];
-    ownChanges.clear();
+    const own = new Map(ownChanges);
     const windows: DerivationWindow[] = [];
     const affected = (bounds: DerivationWindow | undefined) => {
       if (!bounds || !Number.isFinite(bounds.start) || !Number.isFinite(bounds.end) || bounds.end < bounds.start)
@@ -337,7 +369,7 @@ export function createWeekRefresher(deps: { readonly calendar: () => MeetingsCal
       windows.push(windowFor(today, 60, timeline));
     } else {
       const details = new Map<string, { calendarId: string; eventId: string }>();
-      for (const { calendarId, eventId } of [...changes.map(({ notice }) => notice), ...own]) {
+      for (const { calendarId, eventId } of [...changes.map(({ notice }) => notice), ...own.values()]) {
         const calendar = calendars.find((entry) => entry.id === calendarId);
         if (!calendar || !isReadable(calendar)) continue;
         const held = copies?.find((copy) => copy.calendarId === calendarId && copy.event.id === eventId)?.event;
@@ -413,15 +445,6 @@ export function createWeekRefresher(deps: { readonly calendar: () => MeetingsCal
       owners,
       idle: !full && !reads.length && !changes.length,
     });
-    copies = updated;
-    if (full) {
-      forceFull = false;
-      lastOwners = owners;
-      fullDay = currentDay;
-      lastFullAt = at.getTime();
-    }
-    for (const write of writes) knownWrites.add(write.requestId);
-    writeVersion = version;
     const noteWeek =
       reads.length && week
         ? await loadCalendarWeek(deps.calendar(), {
@@ -431,6 +454,18 @@ export function createWeekRefresher(deps: { readonly calendar: () => MeetingsCal
             eventSnapshot: updated,
           })
         : week;
+    // Before the old titles go, so a note that fails is written by the next cycle.
+    if (noteWeek && copies) await tellRenames(noteWeek, copies, [...own.values(), ...ownChanges.values()], at);
+    copies = updated;
+    for (const [key, change] of own) if (ownChanges.get(key) === change) ownChanges.delete(key);
+    if (full) {
+      forceFull = false;
+      lastOwners = owners;
+      fullDay = currentDay;
+      lastFullAt = at.getTime();
+    }
+    for (const write of writes) knownWrites.add(write.requestId);
+    writeVersion = version;
     return { week: noteWeek, timeline };
   }
 
@@ -473,8 +508,9 @@ export function createWeekRefresher(deps: { readonly calendar: () => MeetingsCal
       if (running) return;
       running = true;
       unsubscribe.push(
-        onOwnCalendarChange((calendarId, eventId) => {
-          ownChanges.set(`${calendarId}\0${eventId}`, { calendarId, eventId });
+        onOwnCalendarChange((calendarId, eventId, title) => {
+          const key = `${calendarId}\0${eventId}`;
+          ownChanges.set(key, { calendarId, eventId, title: title ?? ownChanges.get(key)?.title });
         }),
         // A saved Manual or whereabouts edit answers at once; its view follows on its own.
         onManualChange(() => {
