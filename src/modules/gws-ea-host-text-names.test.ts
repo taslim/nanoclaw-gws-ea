@@ -136,6 +136,8 @@ const POLICY: Policy = {
     'gws-ea-matters/tool-matter.ts': 'main',
     // The answers of main's calendar tools.
     'gws-ea-meetings/principal-events.ts': 'main',
+    // The findings of main's calendar notes, day looks and planning workers.
+    'gws-ea-meetings/week/checker.ts': 'main',
     'gws-ea-chats/context.ts': 'external-chat',
     'gws-ea-chat-agents/docs.ts': 'job',
     'gws-ea-chat-agents/sheets.ts': 'job',
