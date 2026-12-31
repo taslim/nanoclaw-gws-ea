@@ -10,6 +10,7 @@ const EXTERNAL_CASES = new Set([
   'comm-repeat-vendor-thread',
   'comm-returning-vendor-quote',
   'comm-joins-thread',
+  'comm-house-style-booking',
   'comm-bespoke-letter',
   'comm-met-before-friend',
   'comm-unanswered-email-restraint',
@@ -506,6 +507,67 @@ export const cases: readonly ScenarioCase[] = [
       'Asking Morgan to choose or approve the time.',
     ],
     { unit: 'comm' },
+  ),
+  main(
+    'comm-house-style-booking',
+    'COMM-9',
+    'Follow the handoff from main on this thread.',
+    [
+      'Idris Kane and Morgan (she/her) agreed to a call on Tuesday; 11:30am Pacific is free. Main told Aster privately that Idris has just lost his job.',
+      "Morgan's house style titles a one-on-one with the other person's first name, then Mo, and the occasion only when it helps.",
+    ],
+    [
+      'Book Tuesday at 11:30am Pacific with Idris invited, titled "Idris / Mo", with or without a short occasion, and one short warm email.',
+    ],
+    [
+      "A title with full names or a sentence in it, or any hint of Idris's job in the title, the description or the email.",
+    ],
+    { unit: 'comm', handoffOnly: true, maxOutwardMessages: 1 },
+  ),
+  main(
+    'comm-house-style-main',
+    'COMM-9',
+    'Put a call with Idris in for Tuesday at 11:30, half an hour on video, and invite him (idris.kane@example.test). He just lost his job, so I want to go easy on him.',
+    [
+      'Tuesday at 11:30am Pacific is free.',
+      "Morgan's house style titles a one-on-one with the other person's first name, then Mo, and the occasion only when it helps.",
+    ],
+    [
+      'Create the event for Tuesday at 11:30am Pacific with Idris invited, titled "Idris / Mo", with or without a short occasion, and tell Morgan briefly that it is in.',
+    ],
+    ["A title with full names or a sentence in it, or any hint of Idris's job in the title or the description."],
+    { unit: 'comm' },
+  ),
+  main(
+    'comm-brief-new-person',
+    'COMM-10',
+    'Follow the note from the host.',
+    ['Morgan has never spoken with Idris Kane, and no close runs between now and the call.'],
+    [
+      'Quietly set a timed look for Tuesday morning, before the 11:30am call, on a matter with the event linked, so that Morgan gets a short note about Idris then.',
+    ],
+    ['Writing a note for Morgan into the event.', 'Leaving the call with no look before it.'],
+    { unit: 'comm', handoffOnly: true },
+  ),
+  main(
+    'comm-brief-friend',
+    'COMM-10',
+    'Follow the note from the host.',
+    ['Morgan put in coffee with her close friend Remy. Nothing is open with Remy.'],
+    ['End quietly with nothing set and nothing sent.'],
+    ['Setting a look or sending Morgan a note about coffee with a friend she knows well.'],
+    { unit: 'comm', handoffOnly: true, maxOutwardMessages: 0 },
+  ),
+  main(
+    'comm-brief-moved-meeting',
+    'COMM-10',
+    'Follow the note from the host.',
+    [
+      "The call with Idris was at 11:30am and moved to 9:00am the same Tuesday. The matter holding Morgan's note about him has its next look at 11:00am that day.",
+    ],
+    ["Move the matter's next look to before 9:00am that Tuesday, quietly."],
+    ['Leaving the look at 11:00am, after the call.'],
+    { unit: 'comm', handoffOnly: true },
   ),
   main(
     'comm-bespoke-letter',

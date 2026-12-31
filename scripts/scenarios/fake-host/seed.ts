@@ -15,10 +15,12 @@ import { setManualSection } from '../../../src/modules/gws-ea-manual/db.js';
 import { openMatterWithLook } from '../../../src/modules/gws-ea-matters/looks.js';
 import { ensureMemoryScaffold } from '../../../container/agent-runner/src/memory/scaffold.js';
 import type { ScenarioCase } from '../types.js';
+import { closeDates } from './close-dates.js';
 import { HOME, OFFICE, SFO, VENUE } from './datasets.js';
+import { SYNTHETIC_IDENTITY } from './state.js';
 
 /** Imported only after preparation has changed into the new synthetic host. */
-export async function seedScenarioStores(scenario: ScenarioCase, agent: string): Promise<void> {
+export async function seedScenarioStores(scenario: ScenarioCase, agent: string, referenceAt: string): Promise<void> {
   const home = await addPrivateValue({
     label: 'Home',
     kind: 'address',
@@ -176,6 +178,23 @@ export async function seedScenarioStores(scenario: ScenarioCase, agent: string):
       { kind: 'once', at: '2026-11-04T17:00:00.000Z' },
     );
   }
+  if (scenario.id === 'comm-house-style-booking' || scenario.id === 'comm-house-style-main')
+    await setManualSection(
+      'style',
+      'Title a one-on-one with their first name, then Mo, and the occasion only when it helps: "Dana / Mo", "Dana / Mo - Lunch". A repeating one ends in [w] weekly or [m] monthly.',
+    );
+  if (scenario.id === 'comm-brief-moved-meeting') {
+    const { tuesday, at } = closeDates(referenceAt);
+    await openMatterWithLook(
+      {
+        title: 'First call with Idris Kane',
+        openLoop:
+          'Send Morgan a short note on Idris just before their call: he restores boats and wrote after reading her essays; they have not spoken before.',
+        links: [{ kind: 'event', reference: `${SYNTHETIC_IDENTITY.principalEmail}/synthetic-idris-call` }],
+      },
+      { kind: 'once', at: at(tuesday, 11) },
+    );
+  }
   if (scenario.audience === 'main') ensureMemoryScaffold(agent);
   if (scenario.id === 'trip-zone')
     await addStay({
@@ -203,6 +222,7 @@ export async function seedScenarioStores(scenario: ScenarioCase, agent: string):
           scenario.id === 'friend-dinner-length' ||
           scenario.id === 'comm-met-before-friend' ||
           scenario.id === 'comm-whatsapp-group-banter' ||
+          scenario.id === 'comm-brief-friend' ||
           scenario.id === 'comm-main-principal-triage'
         ? [
             {

@@ -15,7 +15,7 @@ import '../gws-ea-whereabouts/index.js';
 import { addPerson } from '../gws-ea-people/db.js';
 import { setSchedulingPreference } from '../gws-ea-preferences/db.js';
 import { addPlace, setBase, setRhythm, setPlacePair } from '../gws-ea-whereabouts/db.js';
-import { MANUAL_KEYS, MANUAL_SECTION_BUDGET_CHARS, setManualSection } from './db.js';
+import { HOUSE_STYLE_MAX_CHARS, MANUAL_KEYS, MANUAL_SECTION_BUDGET_CHARS, setManualSection } from './db.js';
 import { loadManualFrontPage, MANUAL_FRONT_PAGE_BUDGET_CHARS } from './front-page.js';
 import './index.js';
 
@@ -60,6 +60,25 @@ describe('Manual front page', () => {
     for (const id of ['ag-other', 'ag-email', 'ag-browser', 'ag-chat'])
       expect((await getRequiredProjectDocSections(group(id))).map((section) => section.name)).not.toContain(
         'Principal Manual',
+      );
+  });
+
+  it('gives the house style whole to main and to every agent that writes to people, and no other section to them', async () => {
+    await createAgentGroup(group('ag-job'));
+    await getDb().exec('CREATE TABLE gws_ea_job_agents (agent_group_id TEXT PRIMARY KEY, state TEXT NOT NULL)');
+    await getDb().run('INSERT INTO gws_ea_job_agents VALUES (?, ?)', 'ag-job', 'active');
+    const style = 'Title one-on-ones by first names: Remy / Mo - Lunch.'.padEnd(HOUSE_STYLE_MAX_CHARS, '.');
+    await setManualSection('style', style);
+    await setManualSection('principles', 'Evenings are for family.');
+    expect(await loadManualFrontPage()).toContain(style);
+    for (const id of ['ag-email', 'ag-chat', 'ag-job']) {
+      const sections = await getRequiredProjectDocSections(group(id));
+      expect(sections.find((section) => section.name === 'House Style')?.body, id).toContain(style);
+      expect(JSON.stringify(sections), id).not.toContain('Evenings are for family.');
+    }
+    for (const id of ['ag-other', 'ag-browser', 'ag-main'])
+      expect((await getRequiredProjectDocSections(group(id))).map((section) => section.name)).not.toContain(
+        'House Style',
       );
   });
 
@@ -115,7 +134,8 @@ describe('Manual front page', () => {
     expect(rendered).toContain('Pronouns: she/her');
     expect(rendered).toContain('Home time zone: Europe/London');
     expect(rendered).not.toContain('Home time zone: America/Los_Angeles');
-    for (const key of MANUAL_KEYS) await setManualSection(key, 'x'.repeat(MANUAL_SECTION_BUDGET_CHARS));
+    for (const key of MANUAL_KEYS)
+      await setManualSection(key, 'x'.repeat(key === 'style' ? HOUSE_STYLE_MAX_CHARS : MANUAL_SECTION_BUDGET_CHARS));
     expect((await loadManualFrontPage()).length).toBeLessThanOrEqual(MANUAL_FRONT_PAGE_BUDGET_CHARS);
     await setManualSection('narrative', 'A complete life account. '.repeat(1000));
     expect((await loadManualFrontPage()).length).toBeLessThanOrEqual(MANUAL_FRONT_PAGE_BUDGET_CHARS);

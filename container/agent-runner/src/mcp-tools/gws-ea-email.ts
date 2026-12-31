@@ -91,6 +91,17 @@ const FILES = {
 } as const;
 const DATE_TIME = 'A date and time with its UTC offset, as time_resolve gives it, such as 2026-10-12T09:00:00-07:00.';
 const MINUTES = { type: 'integer', description: 'How long the meeting is, in minutes (5 to 480).' } as const;
+/** Shared by every tool that writes an event, so each agent names and describes them alike. */
+export const EVENT_TITLE = {
+  type: 'string',
+  description:
+    'What everyone sees on their calendar: who it is with and, when it helps, the occasion, at a glance and in few words; never a private reason. Follow the house style, or how the principal titles their own; knowing neither, a one-on-one is both first names, theirs first: "Remy / Morgan", "Remy / Morgan - Lunch".',
+} as const;
+export const EVENT_NOTES = {
+  type: 'string',
+  description:
+    'The description, which every guest can read: only what they need there, such as an agenda or how to join. Anything about them, or meant for the principal, goes to the principal instead.',
+} as const;
 const BOOKING = { type: 'string', description: 'The booking id book answered with.' } as const;
 
 const common = { timeoutMs: EMAIL_REQUEST_TIMEOUT_MS } as const;
@@ -285,8 +296,8 @@ export const book = requestTool({
   properties: {
     start: { type: 'string', description: `When it starts. ${DATE_TIME}` },
     minutes: MINUTES,
-    title: { type: 'string', description: 'What the invitees see on their calendars.' },
-    notes: { type: 'string', description: 'What the invitees read in the invitation.' },
+    title: EVENT_TITLE,
+    notes: EVENT_NOTES,
     location: { type: 'string', description: 'Where they meet: an address, a phone number, or their own link.' },
     video_call: { type: 'boolean', description: 'true to add a Google Meet link.' },
     invitees: {
@@ -309,9 +320,9 @@ export const changeBooking = requestTool({
     booking: BOOKING,
     start: { type: 'string', description: `The new start. ${DATE_TIME}` },
     minutes: { ...MINUTES, description: 'The new length, in minutes (5 to 480).' },
-    title: { type: 'string', description: 'The new title the invitees see.' },
+    title: EVENT_TITLE,
     location: { type: 'string', description: 'The new place: an address, a phone number, or their own link.' },
-    notes: { type: 'string', description: 'The new notes the invitees read in the invitation.' },
+    notes: EVENT_NOTES,
     video_call: { type: 'boolean', description: 'true to add a Google Meet link.' },
     timezone: THEIR_ZONE,
   },

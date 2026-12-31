@@ -25,7 +25,7 @@ const OUTWARD_ROLES = [
 /** The calendar craft every agent that writes events holds resident, each part with the reason that makes it judgment. */
 const CRAFT = [
   /location/iu,
-  /title says what/iu,
+  /title .{0,40}house style/iu,
   /in person, the place and no link/iu,
   /video, a link and no address/iu,
   /who calls whom/iu,

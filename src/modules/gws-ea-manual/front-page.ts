@@ -143,7 +143,7 @@ export function renderManualSections(snapshot: ManualSnapshot): string[] {
       const section = sections.find((candidate) => candidate.key === key);
       const label = MANUAL_LABELS[key];
       if (section === undefined || section.text.trim() === '') return `${label}: not recorded.`;
-      if (section.text.length > MANUAL_SECTION_BUDGET_CHARS)
+      if (key !== 'style' && section.text.length > MANUAL_SECTION_BUDGET_CHARS)
         return `${label}: read \`ncl manual get --section ${key}\` (full section).`;
       return `${label} (${formatLocalTime(section.updated_at, TIMEZONE)})\n${section.text}`;
     }),

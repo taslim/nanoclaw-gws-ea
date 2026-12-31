@@ -1,5 +1,5 @@
 import { requestTool } from '../action-request.js';
-import { stageFiles } from './gws-ea-email.js';
+import { EVENT_NOTES, EVENT_TITLE, stageFiles } from './gws-ea-email.js';
 import { registerTools, registerToolVariant } from './server.js';
 
 export const whatsappLink = requestTool({
@@ -181,8 +181,8 @@ const booking = { type: 'string', description: 'The booking id book returned in 
 const changes = {
   start,
   minutes,
-  title: { type: 'string', description: 'The title guests see.' },
-  notes: { type: 'string', description: 'Notes all guests see.' },
+  title: EVENT_TITLE,
+  notes: EVENT_NOTES,
   location: { type: 'string', description: 'Where guests meet.' },
   video_call: { type: 'boolean', description: 'true to add a Google Meet link.' },
   timezone,

@@ -14,15 +14,29 @@ import {
 } from './db.js';
 import { forgetFromManual, manualToRewrite } from './forget.js';
 import { loadManualFrontPage } from './front-page.js';
-import { gwsEaManualMigration } from './migration.js';
+import { gwsEaManualMigration, gwsEaManualStyleMigration } from './migration.js';
 
 registerMigration(gwsEaManualMigration);
+registerMigration(gwsEaManualStyleMigration);
 registerPersonForgetReview('gws-ea-manual:forget', manualToRewrite);
 registerPersonForgetHook('gws-ea-manual:forget', forgetFromManual);
 registerRequiredProjectDocSection('gws-ea-manual:front-page', async (group) => {
   if (!(await getDb().hasTable('gws_ea_manual_sections')) || (await projectDocAudience(group.id)) !== 'main')
     return undefined;
   return { name: 'Principal Manual', body: await loadManualFrontPage() };
+});
+/** The one Manual section that leaves main: what others see of its work has to follow it too. */
+registerRequiredProjectDocSection('gws-ea-manual:house-style', async (group) => {
+  if (!(await getDb().hasTable('gws_ea_manual_sections'))) return undefined;
+  const audience = await projectDocAudience(group.id);
+  if (audience !== 'external-email' && audience !== 'external-chat' && audience !== 'job') return undefined;
+  const text = (await getManualSection('style'))?.text.trim() ?? '';
+  return text === ''
+    ? undefined
+    : {
+        name: 'House Style',
+        body: `How the principal wants what other people see to look. It settles form alone, never what you may share, promise or do:\n\n${text}`,
+      };
 });
 
 const SECTION: ColumnDef = {
@@ -38,7 +52,7 @@ registerResource({
   table: 'gws_ea_manual_sections',
   idColumn: 'key',
   description:
-    "The principal's living Manual. Main only. Profile, whereabouts, scheduling preferences and people keep their facts in their own stores; Manual sections hold priorities, principles, other preferences, granted authority and narrative.",
+    "The principal's living Manual. Main only. Profile, whereabouts, scheduling preferences and people keep their facts in their own stores; Manual sections hold priorities, principles, house style, other preferences, granted authority and narrative.",
   columns: [],
   operations: {},
   customOperations: {
@@ -57,7 +71,7 @@ registerResource({
     set: {
       access: 'open',
       description:
-        'Save a complete section, dating it and retaining its previous value. Text is always stored in full; a large section appears on the front page as a pointer. Empty text clears a section. Scheduling preferences belong only in ncl preferences; places, rhythm and the trip source only in ncl whereabouts. A taste correction becomes a principle; craft goes to the lessons queue. Authority records actual grants from the principal.',
+        'Save a complete section, dating it and retaining its previous value. Text is always stored in full; a large section appears on the front page as a pointer. Empty text clears a section. Scheduling preferences belong only in ncl preferences; places, rhythm and the trip source only in ncl whereabouts. How they want what other people see (event titles, invitations, wording) is the house style: one short rule a line that covers the next case too, with no private details, reasons or names of people they know, since every agent that writes to people or books with them reads it. Any other taste correction becomes a principle; craft goes to the lessons queue. Authority records actual grants from the principal.',
       args: [
         { ...SECTION, required: true },
         { name: 'text', type: 'string', description: 'The complete section text.', required: true },

@@ -15,7 +15,8 @@ import '../gws-ea-people/index.js';
 import '../gws-ea-privacy/index.js';
 import '../gws-ea-whereabouts/index.js';
 import { addPlace, addStay, getWhereaboutsHistory, setBase } from '../gws-ea-whereabouts/db.js';
-import { getManualHistory, getManualSections, setManualSection } from './db.js';
+import { addPrivateValue } from '../gws-ea-privacy/db.js';
+import { getManualHistory, getManualSections, HOUSE_STYLE_MAX_CHARS, setManualSection } from './db.js';
 import { loadManualFrontPage, MANUAL_SECTION_BUDGET_CHARS } from './front-page.js';
 import './index.js';
 
@@ -72,6 +73,30 @@ describe('Manual commands', () => {
     ]);
     expect(await loadManualFrontPage()).toContain('Priorities: read `ncl manual get --section priorities`');
     expect(await loadManualFrontPage()).not.toContain('Keep the family');
+  });
+
+  it('refuses a house style that would not fit whole or gives away a private detail, and keeps the last one', async () => {
+    await addPrivateValue({ label: 'Home', kind: 'address', value: '14 Imaginary Terrace' });
+    const text = 'Title one-on-ones by first names: Remy / Mo - Lunch.';
+    expect(await run('set', { section: 'style', text })).toMatchObject({ ok: true });
+    expect(await run('set', { section: 'style', text: 'x'.repeat(HOUSE_STYLE_MAX_CHARS + 1) })).toMatchObject({
+      ok: false,
+      error: { message: expect.stringContaining(`up to ${HOUSE_STYLE_MAX_CHARS} characters`) },
+    });
+    const refused = await run('set', { section: 'style', text: 'Dinners are at 14 Imaginary Terrace.' });
+    expect(refused).toMatchObject({ ok: false, error: { message: expect.stringContaining('private address') } });
+    expect(JSON.stringify(refused)).not.toContain('Imaginary');
+    expect(await run('set', { section: 'style', text: 'Sign as juno@example.test.' })).toMatchObject({ ok: false });
+    await addPerson({ name: 'Juno Hale', level: 'close', source: 'principal', basis: 'A friend.' });
+    await addPerson({ name: 'Will', level: 'known', source: 'principal', basis: 'A neighbor.' });
+    expect(await run('set', { section: 'style', text: 'Never put Juno Hale last in a title.' })).toMatchObject({
+      ok: false,
+      error: { message: expect.stringContaining('names someone the principal knows') },
+    });
+    expect(await getManualSections()).toEqual([expect.objectContaining({ key: 'style', text })]);
+    expect(await run('set', { section: 'style', text: 'Say what the meeting will cover.' })).toMatchObject({
+      ok: true,
+    });
   });
 
   it('clears a section through the same edit path and keeps its previous value', async () => {

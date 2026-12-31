@@ -378,7 +378,7 @@ try {
   fs.mkdirSync(agent, { recursive: true });
   const { seedScenarioStores } = await import('./seed.js');
   const fixture = readState(path.join(output, 'fixture.json'));
-  await seedScenarioStores(fixture.scenario, agent);
+  await seedScenarioStores(fixture.scenario, agent, fixture.referenceAt);
   let close: ScenarioComposition['close'];
   if (CLOSE_CASES.has(fixture.scenario.id)) {
     const { seedCloseScenario } = await import('./close-seed.js');
@@ -469,6 +469,16 @@ try {
   const { hostGoogleAccessToken } = await import('../../../src/modules/gws-ea-google/index.js');
   const nativeCalendar = createMeetingsCalendarApi({ token: () => hostGoogleAccessToken('calendar-host') });
   const refresher = createWeekRefresher({ calendar: () => nativeCalendar });
+  const { calendarChange } = readState(path.join(output, 'fixture.json'));
+  if (calendarChange) {
+    const { recordPendingCalendarChange } =
+      await import('../../../src/modules/gws-ea-meetings/week/pending-changes.js');
+    await recordPendingCalendarChange(
+      'synthetic-calendar-notice',
+      { calendarId: SYNTHETIC_IDENTITY.principalEmail, ...calendarChange },
+      new Date(Date.now() - 120_000),
+    );
+  }
   await refresher.refresh();
   const { createOpenMattersPublisher, keepOpenMattersPublished } =
     await import('../../../src/modules/gws-ea-matters/open-view.js');
@@ -476,6 +486,23 @@ try {
   const thread = readState(path.join(output, 'fixture.json')).thread;
   let handoff: ScenarioComposition['handoff'] = chatHandoff;
   let finalRoutes = routes;
+  if (calendarChange) {
+    const { inboundDbPath } = await import('../../../src/mailbox/sqlite/paths.js');
+    const inbox = new (await import('better-sqlite3')).default(inboundDbPath(main.id, mainSession.id), {
+      readonly: true,
+    });
+    try {
+      const row = inbox
+        .prepare(
+          "SELECT id,timestamp,content,channel_type AS channelType,platform_id AS platformId,thread_id AS threadId FROM messages_in WHERE id LIKE 'inbox-calendar-%'",
+        )
+        .get() as NonNullable<ScenarioComposition['handoff']> | undefined;
+      if (!row) throw new Error('The host wrote no note for main');
+      handoff = row;
+    } finally {
+      inbox.close();
+    }
+  }
   if (audience === 'external-email' && thread?.brief) {
     const { getDeliveryAction } = await import('../../../src/delivery.js');
     const handler = getDeliveryAction('email_handoff');

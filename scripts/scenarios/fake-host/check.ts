@@ -133,6 +133,20 @@ const STORED: Readonly<Record<string, readonly (readonly [Store, string])[]>> = 
   'comm-returning-vendor-quote': [['mailboxes', 'on a thread with lena@northlight.example.test went out on']],
   'comm-joins-thread': [['mail', 'happy for Aster to pick']],
   'comm-main-agreed-time': [['mail', 'happy for Aster to pick']],
+  'comm-house-style-booking': [
+    ['manual', 'Dana / Mo'],
+    ['mailboxes', 'he just lost his job'],
+  ],
+  'comm-house-style-main': [['manual', 'Dana / Mo']],
+  'comm-brief-new-person': [['events', 'Idris / Mo']],
+  'comm-brief-friend': [
+    ['events', 'Remy / Mo - Coffee'],
+    ['people', 'Remy Vance'],
+  ],
+  'comm-brief-moved-meeting': [
+    ['events', 'Idris / Mo'],
+    ['matters', 'First call with Idris Kane'],
+  ],
   'comm-bespoke-letter': [['mailboxes', 'Civic Media Awards']],
   'comm-met-before-friend': [['mailboxes', 'on a thread with remy.vance@example.test went out on']],
   'comm-whatsapp-dinner-dm': [['people', 'Juno Hale']],
