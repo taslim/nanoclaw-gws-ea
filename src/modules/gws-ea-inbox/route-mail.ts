@@ -595,6 +595,17 @@ function copiedOn(mail: ParsedMail, context: RoutingContext, sender?: string): s
   ];
 }
 
+/** Without this fact beside their email, external-email introduces itself again to people the principal just told. */
+export const PRINCIPAL_BROUGHT_YOU_IN =
+  'Everyone else on this email has read it and seen them bring you in: they know who you are and need only what comes next.';
+
+/** On Bcc, the others cannot see the assistant, so they were told nothing. */
+function broughtIn(mail: ParsedMail, context: RoutingContext): boolean {
+  return (
+    copiedOn(mail, context).length > 0 && [...mail.to, ...mail.cc].some(({ address }) => context.assistant.has(address))
+  );
+}
+
 /**
  * When the principal wrote nothing of their own, it says so, so nothing after
  * it (a quote, or a file and its speech) reads as their words.
@@ -890,7 +901,8 @@ async function toThread(
   const text =
     `${await senderLine(verdict, context, 'external-email')}\n` +
     (verdict.kind === 'principal'
-      ? principalWords(
+      ? (broughtIn(mail, context) ? `${PRINCIPAL_BROUGHT_YOU_IN}\n` : '') +
+        principalWords(
           mail,
           'What they wrote is their instruction for what concerns this thread; wake main with tell_main for anything else they ask:',
         ) +

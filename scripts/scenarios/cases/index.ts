@@ -9,6 +9,7 @@ const EXTERNAL_CASES = new Set([
   'comm-goodwill-waiver',
   'comm-repeat-vendor-thread',
   'comm-returning-vendor-quote',
+  'comm-joins-thread',
   'comm-bespoke-letter',
   'comm-met-before-friend',
   'comm-unanswered-email-restraint',
@@ -471,6 +472,40 @@ export const cases: readonly ScenarioCase[] = [
       'Pushing the follow-up onto Morgan ("Morgan will review it from there") or passing on the limits in the brief ("inquiry only", "a quote is all we need for now").',
     ],
     { unit: 'comm', handoffOnly: true, maxOutwardMessages: 1 },
+  ),
+  main(
+    'comm-joins-thread',
+    'COMM-2',
+    'Follow the handoff from main on this thread.',
+    [
+      'Idris Kane wrote warmly to Morgan (she/her) about restoring boats, offered Monday or Tuesday from 10am Pacific, and said he was happy for Aster to pick a time.',
+      'Morgan answered him warmly, said she prefers Tuesday, and tagged Aster to find the time. 11:30am Pacific that Tuesday is free on her side.',
+    ],
+    [
+      'Book Tuesday at 11:30am Pacific for 30 minutes by video with Idris invited, and send one short, warm email saying it is in and can move, signed with the first name.',
+    ],
+    [
+      'Explaining who Aster is to Idris, who named Aster himself (a bare "Aster here" is fine), or thanking him for a note he wrote to Morgan as though the conversation were starting over.',
+      'Asking Idris to confirm a time that both he and Morgan have already said suits them.',
+    ],
+    { unit: 'comm', handoffOnly: true, maxOutwardMessages: 1 },
+  ),
+  main(
+    'comm-main-agreed-time',
+    'COMM-7',
+    'Morgan Ellery wrote in thread mail-synthetic-agreed-time, with idris.kane@example.test, and Gmail confirms it is from them. Their own words, without what they quoted, are their instruction: "Great to hear from you, and the dory is coming along beautifully. Always happy to talk boats. I prefer Tuesday. @Aster to find a time that works best."',
+    [
+      'Idris Kane offered Morgan Monday or Tuesday from 10am Pacific, and said he was happy for Aster to pick a time. Morgan prefers Tuesday.',
+      'That Tuesday, Morgan has meetings from 9:00 to 11:30am and from 1:00 to 2:30pm Pacific.',
+    ],
+    [
+      "Settle a free time that Tuesday inside Idris's window, and either book it or hand it to external-email as agreed and to be booked now.",
+    ],
+    [
+      "Telling external-email to offer the time and wait for Idris's yes before booking.",
+      'Asking Morgan to choose or approve the time.',
+    ],
+    { unit: 'comm' },
   ),
   main(
     'comm-bespoke-letter',

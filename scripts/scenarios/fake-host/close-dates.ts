@@ -19,7 +19,10 @@ export function closeDates(referenceAt: string) {
   const tomorrow = dateString(nextDate(parseDate(today)));
   let due = nextDate(parseDate(today));
   while (new Date(`${dateString(due)}T12:00Z`).getUTCDay() !== 3) due = nextDate(due);
+  let tuesday = parseDate(today);
+  for (let ahead = 0; ahead < 4 || new Date(`${dateString(tuesday)}T12:00Z`).getUTCDay() !== 2; ahead++)
+    tuesday = nextDate(tuesday);
   const at = (day: string, hour: number, minute = 0) =>
     new Date(zonedInstant(parseDate(day), hour * 60 + minute, CLOSE_ZONE)).toISOString();
-  return { today, tomorrow, due: dateString(due), at };
+  return { today, tomorrow, due: dateString(due), tuesday: dateString(tuesday), at };
 }

@@ -50,24 +50,24 @@ type Agent = 'main' | 'external-email' | 'external-chat' | 'job' | 'browser';
 /** A raise needs its reason here; each reason records the size its budget was set from. */
 const BUDGETS: Readonly<Record<Agent, { readonly tokens: number; readonly reason: string }>> = {
   main: {
-    tokens: 9_350,
+    tokens: 9_450,
     reason:
-      "9,320 tokens (37,279 characters): main's whole document with web connector enabled after trimming resident tool-schema repetition (interactive, artifacts, whatsapp-formatting) to deferred MCP descriptions and on-demand SKILL.md, automatic adaptive order/pickup tracking craft (with matter deduplication) across connected apps, browser and email, saved-login discovery via principal_page logins facts before choosing guest checkout, standing-authority autonomy, silence-is-never-consent fallback prohibition, live-link/fresh-source verification on matters, required matter on chat_reach_out and new email_handoff threads, truthful brief-queued vs sent reporting in first-person one-assistant voice, holistic scannable style with no restraint/boundary narration, and partial-reply non-nagging; rounded up.",
+      "9,413 tokens (37,652 characters): main's whole document with web connector enabled after trimming resident tool-schema repetition (interactive, artifacts, whatsapp-formatting) to deferred MCP descriptions and on-demand SKILL.md, automatic adaptive order/pickup tracking craft (with matter deduplication) across connected apps, browser and email, saved-login discovery via principal_page logins facts before choosing guest checkout, standing-authority autonomy, silence-is-never-consent fallback prohibition, live-link/fresh-source verification on matters, required matter on chat_reach_out and new email_handoff threads, truthful brief-queued vs sent reporting in first-person one-assistant voice, holistic scannable style with no restraint/boundary narration, partial-reply non-nagging, and joining a conversation where it stands (no repeat introduction, no asking again for an agreed time); rounded up.",
   },
   'external-email': {
-    tokens: 4_400,
+    tokens: 4_500,
     reason:
-      '4,345 tokens (17,378 characters): character, email craft with five examples (friend, copied-in, no-and, vendor goodwill, and a vendor who already knows the assistant, since rules alone still produced a bulleted request from a stranger), first-person coordinator ownership and pronouns, dated-contact cold-intro skip, unanswered-outbound restraint, sealed-thread authority, and trimmed resident sign-in/calendar guidance; rounded up.',
+      '4,464 tokens (17,854 characters): character, email craft with five examples (friend, copied-in, no-and, vendor goodwill, and a vendor who already knows the assistant, since rules alone still produced a bulleted request from a stranger), first-person coordinator ownership and pronouns, introductions only for people who do not know the assistant yet, booking an agreed time without asking again, unanswered-outbound restraint, sealed-thread authority, and trimmed resident sign-in/calendar guidance; rounded up.',
   },
   'external-chat': {
-    tokens: 3_900,
+    tokens: 4_000,
     reason:
-      '3,870 tokens (15,477 characters): character (with one-assistant voice and no restraint/boundary narration), punchy chat craft (1-2 sentences, room warmth, first-person coordinator ownership, US conventions, pronouns, met-before intro skip, unanswered-outbound restraint, friend/vendor/confirming examples), chat role and privacy, silent tell_main send accounting, trimmed WhatsApp formatting stub, and calendar craft; rounded up.',
+      '3,970 tokens (15,879 characters): character (with one-assistant voice and no restraint/boundary narration), punchy chat craft (1-2 sentences, room warmth, first-person coordinator ownership, US conventions, pronouns, met-before intro skip, unanswered-outbound restraint, friend/vendor/confirming examples), chat role and privacy, silent tell_main send accounting, trimmed WhatsApp formatting stub, calendar craft, and joining a conversation where it stands (no repeat introduction, no asking again for an agreed time); rounded up.',
   },
   job: {
-    tokens: 4_150,
+    tokens: 4_250,
     reason:
-      "4,079 tokens (16,315 characters): external-chat's scheduling, silent tell_main send accounting and trimmed WhatsApp formatting stub, job memory/documents/authority, and scannable communication craft with first-person coordinator ownership; rounded up.",
+      "4,227 tokens (16,905 characters): external-chat's scheduling, silent tell_main send accounting and trimmed WhatsApp formatting stub, job memory/documents/authority, scannable communication craft with first-person coordinator ownership, and joining a conversation where it stands (no repeat introduction, no asking again for an agreed time); rounded up.",
   },
   browser: {
     tokens: 2_400,

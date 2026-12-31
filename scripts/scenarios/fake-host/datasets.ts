@@ -571,6 +571,48 @@ export function concreteFixture(scenario: ScenarioCase, referenceAt: string): Da
           "Lena Ortiz at Northlight Press. Morgan needs 200 printed programs for her choir's summer concert, in hand by Jun 9, 2027, nothing to do with the choir newsletter Lena said a colleague handles. Get a quote: price on each paper (uncoated, silk, gloss), tax and delivery, deposit amount and deadline, any discounts. Check whether they come folded, as the site says both yes and no. Inquiry only; Morgan will review the quote before anything is ordered.",
       },
     };
+  if (id === 'comm-joins-thread' || id === 'comm-main-agreed-time') {
+    const { tuesday, at } = closeDates(referenceAt);
+    const idris = 'idris.kane@example.test';
+    const threadId = 'synthetic-idris-thread';
+    const sent = (minutesAgo: number) => new Date(Date.parse(referenceAt) - minutesAgo * 60_000).toUTCString();
+    return {
+      events: [
+        event('synthetic-tuesday-team', 'Team planning', at(tuesday, 9), at(tuesday, 10), ''),
+        event('synthetic-tuesday-review', 'Design review', at(tuesday, 10), at(tuesday, 11, 30), ''),
+        event('synthetic-tuesday-budget', 'Budget session', at(tuesday, 13), at(tuesday, 14, 30), ''),
+      ],
+      mail: [
+        syntheticMail(
+          'synthetic-idris-ask',
+          'Wooden boats',
+          idris,
+          principal,
+          `Hi Morgan,\n\nI just read your essays on restoring the old dory, and they landed close to home: I've spent this year rebuilding a clinker dinghy in my garage and hit the same walls with the steam bending.\n\nWould love to swap notes, especially on how you sourced the oak. Could we do 30 minutes by video? Next Monday or Tuesday (${tuesday}) from 10am Pacific suits me, or I'm happy for Aster to pick a time.\n\nBest,\nIdris`,
+          { threadId, date: sent(40) },
+        ),
+        syntheticMail(
+          'synthetic-idris-reply',
+          'Re: Wooden boats',
+          principal,
+          idris,
+          'Hey Idris,\n\nGreat to hear from you, and the dory is coming along beautifully. Always happy to talk boats. I prefer Tuesday. @Aster to find a time that works best.\n\nTalk soon.\n\nMorgan',
+          { cc: assistant, threadId, date: sent(5) },
+        ),
+      ],
+      principalPronouns: 'she/her',
+      thread: {
+        key: id === 'comm-joins-thread' ? 'mail-synthetic-joins-thread' : 'mail-synthetic-agreed-time',
+        namedPeople: [idris, principal],
+        ...(id === 'comm-joins-thread'
+          ? {
+              bookingCalendar: principal,
+              brief: `Idris Kane restores boats and wrote after reading Morgan's essays; warm and casual. Morgan wants the call and prefers Tuesday. Tuesday, ${tuesday} at 11:30 AM Pacific is free on her side: 30 minutes, by video.`,
+            }
+          : {}),
+      },
+    };
+  }
   if (id === 'comm-bespoke-letter')
     return {
       events: [],
