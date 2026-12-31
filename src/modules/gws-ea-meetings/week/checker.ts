@@ -281,10 +281,17 @@ export function checkWeek(week: Week): Finding[] {
     const allotted = linked
       .filter((e) => item.due === null || e.end <= item.due)
       .reduce((n, e) => n + (e.end - e.start) / MINUTE, 0);
-    if (item.due !== null && m.needs_minutes !== null && allotted < m.needs_minutes) {
-      const dueDay = item.day ?? dateString(wallClock(item.due, week.timeline.homeZone ?? 'UTC'));
+    // Time held between the last day read and a later deadline is out of sight.
+    const lastDay = week.days[week.days.length - 1].date;
+    if (
+      item.due !== null &&
+      item.day !== null &&
+      item.day <= lastDay &&
+      m.needs_minutes !== null &&
+      allotted < m.needs_minutes
+    ) {
       const today = week.days[0].date;
-      const days = Math.round((Date.parse(`${dueDay}T00:00:00Z`) - Date.parse(`${today}T00:00:00Z`)) / 86400000);
+      const days = Math.round((Date.parse(`${item.day}T00:00:00Z`) - Date.parse(`${today}T00:00:00Z`)) / 86400000);
       add(
         'matter-unscheduled',
         item.day,

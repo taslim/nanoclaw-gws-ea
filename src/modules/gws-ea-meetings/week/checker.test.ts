@@ -374,9 +374,10 @@ describe('factual week findings', () => {
     );
     const block = meeting('block', '09:00', '09:15', { tags: { gws_ea_matter_id: 'm-1' } });
     expect(kinds([block], { matters })).not.toContain('matter-unscheduled');
-    // Time held for it after the days read is out of sight, so linking a meeting here must not call it short.
-    const later = { matter: { ...matter, due_at: '2026-12-01', needs_minutes: 60 }, checkInAt: null };
-    expect(kinds([block], { matters: [later] })).toEqual([]);
+    // Time held for it after the days read is out of sight, so neither a meeting nor a look here calls it short.
+    const later = { ...matter, due_at: '2026-12-01', needs_minutes: 60, deferrals: 0 };
+    for (const checkInAt of [null, '2026-10-05T16:00Z'])
+      expect(kinds([block], { matters: [{ matter: later, checkInAt }] })).toEqual([]);
     const undated = { matter: { ...matter, due_at: null, deferrals: 0 }, checkInAt: null };
     expect(kinds([], { matters: [undated] })).toEqual([]);
   });
