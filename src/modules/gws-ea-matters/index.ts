@@ -27,14 +27,17 @@ import {
   LINK_KINDS,
   listClosedMatters,
   listOpenMatters,
+  openMattersSharing,
   placeInMatter,
   placeNowhere,
   type LinkRef,
   type Matter,
+  type Placed,
 } from './db.js';
 import { forgetFromMatters, mattersToRewrite } from './forget.js';
 import { closeMatterAndLook, lookVerdict, openMatterWithLook, updateMatterAndLook } from './looks.js';
 import { runMattersLoop } from './loop.js';
+import { keepOpenMattersPublished } from './open-view.js';
 import {
   gwsEaMattersMigration,
   gwsEaMatterJobsMigration,
@@ -84,6 +87,7 @@ onHostStart(async ({ signal }) => {
   await cancelDailySync();
   // Started, not awaited: host startup never waits on a pass.
   void runMattersLoop(signal);
+  void keepOpenMattersPublished(signal);
 });
 
 registerPersonForgetReview('gws-ea-matters:forget', mattersToRewrite);
@@ -112,6 +116,24 @@ function formatMatterWrite(result: unknown): string {
   const matter = matterOf(result);
   if (matter === undefined || !matter.open || hasLiveLinks(matter.links)) return json;
   return `${json}\n${NO_LIVE_LINKS_NUDGE}`;
+}
+
+interface Opened extends Placed {
+  /** Open matters already linking the same person, chat or memory file. */
+  readonly also_open: readonly { readonly id: string; readonly title: string }[];
+}
+
+function isOpened(value: unknown): value is Opened {
+  return value !== null && typeof value === 'object' && 'also_open' in value && Array.isArray(value.also_open);
+}
+
+function formatMatterOpened(result: unknown): string {
+  if (!isOpened(result)) return formatMatterWrite(result);
+  const { also_open: alsoOpen, ...placed } = result;
+  const written = formatMatterWrite(placed);
+  if (alsoOpen.length === 0) return written;
+  const others = alsoOpen.map(({ id, title }) => `${id} (${JSON.stringify(title)})`).join(', ');
+  return `${written}\nNote: already open with the same person, chat or memory file: ${others}. If one of them is this same work, place this one's links there and close this one.`;
 }
 
 /** The guard admits any agent whose CLI scope reaches this resource; matters are the canonical main's alone. */
@@ -327,13 +349,13 @@ registerResource({
         'ncl matters open --title "Acme renewal" --open-loop "Wants it signed by Friday. Waiting on their redlines." --look 2026-10-14T09:00 --thread mail-0a1b2c3d --person p-1a2b3c4d5e6f',
         'ncl matters open --title "Juno\'s birthday" --open-loop "Gift and a card every year." --look-cron "0 9 7 3 *" --person p-1a2b3c4d5e6f',
       ],
-      formatHuman: formatMatterWrite,
+      formatHuman: formatMatterOpened,
       handler: async (args, ctx) =>
         asMain(ctx, async () => {
           const timeline = await loadTimeline();
           const { look, zone } = nextLookFrom(args, timeline);
           if (look === undefined) throw new Error('A matter opens with its next look: give --look or --look-cron');
-          return openMatterWithLook(
+          const opened = await openMatterWithLook(
             {
               title: requiredString(args, 'title'),
               openLoop: requiredString(args, 'open_loop'),
@@ -344,6 +366,7 @@ registerResource({
             look,
             { timeline, zone, fixed: args.fixed === true },
           );
+          return { ...opened, also_open: await openMattersSharing(opened.matter.id) } satisfies Opened;
         }),
     },
     place: {

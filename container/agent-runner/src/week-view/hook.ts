@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import { DateTime } from 'luxon';
 import { parseClockTimeline, readWeekViewFile, timelineZoneAt, WEEK_VIEW_FILE } from './clock.js';
+import { HOOK_OUTPUT_CHARACTERS, readHookEvent, runContextHook, writeOutput } from './hook-io.js';
 import {
   fingerprint,
-  isRecord,
   readDelivered,
   recordDelivered,
   validDays,
@@ -18,9 +18,34 @@ const PROJECT_DOCUMENT = '/workspace/agent/CLAUDE.md';
 const PROJECT_DOCUMENT_MAX_BYTES = 4 * 1_048_576;
 const STALE_AFTER_MS = 2 * 60 * 60_000;
 const DIFF_CHARACTERS = 4_000;
+/** The clock line, the coming-days heading and the breaks between parts. */
+const FRAME_CHARACTERS = 250;
 const MANUAL_CHARACTERS = 8_000;
 
-function dayChanges(previous: DeliveredView | undefined, days: readonly ViewDay[]): string {
+/** The days as far as they fit, nearest first and each entry whole, for a turn whose Manual edits take the room. */
+function daysWithin(days: readonly ViewDay[], limit: number): string {
+  const lines: string[] = [];
+  let room = limit - 45;
+  const fits = (text: string): boolean => {
+    if (text.length + 1 > room) return false;
+    lines.push(text);
+    room -= text.length + 1;
+    return true;
+  };
+  for (const [index, day] of days.entries()) {
+    if (!fits(`${index ? '\n' : ''}${day.header}`)) return [...lines, '\nLater days: use days'].join('\n');
+    for (const entry of day.entries)
+      if (!fits(entry.text)) return [...lines, 'More that day and after: use days'].join('\n');
+  }
+  return lines.join('\n');
+}
+
+/** A matter that left is named by its id alone: the principal may have had the person in its title forgotten. */
+function goneName({ id, text }: ViewDay['entries'][number]): string {
+  return id.startsWith('matter:') ? `Matter ${id.slice('matter:'.length)}` : text;
+}
+
+function dayChanges(previous: DeliveredView | undefined, days: readonly ViewDay[], limit: number): string {
   const changes: string[] = [];
   for (const day of days) {
     const held = previous?.days.find((entry) => entry.date === day.date);
@@ -30,12 +55,12 @@ function dayChanges(previous: DeliveredView | undefined, days: readonly ViewDay[
     for (const entry of day.entries)
       if (heldVersions.get(entry.id) !== entry.version) changes.push(`${day.date}: ${entry.text}`);
     for (const old of held?.entries ?? [])
-      if (!currentIds.has(old.id)) changes.push(`${day.date}: no longer shown: ${old.text}`);
+      if (!currentIds.has(old.id)) changes.push(`${day.date}: no longer shown: ${goneName(old)}`);
   }
   const lines: string[] = [];
   let size = 0;
   for (const change of changes) {
-    if (size + change.length + 45 > DIFF_CHARACTERS) break;
+    if (size + change.length + 45 > limit) break;
     lines.push(change);
     size += change.length + 1;
   }
@@ -63,14 +88,10 @@ function manualChanges(sections: readonly string[], held: readonly string[] | un
   return changed.length ? `Principal Manual sections changed (current text)\n${changed.join('\n\n')}` : '';
 }
 
-function write(text: string): void {
-  const bytes = Buffer.from(`${text}\n`);
-  for (let offset = 0; offset < bytes.length;) offset += fs.writeSync(1, bytes, offset);
-}
-
 function run(): void {
-  const raw: unknown = JSON.parse(fs.readFileSync(0, 'utf8'));
-  if (!isRecord(raw) || (raw.hook_event_name !== 'SessionStart' && raw.hook_event_name !== 'UserPromptSubmit')) return;
+  const event = readHookEvent();
+  if (!event) return;
+  const { sessionId: id, start, fresh } = event;
   const value = readWeekViewFile(process.argv[2] ?? WEEK_VIEW_FILE);
   const asOf = typeof value?.asOf === 'string' ? value.asOf : 'unknown';
   const clock = parseClockTimeline(value?.timeline);
@@ -88,7 +109,7 @@ function run(): void {
     !clock ||
     !Number.isFinite(parsedAsOf)
   ) {
-    write(
+    writeOutput(
       `view as of ${
         Number.isFinite(parsedAsOf)
           ? DateTime.fromISO(asOf)
@@ -99,12 +120,8 @@ function run(): void {
     );
     return;
   }
-  const id = typeof raw.session_id === 'string' && raw.session_id ? raw.session_id : undefined;
   const stateDir = process.argv[3];
   const previous = id ? readDelivered(id, stateDir) : undefined;
-  const start = raw.hook_event_name === 'SessionStart';
-  // Startup, clear and compaction leave the session only its project document; a resume keeps its transcript.
-  const fresh = start && raw.source !== 'resume';
   const zone = timelineZoneAt(clock, now) ?? process.env.TZ ?? 'UTC';
   const formatNow = (): string => {
     const local = DateTime.fromMillis(now, { zone });
@@ -118,7 +135,7 @@ function run(): void {
       process.argv[4] ?? PROJECT_DOCUMENT,
     );
     const unavailable = `view as of ${DateTime.fromISO(asOf).setZone(zone).toFormat('yyyy-MM-dd HH:mm ZZZZ')} unavailable; use days`;
-    write([formatNow(), [unavailable, manual].filter(Boolean).join('\n\n')].filter(Boolean).join('\n'));
+    writeOutput([formatNow(), [unavailable, manual].filter(Boolean).join('\n\n')].filter(Boolean).join('\n'));
     if (id)
       recordDelivered(
         id,
@@ -136,21 +153,17 @@ function run(): void {
     days: value.days,
     manual: value.manual,
   };
-  if (start && raw.source === 'resume' && snapshot.fingerprint === previous?.fingerprint) return;
+  if (start && !fresh && snapshot.fingerprint === previous?.fingerprint) return;
   const manual = manualChanges(value.manual, fresh ? undefined : previous?.manual, process.argv[4] ?? PROJECT_DOCUMENT);
+  const room = HOOK_OUTPUT_CHARACTERS - FRAME_CHARACTERS - manual.length;
   const days =
     start || !previous?.days.length
-      ? `Coming days (as of ${DateTime.fromISO(asOf).setZone(zone).toFormat('yyyy-MM-dd HH:mm')})\n${value.text}`
-      : dayChanges(previous, value.days);
-  write([formatNow(), [days, manual].filter(Boolean).join('\n\n')].filter(Boolean).join('\n'));
+      ? `Coming days (as of ${DateTime.fromISO(asOf).setZone(zone).toFormat('yyyy-MM-dd HH:mm')})\n${
+          value.text.length <= room ? value.text : daysWithin(value.days, room)
+        }`
+      : dayChanges(previous, value.days, Math.min(DIFF_CHARACTERS, room));
+  writeOutput([formatNow(), [days, manual].filter(Boolean).join('\n\n')].filter(Boolean).join('\n'));
   if (id) recordDelivered(id, snapshot, stateDir);
 }
 
-if (import.meta.main) {
-  try {
-    run();
-  } catch {
-    // Context availability must never block a turn.
-  }
-  process.exitCode = 0;
-}
+if (import.meta.main) runContextHook(run);

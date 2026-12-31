@@ -274,18 +274,19 @@ const options: Options = {
     ...(kind === 'agent' && !sessionsSealed(capabilities)
       ? {
           hooks: {
-            ...(composition.weekViewFile
+            ...(composition.weekViewFile && composition.openMattersFile
               ? Object.fromEntries(
                   ['SessionStart', 'UserPromptSubmit'].map((event) => [
                     event,
                     [
                       {
                         hooks: [
-                          {
-                            type: 'command',
-                            command: `bun '${path.join(tree, 'container/agent-runner/src/week-view/hook.ts')}' '${composition.weekViewFile}' '${path.join(directory, 'week-delivered')}'`,
-                          },
-                        ],
+                          { hook: 'hook.ts', file: composition.weekViewFile },
+                          { hook: 'matters-hook.ts', file: composition.openMattersFile },
+                        ].map(({ hook, file }) => ({
+                          type: 'command' as const,
+                          command: `bun '${path.join(tree, 'container/agent-runner/src/week-view', hook)}' '${file}' '${path.join(directory, 'week-delivered')}'`,
+                        })),
                       },
                     ],
                   ]),

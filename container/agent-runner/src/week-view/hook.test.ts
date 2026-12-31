@@ -159,6 +159,12 @@ describe('the native week hooks', () => {
     expect(text).toContain('2026-10-05: no longer shown: Remy Vance at 09:00');
     expect(text).toContain('2026-10-05: +1 more; use days');
   });
+  it('names a matter that left by its id alone, as its title may name someone forgotten', () => {
+    fs.writeFileSync(file, JSON.stringify(view('first', [entry('matter:m-1', 'Matter m-1: Remy flight')])));
+    run('SessionStart', 'startup');
+    fs.writeFileSync(file, JSON.stringify(view('second', [])));
+    expect(run('UserPromptSubmit').stdout).toContain('2026-10-05: no longer shown: Matter m-1\n');
+  });
   it.each([600, 6_000])('delivers a complete %i-character Manual update even during a calendar burst', (length) => {
     fs.writeFileSync(file, JSON.stringify(view()));
     run('SessionStart', 'startup');
@@ -177,9 +183,24 @@ describe('the native week hooks', () => {
     expect(answer.status).toBe(0);
     expect(answer.stdout).toContain(`Principal Manual sections changed (current text)\n${manual}`);
     expect(answer.stdout).not.toContain('Morgan Ellery');
-    expect(answer.stdout.length).toBeLessThan(12_200);
+    expect(answer.stdout.length).toBeLessThanOrEqual(10_000);
     expect(run('UserPromptSubmit').stdout).not.toContain('New priorities:');
     expect(run('SessionStart', 'resume').stdout).toBe('');
+  });
+  it('keeps the Manual whole and the days short of the size Claude Code cuts, never inside an entry', () => {
+    const wrapped = (n: number) => `<<<BLOCK ${n}>>> ${'x'.repeat(300)} <<<END ${n}>>>`;
+    const full = view(
+      'full',
+      Array.from({ length: 24 }, (_, n) => entry(String(n), wrapped(n))),
+      [PROFILE, `Priorities (Oct 5)\n${'m'.repeat(7_900)}`],
+    );
+    fs.writeFileSync(file, JSON.stringify({ ...full, text: 'd'.repeat(8_000) }));
+    const { stdout } = run('SessionStart', 'startup');
+    expect(stdout.length).toBeLessThanOrEqual(10_000);
+    expect(stdout).toContain('m'.repeat(7_900));
+    expect(stdout).toContain(wrapped(0));
+    expect(stdout.match(/<<<BLOCK/gu)).toHaveLength(stdout.match(/<<<END/gu)?.length ?? 0);
+    expect(stdout).toContain('More that day and after: use days');
   });
   it.each(['missing', 'corrupt'])('fails open in one line for a %s view', (kind) => {
     if (kind === 'corrupt') fs.writeFileSync(file, '{');

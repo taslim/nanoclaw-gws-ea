@@ -1,8 +1,4 @@
-import { AnchoredDir } from '../../../anchored-dir.js';
-import { findConversationSessions, getActiveSessions } from '../../../db/sessions.js';
-import { sessionDir } from '../../../session-manager.js';
-import { getOpenCloseRun } from '../../gws-ea-matters/close-runs.js';
-import { getMainAgentGroupId } from '../../gws-ea-profile/db.js';
+import { writeMainSnapshot } from '../../gws-ea-matters/main-snapshot.js';
 import type { Timeline } from '../../gws-ea-whereabouts/timeline.js';
 import { checkWeek, presentFinding } from './checker.js';
 import { digest, presentWeek, type Week } from './model.js';
@@ -182,25 +178,7 @@ export function renderWeekView(week: Week, asOf: string, manual: readonly string
   };
 }
 
-/**
- * Publish every conversation, and the evening close while it runs, before the matching change note can wake any
- * of them. A view whose version is unchanged goes only to sessions that have none yet.
- */
+/** Published before the matching change note can wake any of main's conversations. */
 export async function writeWeekView(view: WeekView, unchanged = false): Promise<void> {
-  const main = await getMainAgentGroupId();
-  if (!main) return;
-  let bytes: string | undefined;
-  const sessions = await findConversationSessions(main);
-  for (const session of await getActiveSessions())
-    if (session.agent_group_id === main && (await getOpenCloseRun(session.id))) sessions.push(session);
-  for (const session of sessions) {
-    const dir = AnchoredDir.open(sessionDir(main, session.id), [], true);
-    if (!dir) throw new Error('The conversation directory is unavailable');
-    try {
-      if (!unchanged || !dir.entries().includes(WEEK_VIEW_NAME))
-        dir.replaceFile(WEEK_VIEW_NAME, (bytes ??= JSON.stringify(view) + '\n'));
-    } finally {
-      dir.close();
-    }
-  }
+  await writeMainSnapshot(WEEK_VIEW_NAME, () => `${JSON.stringify(view)}\n`, unchanged);
 }

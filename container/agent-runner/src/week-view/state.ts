@@ -22,10 +22,29 @@ export interface DeliveredView {
   readonly manual: readonly string[];
 }
 export const fingerprint = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-const file = (id: string, dir: string) => path.join(dir, fingerprint(id));
+const viewFile = (id: string, dir: string) => path.join(dir, fingerprint(id));
+const mattersFile = (id: string, dir: string) => path.join(dir, `${fingerprint(id)}.matters`);
+
+function replace(target: string, value: unknown): void {
+  const temporary = `${target}.${process.pid}.tmp`;
+  try {
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(temporary, JSON.stringify(value));
+    fs.renameSync(temporary, target);
+  } catch {
+    remove(temporary);
+  }
+}
+
+function remove(target: string): void {
+  try {
+    fs.rmSync(target, { force: true });
+  } catch {}
+}
+
 export function readDelivered(id: string, dir = WEEK_VIEW_STATE_DIR): DeliveredView | undefined {
   try {
-    const value = readWeekViewFile(file(id, dir));
+    const value = readWeekViewFile(viewFile(id, dir));
     if (
       !isRecord(value) ||
       typeof value.fingerprint !== 'string' ||
@@ -39,23 +58,35 @@ export function readDelivered(id: string, dir = WEEK_VIEW_STATE_DIR): DeliveredV
   }
 }
 export function recordDelivered(id: string, snapshot: DeliveredView, dir = WEEK_VIEW_STATE_DIR): void {
-  const target = file(id, dir);
-  const temporary = `${target}.${process.pid}.tmp`;
+  replace(viewFile(id, dir), snapshot);
+}
+
+/** Each open matter the session was last told of, by a digest of its text: a title is never kept past its matter. */
+export function readHeldMatters(id: string, dir = WEEK_VIEW_STATE_DIR): Map<string, string> | undefined {
   try {
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(temporary, JSON.stringify(snapshot));
-    fs.renameSync(temporary, target);
+    const value = readWeekViewFile(mattersFile(id, dir));
+    if (!value) return undefined;
+    const held = new Map<string, string>();
+    for (const [matter, version] of Object.entries(value)) {
+      if (typeof version !== 'string') return undefined;
+      held.set(matter, version);
+    }
+    return held;
   } catch {
-    try {
-      fs.rmSync(temporary, { force: true });
-    } catch {}
+    return undefined;
   }
 }
-/** For a session whose transcript lost the turns that carried its view. */
+export function recordHeldMatters(id: string, held: ReadonlyMap<string, string>, dir = WEEK_VIEW_STATE_DIR): void {
+  replace(mattersFile(id, dir), Object.fromEntries(held));
+}
+export function forgetHeldMatters(id: string, dir = WEEK_VIEW_STATE_DIR): void {
+  remove(mattersFile(id, dir));
+}
+
+/** For a session whose transcript lost the turns that carried its view and its open matters. */
 export function forgetDelivered(id: string, dir = WEEK_VIEW_STATE_DIR): void {
-  try {
-    fs.rmSync(file(id, dir), { force: true });
-  } catch {}
+  remove(viewFile(id, dir));
+  forgetHeldMatters(id, dir);
 }
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);

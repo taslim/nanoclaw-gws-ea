@@ -17,7 +17,7 @@ afterEach(() => {
   if (original === undefined) delete process.env.CLAUDE_CONFIG_DIR;
   else process.env.CLAUDE_CONFIG_DIR = original;
 });
-describe('main-only week hook registration', () => {
+describe('main-only context hook registration', () => {
   it('installs both hooks once for main and removes them for external-email and external-chat', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'week-registration-'));
     roots.push(root);
@@ -32,20 +32,28 @@ describe('main-only week hook registration', () => {
       hooks: { UserPromptSubmit: unknown; SessionStart: readonly { hooks: readonly { command: string }[] }[] };
     };
     expect(settings.hooks.UserPromptSubmit).toEqual([
-      { hooks: [{ type: 'command', command: 'bun /app/src/week-view/hook.ts', timeout: 10 }] },
+      {
+        hooks: [
+          { type: 'command', command: 'bun /app/src/week-view/hook.ts', timeout: 10 },
+          { type: 'command', command: 'bun /app/src/week-view/matters-hook.ts', timeout: 10 },
+        ],
+      },
     ]);
     expect(
       settings.hooks.SessionStart.filter((entry) => entry.hooks.some((hook) => hook.command.includes('week-view'))),
     ).toEqual([
       {
         matcher: 'startup|resume|clear|compact',
-        hooks: [{ type: 'command', command: 'bun /app/src/week-view/hook.ts', timeout: 10 }],
+        hooks: [
+          { type: 'command', command: 'bun /app/src/week-view/hook.ts', timeout: 10 },
+          { type: 'command', command: 'bun /app/src/week-view/matters-hook.ts', timeout: 10 },
+        ],
       },
     ]);
     for (const role of ['gws-ea-external-email', 'gws-ea-external-chat']) {
       capabilities.mockReturnValue(new Set([role]));
       register();
-      expect(fs.readFileSync(file, 'utf8')).not.toContain('week-view/hook.ts');
+      expect(fs.readFileSync(file, 'utf8')).not.toContain('week-view/');
     }
   });
 });

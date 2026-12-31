@@ -80,8 +80,9 @@ For ad-hoc central queries from skills or scripts, use the in-tree wrapper rathe
 | `src/modules/gws-ea-manual/` | Manual sections and bounded front page composed from native profile, preferences, people and whereabouts stores |
 | `src/modules/gws-ea-lessons/` | Privacy-checked general craft principles queued for operator review and incorporation into playbooks |
 | `src/modules/gws-ea-meetings/week/` | Calendar-copy model, day findings, write journal, pending change notes and independent coming-days refresher |
+| `src/modules/gws-ea-matters/open-view.ts` | Publishes every open matter with what it waits on to main's conversations, from the matters store alone, so a Google outage never hides it |
 | `src/modules/gws-ea-matters/{sync,morning,loop,ledger}.ts` | Principal-local evening close, captured day-ledger coverage, durable completion/reporting, held morning gate and timed looks |
-| `container/agent-runner/src/planning-agents.ts` + `week-view/` | Native planning-worker attribution and permissions; main-only week/Manual context hooks and moment-local clock reads |
+| `container/agent-runner/src/planning-agents.ts` + `week-view/` | Native planning-worker attribution and permissions; main-only context hooks (week and Manual, open matters) and moment-local clock reads |
 | `src/modules/gws-ea-browser/` | Built-in host Playwright runtime, owned loopback Chrome CDP connection, public-only proxy, job queue, sign-in, delegated errands and their mandates, the visual action check, one-press approvals, payments, live takeover and wake-on-change watches |
 | `src/modules/gws-ea-browser/{login-key,login-store,credential-*}.ts` + `web/` | Built-in encrypted saved logins and per-assistant macOS Keychain keys; durable signup and password-change attempts; the principal-only saved-logins page in `web/` |
 | `src/modules/gws-ea-web/{home,mounts,page-link,kit/}` | Principal home at `/`, the principal-page mount registry, the `principal_page` link tool and the shared page kit. Each module that serves pages keeps them in its own `web/` (`mount.ts`, `page.ts` for requests, `view.ts` for HTML, `client.ts` for the browser script) |
@@ -406,7 +407,9 @@ places and dated stays keep their own authority. `ncl manual get` reads the Manu
 and `ncl day` captures the ledger since the last completed close. The meetings
 refresher publishes a bounded coming-days view and serialized zone timeline for
 main's conversation sessions. Native SessionStart and UserPromptSubmit hooks
-read that file; a principal turn does not start a Google read.
+read that file; a principal turn does not start a Google read. A second hook reads
+main's open matters from their own file. Claude Code cuts each hook's output at
+10,000 characters, so every main-context hook stays under that on its own.
 
 The host keeps one close at 21:00 in the principal's zone. It runs in a dedicated
 main system session, with native look-back and look-ahead workers constrained to

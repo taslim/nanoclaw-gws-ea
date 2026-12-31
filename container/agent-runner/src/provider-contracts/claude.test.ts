@@ -134,7 +134,7 @@ describe('updateMemorySessionHook settings isolation', () => {
     ]);
   });
 
-  it('installs hardened main-context week hooks when gws-ea-main-context is held without shell', () => {
+  it('installs hardened main-context hooks when gws-ea-main-context is held without shell', () => {
     grants = new Set(['gws-ea-main-context']);
     updateMemorySessionHook(settingsPath, SEALED_MEMORY_SESSION_HOOK);
 
@@ -144,6 +144,11 @@ describe('updateMemorySessionHook settings isolation', () => {
         matcher: 'startup|resume|clear|compact',
         hooks: [
           { type: 'command', command: 'bun --config=/dev/null --no-env-file /app/src/week-view/hook.ts', timeout: 10 },
+          {
+            type: 'command',
+            command: 'bun --config=/dev/null --no-env-file /app/src/week-view/matters-hook.ts',
+            timeout: 10,
+          },
         ],
       },
     ]);
@@ -151,6 +156,11 @@ describe('updateMemorySessionHook settings isolation', () => {
       {
         hooks: [
           { type: 'command', command: 'bun --config=/dev/null --no-env-file /app/src/week-view/hook.ts', timeout: 10 },
+          {
+            type: 'command',
+            command: 'bun --config=/dev/null --no-env-file /app/src/week-view/matters-hook.ts',
+            timeout: 10,
+          },
         ],
       },
     ]);

@@ -106,15 +106,23 @@ describe('recorded divergence: canonical main receives coming-days hooks on ever
     expect(settings.hooks.SessionStart).toEqual([
       {
         matcher: 'startup|resume|clear|compact',
-        hooks: [{ type: 'command', command: 'bun /app/src/week-view/hook.ts', timeout: 10 }],
+        hooks: [
+          { type: 'command', command: 'bun /app/src/week-view/hook.ts', timeout: 10 },
+          { type: 'command', command: 'bun /app/src/week-view/matters-hook.ts', timeout: 10 },
+        ],
       },
     ]);
     expect(settings.hooks.UserPromptSubmit).toEqual([
-      { hooks: [{ type: 'command', command: 'bun /app/src/week-view/hook.ts', timeout: 10 }] },
+      {
+        hooks: [
+          { type: 'command', command: 'bun /app/src/week-view/hook.ts', timeout: 10 },
+          { type: 'command', command: 'bun /app/src/week-view/matters-hook.ts', timeout: 10 },
+        ],
+      },
     ]);
     capability.mockReturnValue(new Set(['reply']));
     register();
-    expect(await readFile(path.join(directory, 'settings.json'), 'utf8')).not.toContain('week-view/hook.ts');
+    expect(await readFile(path.join(directory, 'settings.json'), 'utf8')).not.toContain('week-view/');
   });
 });
 

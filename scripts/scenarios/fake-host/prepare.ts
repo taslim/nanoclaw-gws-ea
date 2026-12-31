@@ -414,7 +414,10 @@ try {
     session: { id: session.id, messagingGroupId: session.messaging_group_id },
     ...(context ? { context } : {}),
     ...(audience === 'main'
-      ? { weekViewFile: path.join(sessionDir(main.id, close ? session.id : mainSession.id), 'week-view.json') }
+      ? {
+          weekViewFile: path.join(sessionDir(main.id, close ? session.id : mainSession.id), 'week-view.json'),
+          openMattersFile: path.join(sessionDir(main.id, close ? session.id : mainSession.id), 'open-matters.json'),
+        }
       : {}),
     inference: { model, effort, speed },
     db: db.dialect,
@@ -459,6 +462,9 @@ try {
   const nativeCalendar = createMeetingsCalendarApi({ token: () => hostGoogleAccessToken('calendar-host') });
   const refresher = createWeekRefresher({ calendar: () => nativeCalendar });
   await refresher.refresh();
+  const { createOpenMattersPublisher, keepOpenMattersPublished } =
+    await import('../../../src/modules/gws-ea-matters/open-view.js');
+  await createOpenMattersPublisher()();
   const thread = readState(path.join(output, 'fixture.json')).thread;
   let handoff: ScenarioComposition['handoff'] = chatHandoff;
   let finalRoutes = routes;
@@ -533,9 +539,13 @@ try {
   );
   const { startSyntheticDelivery } = await import('./delivery.js');
   const stopDelivery = await startSyntheticDelivery(output);
+  const publishing = new AbortController();
+  const published = keepOpenMattersPublished(publishing.signal);
   try {
     await serveNativeHost(output, session, google);
   } finally {
+    publishing.abort();
+    await published;
     await refresher.stop();
     await stopDelivery();
   }
