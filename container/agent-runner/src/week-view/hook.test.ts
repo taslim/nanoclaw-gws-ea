@@ -165,7 +165,7 @@ describe('the native week hooks', () => {
     fs.writeFileSync(file, JSON.stringify(view('second', [])));
     expect(run('UserPromptSubmit').stdout).toContain('2026-10-05: no longer shown: Matter m-1\n');
   });
-  it.each([600, 6_000])('delivers a complete %i-character Manual update even during a calendar burst', (length) => {
+  it.each([600, 8_900])('delivers a complete %i-character Manual update even during a calendar burst', (length) => {
     fs.writeFileSync(file, JSON.stringify(view()));
     run('SessionStart', 'startup');
     const manual = `New priorities: ${'m'.repeat(length)}\nThe final principle is present.`;

@@ -2,7 +2,7 @@ import { registerResource } from '../../cli/crud.js';
 import type { CallerContext } from '../../cli/frame.js';
 import { registerMigration } from '../../db/migrations/index.js';
 import { getMainAgentGroupId } from '../gws-ea-profile/db.js';
-import { addLesson, listLessons, LessonRefusal, LESSON_STATUSES, type LessonStatus } from './db.js';
+import { addLesson, listLessons, settleLessons, LessonRefusal, LESSON_STATUSES, type LessonStatus } from './db.js';
 import { lessonsMigration } from './migration.js';
 
 registerMigration(lessonsMigration);
@@ -58,6 +58,32 @@ registerResource({
         },
       ],
       handler: (args, ctx) => asMain(ctx, () => listLessons(args.status as LessonStatus | undefined)),
+    },
+    settle: {
+      access: 'open',
+      hostOnly: true,
+      description: 'Record what the maintainers did with lessons.',
+      args: [
+        { name: 'ids', type: 'string', required: true, description: 'Lesson ids, comma-separated.' },
+        {
+          name: 'status',
+          type: 'string',
+          required: true,
+          enum: ['accepted', 'folded', 'declined'],
+          description:
+            'accepted: agreed, not yet in the product; folded: now in guidance, a skill or the host; declined: not a rule for every assistant.',
+        },
+      ],
+      handler: (args, ctx) =>
+        asMain(ctx, () =>
+          settleLessons(
+            String(args.ids)
+              .split(',')
+              .map((id) => id.trim())
+              .filter(Boolean),
+            args.status as Exclude<LessonStatus, 'queued'>,
+          ),
+        ),
     },
   },
 });

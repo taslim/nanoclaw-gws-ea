@@ -224,11 +224,10 @@ describe("GWS-EA's guidance for main", () => {
     ])
       expect(manual, home).toContain(home);
     // Saved as the principle, so the same kind of mistake does not return; craft improves every assistant instead.
-    expect(GUIDANCE).toContain('save each before replying as the principle it implies');
-    expect(GUIDANCE).toContain(
-      "what others see (titles, invitations, wording) in the Manual's house style, other taste in its principles, in their words",
-    );
-    expect(GUIDANCE).toContain('craft any assistant should learn in `ncl lessons add`');
+    expect(GUIDANCE).toMatch(/Before you reply, save the general rule .{0,60}with `ncl manual set`/u);
+    expect(GUIDANCE).toContain('`--section style` for how they want what others see (titles, invitations, wording)');
+    expect(GUIDANCE).toContain('`ncl lessons add` passes craft to your maintainers and changes nothing you do');
+    expect(GUIDANCE).toContain('rewording or renaming something you made is a correction too');
     expect(GUIDANCE).toMatch(/priorities when they state or reveal them, and update them when they change/u);
     expect(GUIDANCE).not.toMatch(/after a restart/u);
   });

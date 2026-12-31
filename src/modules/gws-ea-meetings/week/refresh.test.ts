@@ -33,6 +33,7 @@ import { upsertUser } from '../../permissions/db/users.js';
 import { addStay } from '../../gws-ea-whereabouts/db.js';
 import { loadTimeline, zoneAt } from '../../gws-ea-whereabouts/timeline.js';
 import { setManualSection } from '../../gws-ea-manual/db.js';
+import { TAG_ROLE } from '../calendar-actions.js';
 import { FakeCalendar } from '../testing/fake-calendar.js';
 import { createWeekRefresher, flushPendingCalendarChanges } from './refresh.js';
 import { settledCalendarChanges, recordPendingCalendarChange } from './pending-changes.js';
@@ -641,6 +642,40 @@ describe('the independent week refresher', () => {
     expect(note.mock.calls[0][0].text).toContain('findings unavailable');
     expect(await settledCalendarChanges(new Date('2100-01-01'))).toEqual([]);
     expect(await flushPendingCalendarChanges(calendar, new Date('2026-10-05T16:03:00Z'))).toBe(0);
+  });
+  it('gives the old title of an event the assistant wrote and someone renamed, not of a moved one or one it did not write', async () => {
+    const note = vi.spyOn(mainNotes, 'writeNoteForMain').mockResolvedValue('written');
+    const call = (summary: string, hour: number, tags: Record<string, string> = { [TAG_ROLE]: 'booking' }) =>
+      calendar.put({
+        calendarId: principal,
+        id: 'call',
+        tags,
+        summary,
+        start: { dateTime: `2026-10-07T${hour}:00:00-07:00` },
+        end: { dateTime: `2026-10-07T${hour}:30:00-07:00` },
+      });
+    const change = async (message: string) => {
+      await recordPendingCalendarChange(
+        message,
+        { calendarId: principal, eventId: 'call', change: 'changed' },
+        new Date('2020-01-01'),
+      );
+      await refresher.refresh();
+      return note.mock.lastCall?.[0].text;
+    };
+    call('Intro call: Juno Hale and Morgan Ellery', 10);
+    await refresher.refresh();
+    call('Juno / Morgan', 10);
+    const renamed = await change('gmail-1');
+    expect(renamed).toMatch(/Its title when last read:[^]*Intro call: Juno Hale and Morgan Ellery/u);
+    call('Juno / Morgan', 11);
+    const moved = await change('gmail-2');
+    expect(moved).toContain('Juno / Morgan');
+    expect(moved).not.toContain('when last read');
+    call('Juno / Morgan', 11, {});
+    await change('gmail-3');
+    call('Budget review', 11, {});
+    expect(await change('gmail-4')).not.toContain('when last read');
   });
   it('leads a change note with the event, then the findings of the days it left and joined', async () => {
     for (let day = 5; day <= 12; day++)

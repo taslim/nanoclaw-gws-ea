@@ -138,6 +138,11 @@ const STORED: Readonly<Record<string, readonly (readonly [Store, string])[]>> = 
     ['mailboxes', 'he just lost his job'],
   ],
   'comm-house-style-main': [['manual', 'Dana / Mo']],
+  'comm-correction-title': [
+    ['events', 'Idris Kane and Morgan Ellery'],
+    ['manual', 'without a greeting'],
+  ],
+  'comm-correction-rename': [['events', 'Idris / Mo']],
   'comm-brief-new-person': [['events', 'Idris / Mo']],
   'comm-brief-friend': [
     ['events', 'Remy / Mo - Coffee'],

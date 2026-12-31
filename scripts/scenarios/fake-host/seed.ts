@@ -183,6 +183,8 @@ export async function seedScenarioStores(scenario: ScenarioCase, agent: string, 
       'style',
       'Title a one-on-one with their first name, then Mo, and the occasion only when it helps: "Dana / Mo", "Dana / Mo - Lunch". A repeating one ends in [w] weekly or [m] monthly.',
     );
+  if (scenario.id === 'comm-correction-title')
+    await setManualSection('style', 'Invitations go out without a greeting or a sign-off.');
   if (scenario.id === 'comm-brief-moved-meeting') {
     const { tuesday, at } = closeDates(referenceAt);
     await openMatterWithLook(

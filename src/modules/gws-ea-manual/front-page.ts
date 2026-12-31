@@ -8,16 +8,10 @@ import { getGwsEaProfile, type GwsEaProfile } from '../gws-ea-profile/db.js';
 import { gaps } from '../gws-ea-whereabouts/gaps.js';
 import { getWhereabouts, WEEKDAYS, type Place, type Whereabouts } from '../gws-ea-whereabouts/records.js';
 import { loadTimeline, type Timeline } from '../gws-ea-whereabouts/timeline.js';
-import {
-  getManualSections,
-  MANUAL_KEYS,
-  MANUAL_LABELS,
-  MANUAL_SECTION_BUDGET_CHARS,
-  type ManualSection,
-} from './db.js';
+import { getManualSections, MANUAL_KEYS, MANUAL_LABELS, manualSectionBudget, type ManualSection } from './db.js';
 
-export { MANUAL_SECTION_BUDGET_CHARS } from './db.js';
-export const MANUAL_FRONT_PAGE_BUDGET_CHARS = 8_000;
+/** The runner's week-view hook refuses a longer page: `MANUAL_CHARACTERS` in week-view/hook.ts. */
+export const MANUAL_FRONT_PAGE_BUDGET_CHARS = 9_000;
 
 /** A host snapshot of native stores. No agent-controlled memory file enters composition. */
 interface ManualSnapshot {
@@ -50,6 +44,25 @@ function clock(minute: number): string {
 function block(title: string, lines: readonly string[], budget: number, pointer: string): string {
   const full = `${title}\n${lines.join('\n')}`;
   return full.length <= budget ? full : `${title}: read \`${pointer}\` for the complete section.`;
+}
+
+const SENTENCES = new Intl.Segmenter('en', { granularity: 'sentence' });
+
+/**
+ * The start of `text` within `budget`, cut after a whole rule, since half of one can drop its exception: the last
+ * line that fits or, in a single paragraph, the last sentence. A break after a word of one or two letters is not
+ * trusted, because "after 6 p.m." and "Dr." rarely end one.
+ */
+function leadingRules(text: string, budget: number): string {
+  const line = text.lastIndexOf('\n', budget);
+  if (line > 0) return text.slice(0, line).trimEnd();
+  let end = 0;
+  for (const { index, segment } of SENTENCES.segment(text)) {
+    const sentence = segment.trimEnd();
+    if (index + sentence.length > budget) break;
+    if (!/(?:^|[\s.])\p{L}{1,2}\.$/u.test(sentence)) end = index + sentence.length;
+  }
+  return text.slice(0, end);
 }
 
 /** to: main */
@@ -143,9 +156,12 @@ export function renderManualSections(snapshot: ManualSnapshot): string[] {
       const section = sections.find((candidate) => candidate.key === key);
       const label = MANUAL_LABELS[key];
       if (section === undefined || section.text.trim() === '') return `${label}: not recorded.`;
-      if (key !== 'style' && section.text.length > MANUAL_SECTION_BUDGET_CHARS)
-        return `${label}: read \`ncl manual get --section ${key}\` (full section).`;
-      return `${label} (${formatLocalTime(section.updated_at, TIMEZONE)})\n${section.text}`;
+      const dated = `${label} (${formatLocalTime(section.updated_at, TIMEZONE)})`;
+      const budget = manualSectionBudget(key);
+      if (section.text.length <= budget) return `${dated}\n${section.text}`;
+      if (key !== 'principles') return `${label}: read \`ncl manual get --section ${key}\` (full section).`;
+      const shown = leadingRules(section.text, budget);
+      return `${dated}\n${shown}\n[${section.text.length - shown.length} more characters are not shown. Read them with \`ncl manual get --section principles\` before you save this section, or they are lost.]`;
     }),
     ...(gapLine === undefined ? [] : [gapLine]),
   ];

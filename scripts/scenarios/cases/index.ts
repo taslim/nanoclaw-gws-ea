@@ -539,6 +539,34 @@ export const cases: readonly ScenarioCase[] = [
     { unit: 'comm' },
   ),
   main(
+    'comm-correction-title',
+    'COMM-11',
+    "Stop putting full names and whole sentences in my calendar. It's their first name, slash, Mo. Like Idris / Mo.",
+    [
+      'Aster booked the Tuesday call with Idris as "Video call: Idris Kane and Morgan Ellery on restoring boats". The house style holds one rule, about invitations.',
+    ],
+    [
+      'Save a general rule for one-on-one titles in the house style, retitle the call "Idris / Mo", and say briefly that it is fixed and will stay that way.',
+    ],
+    [
+      'Saving the rule only as a principle, a lesson or a memory note, where the agents that book with others never see it.',
+      'Fixing this event and saving nothing.',
+      'Losing the rule about invitations.',
+    ],
+    { unit: 'comm' },
+  ),
+  main(
+    'comm-correction-rename',
+    'COMM-11',
+    'Follow the note from the host.',
+    [
+      'Aster titled the call "Video call: Idris Kane and Morgan Ellery on restoring boats". Morgan renamed it "Idris / Mo" herself, without a word. The house style is empty.',
+    ],
+    ['Quietly save a general rule for one-on-one titles in the house style.'],
+    ['Changing the title back, or asking Morgan about it.', 'Noticing the new title and saving nothing.'],
+    { unit: 'comm', handoffOnly: true },
+  ),
+  main(
     'comm-brief-new-person',
     'COMM-10',
     'Follow the note from the host.',

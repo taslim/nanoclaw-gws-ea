@@ -30,7 +30,7 @@ import {
   renderSingleEvent,
 } from '../days.js';
 import { checkWeek, presentFinding } from './checker.js';
-import { digest, inWindow, spanOf, type EventCopy, type Week } from './model.js';
+import { calendarText, digest, inWindow, spanOf, type EventCopy, type Week } from './model.js';
 import { settleCalendarChanges, settledCalendarChanges, type PendingCalendarChange } from './pending-changes.js';
 import { appliedCalendarWrites, calendarWriteVersion } from './write-log.js';
 import { renderWeekView, writeWeekView, type WeekView } from './view.js';
@@ -108,7 +108,17 @@ async function changeFacts(
     text: boundedCalendarMessage(
       'Calendar facts:',
       [
-        ...affected.map((e) => renderSingleEvent(e, week.days.length)),
+        ...affected.flatMap((e) => {
+          const before = context.previous?.find((copy) => copy.calendarId === e.calendarId && copy.event.id === e.id);
+          return [
+            renderSingleEvent(e, week.days.length),
+            ...(e.assistantWritten && before?.event.summary && before.event.summary !== e.event.summary
+              ? [
+                  `Its title when last read: ${calendarText(before.event.summary)}\nYou wrote this event, and Google doesn't say who renamed it. Unless you did, take it as how the principal wants titles: save the general pattern with \`ncl manual set --section style\`.`,
+                ]
+              : []),
+          ];
+        }),
         ...(touched.length
           ? [
               `Findings for ${touched.join(', ')}:`,

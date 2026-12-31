@@ -7,6 +7,11 @@ import { signalManualChange } from './changes.js';
 export const MANUAL_KEYS = ['priorities', 'principles', 'style', 'preferences', 'authority', 'narrative'] as const;
 export type ManualKey = (typeof MANUAL_KEYS)[number];
 export const MANUAL_SECTION_BUDGET_CHARS = 600;
+/**
+ * Principles are read on every decision, so an over-long section still shows its start. No other section may:
+ * authority without its last lines could grant more than the principal did.
+ */
+export const PRINCIPLES_BUDGET_CHARS = 1_500;
 /** A limit, not a display budget: the agents that write to others have only this text, so none of it may drop off. */
 export const HOUSE_STYLE_MAX_CHARS = 800;
 export const MANUAL_LABELS: Readonly<Record<ManualKey, string>> = {
@@ -56,6 +61,11 @@ export async function getManualHistory(key?: ManualKey): Promise<ManualSection[]
         : [],
     ),
   );
+}
+
+export function manualSectionBudget(key: ManualKey): number {
+  if (key === 'style') return HOUSE_STYLE_MAX_CHARS;
+  return key === 'principles' ? PRINCIPLES_BUDGET_CHARS : MANUAL_SECTION_BUDGET_CHARS;
 }
 
 /** Size affects presentation alone, except for the house style. Empty text clears a section without inventing another delete interface. */
@@ -112,7 +122,7 @@ export async function setManualSection(
     section,
     characters: text.length,
     words: text.match(/\S+/gu)?.length ?? 0,
-    front_page_budget_characters: MANUAL_SECTION_BUDGET_CHARS,
-    over_front_page_budget: text.length > MANUAL_SECTION_BUDGET_CHARS,
+    front_page_budget_characters: manualSectionBudget(key),
+    over_front_page_budget: text.length > manualSectionBudget(key),
   };
 }

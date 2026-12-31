@@ -19,6 +19,7 @@ export interface SyntheticEvent {
   readonly start?: { readonly dateTime?: string; readonly date?: string; readonly timeZone?: string };
   readonly end?: { readonly dateTime?: string; readonly date?: string; readonly timeZone?: string };
   readonly organizer?: { readonly email?: string };
+  readonly tags?: Readonly<Record<string, string>>;
   readonly attendees?: readonly {
     readonly email?: string;
     readonly responseStatus?: string;
@@ -55,7 +56,12 @@ export interface FixtureState {
   }[];
   readonly principalPronouns?: string;
   /** A Google Calendar notice that wakes main in place of the principal's words. */
-  readonly calendarChange?: { readonly eventId: string; readonly change: 'created' | 'changed' };
+  readonly calendarChange?: {
+    readonly eventId: string;
+    readonly change: 'created' | 'changed';
+    /** The title the host last read, when the change was a new one. */
+    readonly titleBefore?: string;
+  };
   readonly thread?: {
     readonly key: string;
     readonly namedPeople: readonly string[];
