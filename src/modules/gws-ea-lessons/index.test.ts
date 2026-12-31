@@ -10,6 +10,7 @@ import '../gws-ea-whereabouts/index.js';
 import { addPerson } from '../gws-ea-people/db.js';
 import { addPrivateValue } from '../gws-ea-privacy/db.js';
 import { addPlace } from '../gws-ea-whereabouts/db.js';
+import { addLesson, listLessons } from './db.js';
 import './index.js';
 
 const caller = (id: string): CallerContext => ({
@@ -89,6 +90,18 @@ it('stores exact repeats once and lists their review status', async () => {
     ok: true,
     data: [{ text: 'Read the whole day before changing a meeting.', status: 'queued' }],
   });
+});
+it('lets the operator settle lessons together, and no agent', async () => {
+  const [first, second] = [await addLesson('Offer the better day first.'), await addLesson('Say how to join.')];
+  const settle = (ids: string, caller: CallerContext = { caller: 'host' }) =>
+    dispatch({ id: 'settle', command: 'lessons-settle', args: { ids, status: 'folded' } }, caller);
+  expect(await settle(`${first.id},lesson-unknown`)).toMatchObject({ ok: false });
+  expect(await settle(' , ')).toMatchObject({ ok: false });
+  expect(await listLessons('folded')).toEqual([]);
+  expect(await settle(`${first.id}, ${second.id}`, caller('main'))).toMatchObject({ ok: false });
+  expect(await listLessons('folded')).toEqual([]);
+  expect(await settle(`${first.id}, ${second.id}`)).toMatchObject({ ok: true });
+  expect(await listLessons('queued')).toEqual([]);
 });
 it('requires canonical main even for an agent with global CLI access', async () => {
   for (const command of ['lessons-add', 'lessons-list'])

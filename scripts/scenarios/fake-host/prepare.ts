@@ -470,12 +470,23 @@ try {
   const nativeCalendar = createMeetingsCalendarApi({ token: () => hostGoogleAccessToken('calendar-host') });
   const refresher = createWeekRefresher({ calendar: () => nativeCalendar });
   const { calendarChange } = readState(path.join(output, 'fixture.json'));
+  if (calendarChange?.titleBefore !== undefined) {
+    const changed = google.calendar.events.find((e) => e.id === calendarChange.eventId);
+    if (!changed) throw new Error(`No event ${calendarChange.eventId}`);
+    google.calendar.put({ ...changed, summary: calendarChange.titleBefore });
+    await refresher.refresh();
+    google.calendar.put(changed);
+  }
   if (calendarChange) {
     const { recordPendingCalendarChange } =
       await import('../../../src/modules/gws-ea-meetings/week/pending-changes.js');
     await recordPendingCalendarChange(
       'synthetic-calendar-notice',
-      { calendarId: SYNTHETIC_IDENTITY.principalEmail, ...calendarChange },
+      {
+        calendarId: SYNTHETIC_IDENTITY.principalEmail,
+        eventId: calendarChange.eventId,
+        change: calendarChange.change,
+      },
       new Date(Date.now() - 120_000),
     );
   }

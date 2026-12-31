@@ -321,6 +321,17 @@ gws-ea logs --id 01234567-89ab-4def-8123-456789abcdef --errors
 gws-ea lessons --id 01234567-89ab-4def-8123-456789abcdef
 ```
 
+`lessons` shows the craft the assistant thinks every assistant should have. Saving one
+changes nothing by itself: read the queue now and then, put what holds for everyone
+into guidance, a skill or the host, and record what became of each:
+
+```sh
+gws-ea ncl --id 01234567-89ab-4def-8123-456789abcdef -- lessons settle --ids lesson-a,lesson-b --status folded
+```
+
+`accepted` is agreed but not yet in the product, `folded` is in it, and `declined` is not
+a rule for every assistant.
+
 Copy the full ID from `list`; IDs are never selected implicitly or abbreviated.
 Narrow output uses stacked records, preserving full IDs. Default status shows
 identity, service and conversation condition, active operation, observation time,

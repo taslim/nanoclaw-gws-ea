@@ -68,6 +68,24 @@ export async function listLessons(status?: LessonStatus): Promise<Lesson[]> {
   );
 }
 
+/** The maintainers' answer to queued lessons; one unknown id settles none of them. */
+export async function settleLessons(
+  ids: readonly string[],
+  status: Exclude<LessonStatus, 'queued'>,
+): Promise<Lesson[]> {
+  if (ids.length === 0) throw new LessonRefusal('Name at least one lesson id.');
+  return getDb().transaction(async () => {
+    const settled: Lesson[] = [];
+    for (const id of ids) {
+      await getDb().run('UPDATE gws_ea_lessons SET status=? WHERE id=?', status, id);
+      const lesson = await getDb().get<Lesson>('SELECT id,text,status,created_at FROM gws_ea_lessons WHERE id=?', id);
+      if (!lesson) throw new LessonRefusal(`No lesson ${id}.`);
+      settled.push(lesson);
+    }
+    return settled;
+  });
+}
+
 export async function addLesson(value: string): Promise<Lesson & { readonly added: boolean }> {
   const text = value.trim();
   if (!text) throw new LessonRefusal('A lesson needs a principle.');

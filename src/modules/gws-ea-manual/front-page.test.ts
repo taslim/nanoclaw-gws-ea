@@ -15,7 +15,13 @@ import '../gws-ea-whereabouts/index.js';
 import { addPerson } from '../gws-ea-people/db.js';
 import { setSchedulingPreference } from '../gws-ea-preferences/db.js';
 import { addPlace, setBase, setRhythm, setPlacePair } from '../gws-ea-whereabouts/db.js';
-import { HOUSE_STYLE_MAX_CHARS, MANUAL_KEYS, MANUAL_SECTION_BUDGET_CHARS, setManualSection } from './db.js';
+import {
+  HOUSE_STYLE_MAX_CHARS,
+  MANUAL_KEYS,
+  PRINCIPLES_BUDGET_CHARS,
+  manualSectionBudget,
+  setManualSection,
+} from './db.js';
 import { loadManualFrontPage, MANUAL_FRONT_PAGE_BUDGET_CHARS } from './front-page.js';
 import './index.js';
 
@@ -82,6 +88,37 @@ describe('Manual front page', () => {
       );
   });
 
+  it('shows the start of over-long principles, whole rules only, and says how much it leaves out', async () => {
+    const rule = 'Protect the evenings and say why when you cannot. ';
+    for (const text of [rule.repeat(100), `${rule.trim()}\n`.repeat(100)]) {
+      await setManualSection('principles', text);
+      const page = await loadManualFrontPage();
+      const shown = page.split('Principles (')[1]!.split('\n[')[0]!.split('\n').slice(1).join('\n');
+      expect(shown.length).toBeGreaterThan(PRINCIPLES_BUDGET_CHARS - rule.length - 1);
+      expect(text.startsWith(shown)).toBe(true);
+      expect(shown.endsWith('when you cannot.')).toBe(true);
+      expect(page).toContain(
+        `[${text.length - shown.length} more characters are not shown. Read them with \`ncl manual get --section principles\` before you save this section, or they are lost.]`,
+      );
+    }
+    await setManualSection('principles', `Lunch is at noon.\nBook evenings ${'x'.repeat(PRINCIPLES_BUDGET_CHARS)}`);
+    const page = await loadManualFrontPage();
+    expect(page).toContain('Lunch is at noon.');
+    expect(page).not.toContain('Book evenings');
+    const calls = 'Take calls after 6 p.m. Friday only in an emergency. ';
+    for (const cut of [20, 25, 30]) {
+      await setManualSection('principles', `${'x'.repeat(PRINCIPLES_BUDGET_CHARS - cut - 1)}. ${calls.repeat(2)}`);
+      expect(await loadManualFrontPage(), String(cut)).not.toContain('Take calls');
+    }
+  });
+
+  it('never shows part of what the principal authorized', async () => {
+    await setManualSection('authority', 'Book dinners up to $200. '.repeat(100));
+    const page = await loadManualFrontPage();
+    expect(page).toContain('Granted authority: read `ncl manual get --section authority`');
+    expect(page).not.toContain('Book dinners');
+  });
+
   it('shows one durable gap line until home, commute days and trip source have recorded answers', async () => {
     const empty = await loadManualFrontPage();
     expect(empty.match(/^Whereabouts gaps:/gmu)).toHaveLength(1);
@@ -134,8 +171,7 @@ describe('Manual front page', () => {
     expect(rendered).toContain('Pronouns: she/her');
     expect(rendered).toContain('Home time zone: Europe/London');
     expect(rendered).not.toContain('Home time zone: America/Los_Angeles');
-    for (const key of MANUAL_KEYS)
-      await setManualSection(key, 'x'.repeat(key === 'style' ? HOUSE_STYLE_MAX_CHARS : MANUAL_SECTION_BUDGET_CHARS));
+    for (const key of MANUAL_KEYS) await setManualSection(key, 'x'.repeat(manualSectionBudget(key)));
     expect((await loadManualFrontPage()).length).toBeLessThanOrEqual(MANUAL_FRONT_PAGE_BUDGET_CHARS);
     await setManualSection('narrative', 'A complete life account. '.repeat(1000));
     expect((await loadManualFrontPage()).length).toBeLessThanOrEqual(MANUAL_FRONT_PAGE_BUDGET_CHARS);

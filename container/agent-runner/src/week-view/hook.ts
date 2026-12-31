@@ -20,7 +20,8 @@ const STALE_AFTER_MS = 2 * 60 * 60_000;
 const DIFF_CHARACTERS = 4_000;
 /** The clock line, the coming-days heading and the breaks between parts. */
 const FRAME_CHARACTERS = 250;
-const MANUAL_CHARACTERS = 8_000;
+/** The host's MANUAL_FRONT_PAGE_BUDGET_CHARS. */
+const MANUAL_CHARACTERS = 9_000;
 
 /** The days as far as they fit, nearest first and each entry whole, for a turn whose Manual edits take the room. */
 function daysWithin(days: readonly ViewDay[], limit: number): string {

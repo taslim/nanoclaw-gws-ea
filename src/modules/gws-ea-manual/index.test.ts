@@ -16,8 +16,14 @@ import '../gws-ea-privacy/index.js';
 import '../gws-ea-whereabouts/index.js';
 import { addPlace, addStay, getWhereaboutsHistory, setBase } from '../gws-ea-whereabouts/db.js';
 import { addPrivateValue } from '../gws-ea-privacy/db.js';
-import { getManualHistory, getManualSections, HOUSE_STYLE_MAX_CHARS, setManualSection } from './db.js';
-import { loadManualFrontPage, MANUAL_SECTION_BUDGET_CHARS } from './front-page.js';
+import {
+  getManualHistory,
+  getManualSections,
+  HOUSE_STYLE_MAX_CHARS,
+  MANUAL_SECTION_BUDGET_CHARS,
+  setManualSection,
+} from './db.js';
+import { loadManualFrontPage } from './front-page.js';
 import './index.js';
 
 const main: CallerContext = {

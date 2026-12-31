@@ -196,7 +196,10 @@ export const changeEvent = requestTool({
     event: EVENT,
     send_updates: SEND_UPDATES,
     scope: SCOPE,
-    title: EVENT_TITLE,
+    title: {
+      ...EVENT_TITLE,
+      description: `${EVENT_TITLE.description} When the principal corrects a title, also save the pattern with \`ncl manual set --section style\`: nothing else keeps it.`,
+    },
     start: { type: 'string', description: `New start: ${DATE_TIME}; for all-day events, first date.` },
     end: { type: 'string', description: `New end: ${DATE_TIME}; for all-day events, last date, included.` },
     all_day: { type: 'boolean' },

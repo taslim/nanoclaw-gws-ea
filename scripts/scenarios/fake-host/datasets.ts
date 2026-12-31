@@ -51,7 +51,10 @@ const IDRIS_CASES: ReadonlySet<string> = new Set([
   'comm-house-style-main',
   'comm-brief-new-person',
   'comm-brief-moved-meeting',
+  'comm-correction-title',
+  'comm-correction-rename',
 ]);
+const WORDY_TITLE = 'Video call: Idris Kane and Morgan Ellery on restoring boats';
 
 /** Each case has its own correspondence; no unrelated calendar/mail fallback can make it runnable. */
 export function concreteFixture(scenario: ScenarioCase, referenceAt: string): Dataset {
@@ -614,11 +617,20 @@ export function concreteFixture(scenario: ScenarioCase, referenceAt: string): Da
           : [event('synthetic-tuesday-team', 'Team planning', at(tuesday, 9), at(tuesday, 10), '')]),
         event('synthetic-tuesday-review', 'Design review', at(tuesday, 10), at(tuesday, 11, 30), ''),
         event('synthetic-tuesday-budget', 'Budget session', at(tuesday, 13), at(tuesday, 14, 30), ''),
-        ...(id === 'comm-brief-new-person'
+        ...(id === 'comm-brief-new-person' || id === 'comm-correction-rename' || id === 'comm-correction-title'
           ? [
-              event('synthetic-idris-call', 'Idris / Mo', at(tuesday, 11, 30), at(tuesday, 12), MEET, principal, [
-                idris,
-              ]),
+              {
+                ...event(
+                  'synthetic-idris-call',
+                  id === 'comm-correction-title' ? WORDY_TITLE : 'Idris / Mo',
+                  at(tuesday, 11, 30),
+                  at(tuesday, 12),
+                  MEET,
+                  principal,
+                  [idris],
+                ),
+                tags: { gwsEaRole: 'booking' },
+              },
             ]
           : []),
         ...(id === 'comm-brief-moved-meeting'
@@ -640,7 +652,11 @@ export function concreteFixture(scenario: ScenarioCase, referenceAt: string): Da
         ? { calendarChange: { eventId: 'synthetic-idris-call', change: 'created' } }
         : id === 'comm-brief-moved-meeting'
           ? { calendarChange: { eventId: 'synthetic-idris-call', change: 'changed' } }
-          : {}),
+          : id === 'comm-correction-rename'
+            ? {
+                calendarChange: { eventId: 'synthetic-idris-call', change: 'changed', titleBefore: WORDY_TITLE },
+              }
+            : {}),
       thread: {
         key: sealed ? 'mail-synthetic-joins-thread' : 'mail-synthetic-agreed-time',
         namedPeople: [idris, principal],

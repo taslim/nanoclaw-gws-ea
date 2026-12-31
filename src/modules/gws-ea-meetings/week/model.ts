@@ -17,6 +17,7 @@ import {
   zonedIso,
 } from '../../gws-ea-whereabouts/clock.js';
 import { whereaboutsAt, zoneAt, zoneForDay, type Timeline } from '../../gws-ea-whereabouts/timeline.js';
+import { TAG_ROLE } from '../calendar-actions.js';
 import type { DetailedEvent } from '../calendar-api.js';
 import { blocksTime, eventSpan, isPrincipalAttendee, schedulingRules, type Span } from '../slots.js';
 import { resolvePlace, travelBetween, type ResolvedPlace, type TravelFact } from './places.js';
@@ -328,7 +329,8 @@ function eventFrom(
     place: resolvePlace(event.location, input.timeline, input.privateValues),
     assistantWritten:
       (copy.owner === 'assistant' && event.creator?.self === true) ||
-      event.tags?.[WEEK_TAGS.assistantWritten] === 'true',
+      event.tags?.[WEEK_TAGS.assistantWritten] === 'true' ||
+      event.tags?.[TAG_ROLE] === 'booking',
     principalRole: principalOrganizes
       ? 'organizer'
       : copy.owner === 'principal' || (event.attendees ?? []).some((a) => isPrincipalAttendee(a, input.principal))
