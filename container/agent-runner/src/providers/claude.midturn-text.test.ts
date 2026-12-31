@@ -200,4 +200,31 @@ describe('result text is an independent SDK field (divergence surface)', () => {
     // 'billing hard-stop' never appeared in a text event — only 'partial progress' did.
     expect(events.filter((e) => e.type === 'text').map((e) => e.text)).toEqual(['partial progress']);
   });
+
+  it("reports withheld mid-turn text by its summary, but neither reasoning nor a subagent's note", async () => {
+    sdkMessages.length = 0;
+    const note = (thinking: string, parent: string | null = null) => ({
+      type: 'assistant',
+      parent_tool_use_id: parent,
+      message: {
+        content: [
+          { type: 'thinking', thinking, signature: 'sig' },
+          { type: 'tool_use', name: 'Bash', input: {} },
+        ],
+      },
+    });
+    sdkMessages.push(
+      { type: 'system', subtype: 'init', session_id: 'sess-1' },
+      note(''),
+      note('The florist can do 2 PM; keep it or move it?\n\n'),
+      note('Checking the second page.', 'toolu_1'),
+      { type: 'result', subtype: 'success', result: '<internal>Told Morgan.</internal>' },
+    );
+    const provider = createProvider('claude');
+    provider.registerMemorySessionHook(MEMORY_SESSION_HOOK);
+    const withheld: unknown[] = [];
+    for await (const event of provider.query({ prompt: 'hi', cwd: tmp }).events)
+      if (event.type === 'withheld-text') withheld.push(event);
+    expect(withheld).toEqual([{ type: 'withheld-text', summary: 'The florist can do 2 PM; keep it or move it?' }]);
+  });
 });

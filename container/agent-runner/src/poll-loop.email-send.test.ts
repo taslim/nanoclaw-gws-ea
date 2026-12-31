@@ -56,6 +56,30 @@ it('asks an agent that sends with email_send for that tool, never for a message 
   expect(pushes[0]).not.toContain('<message');
 });
 
+it('asks for email_send when the API withheld the email it wrote as text', async () => {
+  const pushes: string[] = [];
+  async function* events(): AsyncGenerator<ProviderEvent> {
+    yield { type: 'init', continuation: 's1' };
+    yield { type: 'withheld-text', summary: 'Drafted a reply offering Remy Tuesday at 12:30.' };
+    yield { type: 'result', text: '<internal>Offered Remy Tuesday.</internal>' };
+    yield { type: 'result', text: '<internal>done</internal>' };
+  }
+  await processQuery(
+    { push: (message: string) => void pushes.push(message), end: () => {}, events: events(), abort: () => {} },
+    { platformId: 'email:inbox', channelType: 'email', threadId: 'mail-1', inReplyTo: 'm1', taskRun: false },
+    ['m1'],
+    'claude',
+    undefined,
+    'prompt',
+    undefined,
+    true,
+  );
+  expect(pushes).toHaveLength(1);
+  expect(pushes[0]).toContain('<undelivered_text>Drafted a reply offering Remy Tuesday at 12:30.</undelivered_text>');
+  expect(pushes[0]).toContain('send it with email_send');
+  expect(pushes[0]).not.toContain('<message');
+});
+
 it('leaves an agent that sends with email_send alone when its turn ends in silence', async () => {
   const pushes: string[] = [];
   async function* events(): AsyncGenerator<ProviderEvent> {

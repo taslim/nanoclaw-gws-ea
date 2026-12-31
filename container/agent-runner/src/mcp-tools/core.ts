@@ -106,7 +106,8 @@ function resolveRouting(
 export const sendMessage: McpToolDefinition = {
   tool: {
     name: 'send_message',
-    description: 'Send a message to a named destination.',
+    description:
+      'Send a message to a named destination now. Use it for anything that must reach someone before your final response: a `<message>` block written between tool calls may never be delivered.',
     inputSchema: {
       type: 'object' as const,
       properties: {

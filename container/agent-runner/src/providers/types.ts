@@ -199,6 +199,12 @@ export type ProviderEvent =
    * gets the wrap-nudge instead.
    */
   | { type: 'text'; text: string }
+  /**
+   * Text the model wrote mid-turn that the API withheld, returning only a
+   * summary. A <message> block in it never went out though the model believes
+   * it did, so the poll-loop tells the model once.
+   */
+  | { type: 'withheld-text'; summary: string }
   | { type: 'error'; message: string; retryable: boolean; classification?: string }
   | { type: 'progress'; message: string }
   | { type: 'file'; path: string }
