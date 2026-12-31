@@ -15,6 +15,8 @@ it('runs the shipped tools, model and effort, and keeps the fixture isolation la
   for (const tool of ['WebSearch', 'WebFetch', 'Agent', 'Task', 'Workflow'])
     expect(runtime.tools.disallowedTools).not.toContain(tool);
   expect(runtime.tools.strictMcpConfig).toBe(true);
+  expect(runtime.tools.settingSources).toEqual(['project']);
+  expect(runtime.documentInPrompt).toBe(false);
   expect(Object.keys(runtime.tools.mcpServers)).toEqual(['nanoclaw']);
   expect(runtime.inference).toEqual({ model: 'claude-opus-5-5', effort: 'high' });
   expect(runtime.env).toMatchObject({
@@ -22,4 +24,16 @@ it('runs the shipped tools, model and effort, and keeps the fixture isolation la
     CLAUDE_CODE_SIMPLE_SYSTEM_PROMPT: '1',
     ANTHROPIC_BASE_URL: 'http://127.0.0.1:1',
   });
+});
+
+it('gives a shell-free agent its document in the prompt and none of the operator settings', () => {
+  const runtime = scenarioRuntime(
+    { capabilities: ['files-read'], moduleEnvironment: {}, inference: {} },
+    { nanoclaw: { command: 'node', args: ['mcp.ts'] } },
+    {},
+    {},
+  );
+  expect(runtime.documentInPrompt).toBe(true);
+  expect(runtime.tools.settingSources).toEqual([]);
+  expect(runtime.settings.disableSkillShellExecution).toBe(true);
 });

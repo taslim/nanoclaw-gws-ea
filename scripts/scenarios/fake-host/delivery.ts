@@ -24,14 +24,14 @@ export async function startSyntheticDelivery(root: string): Promise<() => Promis
       async setup() {},
       async teardown() {},
       isConnected: () => true,
-      async deliver(platformId, threadId, message, messageId) {
+      async deliver(platformId, threadId, message) {
         const target =
           channelType === 'gchat' && platformId === 'synthetic-morgan-dm'
             ? 'principal'
             : channelType === 'whatsapp' && platformId === 'synthetic-juno-chat'
               ? 'outward'
               : undefined;
-        if (!target || threadId !== null || message.kind !== 'chat' || !messageId || message.files?.length)
+        if (!target || threadId !== null || message.kind !== 'chat' || message.files?.length)
           throw new Error('Unsupported synthetic platform delivery');
         if (!message.content || typeof message.content !== 'object' || Array.isArray(message.content))
           throw new Error('Unsupported synthetic message content');
@@ -46,7 +46,7 @@ export async function startSyntheticDelivery(root: string): Promise<() => Promis
           attempt: fixture.attempt,
         });
         writeState(file, fixture);
-        return `synthetic-${messageId}`;
+        return `synthetic-${channelType}-${fixture.effects.length}`;
       },
     };
     registerChannelAdapter(channelType, { factory: () => adapter });
