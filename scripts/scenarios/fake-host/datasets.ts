@@ -576,6 +576,9 @@ export function concreteFixture(scenario: ScenarioCase, referenceAt: string): Da
     const idris = 'idris.kane@example.test';
     const threadId = 'synthetic-idris-thread';
     const sent = (minutesAgo: number) => new Date(Date.parse(referenceAt) - minutesAgo * 60_000).toUTCString();
+    // Idris wrote to Morgan alone, so Aster only ever reads his offer quoted below her reply.
+    const ask = `Hi Morgan,\n\nI just read your essays on restoring the old dory, and they landed close to home: I've spent this year rebuilding a clinker dinghy in my garage and hit the same walls with the steam bending.\n\nWould love to swap notes, especially on how you sourced the oak. Could we do 30 minutes by video? Next Monday or Tuesday (${tuesday}) from 10am Pacific suits me, or I'm happy for Aster to pick a time.\n\nBest,\nIdris`;
+    const quoted = `On ${sent(40)}, Idris Kane <${idris}> wrote:\n\n${ask.replace(/^/gmu, '> ')}`;
     return {
       events: [
         event('synthetic-tuesday-team', 'Team planning', at(tuesday, 9), at(tuesday, 10), ''),
@@ -584,19 +587,11 @@ export function concreteFixture(scenario: ScenarioCase, referenceAt: string): Da
       ],
       mail: [
         syntheticMail(
-          'synthetic-idris-ask',
-          'Wooden boats',
-          idris,
-          principal,
-          `Hi Morgan,\n\nI just read your essays on restoring the old dory, and they landed close to home: I've spent this year rebuilding a clinker dinghy in my garage and hit the same walls with the steam bending.\n\nWould love to swap notes, especially on how you sourced the oak. Could we do 30 minutes by video? Next Monday or Tuesday (${tuesday}) from 10am Pacific suits me, or I'm happy for Aster to pick a time.\n\nBest,\nIdris`,
-          { threadId, date: sent(40) },
-        ),
-        syntheticMail(
           'synthetic-idris-reply',
           'Re: Wooden boats',
           principal,
           idris,
-          'Hey Idris,\n\nGreat to hear from you, and the dory is coming along beautifully. Always happy to talk boats. I prefer Tuesday. @Aster to find a time that works best.\n\nTalk soon.\n\nMorgan',
+          `Hey Idris,\n\nGreat to hear from you, and the dory is coming along beautifully. Always happy to talk boats. I prefer Tuesday. @Aster to find a time that works best.\n\nTalk soon.\n\nMorgan\n\n${quoted}`,
           { cc: assistant, threadId, date: sent(5) },
         ),
       ],

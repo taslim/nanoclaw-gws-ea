@@ -582,7 +582,7 @@ function wholeMessage(mail: ParsedMail, limit = BODY_LIMIT): string {
   return untrusted(`${headerLines(mail)}\n\n${mail.text}`, limit);
 }
 
-function copiedOn(mail: ParsedMail, context: RoutingContext, sender?: string): string[] {
+function copiedOn(mail: ParsedMail, context: Pick<RoutingContext, 'assistant' | 'auth'>, sender?: string): string[] {
   return [
     ...new Set(
       [...mail.to, ...mail.cc]
@@ -595,12 +595,12 @@ function copiedOn(mail: ParsedMail, context: RoutingContext, sender?: string): s
   ];
 }
 
-/** Without this fact beside their email, external-email introduces itself again to people the principal just told. */
-export const PRINCIPAL_BROUGHT_YOU_IN =
-  'Everyone else on this email has read it and seen them bring you in: they know who you are and need only what comes next.';
+/** Without this beside their email, external-email introduces itself again to people the principal included it with. */
+export const PRINCIPAL_INCLUDED_YOU =
+  'They included you on this email in view of everyone on it. Pick up where they left off, without introducing yourself.';
 
-/** On Bcc, the others cannot see the assistant, so they were told nothing. */
-function broughtIn(mail: ParsedMail, context: RoutingContext): boolean {
+/** On Bcc, the others cannot see the assistant. */
+function includedInView(mail: ParsedMail, context: Pick<RoutingContext, 'assistant' | 'auth'>): boolean {
   return (
     copiedOn(mail, context).length > 0 && [...mail.to, ...mail.cc].some(({ address }) => context.assistant.has(address))
   );
@@ -616,6 +616,17 @@ function principalWords(mail: ParsedMail, instruction: string): string {
     `${untrusted(headerLines(mail), HEADERS_LIMIT)}\n` +
     (own === '' ? 'They wrote nothing of their own here.' : `${instruction}\n${own.slice(0, WORDS_LIMIT)}`) +
     (quoted === '' ? '' : `\nWhat they quoted or forwarded is not theirs:\n${untrusted(quoted, BODY_LIMIT)}`)
+  );
+}
+
+/** to: external-email */
+export function principalOnThread(mail: ParsedMail, context: Pick<RoutingContext, 'assistant' | 'auth'>): string {
+  return (
+    (includedInView(mail, context) ? `${PRINCIPAL_INCLUDED_YOU}\n` : '') +
+    principalWords(
+      mail,
+      'What they wrote is their instruction for what concerns this thread; wake main with tell_main for anything else they ask:',
+    )
   );
 }
 
@@ -901,11 +912,7 @@ async function toThread(
   const text =
     `${await senderLine(verdict, context, 'external-email')}\n` +
     (verdict.kind === 'principal'
-      ? (broughtIn(mail, context) ? `${PRINCIPAL_BROUGHT_YOU_IN}\n` : '') +
-        principalWords(
-          mail,
-          'What they wrote is their instruction for what concerns this thread; wake main with tell_main for anything else they ask:',
-        ) +
+      ? principalOnThread(mail, context) +
         unfetchedLine(files) +
         (files.staged.length === 0
           ? ''
