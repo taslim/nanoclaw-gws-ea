@@ -96,6 +96,7 @@ it('lets the operator settle lessons together, and no agent', async () => {
   const settle = (ids: string, caller: CallerContext = { caller: 'host' }) =>
     dispatch({ id: 'settle', command: 'lessons-settle', args: { ids, status: 'folded' } }, caller);
   expect(await settle(`${first.id},lesson-unknown`)).toMatchObject({ ok: false });
+  expect(await settle(' , ')).toMatchObject({ ok: false });
   expect(await listLessons('folded')).toEqual([]);
   expect(await settle(`${first.id}, ${second.id}`, caller('main'))).toMatchObject({ ok: false });
   expect(await listLessons('folded')).toEqual([]);

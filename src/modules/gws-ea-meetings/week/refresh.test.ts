@@ -655,12 +655,14 @@ describe('the independent week refresher', () => {
         end: { dateTime: `2026-10-07T${hour}:30:00-07:00` },
       });
     const change = async (message: string) => {
+      note.mockClear();
       await recordPendingCalendarChange(
         message,
         { calendarId: principal, eventId: 'call', change: 'changed' },
         new Date('2020-01-01'),
       );
       await refresher.refresh();
+      expect(note).toHaveBeenCalledOnce();
       return note.mock.lastCall?.[0].text;
     };
     call('Intro call: Juno Hale and Morgan Ellery', 10);

@@ -73,6 +73,7 @@ export async function settleLessons(
   ids: readonly string[],
   status: Exclude<LessonStatus, 'queued'>,
 ): Promise<Lesson[]> {
+  if (ids.length === 0) throw new LessonRefusal('Name at least one lesson id.');
   return getDb().transaction(async () => {
     const settled: Lesson[] = [];
     for (const id of ids) {
