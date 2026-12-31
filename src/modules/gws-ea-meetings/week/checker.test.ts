@@ -92,6 +92,13 @@ describe('factual week findings', () => {
     expect(prep(null)).toContain('no look before it starts');
     expect(prep('08:40', { link: 'morgan@ellery.example/another' })).toContain('No matter holds this');
     expect(prep(null, { readAt: '09:30' })).toBeUndefined();
+    const shared = { attendees: [{ email: 'juno@ellery.example' }], iCalUID: 'one-call' };
+    const tagged = meeting('b', '09:00', '10:00', { ...shared, tags: { gws_ea_matter_id: 'juno' } });
+    expect(
+      kinds([meeting('a', '09:00', '10:00', shared), { ...tagged, calendarId: 'studio@ellery.example' }], {
+        matters: [{ matter: { ...matter, links: [] }, checkInAt: new Date(at('08:40')).toISOString() }],
+      }),
+    ).not.toContain('missing-prep');
   });
   it('missing-prep passes over close people, declined guests, all-day events and repeating ones', () => {
     const guest = { email: 'juno@ellery.example' };

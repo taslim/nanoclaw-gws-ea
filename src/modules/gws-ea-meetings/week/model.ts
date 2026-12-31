@@ -349,13 +349,10 @@ function eventFrom(
 }
 /** Any folded copy counts: a matter may hold the event on another of the principal's calendars. */
 export function linksEvent(matter: Matter, e: WeekEvent): boolean {
-  return (
-    e.event.tags?.[WEEK_TAGS.matter] === matter.id ||
-    matter.links.some(
-      (l) =>
-        l.kind === 'event' &&
-        (l.reference === e.key || e.copies.some((copy) => l.reference === `${copy.calendarId}/${copy.event.id}`)),
-    )
+  return e.copies.some(
+    (copy) =>
+      copy.event.tags?.[WEEK_TAGS.matter] === matter.id ||
+      matter.links.some((l) => l.kind === 'event' && l.reference === `${copy.calendarId}/${copy.event.id}`),
   );
 }
 function linked(block: WeekEvent, parent: WeekEvent): boolean {
