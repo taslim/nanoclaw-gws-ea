@@ -54,6 +54,8 @@ export interface FixtureState {
     readonly accessRole: string;
   }[];
   readonly principalPronouns?: string;
+  /** A Google Calendar notice that wakes main in place of the principal's words. */
+  readonly calendarChange?: { readonly eventId: string; readonly change: 'created' | 'changed' };
   readonly thread?: {
     readonly key: string;
     readonly namedPeople: readonly string[];

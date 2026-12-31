@@ -4,6 +4,7 @@ import { schedulingRules, fitOf, type Span } from '../slots.js';
 import {
   calendarText,
   linkedBlocks,
+  linksEvent,
   placeText,
   WEEK_TAGS,
   weekdayOf,
@@ -153,12 +154,32 @@ export function checkWeek(week: Week): Finding[] {
             { zone: windowZone, default_window: week.preferences.working_hours.length === 0 },
           );
       }
+      // Guests read the description, so what it says never counts as preparing the principal.
       if (
-        e.involvement.guests.length > 0 &&
-        !e.event.description?.trim() &&
-        !blocks.some((b) => b.event.tags?.[WEEK_TAGS.blockKind] === 'prep' && b.end <= e.start)
-      )
-        add('missing-prep', day.date, [e], 'Guests other than the principal; no notes and no prep block.');
+        !e.allDay &&
+        e.start > week.readAt &&
+        !e.event.recurringEventId &&
+        !e.event.recurrence?.length &&
+        e.involvement.guests.some(
+          ({ level, response }) => level !== 'inner-circle' && level !== 'close' && response !== 'declined',
+        )
+      ) {
+        const holding = week.matters.filter(({ matter }) => linksEvent(matter, e));
+        if (holding.length === 0)
+          add(
+            'missing-prep',
+            day.date,
+            [e],
+            'No matter holds this one-off meeting, so no private note to the principal is planned before it. If a guest is new to them or something is open, and no note was sent or planned, set it with `ncl matters open`, its event and a `--look` shortly before.',
+          );
+        else if (!holding.some(({ checkIn }) => checkIn !== null && checkIn < e.start))
+          add(
+            'missing-prep',
+            day.date,
+            [e],
+            'Its matter has no look before it starts, so no private note to the principal is planned. If they need one, `ncl matters` can move that look or hold a separate one.',
+          );
+      }
       if (
         !e.allDay &&
         e.involvement.guests.length > 0 &&
@@ -256,15 +277,7 @@ export function checkWeek(week: Week): Finding[] {
   }
   for (const item of week.matters) {
     const m = item.matter;
-    const linked = week.events.filter(
-      (e) =>
-        e.busy &&
-        !e.allDay &&
-        (e.event.tags?.[WEEK_TAGS.matter] === m.id ||
-          m.links.some(
-            (l) => l.kind === 'event' && (l.reference === e.key || l.reference === `${e.calendarId}/${e.id}`),
-          )),
-    );
+    const linked = week.events.filter((e) => e.busy && !e.allDay && linksEvent(m, e));
     const allotted = linked
       .filter((e) => item.due === null || e.end <= item.due)
       .reduce((n, e) => n + (e.end - e.start) / MINUTE, 0);

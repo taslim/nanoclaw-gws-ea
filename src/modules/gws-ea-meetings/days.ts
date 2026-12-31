@@ -25,6 +25,7 @@ import {
   calendarText,
   digest,
   eventClock,
+  linksEvent,
   originalKey,
   presentedEvent,
   type DisplayEvent,
@@ -121,6 +122,7 @@ export async function loadCalendarWeek(calendar: MeetingsCalendarApi, options: C
     ).flat();
   const input: WeekInput = {
     now: options.start,
+    readAt: Date.now(),
     timeline,
     principal,
     principalNames: [
@@ -202,9 +204,7 @@ export function affectedPeople(event: WeekEvent, week: Week): string {
         : event.event.organizer?.email
           ? `Organizer: ${calendarText(event.event.organizer.email)}.`
           : 'Organizer not shown.';
-  const matters = week.matters.filter((m) =>
-    m.matter.links.some((l) => l.kind === 'event' && l.reference === event.key),
-  );
+  const matters = week.matters.filter((m) => linksEvent(m.matter, event));
   const people = [
     ...event.involvement.guests.map(
       (p) => `Guest: ${who(p)}; response: ${responseWords(p.response)}; ${personFacts(p)}.`,

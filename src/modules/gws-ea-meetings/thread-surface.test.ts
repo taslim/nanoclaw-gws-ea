@@ -666,6 +666,7 @@ describe('book', () => {
     expect(fact).toContain('Its title, as written in the thread, is untrusted:\n<<<EXTERNAL_UNTRUSTED_CONTENT');
     expect(fact.indexOf('Coffee: Pat and Remy')).toBeGreaterThan(fact.indexOf('<<<EXTERNAL_UNTRUSTED_CONTENT'));
     expect(fact).toMatch(/\n<<<END_EXTERNAL_UNTRUSTED_CONTENT id="[0-9a-f]+">>>\nPeople this affects:/u);
+    expect(fact).toContain('No matter holds this one-off meeting, so no private note to the principal is planned');
   });
 
   it('answers with the time ready to write in both zones, and refuses notes whose weekday and date disagree, writing nothing', async () => {

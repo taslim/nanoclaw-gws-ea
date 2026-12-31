@@ -1,12 +1,18 @@
 import { getDb } from '../../db/connection.js';
+import { listPeople } from '../gws-ea-people/db.js';
+import { compilePrivateValue, givesAway, streamOf } from '../gws-ea-privacy/match.js';
+import { checkOutbound } from '../gws-ea-privacy/outbound.js';
 import { signalManualChange } from './changes.js';
 
-export const MANUAL_KEYS = ['priorities', 'principles', 'preferences', 'authority', 'narrative'] as const;
+export const MANUAL_KEYS = ['priorities', 'principles', 'style', 'preferences', 'authority', 'narrative'] as const;
 export type ManualKey = (typeof MANUAL_KEYS)[number];
 export const MANUAL_SECTION_BUDGET_CHARS = 600;
+/** A limit, not a display budget: the agents that write to others have only this text, so none of it may drop off. */
+export const HOUSE_STYLE_MAX_CHARS = 800;
 export const MANUAL_LABELS: Readonly<Record<ManualKey, string>> = {
   priorities: 'Priorities',
   principles: 'Principles',
+  style: 'House style',
   preferences: 'Preferences beyond scheduling',
   authority: 'Granted authority',
   narrative: 'Who the principal is',
@@ -52,7 +58,7 @@ export async function getManualHistory(key?: ManualKey): Promise<ManualSection[]
   );
 }
 
-/** Size affects presentation alone. Empty text clears a section without inventing another delete interface. */
+/** Size affects presentation alone, except for the house style. Empty text clears a section without inventing another delete interface. */
 export async function setManualSection(
   key: ManualKey,
   text: string,
@@ -65,6 +71,25 @@ export async function setManualSection(
 }> {
   manualKey(key);
   if (typeof text !== 'string') throw new Error('Manual text must be text');
+  if (key === 'style') {
+    if (text.length > HOUSE_STYLE_MAX_CHARS)
+      throw new Error(
+        `The house style holds up to ${HOUSE_STYLE_MAX_CHARS} characters, and this is ${text.length}: merge it into fewer, more general lines.`,
+      );
+    if (/\S@\S/u.test(text)) throw new Error('The house style holds an email address: keep it a general rule.');
+    const outbound = await checkOutbound(text, 'others');
+    if (!outbound.allowed) throw new Error(`The house style cannot be saved: ${outbound.reason}`);
+    const reading = streamOf([text]);
+    // A single name is often an ordinary word ("Will", "Mark"), so only a full name is certain.
+    if (
+      (await listPeople()).some(
+        ({ name }) => /\S\s+\S/u.test(name) && givesAway(compilePrivateValue('other', name), reading),
+      )
+    )
+      throw new Error(
+        'The house style names someone the principal knows, and agents talking to other people read it: keep it a general rule, and save what is only about them with the person.',
+      );
+  }
   const section = await getDb().transaction(async () => {
     const previous = await getManualSection(key);
     // A repeated save, such as a retry after a timeout, keeps the real previous value.

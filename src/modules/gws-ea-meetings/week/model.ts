@@ -46,7 +46,10 @@ export interface MeetingHistory {
   readonly last_meeting: string | null;
 }
 export interface WeekInput {
+  /** Where the days shown start. */
   readonly now: number;
+  /** When it was read, which tells a meeting still ahead from one that is over; the start when left out. */
+  readonly readAt?: number;
   readonly timeline: Timeline;
   readonly events: readonly EventCopy[];
   readonly principal: PrincipalRecognizer;
@@ -124,9 +127,11 @@ export interface WeekDay {
 export interface Week {
   readonly cancelledEventKeys: readonly string[];
   readonly now: number;
+  readonly readAt: number;
   readonly timeline: Timeline;
   readonly preferences: SchedulingPreferenceValues;
   readonly events: readonly WeekEvent[];
+  /** The open matters on these days, and any that hold one of these events whenever they come up next. */
   readonly matters: readonly WeekMatter[];
   readonly days: readonly WeekDay[];
   readonly homeUnknown: boolean;
@@ -342,6 +347,17 @@ function eventFrom(
     ),
   };
 }
+/** Any folded copy counts: a matter may hold the event on another of the principal's calendars. */
+export function linksEvent(matter: Matter, e: WeekEvent): boolean {
+  return (
+    e.event.tags?.[WEEK_TAGS.matter] === matter.id ||
+    matter.links.some(
+      (l) =>
+        l.kind === 'event' &&
+        (l.reference === e.key || e.copies.some((copy) => l.reference === `${copy.calendarId}/${copy.event.id}`)),
+    )
+  );
+}
 function linked(block: WeekEvent, parent: WeekEvent): boolean {
   const tags = block.event.tags;
   return (
@@ -512,10 +528,13 @@ export function buildWeek(input: WeekInput): Week {
       .map((copy) => `${copy.calendarId}/${copy.event.id}`),
     principalAddresses: input.principal.listed,
     now: input.now,
+    readAt: input.readAt ?? input.now,
     timeline: input.timeline,
     preferences: input.preferences,
     events,
-    matters: matters.filter((m) => days.some((d) => d.matters.includes(m))),
+    matters: matters.filter(
+      (m) => days.some((d) => d.matters.includes(m)) || events.some((e) => linksEvent(m.matter, e)),
+    ),
     days,
     homeUnknown: input.timeline.base.home_place_id === null,
   };

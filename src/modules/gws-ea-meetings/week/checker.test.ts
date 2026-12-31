@@ -30,7 +30,7 @@ describe('factual week findings', () => {
       [
         meeting('a', '09:00', '10:00', {
           attendees: [{ email: 'remy@vance.example' }],
-          description: 'Review the attached account.',
+          recurringEventId: 'weekly-catch-up',
         }),
       ],
     ],
@@ -49,13 +49,64 @@ describe('factual week findings', () => {
     expect(kinds(positive)).toContain(kind);
     expect(kinds(negative)).not.toContain(kind);
   });
-  it("missing-prep counts a guest on the principal's own domain too", () => {
-    const findings = checkWeek(
-      buildWeek(input([meeting('a', '09:00', '10:00', { attendees: [{ email: 'juno@ellery.example' }] })])),
-    );
-    expect(findings.find((f) => f.kind === 'missing-prep')?.message).toBe(
-      'Guests other than the principal; no notes and no prep block.',
-    );
+  it('missing-prep asks for a look ahead of the meeting, and notes its guests can read never answer it', () => {
+    const call = meeting('a', '09:00', '10:00', {
+      attendees: [{ email: 'juno@ellery.example' }],
+      description: 'Juno is new; go easy.',
+    });
+    const matter: Matter = {
+      id: 'juno',
+      title: 'First call with Juno',
+      open_loop: 'Brief Morgan before the call.',
+      parent_id: null,
+      open: true,
+      outcome: null,
+      look_task_id: 'look',
+      due_at: null,
+      needs_minutes: null,
+      place: null,
+      deferrals: 0,
+      open_loop_changed_at: null,
+      strands: [],
+      created_at: 'fixed',
+      updated_at: 'fixed',
+      closed_at: null,
+      links: [{ kind: 'event', reference: 'morgan@ellery.example/a', handler: null, linked_at: 'fixed' }],
+    };
+    const prep = (look: string | null, { readAt = '08:00', link = 'morgan@ellery.example/a' } = {}) =>
+      checkWeek(
+        buildWeek(
+          input([call], {
+            readAt: Date.parse(at(readAt)),
+            matters: [
+              {
+                matter: { ...matter, links: [{ ...matter.links[0]!, reference: link }] },
+                checkInAt: look && new Date(at(look)).toISOString(),
+              },
+            ],
+          }),
+        ),
+      ).find((f) => f.kind === 'missing-prep')?.message;
+    expect(prep('08:40')).toBeUndefined();
+    expect(prep('11:00')).toContain('no look before it starts');
+    expect(prep(null)).toContain('no look before it starts');
+    expect(prep('08:40', { link: 'morgan@ellery.example/another' })).toContain('No matter holds this');
+    expect(prep(null, { readAt: '09:30' })).toBeUndefined();
+  });
+  it('missing-prep passes over close people, declined guests, all-day events and repeating ones', () => {
+    const guest = { email: 'juno@ellery.example' };
+    expect(kinds([meeting('a', '09:00', '10:00', { attendees: [guest] })])).toContain('missing-prep');
+    for (const quiet of [
+      { attendees: [{ ...guest, responseStatus: 'declined' }] },
+      { attendees: [guest], recurrence: ['RRULE:FREQ=WEEKLY'] },
+      { attendees: [guest], start: { date: '2026-10-05' }, end: { date: '2026-10-06' } },
+    ])
+      expect(kinds([meeting('a', '09:00', '10:00', quiet)])).not.toContain('missing-prep');
+    expect(
+      kinds([meeting('a', '09:00', '10:00', { attendees: [guest] })], {
+        people: [{ id: 'p-juno', name: 'Juno Hale', level: 'close', identities: ['email:juno@ellery.example'] }],
+      }),
+    ).not.toContain('missing-prep');
   });
   it('a clean day has no findings and an unknown home emits one gap without per-event travel findings', () => {
     expect(kinds([meeting('a', '09:00', '10:00')])).toEqual([]);

@@ -13,6 +13,7 @@
  * model copies events to count them. Calendar reads and changes stay on the host.
  */
 import { requestTool } from '../action-request.js';
+import { EVENT_NOTES, EVENT_TITLE } from './gws-ea-email.js';
 import { registerTools } from './server.js';
 
 /** Also grants gog's calendar commands. Named here, since the tools' tests load them ahead of the barrel. */
@@ -42,7 +43,7 @@ export const createEvent = requestTool({
     "Put an event on one of the principal's calendars or on your own. On theirs, the principal is always on its guest list, accepted, as on an event they made themselves. On yours, the principal is a guest, and the event takes their time, only if you name them in guests; anyone your calendar is shared with, colleagues in a company Workspace among them, sees its details unless it is private. Anyone you name in guests is invited, and Google sends them the invitation. Answers with the event's id.",
   properties: {
     calendar: CALENDAR,
-    title: { type: 'string', description: 'What the event is called.' },
+    title: EVENT_TITLE,
     start: { type: 'string', description: `When it starts: ${DATE_TIME}. For an all-day event, its first day.` },
     end: { type: 'string', description: `When it ends: ${DATE_TIME}. For an all-day event, its last day.` },
     all_day: { type: 'boolean', description: 'true for an all-day event, with start and end as dates (2026-10-12).' },
@@ -51,7 +52,7 @@ export const createEvent = requestTool({
       description:
         'The IANA zone its times show in; when left out, the local clock where the principal will be that day.',
     },
-    notes: { type: 'string', description: 'Its description.' },
+    notes: EVENT_NOTES,
     location: { type: 'string', description: 'Where it is: an address, a phone number, or a link.' },
     guests: { ...ADDRESSES, description: 'Email addresses of other people to invite (up to 50).' },
     free: { type: 'boolean', description: "true when it shouldn't make the principal look busy." },
@@ -86,7 +87,11 @@ export const changeGuests = requestTool({
   properties: {
     calendar: CALENDAR,
     event: EVENT,
-    add: { ...ADDRESSES, description: 'Email addresses to invite.' },
+    add: {
+      ...ADDRESSES,
+      description:
+        'Email addresses to invite. They can read the title and description already there, so check first that it holds nothing meant for the principal alone.',
+    },
     remove: { ...ADDRESSES, description: 'Email addresses to take off it.' },
     matter: MATTER,
   },
@@ -191,12 +196,12 @@ export const changeEvent = requestTool({
     event: EVENT,
     send_updates: SEND_UPDATES,
     scope: SCOPE,
-    title: { type: 'string', description: 'New title.' },
+    title: EVENT_TITLE,
     start: { type: 'string', description: `New start: ${DATE_TIME}; for all-day events, first date.` },
     end: { type: 'string', description: `New end: ${DATE_TIME}; for all-day events, last date, included.` },
     all_day: { type: 'boolean' },
     timezone: { type: 'string' },
-    notes: { type: 'string', description: 'New notes; empty clears.' },
+    notes: { type: 'string', description: `${EVENT_NOTES.description} Empty clears it.` },
     location: { type: 'string', description: 'New location; empty clears.' },
     guests: {
       ...ADDRESSES,
