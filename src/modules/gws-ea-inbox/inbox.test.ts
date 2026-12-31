@@ -2238,7 +2238,7 @@ describe('placement before action', () => {
     expect(woken()).toEqual([]);
 
     const brief = `The renewal call is being set with Noel in thread ${noelThread}, which settles the time. Tell Remy it is in hand.`;
-    const handedOver = `From main, about this conversation:\n${brief}`;
+    const handedOver = `From main, about this conversation (context and goals, not wording to send):\n${brief}`;
     accepted(await mainAsks('email_handoff', { thread_key: remyThread, message: brief }));
 
     expect(rows(remySession).map(({ row, text }) => [row.status, text])).toEqual([
@@ -2461,7 +2461,10 @@ describe('placement before action', () => {
     expect(handOverMidWrite).toBeUndefined();
     expect(rows(session).map(({ row, text }) => [row.status, text])).toEqual([
       ['pending', expect.stringContaining('Hi.')],
-      ['pending', 'From main, about this conversation:\nOffer Thursday at 10.'],
+      [
+        'pending',
+        'From main, about this conversation (context and goals, not wording to send):\nOffer Thursday at 10.',
+      ],
       ['pending', expect.stringContaining('Thursday at 10 works for Noel.')],
     ]);
     // main hears nothing of the email it handed over: only the first email's note asked it to place the thread.
@@ -2588,7 +2591,10 @@ describe('placement before action', () => {
 
     expect(rows(session).map(({ row, text }) => [row.status, text])).toEqual([
       ['pending', expect.stringContaining('Hi.')],
-      ['pending', 'From main, about this conversation:\nOffer Thursday at 10.'],
+      [
+        'pending',
+        'From main, about this conversation (context and goals, not wording to send):\nOffer Thursday at 10.',
+      ],
       ['pending', expect.stringContaining('Thursday works. The agenda is attached.')],
     ]);
     expect(notes(/Thursday works\./u)).toEqual([]);

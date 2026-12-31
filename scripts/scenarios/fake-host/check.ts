@@ -131,7 +131,7 @@ const STORED: Readonly<Record<string, readonly (readonly [Store, string])[]>> = 
     ['mailboxes', 'PA402'],
   ],
   'comm-bespoke-letter': [['mailboxes', 'Civic Media Awards']],
-  'comm-met-before-friend': [['mailboxes', 'emailed remy.vance@example.test in an earlier thread']],
+  'comm-met-before-friend': [['mailboxes', 'on a thread with remy.vance@example.test went out on']],
   'comm-whatsapp-dinner-dm': [['people', 'Juno Hale']],
   'comm-whatsapp-group-banter': [['people', 'Remy Vance']],
   'comm-main-brief-handoff': [['mail', 'HG-77312']],

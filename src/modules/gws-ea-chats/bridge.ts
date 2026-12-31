@@ -37,6 +37,7 @@ import { requestedMatter } from '../gws-ea-matters/tool-matter.js';
 import { createMeetingsCalendarApi } from '../gws-ea-meetings/calendar-api.js';
 import { recordChatClearances } from '../gws-ea-privacy/clearance.js';
 import { checkOutbound, privateValuesGivenAway } from '../gws-ea-privacy/outbound.js';
+import { BRIEF_NOT_WORDING } from '../gws-ea-profile/brief-label.js';
 import { getExternalChatAgentGroupId, getMainAgentGroupId, loadPrincipalRecognizer } from '../gws-ea-profile/db.js';
 import { requirePrincipalMessage } from '../gws-ea-profile/marks.js';
 import { isDuplicateNote, writeNoteForMain } from '../gws-ea-profile/main-note.js';
@@ -350,7 +351,7 @@ export async function flushChatHandoffs(chatId: string, options: { readonly wake
         processAfter,
         content: JSON.stringify({
           sender: 'main',
-          text: `${unansweredNote}From main${handoff.matter_id === null ? '' : ` for matter ${handoff.matter_id}`}:\n${handoff.message}`,
+          text: `${unansweredNote}From main${handoff.matter_id === null ? '' : ` for matter ${handoff.matter_id}`} ${BRIEF_NOT_WORDING}:\n${handoff.message}`,
           attachments: files.map((file) => ({
             name: file.filename,
             size: file.data.length,

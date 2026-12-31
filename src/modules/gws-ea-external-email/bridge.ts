@@ -5,12 +5,14 @@
  * replies and peer affinity, or opens its own threads, never an email
  * thread's key, and runs none of the checks below.
  *
- *   email_handoff (main)           { thread_key?, people?, message, files?, calendar?, matter? } → { thread_key, message }
+ *   email_handoff (main)           { thread_key?, people?, apart_from?, message, files?, calendar?, matter? } → { thread_key, message }
  *   tell_main     (external-email) { account, wake?, files? }                                  → { message }
  *
  * - The people a handoff names become the thread's, so `external-email` may
  *   write to them; only `main` brings someone new in (the inbox's recipient
  *   guard).
+ * - A new thread starts only once main has seen its latest threads with those
+ *   people, and named them as apart from it (`./prior-threads.ts`).
  * - A handoff's files are read only from the request's own outbox, never
  *   from a path `main` names, and each is recorded for the thread by its
  *   SHA-256, the only way a file goes out.
@@ -30,6 +32,7 @@ import path from 'node:path';
 
 import { inboxFolderName } from '../../attachment-safety.js';
 import type { OutboundFile } from '../../channels/adapter.js';
+import { TIMEZONE } from '../../config.js';
 import {
   ActionRefusal,
   answeredGuard,
@@ -46,6 +49,7 @@ import { ALLOW, DENY, defineGuardedAction } from '../../guard/index.js';
 import { scheduleSessionReconcile } from '../../reconcile-feeds.js';
 import { requestWake } from '../../request-wake.js';
 import { readOutboxFiles, resolveSession, sessionDir, writeSessionMessage } from '../../session-manager.js';
+import { formatLocalStamp } from '../../timezone.js';
 import type { Session } from '../../types.js';
 import { hostGoogleAccessToken } from '../gws-ea-google/index.js';
 import { isBookableCalendar } from '../gws-ea-inbox/calendar-notifications.js';
@@ -59,8 +63,8 @@ import { hasRecordedHandoff, openHandoff, outsideSends, outsideSendsWords } from
 import {
   createThread,
   getThread,
+  lastSentWith,
   placeThread,
-  previouslyContactedAddresses,
   recordThreadAddresses,
   recordThreadFile,
   releaseThread,
@@ -72,6 +76,7 @@ import {
   threadPlacement,
   unansweredOutboundAt,
   type AddressSource,
+  type RecentThread,
   type ThreadAddress,
 } from '../gws-ea-inbox/thread-map.js';
 import { untrusted } from '../gws-ea-inbox/untrusted.js';
@@ -80,9 +85,12 @@ import { joinRequestedMatter, requestedMatter } from '../gws-ea-matters/tool-mat
 import { createMeetingsCalendarApi, type MeetingsCalendarApi } from '../gws-ea-meetings/calendar-api.js';
 import { getThreadBookingCalendar, setThreadBookingCalendar } from '../gws-ea-meetings/thread-calendar.js';
 import { checkOutbound } from '../gws-ea-privacy/index.js';
+import { BRIEF_NOT_WORDING } from '../gws-ea-profile/brief-label.js';
 import { getExternalEmailAgentGroupId, getMainAgentGroupId } from '../gws-ea-profile/db.js';
 import { isDuplicateNote, writeNoteForMain } from '../gws-ea-profile/main-note.js';
+import { zoneAt } from '../gws-ea-whereabouts/timeline.js';
 import { checkLinksOpenable, LinkCheckUnavailableError, LINKS_UNCHECKED } from '../gws-ea-workspace/link-access.js';
+import { describeThreads, threadsToLookAt } from './prior-threads.js';
 
 export const EMAIL_HANDOFF_ACTION = 'email_handoff';
 export const TELL_MAIN_ACTION = 'tell_main';
@@ -90,6 +98,7 @@ export const TELL_MAIN_ACTION = 'tell_main';
 const THREAD_KEY = /^mail-[A-Za-z0-9-]{1,80}$/u;
 const MESSAGE_MAX = 8_000;
 const MAX_PEOPLE = 20;
+const MAX_APART = 20;
 const MAX_FILES = 10;
 /** Google's longest calendar id is an address. */
 const CALENDAR_ID_MAX = 254;
@@ -164,6 +173,15 @@ function peopleOf(value: unknown): string[] {
   ];
 }
 
+function apartFromOf(value: unknown): ReadonlySet<string> {
+  if (value === undefined) return new Set();
+  if (Array.isArray(value) && value.length <= MAX_APART) {
+    const keys = value.filter((key: unknown): key is string => typeof key === 'string' && THREAD_KEY.test(key));
+    if (keys.length === value.length) return new Set(keys);
+  }
+  throw invalidArgs(`apart_from must list up to ${MAX_APART} thread keys, such as mail-1a2b3c4d`);
+}
+
 function fileNamesOf(value: unknown): string[] {
   if (value === undefined) return [];
   if (Array.isArray(value) && value.length <= MAX_FILES) {
@@ -183,7 +201,8 @@ function calendarIdOf(value: unknown): string | undefined {
 }
 
 type Target = { readonly people: readonly string[] } & (
-  { readonly kind: 'thread'; readonly threadKey: string } | { readonly kind: 'new' }
+  | { readonly kind: 'thread'; readonly threadKey: string }
+  | { readonly kind: 'new'; readonly apartFrom: ReadonlySet<string> }
 );
 
 /** Anyone but the principal and the assistant: an outside message, or someone `main` named. */
@@ -203,7 +222,11 @@ async function targetOf(content: Record<string, unknown>, context: RoutingContex
   if (people.some((address) => context.assistant.has(address))) {
     throw invalidArgs('The assistant is never one of its own recipients: leave its address out.');
   }
+  const apartFrom = apartFromOf(content.apart_from);
   if (threadKey !== undefined) {
+    if (apartFrom.size > 0) {
+      throw invalidArgs('Name thread_key to continue a thread, or apart_from to start a new one, not both.');
+    }
     if (typeof threadKey !== 'string' || !THREAD_KEY.test(threadKey) || (await getThread(threadKey)) === undefined) {
       throw invalidArgs(
         `There is no email thread ${JSON.stringify(threadKey)}: name one by the mail-… key the host gave.`,
@@ -219,7 +242,7 @@ async function targetOf(content: Record<string, unknown>, context: RoutingContex
   if (people.every((address) => context.auth.principalAddresses.has(address))) {
     throw invalidArgs('A new thread needs someone besides the principal on it.');
   }
-  return { kind: 'new', people };
+  return { kind: 'new', people, apartFrom };
 }
 
 /**
@@ -277,8 +300,30 @@ function sha256(data: Buffer): string {
 }
 
 interface HandoffHints {
-  readonly metBefore: readonly string[];
+  /** When the assistant last emailed on a thread with each person, for a new thread. */
+  readonly lastEmailed: ReadonlyMap<string, string>;
   readonly unansweredAge?: string;
+}
+
+function outsidersOf(target: Target, context: RoutingContext): string[] {
+  return target.people.filter((address) => !context.auth.principalAddresses.has(address));
+}
+
+/** The host's own record, person by person, so nobody is met as a stranger or greeted as a friend by mistake. */
+function contactLines(people: readonly string[], lastEmailed: HandoffHints['lastEmailed'], context: RoutingContext) {
+  const dated = people.flatMap((address) => {
+    const at = lastEmailed.get(address);
+    if (at === undefined) return [];
+    const zone = zoneAt(context.timeline, Date.parse(at)) ?? TIMEZONE;
+    return [
+      `Your last email on a thread with ${address} went out on ${formatLocalStamp(new Date(at), zone).slice(0, 10)}, ${elapsedWords(at, context.at)}.`,
+    ];
+  });
+  const unwritten = people.filter((address) => !lastEmailed.has(address));
+  return [
+    ...dated,
+    ...(unwritten.length === 0 ? [] : [`No earlier email from you to ${listed(unwritten)} is on record.`]),
+  ];
 }
 
 /** No thread key: `external-email` works only in this one conversation. */
@@ -291,12 +336,6 @@ function handoffText(
 ): string {
   const people = listed(target.people.map((address) => marked(address, context)));
   const sendable = files.length === 0 ? [] : [`You may send ${listed(files.map((file) => file.filename))} in it.`];
-  const metBeforeLine =
-    target.kind === 'new' && hints.metBefore.length > 0
-      ? [
-          `You have emailed ${listed(hints.metBefore)} in an earlier thread, so they already know who you are — skip the cold introduction.`,
-        ]
-      : [];
   const unansweredLine =
     target.kind === 'thread' && hints.unansweredAge !== undefined
       ? [
@@ -307,15 +346,15 @@ function handoffText(
     target.kind === 'new'
       ? [
           `From main: a new conversation with ${people} — nothing has been sent yet.`,
-          ...metBeforeLine,
+          ...contactLines(outsidersOf(target, context), hints.lastEmailed, context),
           ...sendable,
-          "main's words:",
+          `main's notes to you ${BRIEF_NOT_WORDING}:`,
         ]
       : [
           ...(target.people.length === 0 ? [] : [`You may now write to ${people} here.`]),
           ...unansweredLine,
           ...sendable,
-          'From main, about this conversation:',
+          `From main, about this conversation ${BRIEF_NOT_WORDING}:`,
         ]
   )
     .concat(message)
@@ -405,6 +444,22 @@ async function resolveMatterChoice(
   return { kind: 'matter', id };
 }
 
+/** Threads main has yet to look at before one starts with these people. */
+async function unseenThreads(target: Target, context: RoutingContext): Promise<readonly RecentThread[]> {
+  return target.kind === 'new' ? threadsToLookAt(outsidersOf(target, context), target.apartFrom, context.at) : [];
+}
+
+/** The threads go in the metadata: they are the principal's correspondence, and the host logs the message. */
+async function lookFirst(threads: readonly RecentThread[], context: RoutingContext): Promise<ActionRefusal> {
+  return new ActionRefusal(
+    'invalid-args',
+    'Nothing was handed over: you already have email with someone named here. Read the threads below first. ' +
+      'If this carries one of them on, call again with its thread_key, and matter only when it is not placed yet or should move. ' +
+      'If it is a separate conversation, call again with apart_from naming every thread below, and put what they mean for this one in your message.',
+    { threads: await describeThreads(threads, context) },
+  );
+}
+
 /**
  * Every check runs before anything is written.
  * to: main
@@ -421,6 +476,11 @@ async function admit(content: Record<string, unknown>, session: Session, request
     target.kind === 'new'
       ? (await getThread(threadKey)) !== undefined
       : await hasRecordedHandoff(threadKey, handoffMessageId(requestId));
+  if (!alreadyCommitted) {
+    // Before main is asked for a matter, so it learns of the thread first.
+    const unseen = await unseenThreads(target, context);
+    if (unseen.length > 0) throw await lookFirst(unseen, context);
+  }
   const matter = await resolveMatterChoice(content.matter, target, threadKey, alreadyCommitted, session);
   const fileTexts = files.flatMap((file) => [
     file.filename,
@@ -439,14 +499,22 @@ async function isPlaced(threadKey: string): Promise<boolean> {
 }
 
 /**
+ * Writes nothing when another conversation of main's started a thread with these people meanwhile, and answers it.
  * A new thread is placed nowhere, which `releaseThread` requires; it joins its
  * named matter only after the handoff stands, so a failed join never undoes it.
  */
-async function recordHandoff(threadKey: string, handoff: Admitted, messageId: string, at: string): Promise<void> {
-  const { target, bookingCalendar, matter } = handoff;
+async function recordHandoff(
+  threadKey: string,
+  handoff: Admitted,
+  messageId: string,
+  at: string,
+): Promise<readonly RecentThread[]> {
+  const { target, bookingCalendar, matter, context } = handoff;
   const thread = { kind: 'thread', reference: threadKey } as const;
   const db = getDb();
-  await db.transaction(async () => {
+  return db.transaction(async () => {
+    const unseen = await unseenThreads(target, context);
+    if (unseen.length > 0) return unseen;
     if (target.kind === 'new' && (await getThread(threadKey)) === undefined) {
       await createThread(null, at, threadKey);
       await placeThread(threadKey, 'nowhere');
@@ -460,6 +528,7 @@ async function recordHandoff(threadKey: string, handoff: Admitted, messageId: st
     if (target.people.length > 0) await recordThreadAddresses(threadKey, target.people, 'main', at);
     if (bookingCalendar !== undefined) await setThreadBookingCalendar(threadKey, bookingCalendar);
     await openHandoff(threadKey, messageId, at);
+    return [];
   });
 }
 
@@ -534,16 +603,19 @@ const handOver: ActionAnswer = async (content, session, requestId) => {
   const { target, files, bookingCalendar, matter } = handoff;
   const at = handoff.context.at.toISOString();
   const threadKey = target.kind === 'thread' ? target.threadKey : newThreadKey(session, requestId);
-  const outsidePeople = target.people.filter((address) => !handoff.context.auth.principalAddresses.has(address));
-  const metBefore = target.kind === 'new' ? await previouslyContactedAddresses(outsidePeople, threadKey) : [];
+  const lastEmailed =
+    target.kind === 'new'
+      ? await lastSentWith(outsidersOf(target, handoff.context), threadKey)
+      : new Map<string, string>();
   const unansweredAt = target.kind === 'thread' ? await unansweredOutboundAt(threadKey) : undefined;
   const unansweredAge = unansweredAt === undefined ? undefined : elapsedWords(unansweredAt, handoff.context.at);
   if (!handoff.alreadyCommitted) {
-    await recordHandoff(threadKey, handoff, handoffMessageId(requestId), at);
+    const unseen = await recordHandoff(threadKey, handoff, handoffMessageId(requestId), at);
+    if (unseen.length > 0) throw await lookFirst(unseen, handoff.context);
   }
   if (!handoff.alreadyCommitted || (await threadPlacement(threadKey))?.released === true) {
     const { session: thread } = await resolveSession(externalEmail, inbox, threadKey, 'per-thread');
-    await writeHandoff(thread, threadKey, handoff, { metBefore, unansweredAge }, requestId, at);
+    await writeHandoff(thread, threadKey, handoff, { lastEmailed, unansweredAge }, requestId, at);
   }
   const joined =
     matter.kind === 'matter'

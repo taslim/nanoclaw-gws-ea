@@ -111,10 +111,16 @@ export const emailHandoff = requestTool({
       description:
         'Email addresses of the people a new thread is with (1 to 20), or of anyone to bring into an existing one. Say in your message if someone should only be copied.',
     },
+    apart_from: {
+      type: 'array',
+      items: { type: 'string' },
+      description:
+        'For a new thread with someone you already have email with: the mail-… keys of the threads the host showed you, once you have judged that this is a separate conversation.',
+    },
     message: {
       type: 'string',
       description:
-        'Your words to external-email, in plain language. The people on the thread may read what it leads to. Omit private reasons (health, family, travel, personal or filing context — even vague labels like "family matter") unless the principal explicitly asked to share them; give only the neutral fact needed (e.g. "unable to travel").',
+        'What external-email needs to know and get done, in plain language: the context, the goal and any limits. It writes the email itself. The people on the thread may read what it leads to. Omit private reasons (health, family, travel, personal or filing context — even vague labels like "family matter") unless the principal explicitly asked to share them; give only the neutral fact needed (e.g. "unable to travel").',
     },
     files: { ...FILES, description: `${FILES.description} external-email may attach them in this thread only.` },
     calendar: {

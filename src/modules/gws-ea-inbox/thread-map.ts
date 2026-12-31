@@ -281,42 +281,76 @@ export async function recordThreadMessage(message: NewThreadMessage, at: string)
   );
 }
 
+function normalizedAddresses(values: readonly string[]): string[] {
+  return [...new Set(values.map((value) => normalizeAddress(value)).filter((a): a is string => a !== undefined))];
+}
+
 /**
- * The subset of `addresses` (preserving input order, normalized) to whom the
- * assistant has already sent outside mail on another released thread.
- * Excludes addresses only mentioned in prose (`written`), unplaced threads
- * (`released = 0`), incoming-only threads with no outbound email, and addresses
- * added to a thread only after its latest sent message.
+ * When the assistant last sent outside mail on a thread with each of `addresses`, for those it ever did, whether or
+ * not main still has the thread open. It says who was on the thread, not whom that email went to. Left out: an address
+ * only mentioned in prose, and one that joined after the thread's latest sent message.
  */
-export async function previouslyContactedAddresses(
+export async function lastSentWith(
   addresses: readonly string[],
-  excludeThreadKey?: string,
-): Promise<string[]> {
-  const normalized = [
-    ...new Set(addresses.map((value) => normalizeAddress(value)).filter((a): a is string => a !== undefined)),
-  ];
-  if (normalized.length === 0) return [];
-  const placeholders = normalized.map(() => '?').join(', ');
-  const rows = await getDb().all<{ address: string }>(
-    `SELECT DISTINCT a.address
+  excludeThreadKey = '',
+): Promise<ReadonlyMap<string, string>> {
+  const normalized = normalizedAddresses(addresses);
+  if (normalized.length === 0) return new Map();
+  const rows = await getDb().all<{ address: string; last_at: string }>(
+    `SELECT a.address, MAX(m.recorded_at) AS last_at
        FROM gws_ea_thread_addresses a
-       JOIN gws_ea_threads t ON t.thread_key = a.thread_key
-      WHERE a.address IN (${placeholders})
+       JOIN gws_ea_thread_messages m
+         ON m.thread_key = a.thread_key AND m.side = 'outside' AND m.origin = 'sent' AND m.recorded_at >= a.recorded_at
+      WHERE a.address IN (${normalized.map(() => '?').join(', ')})
         AND a.source IN ('message', 'main')
-        AND t.released = 1
-        ${excludeThreadKey === undefined ? '' : 'AND a.thread_key <> ?'}
-        AND EXISTS (
-          SELECT 1 FROM gws_ea_thread_messages m
-           WHERE m.thread_key = a.thread_key
-             AND m.side = 'outside'
-             AND m.origin = 'sent'
-             AND m.recorded_at >= a.recorded_at
-        )`,
+        AND a.thread_key <> ?
+      GROUP BY a.address`,
     ...normalized,
-    ...(excludeThreadKey === undefined ? [] : [excludeThreadKey]),
+    excludeThreadKey,
   );
-  const found = new Set(rows.map((row) => row.address));
-  return normalized.filter((address) => found.has(address));
+  return new Map(rows.map((row) => [row.address, row.last_at]));
+}
+
+export interface RecentThread {
+  readonly threadKey: string;
+  readonly placement: Placement;
+  readonly handedOver: boolean;
+}
+
+/**
+ * Threads any of `addresses` is on, latest first: those with outside mail or a handoff since `since`, and older ones
+ * an open matter still holds. A handoff counts because its first email may still be on its way.
+ */
+export async function recentThreadsWith(
+  addresses: readonly string[],
+  since: string,
+  limit: number,
+): Promise<RecentThread[]> {
+  const normalized = normalizedAddresses(addresses);
+  if (normalized.length === 0) return [];
+  const rows = await getDb().all<{ thread_key: string; placement: Placement; handed_over: number }>(
+    `SELECT t.thread_key, t.placement, MAX(CASE WHEN e.handed = 1 OR t.account IS NOT NULL THEN 1 ELSE 0 END) AS handed_over,
+            MAX(e.at) AS last_at
+       FROM gws_ea_threads t
+       JOIN (SELECT thread_key, recorded_at AS at, 0 AS handed FROM gws_ea_thread_messages WHERE side = 'outside'
+             UNION ALL
+             SELECT thread_key, handed_at, 1 FROM gws_ea_thread_handoffs) e ON e.thread_key = t.thread_key
+      WHERE t.thread_key IN (
+        SELECT thread_key FROM gws_ea_thread_addresses
+         WHERE address IN (${normalized.map(() => '?').join(', ')}) AND source IN ('message', 'main'))
+      GROUP BY t.thread_key, t.placement
+     HAVING MAX(e.at) >= ? OR t.placement = 'matter'
+      ORDER BY last_at DESC, t.thread_key
+      LIMIT ?`,
+    ...normalized,
+    since,
+    limit,
+  );
+  return rows.map((row) => ({
+    threadKey: row.thread_key,
+    placement: row.placement,
+    handedOver: row.handed_over === 1,
+  }));
 }
 
 /**

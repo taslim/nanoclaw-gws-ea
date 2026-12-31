@@ -201,6 +201,9 @@ async function within<T>(what: string, read: () => Promise<T>, deadlineMs = READ
   /* eslint-enable no-catch-all/no-catch-all */
 }
 
+/** Any link main can read, on a matter or not. */
+type ReadableLink = Omit<MatterLink, 'linked_at'>;
+
 /** A link as its source says it is: the host's own words, and what someone else wrote that comes with it, framed. */
 interface LinkState {
   readonly line: string;
@@ -433,7 +436,7 @@ async function personState(personId: string, lens: Lens): Promise<LinkState> {
 // A link's lines
 // ---------------------------------------------------------------------------
 
-async function linkState(link: MatterLink, sources: LiveSources, lens: Lens): Promise<LinkState> {
+async function linkState(link: ReadableLink, sources: LiveSources, lens: Lens): Promise<LinkState> {
   const what = `${link.kind} ${link.reference}`;
   const settled = async (read: () => Promise<LinkState>): Promise<LinkState> => {
     const state = await within(what, read);
@@ -502,7 +505,7 @@ async function linkState(link: MatterLink, sources: LiveSources, lens: Lens): Pr
 }
 
 /** Who works the link besides `main`, and the account it last left on a thread or chat. */
-async function handlerLines(link: MatterLink, sources: LiveSources, lens: Lens): Promise<string[]> {
+async function handlerLines(link: ReadableLink, sources: LiveSources, lens: Lens): Promise<string[]> {
   if (link.handler === null) return [];
   const handled = `  handled by ${link.handler}`;
   if (link.kind === 'chat') {
@@ -531,7 +534,7 @@ async function handlerLines(link: MatterLink, sources: LiveSources, lens: Lens):
   ];
 }
 
-export async function readLinks(links: readonly MatterLink[], sources: LiveSources, lens: Lens): Promise<string[]> {
+export async function readLinks(links: readonly ReadableLink[], sources: LiveSources, lens: Lens): Promise<string[]> {
   const calendarCache = new Map<string, Promise<CalendarEntry | undefined>>();
   const readTransport = sources.whatsappTransport;
   let transportPromise: Promise<WhatsAppTransportState | undefined> | undefined;
