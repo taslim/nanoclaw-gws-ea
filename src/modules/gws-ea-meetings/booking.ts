@@ -893,6 +893,12 @@ export function createBookingTools(deps: BookingToolsDeps) {
     view: BookingView,
     outcome: BookingOutcome,
   ): Promise<Record<string, unknown>> {
+    // Before the reads below, so a refresh meanwhile knows whose change it sees.
+    const key = requestKey(row.sessionId, row.requestId);
+    if (!ownChanges.has(key) && (outcome.kind === 'success' || (outcome.kind === 'removed' && row.action === 'book'))) {
+      recordOwnCalendarChange(row.calendarId, row.eventId, preparedOf(row).title);
+      ownChanges.add(key);
+    }
     let completed = outcome;
     const peopleStats = createCalendarFactTools({ calendar, timeline: view.principal.timeline }).statsForRequest();
     if (outcome.kind === 'success' && row.action !== 'cancel' && !(row.applied && row.carriedOver)) {
@@ -939,11 +945,6 @@ export function createBookingTools(deps: BookingToolsDeps) {
       }
       /* eslint-enable no-catch-all/no-catch-all */
       completed = { ...completed, mainFindings };
-    }
-    const key = requestKey(row.sessionId, row.requestId);
-    if (!ownChanges.has(key) && (outcome.kind === 'success' || (outcome.kind === 'removed' && row.action === 'book'))) {
-      recordOwnCalendarChange(row.calendarId, row.eventId, preparedOf(row).title);
-      ownChanges.add(key);
     }
     await getDb().transaction(async () => {
       if (!row.applied) {

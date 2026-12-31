@@ -1485,7 +1485,8 @@ export function createPrincipalEventTools(deps: PrincipalEventToolsDeps) {
         wrote = true;
       }
       if (wrote) {
-        recordOwnChange(owner, calendarId, firstId, patch.summary);
+        // A split only shortens the first series; the new title is on the one that follows.
+        recordOwnChange(owner, calendarId, firstId, split ? undefined : patch.summary);
         invalidateChangeHistory();
         if (split) recordOwnChange(owner, calendarId, eventId);
       }
