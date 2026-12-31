@@ -59,7 +59,6 @@ describe('text the API withheld between tool calls', () => {
       }, turn);
       expect(pushes).toHaveLength(1);
       expect(pushes[0]).toContain(`<undelivered_text>${SUMMARY}</undelivered_text>`);
-      expect(pushes[0]).toContain('Nothing else was sent in that turn.');
       expect(sent()).toEqual([FULL]);
     });
   }
@@ -89,6 +88,21 @@ describe('text the API withheld between tool calls', () => {
       yield CLAIMED;
       yield DONE;
     });
+    expect(pushes[0]).toContain(`<undelivered_text>${SUMMARY}</undelivered_text>`);
+  });
+
+  it('joins the correction of a refused per-thread block instead of adding a second one', async () => {
+    getInboundDb().exec(
+      `INSERT INTO destinations (name, display_name, type, agent_group_id, session_mode)
+       VALUES ('browser', 'Browser', 'agent', 'ag-browser', 'per-thread')`,
+    );
+    const pushes = await run(async function* () {
+      yield { type: 'withheld-text', summary: SUMMARY };
+      yield { type: 'result', text: '<message to="browser">Find a florist open late.</message>' };
+      yield DONE;
+    });
+    expect(pushes).toHaveLength(1);
+    expect(pushes[0]).toContain('Your message blocks to browser were not delivered');
     expect(pushes[0]).toContain(`<undelivered_text>${SUMMARY}</undelivered_text>`);
   });
 

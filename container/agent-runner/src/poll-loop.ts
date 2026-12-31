@@ -789,7 +789,7 @@ export async function processQuery(
           // whether it held a message, and it may have reported that as sent.
           const hasWithheld = withheldText.length > 0 && !routing.taskRun;
           const willRetryWrapping =
-            !failed && !unwrappedNudged && (hasWithheld || (hasUnwrapped && !willRetryThreadBlocks));
+            !failed && !unwrappedNudged && !willRetryThreadBlocks && (hasWithheld || hasUnwrapped);
           // Whitespace-only text is no answer either.
           const willNudgeNoAnswer =
             !failed && !resultText.trim() && !willRetryWrapping && !willRetryThreadBlocks && needsAnswerNudge();
@@ -837,7 +837,11 @@ export async function processQuery(
             threadBlockNudged = true;
             const names = [...new Set(refusedThreadBlocks)].join(', ');
             pushRetry(
-              `<system>Your message blocks to ${names} were not delivered because this batch has no unambiguous thread for that destination. Use send_message with an explicit thread: "new" for a separate errand, or the existing thread for a follow-up. Re-send only the refused blocks; other delivered messages already arrived.</system>`,
+              `<system>Your message blocks to ${names} were not delivered because this batch has no unambiguous thread for that destination. Use send_message with an explicit thread: "new" for a separate errand, or the existing thread for a follow-up. Re-send only the refused blocks; other delivered messages already arrived.` +
+                (hasWithheld
+                  ? `\nText you wrote between tool calls was not delivered either. In summary:\n${quoteUndelivered(withheldText)}If any of it was meant for someone, send that with send_message too.`
+                  : '') +
+                `</system>`,
               { after: turnStartSeq, upto: maxOutboundSeq() },
             );
           }
@@ -1400,9 +1404,7 @@ function informedNudgeBody(rows: MessageOutRow[], undelivered: string[], destina
   if (rows.length > INFORMED_NUDGE_ROWS_MAX) sent.push(`(+${rows.length - INFORMED_NUDGE_ROWS_MAX} more)`);
   return (
     quoteUndelivered(undelivered) +
-    (sent.length > 0
-      ? `Earlier in that turn you already sent:\n${sent.join('\n')}\n`
-      : 'Nothing else was sent in that turn.\n') +
+    (sent.length > 0 ? `Earlier in that turn you already sent:\n${sent.join('\n')}\n` : '') +
     `If what was sent is the full reply, to where it was owed, or that text was only a note to yourself, respond with only <internal>done</internal> and nothing more will be sent. ` +
     `Otherwise send only what is still missing, wrapped in <message to="name">...</message>, without repeating what already went out. ` +
     `Your destinations: ${escapePromptXml(names)}.</system>`
