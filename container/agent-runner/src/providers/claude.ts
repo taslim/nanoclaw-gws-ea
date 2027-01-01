@@ -724,9 +724,18 @@ export class ClaudeProvider implements AgentProvider {
           // result reports. Blocks split across ASSISTANT MESSAGES (a tool
           // call between them) remain unparseable mid-turn by design; the
           // poll-loop's midTurnSent===0 fallback and wrap-nudge cover that.
-          const content = (message as { message?: { content?: Array<{ type?: string; text?: string }> } }).message
-            ?.content;
+          const content = (
+            message as { message?: { content?: Array<{ type?: string; text?: string; thinking?: string }> } }
+          ).message?.content;
           if (Array.isArray(content)) {
+            // Since Opus 5.5 and Sonnet 5.5, longer text between tool calls comes
+            // back as a `thinking` block holding only a summary. Reasoning blocks
+            // come back empty, so one with text is always such a note.
+            const summary = content
+              .filter((block) => block.type === 'thinking' && block.thinking?.trim())
+              .map((block) => block.thinking?.trim())
+              .join('\n');
+            if (summary && typeof message.parent_tool_use_id !== 'string') yield { type: 'withheld-text', summary };
             const text = content
               .filter((block) => block.type === 'text' && block.text)
               .map((block) => block.text)

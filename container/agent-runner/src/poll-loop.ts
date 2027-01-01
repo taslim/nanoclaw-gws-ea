@@ -447,6 +447,8 @@ export async function processQuery(
   // never re-matched. Dropped at the turn boundary: a block that never
   // closes anywhere is the wrap-nudge's job, not the buffer's.
   let midTurnTail = '';
+  // Summaries of text the API withheld this turn ('withheld-text' events).
+  let withheldText: string[] = [];
   // Prompt queue for the exchange hook — each result event consumes the
   // oldest unanswered prompt. Retries append the original user prompt at
   // their position in the provider input queue.
@@ -686,6 +688,9 @@ export async function processQuery(
           midTurnTail = scan.tail;
           refusedThreadBlocks.push(...scan.refusedThreadBlocks);
         }
+      } else if (event.type === 'withheld-text') {
+        log(`Mid-turn text withheld by the API: ${event.summary.length}-char summary`);
+        withheldText.push(event.summary);
       } else if (event.type === 'result') {
         // A result — with or without text — means the turn is done. Mark
         // the messages it answered (the initial batch, or a follow-up)
@@ -733,7 +738,7 @@ export async function processQuery(
             .join(', ');
           pushRetry(buildNoAnswerNudge(names), { after: turnStartSeq, upto: maxOutboundSeq() });
         };
-        if (resultText || failed || refusedThreadBlocks.length > 0) {
+        if (resultText || failed || refusedThreadBlocks.length > 0 || withheldText.length > 0) {
           const {
             hasUnwrapped,
             taskBlocks,
@@ -780,7 +785,11 @@ export async function processQuery(
           // <message> block was delivered this turn. If a reply already went
           // out as a block, the unwrapped tail stays in the scratchpad log.
           // Refused per-thread blocks get their own nudge instead.
-          const willRetryWrapping = !failed && hasUnwrapped && !unwrappedNudged && !willRetryThreadBlocks;
+          // Withheld text nudges whatever else went out: only the model knows
+          // whether it held a message, and it may have reported that as sent.
+          const hasWithheld = withheldText.length > 0 && !routing.taskRun;
+          const willRetryWrapping =
+            !failed && !unwrappedNudged && !willRetryThreadBlocks && (hasWithheld || hasUnwrapped);
           // Whitespace-only text is no answer either.
           const willNudgeNoAnswer =
             !failed && !resultText.trim() && !willRetryWrapping && !willRetryThreadBlocks && needsAnswerNudge();
@@ -790,7 +799,7 @@ export async function processQuery(
             continuation: queryContinuation ?? initialContinuation,
             status: failed
               ? 'error'
-              : hasUnwrapped || willRetryTaskBlocks || willRetryThreadBlocks || willNudgeNoAnswer
+              : hasUnwrapped || hasWithheld || willRetryTaskBlocks || willRetryThreadBlocks || willNudgeNoAnswer
                 ? 'undelivered'
                 : 'completed',
           });
@@ -802,6 +811,7 @@ export async function processQuery(
             const sentThisTurn = sentSince(turnStartSeq);
             const destinations = getAllDestinations();
             const names = destinations.map((d) => d.name).join(', ');
+            const undeliveredText = [...withheldText, undelivered].filter(Boolean);
             // A tool send can't be told apart from an "on it" ack, so after
             // one the model sees what went out and decides; never a silent drop.
             log(
@@ -811,13 +821,15 @@ export async function processQuery(
             );
             pushRetry(
               runnerCapabilities().has(EMAIL_SEND_CAPABILITY)
-                ? buildEmailSendNudge(undelivered)
-                : sentThisTurn.length > 0
-                  ? buildInformedWrapNudge(sentThisTurn, undelivered, destinations)
-                  : `<system>Your response was not delivered — nothing this turn was inside a <message to="name">...</message> block. ` +
-                    `If that text was meant for someone, send it now in a <message to="name">...</message> block. ` +
-                    `If the turn had nothing to send, respond with only <internal>done</internal> and nothing will be sent. ` +
-                    `Your destinations: ${names}.</system>`,
+                ? buildEmailSendNudge(undeliveredText)
+                : hasWithheld
+                  ? buildWithheldNudge(sentThisTurn, undeliveredText, destinations)
+                  : sentThisTurn.length > 0
+                    ? buildInformedWrapNudge(sentThisTurn, undelivered, destinations)
+                    : `<system>Your response was not delivered — nothing this turn was inside a <message to="name">...</message> block. ` +
+                      `If that text was meant for someone, send it now in a <message to="name">...</message> block. ` +
+                      `If the turn had nothing to send, respond with only <internal>done</internal> and nothing will be sent. ` +
+                      `Your destinations: ${names}.</system>`,
               { after: turnStartSeq, upto: maxOutboundSeq() },
             );
           }
@@ -825,7 +837,11 @@ export async function processQuery(
             threadBlockNudged = true;
             const names = [...new Set(refusedThreadBlocks)].join(', ');
             pushRetry(
-              `<system>Your message blocks to ${names} were not delivered because this batch has no unambiguous thread for that destination. Use send_message with an explicit thread: "new" for a separate errand, or the existing thread for a follow-up. Re-send only the refused blocks; other delivered messages already arrived.</system>`,
+              `<system>Your message blocks to ${names} were not delivered because this batch has no unambiguous thread for that destination. Use send_message with an explicit thread: "new" for a separate errand, or the existing thread for a follow-up. Re-send only the refused blocks; other delivered messages already arrived.` +
+                (hasWithheld
+                  ? `\nText you wrote between tool calls was not delivered either. In summary:\n${quoteUndelivered(withheldText)}If any of it was meant for someone, send that with send_message too.`
+                  : '') +
+                `</system>`,
               { after: turnStartSeq, upto: maxOutboundSeq() },
             );
           }
@@ -857,6 +873,7 @@ export async function processQuery(
         midTurnReplied = 0;
         turnStartSeq = maxOutboundSeq();
         midTurnTail = '';
+        withheldText = [];
         nudgedWindow = undefined;
         refusedThreadBlocks = [];
         stopWaiting();
@@ -1331,6 +1348,28 @@ export function buildInformedWrapNudge(
   finalText: string,
   destinations: DestinationEntry[],
 ): string {
+  return (
+    `<system>Your final text was not delivered — it was not wrapped in <message to="name">...</message> blocks:\n` +
+    informedNudgeBody(rows, [finalText], destinations)
+  );
+}
+
+/**
+ * Nudge for text the API withheld mid-turn. The model still sees the note it
+ * wrote in full, so it re-sends its own words; the summary only names which.
+ */
+export function buildWithheldNudge(
+  rows: MessageOutRow[],
+  summaries: string[],
+  destinations: DestinationEntry[],
+): string {
+  return (
+    `<system>Text you wrote between tool calls was not delivered, even inside a <message to="name">...</message> block. In summary:\n` +
+    informedNudgeBody(rows, summaries, destinations)
+  );
+}
+
+function informedNudgeBody(rows: MessageOutRow[], undelivered: string[], destinations: DestinationEntry[]): string {
   const names = destinations.map((d) => d.name).join(', ');
   // Name where each send went, so a reply sent to the wrong place is not taken as done.
   const destinationOf = (row: MessageOutRow): string =>
@@ -1342,7 +1381,6 @@ export function buildInformedWrapNudge(
             ? row.channel_type === 'agent' && row.platform_id === d.agentGroupId
             : row.channel_type === d.channelType && row.platform_id === d.platformId,
         )?.name ?? 'unknown');
-  const clip = (text: string): string => escapePromptXml(clipCodePoints(text, INFORMED_NUDGE_QUOTE_MAX));
   const sent = rows.slice(0, INFORMED_NUDGE_ROWS_MAX).map((row) => {
     let text = '';
     try {
@@ -1361,13 +1399,12 @@ export function buildInformedWrapNudge(
     } catch {
       // Unparseable row: quote a placeholder.
     }
-    return `<sent_message to="${escapePromptXml(destinationOf(row))}">${clip(text || '[non-text message]')}</sent_message>`;
+    return `<sent_message to="${escapePromptXml(destinationOf(row))}">${clipForNudge(text || '[non-text message]')}</sent_message>`;
   });
   if (rows.length > INFORMED_NUDGE_ROWS_MAX) sent.push(`(+${rows.length - INFORMED_NUDGE_ROWS_MAX} more)`);
   return (
-    `<system>Your final text was not delivered — it was not wrapped in <message to="name">...</message> blocks:\n` +
-    `<undelivered_text>${clip(finalText)}</undelivered_text>\n` +
-    `Earlier in that turn you already sent:\n${sent.join('\n')}\n` +
+    quoteUndelivered(undelivered) +
+    (sent.length > 0 ? `Earlier in that turn you already sent:\n${sent.join('\n')}\n` : '') +
     `If what was sent is the full reply, to where it was owed, or that text was only a note to yourself, respond with only <internal>done</internal> and nothing more will be sent. ` +
     `Otherwise send only what is still missing, wrapped in <message to="name">...</message>, without repeating what already went out. ` +
     `Your destinations: ${escapePromptXml(names)}.</system>`
@@ -1375,13 +1412,22 @@ export function buildInformedWrapNudge(
 }
 
 /** The wrap-nudge of an agent that sends with `email_send`: the host refuses the `<message>` block the others ask for. */
-function buildEmailSendNudge(finalText: string): string {
+function buildEmailSendNudge(undelivered: string[]): string {
   return (
-    `<system>Your final text reached no one: email goes out only with email_send.\n` +
-    `<undelivered_text>${escapePromptXml(clipCodePoints(finalText, INFORMED_NUDGE_QUOTE_MAX))}</undelivered_text>\n` +
+    `<system>This text of yours reached no one: email goes out only with email_send.\n` +
+    quoteUndelivered(undelivered) +
     `If it was only a note to yourself, or your email already went out, respond with only <internal>done</internal>. ` +
     `If it was an email for this thread that has not gone out, send it with email_send.</system>`
   );
+}
+
+/** Each text on its own, so cutting a long one never hides the next. */
+function quoteUndelivered(texts: string[]): string {
+  return texts.map((text) => `<undelivered_text>${clipForNudge(text)}</undelivered_text>\n`).join('');
+}
+
+function clipForNudge(text: string): string {
+  return escapePromptXml(clipCodePoints(text, INFORMED_NUDGE_QUOTE_MAX));
 }
 
 /** First `max` code points of `text`, with an ellipsis when cut. Never splits a surrogate pair. */
