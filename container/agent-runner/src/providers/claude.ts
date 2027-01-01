@@ -397,6 +397,18 @@ function createPreCompactHook(assistantName?: string): HookCallback {
 const CLAUDE_CODE_AUTO_COMPACT_WINDOW = process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW || '165000';
 
 /**
+ * After a few quiet tool rounds Claude Code tells the model the user has not
+ * heard from it and to say what it is doing. That suits a terminal; here the
+ * line is delivered to a real chat, even when nobody wrote. Our own reminder
+ * (acknowledge.ts) covers a person who is waiting. Both limits are set out of
+ * reach because `0`, `-1` and `off` leave the reminder on.
+ */
+const SILENT_TURN_REMINDER_OFF = {
+  CLAUDE_CODE_SILENT_TURN_REMINDER_TURNS: '1000000',
+  CLAUDE_CODE_SILENT_TURN_REMINDER_SECONDS: '1000000',
+};
+
+/**
  * Stale-session detection. Matches Claude Code's error text when a
  * resumed session can't be found — missing transcript .jsonl, unknown
  * session ID, etc.
@@ -465,6 +477,7 @@ export class ClaudeProvider implements AgentProvider {
     this.env = {
       ...(options.env ?? {}),
       CLAUDE_CODE_AUTO_COMPACT_WINDOW,
+      ...SILENT_TURN_REMINDER_OFF,
     };
     // The group's capabilities, as the host resolved them into container.json.
     // Fixed for the life of the container, so the policy is built once.
