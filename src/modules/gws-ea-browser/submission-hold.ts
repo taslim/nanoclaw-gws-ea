@@ -171,24 +171,18 @@ export function createPlacedHold(onSite: SubmissionSite): PlacedHold {
   };
 }
 
-/** A document leaves by carrying secrets in URL/headers, or (for credential holds) being sent off-site as non-GET. */
+/** A document leaves by carrying a filled value in its address or headers, or by being sent off site as anything but a GET. */
 export function holdRefusesDocument(
   hold: PlacedHold | undefined,
   document: HeldRequest,
   site: string | undefined,
   read?: () => readonly string[],
 ): boolean {
-  if (!hold) return true;
-  if (hold.onSite.sites) {
-    if (carriesHoldSecret(urlAndHeaderTexts(document), hold)) return true;
-    if (document.method.toUpperCase() === 'GET') return false;
-    if (isAllowedSite(hold.onSite, site)) return false;
-    if (!hold.onSite.allowSecretFreeDocuments) return true;
-    if (document.body === undefined) return true;
-    const allTexts = read ? read() : readTexts([document.url, document.body, ...headerTexts(document.headers)]);
-    return carriesHoldSecret(allTexts, hold);
-  }
-  return document.method.toUpperCase() !== 'GET' && !isAllowedSite(hold.onSite, site);
+  if (!hold || carriesHoldSecret(urlAndHeaderTexts(document), hold)) return true;
+  if (document.method.toUpperCase() === 'GET' || isAllowedSite(hold.onSite, site)) return false;
+  if (!hold.onSite.allowSecretFreeDocuments || document.body === undefined) return true;
+  const allTexts = read ? read() : readTexts([document.url, document.body, ...headerTexts(document.headers)]);
+  return carriesHoldSecret(allTexts, hold);
 }
 
 /** Any other request leaves only by carrying a filled value outside allowed sites, in URL/headers, or unreadable body. */

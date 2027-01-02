@@ -1524,16 +1524,19 @@ export async function executeProviderPaymentCommit(
   const approvedFacts = parseStoredPaymentFacts(intent.facts_json);
   const lapsed = (): Record<string, unknown> => ({ status: 'checkout_lapsed', repeat_safe: true });
 
+  const finishAbort = async (moved: PaymentIntentRow | undefined): Promise<void> => {
+    if (moved?.state === 'revoking') await revokeIntentInProvider(db, moved, { queue: orchestratorQueue?.() });
+    else if (moved) await editOrWithdrawStatusCard(moved, 'Payment cancelled.');
+    await releaseUnheldAndWake(db, context.job.id, `payment-abort-${intent.id}`, context);
+  };
+
   const abortPreCommit = async (
     expectedStates: readonly PaymentIntentRow['state'][],
     reason: string,
     outcome: Record<string, unknown>,
     abortOptions: { readonly externalRequestId?: string; readonly forceRevoking?: boolean } = {},
   ): Promise<Record<string, unknown>> => {
-    const moved = await intentStore.abortToRevokingOrAborted(intent.id, expectedStates, reason, abortOptions);
-    if (moved?.state === 'revoking') await revokeIntentInProvider(db, moved, { queue: orchestratorQueue?.() });
-    else if (moved) await editOrWithdrawStatusCard(moved, 'Payment cancelled.');
-    await releaseUnheldAndWake(db, context.job.id, `payment-abort-${intent.id}`, context);
+    await finishAbort(await intentStore.abortToRevokingOrAborted(intent.id, expectedStates, reason, abortOptions));
     return outcome;
   };
 
@@ -1594,20 +1597,19 @@ export async function executeProviderPaymentCommit(
     return ok;
   };
 
-  const notPlaced = async (reason: string, stop?: Record<string, unknown>): Promise<Record<string, unknown>> => {
-    const cleared = await clearActiveSecrets(true);
+  // Recorded before the page is cleared or closed: either can stop its Chrome, and recovery reads an attempt still
+  // `committing` as one that may have charged.
+  const notPlaced = async (reason: string): Promise<Record<string, unknown>> => {
+    const moved = await intentStore.abortToRevokingOrAborted(intent.id, ['committing'], reason);
     if (watchClaimed) {
       await settleWatchClaim(db, approvedFacts.watchId, intent.id, 'available');
       watchClaimed = false;
     }
     settled = true;
-    return abortPreCommit(
-      ['committing'],
-      reason,
-      stop
-        ? { ...stop, repeat_safe: cleared && stop.repeat_safe === true }
-        : { status: 'not_placed', reason, attempt_id: intent.id, repeat_safe: false },
-    );
+    if (reason === 'focus_hijacked') await discardSecretPage(context.runtime, context.job.id, page);
+    await clearActiveSecrets(true);
+    await finishAbort(moved);
+    return { status: 'not_placed', reason, attempt_id: intent.id, repeat_safe: false };
   };
 
   const settleUnconfirmed = async (status?: 'merchant_reported_paid'): Promise<Record<string, unknown>> => {
@@ -1883,10 +1885,8 @@ export async function executeProviderPaymentCommit(
         preExistingCvcNodes,
         checkoutFrameLoaders,
       });
-      if (fillResult !== 'filled') {
-        if (fillResult === 'focus_hijacked') await discardSecretPage(context.runtime, context.job.id, page);
+      if (fillResult !== 'filled')
         return await notPlaced(fillResult === 'focus_hijacked' ? 'focus_hijacked' : 'fill_failed');
-      }
     } else if (credential.kind === 'steering_token') {
       for (const site of STRIPE_LPT_SITES) allowedPressSites.add(site);
     }
@@ -2087,13 +2087,13 @@ export async function executeProviderPaymentCommit(
     settled = true;
     return await settleUnconfirmed(result.kind === 'merchant_reported_paid' ? result.kind : undefined);
   } catch (error) {
+    if (!settled && beginCommitted && !pressAttempted)
+      return await notPlaced(error instanceof PaymentCommitAbortError ? error.reason : 'pre_press_error');
     await clearActiveSecrets(true);
-    if (!settled && beginCommitted && pressAttempted) {
+    if (!settled && beginCommitted) {
       settled = true;
       return await settleUnconfirmed();
     }
-    if (!settled && beginCommitted)
-      return await notPlaced(error instanceof PaymentCommitAbortError ? error.reason : 'pre_press_error');
     if (!beginCommitted && error instanceof PaymentCommitAbortError) {
       if (error.reason === 'expired')
         return await abortPreCommit(['issuing', 'approved_ready'], 'expired', {

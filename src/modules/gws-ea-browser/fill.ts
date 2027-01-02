@@ -272,12 +272,15 @@ export async function discardSecretPage(
  * After a host fill: clear every field still holding one of the values, then
  * release their active taint. Redaction and document taint stay for the
  * page's lifetime. A page that cannot be cleared is discarded instead. False
- * means a value may still be on a live page, so its hold must stay.
+ * means a value may still be on a live page, so its hold must stay. Values
+ * never `offered` to the page need no clearing, so a page that stopped
+ * answering before its fill stays open.
  */
 export async function settleFilledSecrets(
   context: BrowserExecutionContext,
   page: Page,
   values: readonly string[],
+  offered: boolean,
 ): Promise<boolean> {
   const clear = async (): Promise<boolean> => {
     let complete = true;
@@ -286,7 +289,7 @@ export async function settleFilledSecrets(
     return complete && (page.isClosed() || !(await pageFieldHoldsHostSecret(page)));
   };
   // A page whose script never yields answers no read.
-  const cleared = await withinTime(clear(), CLEAR_WAIT_MS).catch(() => false);
+  const cleared = !offered || (await withinTime(clear(), CLEAR_WAIT_MS).catch(() => false));
   if (!cleared && !page.isClosed() && !(await discardSecretPage(context.runtime, context.job.id, page))) return false;
   for (const value of values) releasePageSecret(page, value);
   return true;
@@ -331,6 +334,7 @@ export async function fillBoundBrowserSecrets(
   if (!submit && fields.some(({ field }) => field !== 'username')) throw unsupported();
   let values: readonly string[] = [];
   let navigated = false;
+  let offered = false;
   let nativeFilled = false;
   let fillCompleted = false;
   let activationCompleted = false;
@@ -363,6 +367,17 @@ export async function fillBoundBrowserSecrets(
       return { status: 'origin_mismatch' };
     }
     if (!sameNativeCredentialBinding(current.native, rebound.native)) return { status: 'origin_mismatch' };
+    const guard = await ensureLeanNavigationGuard(page);
+    guard.setLeaseContext({ errandId: context.job.id, identityContext: identityContext ?? 'principal', leases });
+    const secrets = values.filter((_value, index) => fields[index].field !== 'username');
+    if (submit) {
+      // From the first input callback until the values are cleared, page script cannot send them to another site.
+      releaseHold = await holdOnSite(guard, binding.site, secrets, () => {
+        departed = true;
+      }).catch(() => {
+        throw new BrowserFillNotStartedError();
+      });
+    }
     for (const [index, value] of values.entries()) {
       // An account name is no secret the page must hide: only redacted, it leaves the agent's own presses free.
       if (fields[index].field === 'username') {
@@ -373,10 +388,9 @@ export async function fillBoundBrowserSecrets(
         await bindPageSecretDocuments(page, value);
       }
     }
-    const guard = await ensureLeanNavigationGuard(page);
-    guard.setLeaseContext({ errandId: context.job.id, identityContext: identityContext ?? 'principal', leases });
     const fill = async (): Promise<void> => {
       assertBrowserSecretDiagnosticsSafe();
+      offered = true;
       const filled = await fillNativeCredentialGroup(binding.frame, current.native, values, context.assertActive);
       nativeFilled = filled !== 'not_inserted';
       if (filled !== 'filled') throw unsupported();
@@ -391,13 +405,6 @@ export async function fillBoundBrowserSecrets(
       });
       return { status: 'filled' };
     }
-    const secrets = values.filter((_value, index) => fields[index].field !== 'username');
-    // From the first input callback until the values are cleared, page script cannot send them to another site.
-    releaseHold = await holdOnSite(guard, binding.site, secrets, () => {
-      departed = true;
-    }).catch(() => {
-      throw new BrowserFillNotStartedError();
-    });
     await guard.runWithPolicy(
       {
         ...(binding.frame === page.mainFrame() ? { leasedSite: binding.site } : {}),
@@ -441,7 +448,7 @@ export async function fillBoundBrowserSecrets(
     // a refused fill has no next step to preserve.
     const clearUsername = nativeFilled && (submit ? !activationCompleted && !navigated : !fillCompleted);
     const secrets = values.filter((_value, index) => fields[index]?.field !== 'username' || clearUsername);
-    if (!secrets.length || (await settleFilledSecrets(context, page, secrets))) releaseHold?.();
+    if (!secrets.length || (await settleFilledSecrets(context, page, secrets, offered))) releaseHold?.();
   }
 }
 

@@ -274,6 +274,28 @@ describe('saved account names', () => {
   });
 });
 
+describe('a credential hold on documents', () => {
+  const password = 'correct horse/battery';
+  const hold = createPlacedHold({ site: 'shop.example', values: [password] });
+  const refuses = (url: string, site: string, method = 'GET', headers: Record<string, string> = {}): boolean =>
+    holdRefusesDocument(hold, { method, url, body: '', headers }, site);
+
+  it('refuses a link that carries the value in its address or referrer, on any site', () => {
+    const query = new URLSearchParams({ p: password }).toString();
+    expect(refuses(`https://evil.example/?${query}`, 'evil.example')).toBe(true);
+    expect(refuses(`https://shop.example/?${query}`, 'shop.example')).toBe(true);
+    expect(
+      refuses('https://evil.example/', 'evil.example', 'GET', { Referer: `https://shop.example/login?${query}` }),
+    ).toBe(true);
+  });
+
+  it('lets other links leave and keeps every other document on the site', () => {
+    expect(refuses('https://help.example/reset', 'help.example')).toBe(false);
+    expect(refuses('https://shop.example/session', 'shop.example', 'POST')).toBe(false);
+    expect(refuses('https://evil.example/', 'evil.example', 'POST')).toBe(true);
+  });
+});
+
 describe('holdOnPaymentDestinations request & document enforcement', () => {
   const pan = '4242424242424242';
   const cvc = '742';

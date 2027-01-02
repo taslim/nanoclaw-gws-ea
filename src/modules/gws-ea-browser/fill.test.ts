@@ -370,6 +370,27 @@ it('offers no value to a page that could not be held', async () => {
   expect(await pageFieldHoldsHostSecret(f.page)).toBe(false);
 });
 
+it.each(['holdSubmissions', 'runWithPolicy'] as const)(
+  'leaves a page open, held by nothing, when %s stops its fill and a frame does not answer',
+  async (step) => {
+    const f = fixture();
+    const binding = await bindBrowserSecretFields(f.page, [{ field: 'password', target: f.target }], f.submit, f.site);
+    const guard = await navigation.ensureLeanNavigationGuard(f.page);
+    vi.spyOn(guard, step).mockImplementation(async () => {
+      vi.spyOn(f.page, 'frames').mockReturnValue([
+        { isDetached: () => false, locator: () => ({ elementHandles: async () => Promise.reject(new Error('Gone')) }) },
+      ] as unknown as ReturnType<Page['frames']>);
+      throw new navigation.ErrandFramesUnreadyError();
+    });
+    await expect(fillBoundBrowserSecrets(f.context, binding, async () => [SECRET])).rejects.toBeInstanceOf(
+      BrowserFillNotStartedError,
+    );
+    expect(f.context.runtime.discardPage).not.toHaveBeenCalled();
+    expect(f.allowSubmissions).toHaveBeenCalledTimes(step === 'runWithPolicy' ? 1 : 0);
+    expect(await pageFieldHoldsHostSecret(f.page)).toBe(false);
+  },
+);
+
 it('starts no fill on a page whose frames cannot be covered', async () => {
   const f = fixture();
   const binding = await bindBrowserSecretFields(f.page, [{ field: 'password', target: f.target }], f.submit, f.site);

@@ -1450,6 +1450,7 @@ async function disclosingStep(
     watchResponse(saved.id, context, page, group, { step: 'credentials', before });
     return { status: 'outcome_unknown' };
   };
+  let offered = false;
   let uninserted = false;
   let releaseOnSite: (() => void) | undefined;
   page.on('framenavigated', navigation);
@@ -1468,6 +1469,7 @@ async function disclosingStep(
     // A page's input/change handlers can submit without navigating. Install this before any value reaches
     // them, and retain it through secret cleanup.
     await holdCredentialSubmissions(page, saved.id);
+    offered = true;
     const filled = await fillNativeCredentialGroup(group.frame, group.native, values, context.assertActive);
     if (filled === 'not_inserted') {
       uninserted = true;
@@ -1511,7 +1513,7 @@ async function disclosingStep(
     );
   } finally {
     page.off('framenavigated', navigation);
-    if (await settleFilledSecrets(context, page, secrets)) {
+    if (await settleFilledSecrets(context, page, secrets, offered)) {
       releaseOnSite?.();
       if (uninserted) await releaseCredentialSubmissions(saved.id);
     }
@@ -1755,12 +1757,14 @@ async function enterCode(
     interruptedOutcome(attempts, attempt, proof, () =>
       watchResponse(attempt.id, context, page, group, { step: 'verification', before }),
     );
+  let offered = false;
   let inserted = false;
   let releaseOnSite: (() => void) | undefined;
   try {
     releaseOnSite = await holdOnSite(await ensureLeanNavigationGuard(page), group.site, [code]);
     registerPageSecret(page, code);
     await bindPageSecretDocuments(page, code);
+    offered = true;
     const filled = await fillNativeCredentialGroup(group.frame, group.native, [code], context.assertActive);
     // Nothing reached the page: the answer stays for the next verify.
     if (filled === 'not_inserted') return refused('form_changed');
@@ -1781,7 +1785,7 @@ async function enterCode(
     await finishSignupVerification(attempt.id);
     return await unknownAfterCode({ signal: 'interrupted', via: 'code' });
   } finally {
-    if (await settleFilledSecrets(context, page, [code])) releaseOnSite?.();
+    if (await settleFilledSecrets(context, page, [code], offered)) releaseOnSite?.();
   }
 }
 
