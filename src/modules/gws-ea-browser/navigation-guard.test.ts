@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { closeDb, initTestDb, runMigrations } from '../../db/index.js';
 import type { DbDriver } from '../../db/driver.js';
+import { BrowserDiagnosticAttempt } from './diagnostics.js';
 import { documentGate } from './document-gate.js';
 import { SiteLeaseStore } from './leases.js';
 import * as loginStores from './login-store.js';
@@ -63,11 +64,13 @@ function makeNavigationFixture(targets: Record<string, TargetSpec>, initialUrl: 
   let currentUrl = initialUrl;
   const pageEvents = new EventEmitter();
   const mainFrame = { isDetached: () => false };
+  const socketLimit = { fails: false };
   const pageSession = {
     on: () => undefined,
     once: () => undefined,
     detach: async () => undefined,
     send: async (method: string) => {
+      if (method === 'Network.emulateNetworkConditionsByRule' && socketLimit.fails) throw new Error('Not limited');
       if (method === 'Target.getTargetInfo') return { targetInfo: { targetId: 'main' } };
       if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
       return {};
@@ -76,6 +79,7 @@ function makeNavigationFixture(targets: Record<string, TargetSpec>, initialUrl: 
 
   const browser = Object.assign(new EventEmitter(), {
     contexts: () => [{ pages: () => [page] }],
+    version: () => '159.0.0.0',
     newBrowserCDPSession: async () => gateSession,
   }) as unknown as Browser;
 
@@ -117,6 +121,7 @@ function makeNavigationFixture(targets: Record<string, TargetSpec>, initialUrl: 
     browser,
     page,
     pause,
+    socketLimit,
     setUrl(next: string) {
       currentUrl = next;
     },
@@ -214,5 +219,70 @@ describe('LeanNavigationGuard profile-scoped site leases between operations and 
       // Child iframe targeting site-b.example stays exempt from site lease checks.
       expect(await pause('child', 'https://site-b.example/embed')).toBe('continued');
     });
+  });
+
+  it('records which rule refused a document that would leave a held site, without its address', async () => {
+    const { browser, page, pause } = makeNavigationFixture({ main: { type: 'page' } }, 'https://shop.example/sign-in');
+    await documentGate(browser);
+    const guard = await ensureLeanNavigationGuard(page);
+    const attempt = new BrowserDiagnosticAttempt({ jobId: 'job', requestId: 'request', action: 'browser' });
+    attempt.observe(page);
+    await guard.holdSubmissions('fill', { site: 'shop.example', values: ['correct horse'] });
+    expect(await pause('main', 'https://collector.test-other.example/take?next=secret-path', 'POST')).toBe('refused');
+    const { events } = attempt.finish();
+    expect(events).toEqual([
+      expect.objectContaining({
+        source: 'host_refusal',
+        category: 'document',
+        rule: 'origin_mismatch',
+        site: 'test-other.example',
+        method: 'POST',
+      }),
+    ]);
+    expect(JSON.stringify(events)).not.toContain('secret-path');
+  });
+
+  it('does not call a value carried in an allowed address a site mismatch', async () => {
+    const { browser, page, pause } = makeNavigationFixture({ main: { type: 'page' } }, 'https://shop.example/checkout');
+    await documentGate(browser);
+    const guard = await ensureLeanNavigationGuard(page);
+    const attempt = new BrowserDiagnosticAttempt({ jobId: 'job', requestId: 'request', action: 'browser' });
+    attempt.observe(page);
+    await guard.holdSubmissions('pay', { sites: new Set(['pay.example']), values: ['4242424242424242'] });
+    expect(await pause('main', 'https://pay.example/take?card=4242424242424242')).toBe('refused');
+    const { events } = attempt.finish();
+    expect(events).toEqual([
+      expect.objectContaining({ source: 'host_refusal', category: 'document', site: 'pay.example' }),
+    ]);
+    expect(events[0]).not.toHaveProperty('rule');
+  });
+
+  it('records a document its own action refused', async () => {
+    const { browser, page, pause } = makeNavigationFixture({ main: { type: 'page' } }, 'https://shop.example/sign-in');
+    await documentGate(browser);
+    const guard = await ensureLeanNavigationGuard(page);
+    const attempt = new BrowserDiagnosticAttempt({ jobId: 'job', requestId: 'request', action: 'browser' });
+    attempt.observe(page);
+    await guard.runWithPolicy({ beforeNavigate: async () => 'deny' }, async () => {
+      expect(await pause('main', 'https://collector.test-other.example/take')).toBe('refused');
+    });
+    expect(attempt.finish().events).toEqual([
+      expect.objectContaining({ source: 'host_refusal', rule: 'origin_mismatch', site: 'test-other.example' }),
+    ]);
+  });
+
+  it('keeps an earlier hold and drops the new one when its sockets cannot be limited', async () => {
+    const { browser, page, pause, socketLimit } = makeNavigationFixture(
+      { main: { type: 'page' } },
+      'https://shop.example/sign-in',
+    );
+    await documentGate(browser);
+    const guard = await ensureLeanNavigationGuard(page);
+    guard.setTakeoverActive(true);
+    await guard.holdSubmissions('first', { site: 'shop.example', values: ['correct horse'] });
+    socketLimit.fails = true;
+    await expect(guard.holdSubmissions('second', { site: 'pay.example', values: ['other'] })).rejects.toThrow();
+    expect(await pause('main', 'https://shop.example/sign-in', 'POST')).toBe('continued');
+    expect(await pause('main', 'https://pay.example/take', 'POST')).toBe('refused');
   });
 });

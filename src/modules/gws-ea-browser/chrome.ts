@@ -53,6 +53,9 @@ export function buildChromeLaunch(input: ChromeLaunchInput & { debuggerPort: num
       '--remote-debugging-address=127.0.0.1',
       `--remote-debugging-port=${input.debuggerPort}`,
       '--no-startup-window',
+      // Chrome deletes cookies without an expiry at startup unless it is restoring a session. The profile's
+      // session files are removed first, so sign-ins survive and no tab does.
+      '--restore-last-session',
       '--no-first-run',
       '--no-default-browser-check',
       '--disable-search-engine-choice-screen',
@@ -96,6 +99,7 @@ export async function prepareChromeProfile(paths: BrowserPaths): Promise<void> {
   // A registered service worker answers navigations without a request the document gate sees. The
   // gate refuses every new worker script; registrations from before are dropped here, while stopped.
   await rm(path.join(defaultDir, 'Service Worker'), { recursive: true, force: true });
+  await rm(path.join(defaultDir, 'Sessions'), { recursive: true, force: true });
   const file = path.join(defaultDir, 'Preferences');
   let prefs: Record<string, unknown> = {};
   try {

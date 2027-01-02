@@ -115,6 +115,7 @@ function makeFakeQueue(db = getDb()): BrowserQueue {
     store: new BrowserStore(db),
     leases: new SiteLeaseStore(db),
     runtime: {
+      discardPage: async () => undefined,
       closeJob: vi.fn(async () => undefined),
       existingPageForJob: vi.fn(() => undefined),
     },
@@ -242,6 +243,7 @@ describe('payment-orchestrator', () => {
       request: req,
       store,
       runtime: {
+        discardPage: async () => undefined,
         closeJob: vi.fn(async () => undefined),
         existingPageForJob: vi.fn(() => undefined),
       } as unknown as BrowserExecutionContext['runtime'],
@@ -1708,7 +1710,7 @@ describe('payment-orchestrator', () => {
     const lptSpy = vi.spyOn(submitMod, 'injectSteeringToken').mockResolvedValue({ status: 'exchanged' });
     const settleSecretsSpy = vi.spyOn(submitMod, 'settleFilledPaymentSecrets').mockResolvedValue(true);
     const secretsSpy = vi.spyOn(privacyMod, 'registerPagePaymentSecrets').mockResolvedValue(['lpt_test_123']);
-    const holdSpy = vi.spyOn(holdMod, 'holdOnPaymentDestinations').mockReturnValue(() => undefined);
+    const holdSpy = vi.spyOn(holdMod, 'holdOnPaymentDestinations').mockResolvedValue(() => undefined);
     const settleActionSpy = vi.spyOn(settlingMod, 'settleAfterAction').mockImplementation((async (
       _p: unknown,
       action: () => Promise<unknown>,
@@ -1848,6 +1850,194 @@ describe('payment-orchestrator', () => {
       holdSpy.mockRestore();
       settleActionSpy.mockRestore();
     }
+  });
+
+  it.each([
+    {
+      kind: 'card' as const,
+      credential: { kind: 'card' as const, pan: '4242424242424242', cvc: '123', expMonth: 12, expYear: 2030 },
+      surface: sampleSurface(),
+    },
+    {
+      kind: 'steering_token' as const,
+      credential: { kind: 'steering_token' as const, protocol: 'link_pay_token' as const, token: 'lpt_test_123' },
+      surface: {
+        kind: 'steering_token' as const,
+        protocol: 'link_pay_token' as const,
+        merchantAccountId: 'acct_123',
+        checkoutOrigin: 'https://shop.example',
+        checkoutSite: 'shop.example',
+        frameId: 'frame-1',
+        loaderId: 'loader-1',
+        frameUrl: 'https://shop.example/checkout',
+        origin: 'https://shop.example',
+        inputBackendNodeId: 42,
+      },
+    },
+  ])('withdraws a $kind payment whose page could not be held, before its commit is claimed', async (payment) => {
+    const { surface } = payment;
+    registerPaymentOrchestratorHandlers(() => makeFakeQueue());
+    const { provider } = makeExternalProvider({
+      issueCredential: vi.fn(async () => ({
+        ok: true as const,
+        credential: payment.credential,
+      })),
+    });
+    useProvider(provider);
+    const intentStore = new PaymentIntentStore(getDb());
+    await intentStore.claimCreating({
+      id: 'intent-unheld',
+      jobId: job.id,
+      requestId: 'req-unheld',
+      site: 'shop.example',
+      providerId: 'link',
+      instrumentKind: payment.kind,
+      factsJson: JSON.stringify(sampleFacts({ totalMinor: 2499 })),
+      boundsJson: '{}',
+      surfaceJson: JSON.stringify(surface),
+    });
+    await intentStore.finishCreate('intent-unheld', {
+      outcome: 'created',
+      externalRequestId: 'sr_unheld',
+      status: 'approved',
+    });
+    const navMod = await import('./navigation-guard.js');
+    const privacyMod = await import('./page-privacy.js');
+    const submitMod = await import('./payment-submit.js');
+    let stateWhenHeld: string | undefined;
+    const registered = vi.spyOn(privacyMod, 'registerPagePaymentSecrets').mockResolvedValue([]);
+    const spies = [
+      vi.spyOn(navMod, 'ensureLeanNavigationGuard').mockResolvedValue({
+        holdSubmissions: async () => {
+          stateWhenHeld = (await intentStore.get('intent-unheld'))?.state;
+          throw new Error('A frame of this page cannot be limited');
+        },
+      } as unknown as Awaited<ReturnType<typeof navMod.ensureLeanNavigationGuard>>),
+      registered,
+      vi.spyOn(submitMod, 'settleFilledPaymentSecrets').mockResolvedValue(true),
+    ];
+    const page = {
+      url: () => 'https://shop.example/checkout',
+      isClosed: () => false,
+      frames: () => [],
+      on: () => undefined,
+      once: () => undefined,
+    } as unknown as Parameters<typeof executeProviderPaymentCommit>[1];
+    try {
+      await expect(
+        executeProviderPaymentCommit(makeContext('req-unheld'), page, (await intentStore.get('intent-unheld'))!, {
+          verifyCheckout: async () => ({
+            ok: true,
+            press: { evaluate: async () => true, dispose: async () => undefined } as never,
+            surface,
+            digest: {} as never,
+          }),
+        }),
+      ).rejects.toThrow('cannot be limited');
+      expect(registered).not.toHaveBeenCalled();
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+    expect(stateWhenHeld).toBe('issuing');
+    expect((await intentStore.get('intent-unheld'))?.state).toBe('aborted');
+  });
+
+  it.each([
+    { fill: 'changed' as const, reason: 'fill_failed' },
+    { fill: 'focus_hijacked' as const, reason: 'focus_hijacked' },
+    { fill: 'throws' as const, reason: 'pre_press_error' },
+  ])('records a payment never pressed ($reason) before its page is cleared or closed', async ({ fill, reason }) => {
+    const surface = sampleSurface();
+    registerPaymentOrchestratorHandlers(() => makeFakeQueue());
+    const { provider } = makeExternalProvider({
+      issueCredential: vi.fn(async () => ({
+        ok: true as const,
+        credential: { kind: 'card' as const, pan: '4242424242424242', cvc: '123', expMonth: 12, expYear: 2030 },
+      })),
+    });
+    useProvider(provider);
+    const db = getDb();
+    const now = new Date().toISOString();
+    await db.run(
+      `INSERT INTO gws_ea_browser_watches (
+         id, job_id, site, address, bounds_json, on_match, approval_id, approval_finished_at,
+         status, created_at, updated_at, next_check_at
+       ) VALUES ('watch-np', ?, 'shop.example', 'https://shop.example/checkout', ?, 'wake_to_book', 'appr-np', ?, 'armed', ?, ?, ?)`,
+      job.id,
+      JSON.stringify({ until: new Date(Date.now() + 86_400_000).toISOString(), windows: [] }),
+      now,
+      now,
+      now,
+      now,
+    );
+    const intentStore = new PaymentIntentStore(db);
+    await intentStore.claimCreating({
+      id: 'intent-np',
+      jobId: job.id,
+      requestId: 'req-np',
+      site: 'shop.example',
+      providerId: 'link',
+      instrumentKind: 'card',
+      factsJson: JSON.stringify(sampleFacts({ totalMinor: 2499, watchId: 'watch-np' })),
+      boundsJson: '{}',
+      surfaceJson: JSON.stringify(surface),
+    });
+    await intentStore.finishCreate('intent-np', {
+      outcome: 'created',
+      externalRequestId: 'sr_np',
+      status: 'approved',
+    });
+    const navMod = await import('./navigation-guard.js');
+    const privacyMod = await import('./page-privacy.js');
+    const submitMod = await import('./payment-submit.js');
+    const statesWhenCleaned: Array<readonly [string | undefined, string | undefined]> = [];
+    const clean = async (): Promise<void> => {
+      const claim = await db.get<{ state: string }>(
+        "SELECT state FROM gws_ea_browser_watch_claims WHERE watch_id = 'watch-np'",
+      );
+      statesWhenCleaned.push([(await intentStore.get('intent-np'))?.state, claim?.state]);
+    };
+    const spies = [
+      vi.spyOn(navMod, 'ensureLeanNavigationGuard').mockResolvedValue({
+        holdSubmissions: async () => undefined,
+        allowSubmissions: () => undefined,
+      } as unknown as Awaited<ReturnType<typeof navMod.ensureLeanNavigationGuard>>),
+      vi.spyOn(privacyMod, 'registerPagePaymentSecrets').mockResolvedValue(['4242424242424242']),
+      vi.spyOn(submitMod, 'fillNativePaymentGroup').mockImplementation(async () => {
+        if (fill === 'throws') throw new Error('Target closed');
+        return fill;
+      }),
+      vi.spyOn(submitMod, 'settleFilledPaymentSecrets').mockImplementation(async () => {
+        await clean();
+        return true;
+      }),
+    ];
+    const page = {
+      url: () => 'https://shop.example/checkout',
+      isClosed: () => false,
+      frames: () => [],
+      on: () => undefined,
+      once: () => undefined,
+    } as unknown as Parameters<typeof executeProviderPaymentCommit>[1];
+    const context = makeContext('req-np');
+    Object.assign(context.runtime, { discardPage: clean });
+    try {
+      expect(
+        await executeProviderPaymentCommit(context, page, (await intentStore.get('intent-np'))!, {
+          verifyCheckout: async () => ({
+            ok: true,
+            press: { evaluate: async () => true, dispose: async () => undefined } as never,
+            surface,
+            digest: {} as never,
+          }),
+        }),
+      ).toMatchObject({ status: 'not_placed', reason, repeat_safe: false });
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+    expect(statesWhenCleaned.length).toBeGreaterThan(0);
+    for (const states of statesWhenCleaned) expect(states).toEqual(['revoking', 'available']);
+    expect((await intentStore.get('intent-np'))?.state).toBe('aborted');
   });
 
   it('notifies the principal when withdrawing a settled browser hold approval card fails or throws', async () => {

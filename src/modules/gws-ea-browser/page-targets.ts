@@ -3,13 +3,15 @@ import type { CDPSession, Frame, Page } from 'playwright-core';
 interface PageTargetSettings {
   covered: Array<() => Promise<boolean>>;
   frameHosts: Array<() => Promise<Map<string, string> | undefined>>;
+  /** Counts what can leave a finished check out of date: a frame arriving, navigating or losing its target. */
+  changes: number;
   targetId?: string;
 }
 const settingsByPage = new WeakMap<Page, PageTargetSettings>();
 function settingsFor(page: Page): PageTargetSettings {
   let settings = settingsByPage.get(page);
   if (!settings) {
-    settings = { covered: [], frameHosts: [] };
+    settings = { covered: [], frameHosts: [], changes: 0 };
     settingsByPage.set(page, settings);
   }
   return settings;
@@ -17,7 +19,14 @@ function settingsFor(page: Page): PageTargetSettings {
 
 /** Whether every installed page-target setting covers every live out-of-process frame on `page`. */
 export async function pageTargetsReady(page: Page): Promise<boolean> {
-  return (await Promise.all(settingsFor(page).covered.map((covered) => covered()))).every(Boolean);
+  const settings = settingsFor(page);
+  // A frame can arrive or move to another process while a setting waits on its other frames, so look again.
+  for (let pass = 0; pass < 5; pass++) {
+    const before = settings.changes;
+    if (!(await Promise.all(settings.covered.map((covered) => covered()))).every(Boolean)) return false;
+    if (settings.changes === before) return true;
+  }
+  return false;
 }
 
 export const PROTOCOL_READ_TIMEOUT_MS = 2_000;
@@ -141,12 +150,8 @@ export async function openTargetSessions(
     else if (index === 0 || !(sharesTargetSession(attempt.reason) || leaveOut(frame))) failed = true;
   });
   if (!failed) return sessions;
-  await detachSessions(sessions);
+  for (const session of sessions.values()) void session.detach().catch(() => undefined);
   return undefined;
-}
-
-async function detachSessions(sessions: ReadonlyMap<Frame, CDPSession>): Promise<void> {
-  await Promise.all([...sessions.values()].map((session) => session.detach().catch(() => undefined)));
 }
 
 /**
@@ -161,13 +166,17 @@ export async function coverPageTargets(page: Page, setup: (session: CDPSession) 
     settings.targetId ??= (await pageSession.send('Target.getTargetInfo')).targetInfo.targetId;
     await setup(pageSession);
   } catch (error) {
-    await pageSession.detach().catch(() => undefined);
+    // The page that left the setup unanswered may leave this unanswered too.
+    void pageSession.detach().catch(() => undefined);
     throw error;
   }
   let closed = false;
   const frameSessions = new Set<CDPSession>();
   const frames = new Map<Frame, Promise<boolean>>();
-  const attach = async (frame: Frame, ended: () => void): Promise<'own' | 'shared' | 'gone' | 'uncovered'> => {
+  const attach = async (
+    frame: Frame,
+    ended: () => void,
+  ): Promise<'own' | 'shared' | 'gone' | 'missing' | 'uncovered'> => {
     for (let attempt = 0; attempt < 2; attempt++) {
       if (closed || frame.isDetached()) return 'gone';
       let frameSession: CDPSession;
@@ -176,7 +185,7 @@ export async function coverPageTargets(page: Page, setup: (session: CDPSession) 
         // eslint-disable-next-line no-catch-all/no-catch-all -- Any other attach failure is retried, then reported uncovered.
       } catch (error) {
         if (sharesTargetSession(error)) return 'shared';
-        if (error instanceof Error && error.message.includes('No target with given id found')) return 'gone';
+        if (error instanceof Error && error.message.includes('No target with given id found')) return 'missing';
         continue;
       }
       let live = true;
@@ -195,10 +204,9 @@ export async function coverPageTargets(page: Page, setup: (session: CDPSession) 
         ready = true;
         return 'own';
       }
-      const lost = !live || closed;
+      // A session lost here may mean the frame moved to another process, so ask again rather than take it as gone.
       frameSessions.delete(frameSession);
-      await frameSession.detach().catch(() => undefined);
-      if (lost) return 'gone';
+      void frameSession.detach().catch(() => undefined);
     }
     return closed || frame.isDetached() ? 'gone' : 'uncovered';
   };
@@ -207,10 +215,13 @@ export async function coverPageTargets(page: Page, setup: (session: CDPSession) 
     const existing = frames.get(frame);
     if (existing) return existing;
     const covering: Promise<boolean> = attach(frame, () => {
+      settings.changes++;
       if (frames.get(frame) === covering) frames.delete(frame);
       if (!closed && !frame.isDetached()) void cover(frame);
     }).then((coverage) => {
       if (coverage !== 'own' && frames.get(frame) === covering) frames.delete(frame);
+      // Removed or moving to another process, and its event may not have arrived: a check under way looks again.
+      if (coverage === 'missing') settings.changes++;
       return coverage !== 'uncovered';
     });
     frames.set(frame, covering);
@@ -218,6 +229,7 @@ export async function coverPageTargets(page: Page, setup: (session: CDPSession) 
   };
   const covered = async (): Promise<boolean> => (await Promise.all(page.frames().map(cover))).every(Boolean);
   const coverChanged = (frame: Frame): void => {
+    settings.changes++;
     void cover(frame);
   };
   page.on('frameattached', coverChanged);

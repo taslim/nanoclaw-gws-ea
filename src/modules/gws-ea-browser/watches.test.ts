@@ -88,6 +88,7 @@ function makeContext(requestId: string): BrowserExecutionContext {
       connection: async () => {
         throw new Error('Unexpected connection');
       },
+      discardPage: async () => undefined,
       closeJob: async () => undefined,
       withActivity: <T>(op: () => Promise<T>) => op(),
       onDisconnected: () => () => undefined,

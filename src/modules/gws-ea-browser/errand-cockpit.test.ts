@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
+import type { BrowserQueue } from './queue.js';
 import type { CDPSession, Dialog, FileChooser, Page } from 'playwright-core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -30,6 +31,7 @@ import {
   beginErrandTakeoverClaim,
   claimErrandControlOnDevice,
   configureErrandControlHooks,
+  configureTakeoverQueue,
   configureTakeoverWebHost,
   confirmErrandClaimWithPaymentCancel,
   freezeErrandOnDisconnect,
@@ -319,6 +321,7 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
   afterEach(async () => {
     resetErrandControlHooks();
     configureTakeoverWebHost(undefined);
+    configureTakeoverQueue(undefined);
     await errandCockpit.closeAll();
     await errandCockpit.closeAll();
     if (server) {
@@ -2293,6 +2296,26 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('releases the site leases of a finished errand whose tab closed only on the second try', async () => {
+    const id = 'slow-tab-close';
+    await createControlErrand(id);
+    const target = makeFakePage();
+    const grant = await beginErrandTakeoverClaim({ errandId: id, expectedEpoch: 1 });
+    expect(grant.status).toBe('claimed');
+    configureTakeoverQueue({
+      runtime: { existingPageForJob: () => target.page, closeJob: () => target.page.close() },
+    } as unknown as BrowserQueue);
+    const openAtRelease: boolean[] = [];
+    configureErrandControlHooks({
+      onScrubErrandTabs: async () => ({ scrubbedCount: 0, unreadableFrame: false, permanentlyTainted: false }),
+      onCloseErrandTabs: async () => {
+        openAtRelease.push(!target.page.isClosed());
+      },
+    });
+    expect(await handbackErrand({ errandId: id, expectedEpoch: 2, mode: 'finished' })).toMatchObject({ ok: true });
+    expect(openAtRelease).toEqual([true, false]);
   });
 
   it('preserves the private tab when its document changes during Continue', async () => {

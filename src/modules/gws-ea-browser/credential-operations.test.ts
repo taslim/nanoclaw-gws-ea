@@ -1107,6 +1107,7 @@ describe("the principal's release of an attempt the host cannot settle", () => {
       connection: async () => {
         throw new Error('A release never launches Chrome');
       },
+      discardPage: async () => undefined,
       closeJob: async (jobId: string) => {
         closed.push(jobId);
       },

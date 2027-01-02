@@ -268,6 +268,11 @@ external-email agent interprets in a per-claim system session and the host holds
 and fills. A code sent to the principal reaches browser in main's message and
 is typed as ordinary text. The host alone reads, generates, saves and fills
 credentials; agents see opaque handles and outcomes only.
+While a filled secret is on a page, its submissions, navigations and WebSockets
+stay on the login's domain. That hold ends only when the host has seen the page's
+fields clear or the page closed; a page that will not close takes its Chrome with it.
+The WebSocket limit lasts until shortly after the page's next document loads. What a
+cross-site frame has queued can still leave as that frame unloads.
 
 Each assistant keeps its built-in store at `browser/logins.db` under its instance
 root, outside NanoClaw update snapshots and container mounts. Only passwords are
@@ -303,7 +308,10 @@ way to a page edit or removal; once its password may have reached the site,
 the page answers `login_busy` until the attempt settles or is released. A saved
 change is ready for the next errand. Missing web setup means the principal asks
 their operator; installed web that cannot serve now means try again later.
-The persistent browser keeps every sign-in, the principal's included.
+The persistent browser keeps every sign-in, the principal's included: Chrome is
+started as if restoring a session, so cookies without an expiry survive its idle
+stops, while its session files are deleted first and any page present at startup
+fails the launch.
 
 The key is read fresh at each use and never cached or automatically replaced
 while saved or pending passwords remain. Missing, different or unavailable keys

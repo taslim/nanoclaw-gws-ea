@@ -676,7 +676,9 @@ unsettled attempt keeps its generated password until confirmed, rejected or
 released. Releasing it discards that password and preserves the previous saved
 login; if the site took it, the assistant can reset it through its own email.
 The persistent browser profile keeps every sign-in, including the principal's
-accounts.
+accounts and sites that keep a sign-in only until the browser closes. Chrome
+stops when idle and starts again without its old tabs. Removing a saved login
+does not sign the browser out of that site.
 
 Main sends the principal their private `https://<assistant-host>/logins` link
 when a login is missing or they ask. Cloudflare Access admits the principal and
@@ -721,7 +723,13 @@ in its field, and browser presses the site's own Next; a password is filled,
 submitted and cleared in one host step. While a host-filled password is on the
 page, its submission, the page's non-GET requests and its navigations must stay
 on that domain, or the host answers `origin_mismatch`; it also cancels native
-GET submissions. Sign-in hosted on another registrable domain, such as an
+GET submissions. WebSockets to other domains stay offline from the fill until two
+seconds after the page's next document. What a cross-site frame has queued on one
+can still leave as that frame unloads, because Chrome drops the frame's limit then.
+The limits end only once the host has seen the
+page's fields clear of the value. If it cannot confirm that, it closes the page, and
+quits Chrome when the page does not close; the next errand starts it again with
+its sign-ins. Sign-in hosted on another registrable domain, such as an
 identity provider's own, is refused. Sign-in does not depend on a catalog of
 website login URLs or on form markup. The host keeps the values out of agent
 observations; the intended site's JavaScript receives them.

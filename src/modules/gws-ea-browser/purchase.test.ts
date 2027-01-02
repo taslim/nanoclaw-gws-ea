@@ -168,6 +168,7 @@ describe('lean pay tool validation and Layer 0/1 mandate enforcement', () => {
       request: req,
       store,
       runtime: {
+        discardPage: async () => undefined,
         closeJob: vi.fn(async () => undefined),
         existingPageForJob: vi.fn(() => page),
         pageForErrand: vi.fn(async () => {

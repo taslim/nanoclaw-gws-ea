@@ -724,20 +724,26 @@ export function extractPanDigits(values: Iterable<string>): string[] {
   return [...digits];
 }
 
+interface PaymentSecretInput {
+  readonly pan?: string;
+  readonly lpt?: string;
+}
+
+export function paymentSecretValues(input: PaymentSecretInput): readonly string[] {
+  return [
+    ...(input.pan ? formatPanVariants(input.pan) : []),
+    ...(input.lpt && input.lpt.trim() ? [input.lpt.trim()] : []),
+  ];
+}
+
 /**
  * Registers high-entropy payment secrets (PAN + formatted variants, and/or Link Pay Token) and taints every current
  * document loader before any byte reaches Chrome. Bare 3-4 digit CVCs are deliberately excluded from global substring
  * redaction to avoid corrupting unrelated numbers; CVC exposure is prevented via document tainting, structured key-pair
  * leak checks, and isolated-world DOM clearing.
  */
-export async function registerPagePaymentSecrets(
-  page: Page,
-  input: { readonly pan?: string; readonly lpt?: string },
-): Promise<readonly string[]> {
-  const values = [
-    ...(input.pan ? formatPanVariants(input.pan) : []),
-    ...(input.lpt && input.lpt.trim() ? [input.lpt.trim()] : []),
-  ];
+export async function registerPagePaymentSecrets(page: Page, input: PaymentSecretInput): Promise<readonly string[]> {
+  const values = paymentSecretValues(input);
   const state = stateFor(page);
   const newlyActive: string[] = [];
   const newlyUnbound: string[] = [];
@@ -812,7 +818,7 @@ export async function pageFieldHoldsHostSecret(page: Page): Promise<boolean> {
       }
       // eslint-disable-next-line no-catch-all/no-catch-all -- an unreadable field may hold the value; fail closed
     } catch {
-      return true;
+      if (!frame.isDetached()) return true;
     } finally {
       await Promise.all([...elements, ...editableElements].map((element) => element.dispose().catch(() => undefined)));
     }

@@ -402,7 +402,7 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
     return {
       page: async () => page,
       assertActive: async () => undefined,
-      runtime: { closeJob: async () => page.close() },
+      runtime: { discardPage: async () => page.close() },
       job: { id: 'native-fill-job' },
       request: { id: 'native-fill-request' },
       store: { db: getDb() },

@@ -38,7 +38,12 @@ import {
   takeSignupVerification,
   validateSignInCode,
 } from './sign-in-mail.js';
-import { bindBrowserSecretFields, fillBoundBrowserSecrets, type BoundBrowserSecretFields } from './fill.js';
+import {
+  bindBrowserSecretFields,
+  BrowserFillNotStartedError,
+  fillBoundBrowserSecrets,
+  type BoundBrowserSecretFields,
+} from './fill.js';
 import { observePage, type PinnedBrowserRef } from './observe.js';
 import { pageHasSecret, pageSecretHooks } from './page-privacy.js';
 import type { BrowserExecutionContext } from './actions.js';
@@ -282,7 +287,7 @@ function fixture(current = '') {
     signal: new AbortController().signal,
     deadline: Date.now() + 90_000,
     store: new BrowserStore(),
-    runtime: { closeJob: vi.fn(async () => undefined) },
+    runtime: { discardPage: vi.fn(async () => undefined) },
     page: async () => page,
     assertActive: async () => undefined,
     wakeWaiters: async () => undefined,
@@ -400,6 +405,16 @@ it('keeps a code until a step names its field, then fills it', async () => {
   receive('Code 642981', { to: ALIAS });
   await interpret();
   expect(await executeSignInCode(f.context, {})).toEqual({ status: 'code_field_needed' });
+  expect(await executeSignInCode(f.context, finish)).toEqual({ status: 'code_filled' });
+});
+
+it('keeps the code when the page could not be held for it', async () => {
+  const f = fixture();
+  await started(f);
+  receive('Code 642981', { to: ALIAS });
+  await interpret();
+  vi.mocked(fillBoundBrowserSecrets).mockRejectedValueOnce(new BrowserFillNotStartedError());
+  await expect(executeSignInCode(f.context, finish)).rejects.toBeInstanceOf(BrowserFillNotStartedError);
   expect(await executeSignInCode(f.context, finish)).toEqual({ status: 'code_filled' });
 });
 
@@ -559,7 +574,7 @@ it('refuses insecure or foreign redirects before following them and scrubs failu
       message: 'The host could not safely open this verification link.',
     });
     expect(f.network.find((request) => request.url === redirect)?.allowed).toBe(false);
-    expect(f.context.runtime.closeJob).toHaveBeenCalledWith('job');
+    expect(f.context.runtime.discardPage).toHaveBeenCalledWith('job', f.page);
     expect(JSON.stringify(await observePage(f.page))).not.toContain('magic-bearer');
     expect(await pageHasSecret(f.page)).toBe(true);
   }

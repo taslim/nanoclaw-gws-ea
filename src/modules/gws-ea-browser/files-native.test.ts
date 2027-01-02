@@ -137,6 +137,7 @@ describe.skipIf(!chromePath)('native Chrome file transfers', { timeout: 30_000 }
       runtime: {
         pageForJob: (jobId) => windows.pageForJob(jobId),
         connection: async () => connection,
+        discardPage: async () => undefined,
         closeJob: (jobId) => windows.closeJob(jobId),
         withActivity: <T>(operation: () => Promise<T>): Promise<T> => operation(),
         onDisconnected(listener) {

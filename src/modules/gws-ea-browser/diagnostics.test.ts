@@ -1,21 +1,21 @@
 import { EventEmitter } from 'node:events';
 
-import type { Page, Request } from 'playwright-core';
+import type { Browser, Page, Request } from 'playwright-core';
 import { expect, it } from 'vitest';
 
 import {
   BrowserDiagnosticAttempt,
   beginBrowserDiagnosticAction,
   captureBrowserDiagnosticRefusal,
+  recordBrowserStart,
 } from './diagnostics.js';
 import { registerPageSecret } from './page-privacy.js';
 
 function pageFixture() {
   const events = new EventEmitter();
-  const page = Object.assign(events, {
-    context: () => ({ browser: () => ({ version: () => '155.0.0.0' }) }),
-  }) as unknown as Page;
-  return { events, page };
+  const browser = { version: () => '155.0.0.0' } as unknown as Browser;
+  const page = Object.assign(events, { context: () => ({ browser: () => browser }) }) as unknown as Page;
+  return { events, page, browser };
 }
 function attempt(requestId = 'request-1') {
   return new BrowserDiagnosticAttempt({ jobId: 'job-1', requestId, action: 'browser', actionIndex: 0 });
@@ -77,6 +77,26 @@ it('distinguishes received HTTP, explicit host refusal, DNS/TLS failure and runt
   const redacted = privateHost.finish();
   expect(redacted.events).toContainEqual(expect.objectContaining({ source: 'http_response', status: 403 }));
   expect(JSON.stringify(redacted).toLowerCase()).not.toContain('fixture');
+});
+
+it('tells a request the host refused from a network failure, and says when Chrome started', () => {
+  const { events, page, browser } = pageFixture();
+  const before = new Date().toISOString();
+  recordBrowserStart(browser);
+  const capture = attempt();
+  capture.observe(page);
+  for (const error of ['net::ERR_BLOCKED_BY_CLIENT', 'net::ERR_SOMETHING_NEW']) {
+    const failed = request(error);
+    events.emit('request', failed);
+    events.emit('requestfailed', failed);
+  }
+  const result = capture.finish();
+  expect(result.events).toMatchObject([
+    { source: 'transport_failure', category: 'refused_by_host' },
+    { source: 'transport_failure', category: 'unknown' },
+  ]);
+  const startedAt = result.runtime.chrome_started_at ?? '';
+  expect(startedAt >= before && startedAt <= new Date().toISOString()).toBe(true);
 });
 
 it('discards late responses, transport failures and captured refusals from a prior attempt on the same page', () => {

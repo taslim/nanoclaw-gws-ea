@@ -11,8 +11,6 @@ import * as chrome from './chrome.js';
 import * as connection from './connection.js';
 import { browserPaths, ensureBrowserPaths, legacyBrowserPaths, profileBrowserPaths } from './paths.js';
 import { CHROME_IDLE_GRACE_MS, BrowserRuntime, GuestContextLostError } from './runtime.js';
-import { onLoginRevoked } from './login-store.js';
-import { testLoginStore } from './testing/login-store.js';
 
 let root: string;
 let file: string;
@@ -55,14 +53,24 @@ function setupOwnedChrome() {
       owned.child.emit('exit', 0, null);
       events.emit('disconnected');
     });
+    const contextIds = ['default'];
     return {
       child: owned.child,
       debuggerPort: owned.debuggerPort,
-      browser: Object.assign(events, { isConnected: () => connected, version: () => 'fixture' }),
+      session: { send: async () => ({ browserContextIds: [...contextIds] }) },
+      browser: Object.assign(events, {
+        isConnected: () => connected,
+        version: () => 'fixture',
+        newContext: async () => {
+          contextIds.push(`guest-${contextIds.length}`);
+          return { close: async () => undefined, addInitScript: async () => undefined };
+        },
+      }),
       close,
     } as unknown as connection.ChromeConnection;
   });
   vi.spyOn(connection, 'verifyChromePolicy').mockResolvedValue();
+  vi.spyOn(connection, 'applyChromeContextPolicy').mockResolvedValue();
   const createPage = vi.spyOn(connection, 'createBackgroundPage').mockImplementation(async () => {
     const pageEvents = new EventEmitter();
     let closed = false;
@@ -1281,7 +1289,119 @@ describe('BrowserRuntime page lookup and stop disconnect notifications', () => {
     }
   });
 
-  it('defaults idle grace to 15 minutes, closes guest contexts immediately while keeping Chrome warm, and tears down idle Chrome on saved-login removal', async () => {
+  it('ends only the Chrome whose page will not close, and lets the next errand start a new one', async () => {
+    const { spawn, browsers, createPage } = setupOwnedChrome();
+    keptJobs = new Set(['stuck', 'other', 'next']);
+    const other = await runtime.pageForErrand('other', 'assistant');
+    let stopped = false;
+    createPage.mockImplementation(
+      async (attached) =>
+        Object.assign(new EventEmitter(), {
+          isClosed: () => false,
+          close: async () => {
+            throw new Error('No answer from this page');
+          },
+          context: () => ({ browser: () => attached.browser }),
+        }) as unknown as Page,
+    );
+    const page = await runtime.pageForErrand('stuck', 'principal');
+    browsers[1].once('disconnected', () => {
+      stopped = true;
+    });
+    await runtime.discardPage('stuck', page);
+    expect(stopped).toBe(true);
+    expect(runtime.state().profiles).toMatchObject({
+      principal: { state: 'stopped' },
+      assistant: { state: 'running' },
+    });
+    expect(other.isClosed()).toBe(false);
+    await runtime.pageForErrand('next', 'principal');
+    expect(spawn).toHaveBeenCalledTimes(3);
+  });
+
+  it('ends Chrome when the errand view never lets go of the page', async () => {
+    const { browsers, createPage } = setupOwnedChrome();
+    createPage.mockImplementation(
+      async (attached) =>
+        Object.assign(new EventEmitter(), {
+          isClosed: () => false,
+          close: async () => undefined,
+          context: () => ({ browser: () => attached.browser }),
+        }) as unknown as Page,
+    );
+    const page = await runtime.pageForErrand('job-1', 'principal');
+    runtime.setErrandPageHooks({ onDetach: () => new Promise(() => undefined) });
+    const ended = vi.fn();
+    browsers[0].once('disconnected', ended);
+    vi.useFakeTimers();
+    try {
+      const discarding = runtime.discardPage('job-1', page);
+      await vi.advanceTimersByTimeAsync(7_500);
+      await discarding;
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(ended).toHaveBeenCalledOnce();
+  });
+
+  it('leaves the new page alone when an old close finishes after its Chrome was replaced', async () => {
+    setupOwnedChrome();
+    const stuck = await runtime.pageForErrand('job-1', 'principal');
+    const attached = await vi.mocked(connection.connectChrome).mock.results[0]?.value;
+    Object.assign(stuck, { context: () => ({ browser: () => attached.browser }) });
+    let letGo!: () => void;
+    runtime.setErrandPageHooks({ onDetach: () => new Promise((resolve) => (letGo = resolve)) });
+    const closing = runtime.closeJob('job-1');
+    await vi.waitFor(() => expect(letGo).toBeTypeOf('function'));
+    await attached.close();
+    const replacement = await runtime.pageForErrand('job-1', 'principal');
+    expect(replacement).not.toBe(stuck);
+    letGo();
+    await closing;
+    expect(replacement.isClosed()).toBe(false);
+    expect(runtime.existingPageForJob('job-1')).toBe(replacement);
+    runtime.setErrandPageHooks({});
+  });
+
+  it('clears a guest whose Chrome ended while the errand view was letting go', async () => {
+    keptJobs.add('errand-g');
+    const { browsers } = setupOwnedChrome();
+    await runtime.pageForErrand('errand-g', 'guest');
+    runtime.setErrandPageHooks({
+      onDetach: async () => {
+        browsers[0].emit('disconnected');
+        await runtime.releaseUnusedPages();
+      },
+    });
+    await runtime.closeJob('errand-g');
+    runtime.setErrandPageHooks({});
+    expect(runtime.isGuestPageLost('errand-g')).toBe(false);
+    await expect(runtime.pageForErrand('errand-g', 'guest')).resolves.toBeDefined();
+  });
+
+  it('leaves the errand its other pages when the one to discard is already gone', async () => {
+    setupOwnedChrome();
+    const gone = await runtime.pageForErrand('job-1', 'principal');
+    await gone.close();
+    const current = await runtime.pageForErrand('job-1', 'principal');
+    expect(current).not.toBe(gone);
+    await runtime.discardPage('job-1', gone);
+    expect(current.isClosed()).toBe(false);
+  });
+
+  it('refuses to call a page discarded when its Chrome cannot be stopped', async () => {
+    setupOwnedChrome();
+    const page = await runtime.pageForErrand('job-1', 'principal');
+    const attached = await vi.mocked(connection.connectChrome).mock.results[0]?.value;
+    Object.assign(page, {
+      close: async () => undefined,
+      context: () => ({ browser: () => attached.browser }),
+    });
+    vi.spyOn(attached, 'close').mockRejectedValueOnce(new Error('Chrome process did not stop'));
+    await expect(runtime.discardPage('job-1', page)).rejects.toThrow('Chrome process did not stop');
+  });
+
+  it('defaults idle grace to 15 minutes, closes guest contexts immediately while keeping Chrome warm, then stops it', async () => {
     expect(CHROME_IDLE_GRACE_MS).toBe(15 * 60_000);
     const shortRuntime = new BrowserRuntime(
       file,
@@ -1291,7 +1411,7 @@ describe('BrowserRuntime page lookup and stop disconnect notifications', () => {
       80,
     );
     const { spawn } = setupOwnedChrome();
-    const stopSpy = vi.spyOn(chrome, 'stopChrome').mockResolvedValue();
+    vi.spyOn(chrome, 'stopChrome').mockResolvedValue();
     try {
       // Launch principal Chrome for job-1, then close job-1; Chrome stays warm during grace window.
       await shortRuntime.pageForErrand('job-1', 'principal');
@@ -1306,29 +1426,6 @@ describe('BrowserRuntime page lookup and stop disconnect notifications', () => {
       await shortRuntime.closeJob('job-2');
       expect(shortRuntime.state().profiles.principal.state).toBe('running');
 
-      // Removing a saved login notifies onLoginRevoked and tears down idle Chrome immediately without waiting.
-      const detach = onLoginRevoked(() => shortRuntime.stopIdleChrome());
-      try {
-        const { store } = testLoginStore(path.join(root, 'vault'));
-        const created = await store.create({
-          title: 'Example',
-          site: 'https://example.test',
-          username: 'pat@example.test',
-          password: 'example-secret-password',
-        });
-        await store.remove(created.id, created.version);
-        expect(shortRuntime.state().profiles.principal.state).toBe('stopped');
-        expect(stopSpy).not.toHaveBeenCalled();
-      } finally {
-        detach();
-      }
-
-      // After a fresh launch and close without revocation, the injected idleGraceMs timer stops Chrome cleanly.
-      keptJobs.add('job-3');
-      await shortRuntime.pageForErrand('job-3', 'principal');
-      expect(spawn).toHaveBeenCalledTimes(2);
-      await shortRuntime.closeJob('job-3');
-      expect(shortRuntime.state().profiles.principal.state).toBe('running');
       await vi.waitFor(() => {
         expect(shortRuntime.state().profiles.principal.state).toBe('stopped');
       });

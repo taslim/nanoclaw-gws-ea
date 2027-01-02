@@ -2,7 +2,12 @@ import { randomUUID } from 'node:crypto';
 import type { HeldRequest } from './document-gate.js';
 
 export interface SubmissionHoldGuard {
-  holdSubmissions(authority: string, onSite?: SubmissionSite): void;
+  /**
+   * Refuses submissions at once. With `onSite` it also limits the page's WebSockets, so no value may reach the page
+   * before this resolves; if it rejects, nothing is held. Bind the fields to fill first: the limit is kept for the
+   * document this was called on, so a value put into a later one could outlive it.
+   */
+  holdSubmissions(authority: string, onSite?: SubmissionSite): Promise<void>;
   allowSubmissions(authority: string): void;
 }
 
@@ -12,6 +17,8 @@ export interface SubmissionSite {
   readonly site?: string;
   /** Set of allowed registrable domains for payment processor tokenization / LPT exchange. */
   readonly sites?: ReadonlySet<string>;
+  /** Where WebSockets may go when that is wider than the values may. */
+  readonly socketSites?: ReadonlySet<string>;
   /** The values the host filled: a request carrying one outside allowed sites (or in URL/headers) is refused. */
   readonly values: readonly string[];
   /** Optional 3-4 digit CVC guarded via structured key-value context rather than bare substring matching. */
@@ -86,10 +93,12 @@ function carriesHoldSecret(read: readonly string[], hold: PlacedHold): boolean {
   return cvcPattern ? read.some((text) => cvcPattern.test(text)) : false;
 }
 
-function isAllowedSite(onSite: SubmissionSite, site: string | undefined): boolean {
-  if (!site) return false;
-  if (onSite.sites) return onSite.sites.has(site);
-  return site === onSite.site;
+export function allowedSitesOf(onSite: SubmissionSite): ReadonlySet<string> {
+  return onSite.sites ?? new Set(onSite.site === undefined ? [] : [onSite.site]);
+}
+
+export function isAllowedSite(onSite: SubmissionSite, site: string | undefined): boolean {
+  return site !== undefined && site !== '' && allowedSitesOf(onSite).has(site);
 }
 
 /** Extracts header names, values, and `name: value` pairs so header-name leaks and structured CVC headers are inspected. */
@@ -108,16 +117,17 @@ export function carriesSecret(url: URL, values: readonly string[]): boolean {
 
 /**
  * Holds `guard`'s page to `site` from before `values` reach it until the returned release: no document but a GET
- * leaves the site and no request carries a value to another site, whatever any other hold allows meanwhile.
+ * leaves the site, no request carries a value to another site and no WebSocket reaches one, whatever any other hold
+ * allows meanwhile.
  */
-export function holdOnSite(
+export async function holdOnSite(
   guard: SubmissionHoldGuard,
   site: string,
   values: readonly string[],
   departed?: () => void,
-): () => void {
+): Promise<() => void> {
   const authority = `on-site:${randomUUID()}`;
-  guard.holdSubmissions(authority, { site, values, ...(departed ? { departed } : {}) });
+  await guard.holdSubmissions(authority, { site, values, ...(departed ? { departed } : {}) });
   return () => guard.allowSubmissions(authority);
 }
 
@@ -126,15 +136,17 @@ export function holdOnSite(
  * non-GET bodies to `allowedSites`, are refused unconditionally in any URL or header (even to allowed sites), and
  * secret-free merchant form submissions outside `allowedSites` remain allowed when their full body is verified clean.
  */
-export function holdOnPaymentDestinations(
+export async function holdOnPaymentDestinations(
   guard: SubmissionHoldGuard,
   allowedSites: ReadonlySet<string>,
   values: readonly string[],
-  options: { readonly cvcValue?: string; readonly departed?: () => void } = {},
-): () => void {
+  options: { readonly checkoutSite: string; readonly cvcValue?: string; readonly departed?: () => void },
+): Promise<() => void> {
   const authority = `payment-dest:${randomUUID()}`;
-  guard.holdSubmissions(authority, {
+  await guard.holdSubmissions(authority, {
     sites: allowedSites,
+    // A checkout can place its order over its own socket, and Chrome cannot tell which message carries a value.
+    socketSites: new Set([...allowedSites, options.checkoutSite]),
     values,
     allowSecretFreeDocuments: true,
     ...(options.cvcValue ? { cvcValue: options.cvcValue } : {}),
@@ -159,24 +171,18 @@ export function createPlacedHold(onSite: SubmissionSite): PlacedHold {
   };
 }
 
-/** A document leaves by carrying secrets in URL/headers, or (for credential holds) being sent off-site as non-GET. */
+/** A document leaves by carrying a filled value in its address or headers, or by being sent off site as anything but a GET. */
 export function holdRefusesDocument(
   hold: PlacedHold | undefined,
   document: HeldRequest,
   site: string | undefined,
   read?: () => readonly string[],
 ): boolean {
-  if (!hold) return true;
-  if (hold.onSite.sites) {
-    if (carriesHoldSecret(urlAndHeaderTexts(document), hold)) return true;
-    if (document.method.toUpperCase() === 'GET') return false;
-    if (isAllowedSite(hold.onSite, site)) return false;
-    if (!hold.onSite.allowSecretFreeDocuments) return true;
-    if (document.body === undefined) return true;
-    const allTexts = read ? read() : readTexts([document.url, document.body, ...headerTexts(document.headers)]);
-    return carriesHoldSecret(allTexts, hold);
-  }
-  return document.method.toUpperCase() !== 'GET' && !isAllowedSite(hold.onSite, site);
+  if (!hold || carriesHoldSecret(urlAndHeaderTexts(document), hold)) return true;
+  if (document.method.toUpperCase() === 'GET' || isAllowedSite(hold.onSite, site)) return false;
+  if (!hold.onSite.allowSecretFreeDocuments || document.body === undefined) return true;
+  const allTexts = read ? read() : readTexts([document.url, document.body, ...headerTexts(document.headers)]);
+  return carriesHoldSecret(allTexts, hold);
 }
 
 /** Any other request leaves only by carrying a filled value outside allowed sites, in URL/headers, or unreadable body. */

@@ -6,7 +6,8 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
+import { readdirSync } from 'node:fs';
 import { execFile, type ChildProcess } from 'node:child_process';
 import { promisify } from 'node:util';
 
@@ -32,7 +33,7 @@ import * as chrome from './chrome.js';
 import * as connection from './connection.js';
 import * as proxy from './proxy.js';
 import { ErrandTabManager } from './windows.js';
-import { browserPaths, ensureBrowserPaths } from './paths.js';
+import { browserPaths, ensureBrowserPaths, profileBrowserPaths } from './paths.js';
 
 let root: string;
 let runtime: BrowserRuntime;
@@ -689,7 +690,7 @@ describe('optional host browser lifecycle', () => {
     30_000,
   );
   it.skipIf(!process.env.GWS_EA_BROWSER_TEST_CHROME)(
-    'starts under the service PATH, isolates job pages, and preserves persistent sign-in cookies across restart',
+    'starts under the service PATH and isolates job pages',
     async () => {
       vi.stubEnv('PATH', '/usr/local/bin:/usr/bin:/bin');
       await ensureBrowserPaths(browserPaths(file));
@@ -705,8 +706,14 @@ describe('optional host browser lifecycle', () => {
       expect(firstPage.isClosed()).toBe(true);
       expect(await secondPage.evaluate('21 * 2')).toBe(42);
       expect(await runtime.pageForJob('second')).toBe(secondPage);
-
-      const first = await runtime.connection();
+    },
+    30_000,
+  );
+  it.skipIf(!process.env.GWS_EA_BROWSER_TEST_CHROME).each(['principal', 'assistant'] as const)(
+    'keeps the %s sign-in cookies but no tabs across a restart',
+    async (profile) => {
+      await ensureBrowserPaths(browserPaths(file));
+      const first = await runtime.connection(profile);
       await first.context.addCookies([
         {
           name: 'fixture-session',
@@ -716,16 +723,38 @@ describe('optional host browser lifecycle', () => {
           secure: true,
           httpOnly: true,
         },
+        { name: 'until-closed', value: 'session-only', url: 'https://fixture.example', secure: true, httpOnly: true },
       ]);
       await runtime.stop();
       expect(first.child.exitCode !== null || first.child.signalCode !== null).toBe(true);
-      const second = await runtime.connection();
+      const second = await runtime.connection(profile);
       expect(second.child.pid).not.toBe(first.child.pid);
       expect(await second.context.cookies('https://fixture.example')).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ name: 'fixture-session', value: 'saved-sign-in', secure: true, httpOnly: true }),
+          // Elsewhere Chrome drops these as soon as its last window closes, restart or not.
+          ...(process.platform === 'darwin'
+            ? [expect.objectContaining({ name: 'until-closed', value: 'session-only', expires: -1 })]
+            : []),
         ]),
       );
+      expect(second.context.pages()).toEqual([]);
+    },
+    30_000,
+  );
+  it.skipIf(!process.env.GWS_EA_BROWSER_TEST_CHROME)(
+    'starts with no page after a Chrome that was killed with one open',
+    async () => {
+      await ensureBrowserPaths(browserPaths(file));
+      const first = await runtime.connection('assistant');
+      const page = await runtime.pageForErrand('open-when-killed', 'assistant');
+      await page.goto('data:text/html,<title>Open tab</title>');
+      const sessions = path.join(profileBrowserPaths(file, 'assistant').profileDir, 'Default', 'Sessions');
+      await vi.waitFor(() => expect(readdirSync(sessions).length).toBeGreaterThan(0), { timeout: 10_000 });
+      first.child.kill('SIGKILL');
+      await once(first.child, 'exit');
+      const second = await runtime.connection('assistant');
+      expect(second.context.pages()).toEqual([]);
     },
     30_000,
   );

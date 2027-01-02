@@ -12,7 +12,10 @@ interface BrowserContext {
   readonly signal: AbortSignal;
   readonly deadline: number;
   readonly store: BrowserStore;
-  readonly runtime: Pick<BrowserRuntime, 'pageForJob' | 'connection' | 'closeJob' | 'onDisconnected' | 'withActivity'> &
+  readonly runtime: Pick<
+    BrowserRuntime,
+    'pageForJob' | 'connection' | 'closeJob' | 'discardPage' | 'onDisconnected' | 'withActivity'
+  > &
     Partial<
       Pick<
         BrowserRuntime,

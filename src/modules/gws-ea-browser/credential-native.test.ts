@@ -513,7 +513,7 @@ describe.skipIf(!chromePath)('native authorized signup and password change', { t
     return {
       page: async () => page,
       assertActive: async () => undefined,
-      runtime: { closeJob: async () => page.close() },
+      runtime: { discardPage: async () => page.close() },
       job: { id: JOB },
       request: { id: 'native-credential-request' },
       store: { db: getDb() },
@@ -1004,13 +1004,48 @@ describe.skipIf(!chromePath)('native authorized signup and password change', { t
     }, 30_000);
   });
 
+  it('records a signup as never sent when the page cannot be limited to its site', async () => {
+    await page.goto(`${SITE}/native-signup`);
+    const guard = await ensureLeanNavigationGuard(page);
+    vi.spyOn(guard, 'holdSubmissions').mockRejectedValue(new Error('A frame of this page cannot be limited'));
+    const authority = await signupAuthority();
+    expect(
+      await executeCredentialForm(context(), { authority: authority.id, ...(await refs(SIGNUP)) }, { attempts }),
+    ).toEqual({ status: 'refused', reason: 'form_changed' });
+    expect(await attempts.get(authority.id)).toMatchObject({ phase: 'rejected' });
+    expect(await page.locator('input[name=password]').inputValue()).toBe('');
+  });
+
+  it('keeps a signup held to its site while the page still has the password and will not close', async () => {
+    await page.goto(`${SITE}/native-signup`);
+    const authority = await signupAuthority();
+    const names = await refs(SIGNUP);
+    // The page keeps putting the value back into a copy of the field.
+    await page.evaluate(`(() => {
+      const copy = document.createElement('input');
+      document.body.append(copy);
+      let held = '';
+      document.querySelector('input[name=password]').addEventListener('input', ({ target }) => { held ||= target.value; });
+      document.querySelector('form').addEventListener('submit', (event) => event.preventDefault());
+      const { port1, port2 } = new MessageChannel();
+      port1.onmessage = () => { copy.value = held; port2.postMessage(0); };
+      port2.postMessage(0);
+    })()`);
+    const stuck = context();
+    vi.spyOn(stuck.runtime, 'discardPage').mockRejectedValue(new Error('Chrome did not stop'));
+    remaining = 1_900;
+    await executeCredentialForm(stuck, { authority: authority.id, ...names }, { attempts });
+    expect(stuck.runtime.discardPage).toHaveBeenCalledOnce();
+    expect((await ensureLeanNavigationGuard(page)).hasSubmissionHold()).toBe(true);
+  }, 30_000);
+
   it('releases only its own uninserted hold whether or not another authority is held', async () => {
     for (const [index, otherHeld] of [false, true].entries()) {
       if (index > 0) await freshPage();
       posts.length = 0;
       await page.goto(`${SITE}/native-signup`);
       const guard = await ensureLeanNavigationGuard(page);
-      if (otherHeld) guard.holdSubmissions('other-authority');
+      if (otherHeld) await guard.holdSubmissions('other-authority');
       const authority = await signupAuthority();
       let changed = false;
       const active = context();

@@ -36,7 +36,7 @@ import {
 import { SiteLeaseStore } from './leases.js';
 import { ensureLeanNavigationGuard, registrableSite } from './navigation-guard.js';
 import { writeBrowserNotice } from './notices.js';
-import { pageMayShowSecret, redactPageText, registerPagePaymentSecrets } from './page-privacy.js';
+import { pageMayShowSecret, paymentSecretValues, redactPageText, registerPagePaymentSecrets } from './page-privacy.js';
 import { bounded } from './page-targets.js';
 import {
   isInFlightPaymentIntentState,
@@ -93,6 +93,7 @@ import {
   type ResolvedPaymentAuthorizationTerms,
 } from './payment-types.js';
 import type { BrowserQueue } from './queue.js';
+import { discardSecretPage } from './fill.js';
 import { holdOnPaymentDestinations } from './submission-hold.js';
 import { attachModalController } from './vendor/modal-state.js';
 import { settleAfterAction } from './vendor/settling.js';
@@ -780,19 +781,20 @@ export async function revokeIntentInProvider(
 
 export async function cleanErrandPaymentDom(
   errandId: string,
-  runtime?: Pick<BrowserExecutionContext['runtime'], 'existingPageForJob' | 'existingPagesForErrand' | 'closeJob'>,
+  runtime?: Pick<BrowserExecutionContext['runtime'], 'existingPageForJob' | 'existingPagesForErrand' | 'discardPage'>,
 ): Promise<boolean> {
   const activeRuntime = runtime ?? orchestratorQueue?.()?.runtime;
-  const pages = activeRuntime?.existingPagesForErrand
+  if (!activeRuntime) return true;
+  const pages = activeRuntime.existingPagesForErrand
     ? activeRuntime.existingPagesForErrand(errandId)
     : (() => {
-        const single = activeRuntime?.existingPageForJob?.(errandId);
+        const single = activeRuntime.existingPageForJob?.(errandId);
         return single ? [single] : [];
       })();
   let allClean = true;
   for (const page of pages) {
     if (page.isClosed()) continue;
-    const ok = await cleanErrandPaymentDomOnPage(page, () => activeRuntime?.closeJob?.(errandId) ?? Promise.resolve());
+    const ok = await cleanErrandPaymentDomOnPage(page, () => discardSecretPage(activeRuntime, errandId, page));
     if (!ok) allClean = false;
   }
   return allClean;
@@ -1522,16 +1524,19 @@ export async function executeProviderPaymentCommit(
   const approvedFacts = parseStoredPaymentFacts(intent.facts_json);
   const lapsed = (): Record<string, unknown> => ({ status: 'checkout_lapsed', repeat_safe: true });
 
+  const finishAbort = async (moved: PaymentIntentRow | undefined): Promise<void> => {
+    if (moved?.state === 'revoking') await revokeIntentInProvider(db, moved, { queue: orchestratorQueue?.() });
+    else if (moved) await editOrWithdrawStatusCard(moved, 'Payment cancelled.');
+    await releaseUnheldAndWake(db, context.job.id, `payment-abort-${intent.id}`, context);
+  };
+
   const abortPreCommit = async (
     expectedStates: readonly PaymentIntentRow['state'][],
     reason: string,
     outcome: Record<string, unknown>,
     abortOptions: { readonly externalRequestId?: string; readonly forceRevoking?: boolean } = {},
   ): Promise<Record<string, unknown>> => {
-    const moved = await intentStore.abortToRevokingOrAborted(intent.id, expectedStates, reason, abortOptions);
-    if (moved?.state === 'revoking') await revokeIntentInProvider(db, moved, { queue: orchestratorQueue?.() });
-    else if (moved) await editOrWithdrawStatusCard(moved, 'Payment cancelled.');
-    await releaseUnheldAndWake(db, context.job.id, `payment-abort-${intent.id}`, context);
+    await finishAbort(await intentStore.abortToRevokingOrAborted(intent.id, expectedStates, reason, abortOptions));
     return outcome;
   };
 
@@ -1571,7 +1576,7 @@ export async function executeProviderPaymentCommit(
         page,
         activeSurface,
         registeredSecrets,
-        () => context.runtime.closeJob(context.job.id),
+        () => discardSecretPage(context.runtime, context.job.id, page),
         {
           ...(activeSurface.kind === 'card_form' ? { writtenFields, preExistingCvcNodes, checkoutFrameLoaders } : {}),
           ...(activeCvc && cvcId !== undefined && writtenFields.has(cvcId) ? { cvcValue: activeCvc } : {}),
@@ -1592,20 +1597,19 @@ export async function executeProviderPaymentCommit(
     return ok;
   };
 
-  const notPlaced = async (reason: string, stop?: Record<string, unknown>): Promise<Record<string, unknown>> => {
-    const cleared = await clearActiveSecrets(true);
+  // Recorded before the page is cleared or closed: either can stop its Chrome, and recovery reads an attempt still
+  // `committing` as one that may have charged.
+  const notPlaced = async (reason: string): Promise<Record<string, unknown>> => {
+    const moved = await intentStore.abortToRevokingOrAborted(intent.id, ['committing'], reason);
     if (watchClaimed) {
       await settleWatchClaim(db, approvedFacts.watchId, intent.id, 'available');
       watchClaimed = false;
     }
     settled = true;
-    return abortPreCommit(
-      ['committing'],
-      reason,
-      stop
-        ? { ...stop, repeat_safe: cleared && stop.repeat_safe === true }
-        : { status: 'not_placed', reason, attempt_id: intent.id, repeat_safe: false },
-    );
+    if (reason === 'focus_hijacked') await discardSecretPage(context.runtime, context.job.id, page);
+    await clearActiveSecrets(true);
+    await finishAbort(moved);
+    return { status: 'not_placed', reason, attempt_id: intent.id, repeat_safe: false };
   };
 
   const settleUnconfirmed = async (status?: 'merchant_reported_paid'): Promise<Record<string, unknown>> => {
@@ -1772,8 +1776,11 @@ export async function executeProviderPaymentCommit(
           if (!retry.ok || retry.credential.kind !== 'steering_token') break;
           credential = retry.credential;
         }
-        registeredSecrets = await registerPagePaymentSecrets(page, { lpt: credential.token });
-        releaseHold = holdOnPaymentDestinations(guard, STRIPE_LPT_SITES, registeredSecrets);
+        const lpt = { lpt: credential.token };
+        releaseHold = await holdOnPaymentDestinations(guard, STRIPE_LPT_SITES, paymentSecretValues(lpt), {
+          checkoutSite: approvedFacts.site,
+        });
+        registeredSecrets = await registerPagePaymentSecrets(page, lpt);
         let cleared = false;
         try {
           await assertIssuingActive();
@@ -1828,6 +1835,20 @@ export async function executeProviderPaymentCommit(
     const baseline = await readPaymentBaseline(page, approvedFacts);
     const { confirmations: beforeConfirmations, progress: beforePayment } = baseline;
 
+    // Held before the commit is claimed: a wait cut short here leaves an attempt that placed nothing.
+    if (credential.kind === 'card' && activeSurface.kind === 'card_form') {
+      const card = { pan: credential.pan };
+      releaseHold = await holdOnPaymentDestinations(
+        guard,
+        new Set(activeSurface.allowedDestinationSites),
+        paymentSecretValues(card),
+        { checkoutSite: approvedFacts.site, cvcValue: credential.cvc },
+      );
+      registeredSecrets = await registerPagePaymentSecrets(page, card);
+      activeCvc = credential.cvc;
+      await context.assertActive();
+    }
+
     await db.transaction(async () => {
       if (
         (await hasPaymentRejection(db, issuing)) ||
@@ -1857,14 +1878,6 @@ export async function executeProviderPaymentCommit(
     if (credential.kind === 'card') {
       if (activeSurface.kind !== 'card_form') return await notPlaced('surface_changed');
       for (const site of activeSurface.allowedDestinationSites) allowedPressSites.add(site);
-      registeredSecrets = await registerPagePaymentSecrets(page, { pan: credential.pan });
-      activeCvc = credential.cvc;
-      releaseHold = holdOnPaymentDestinations(
-        guard,
-        new Set(activeSurface.allowedDestinationSites),
-        registeredSecrets,
-        { cvcValue: credential.cvc },
-      );
       preExistingCvcNodes = [];
       checkoutFrameLoaders = new Map();
       const fillResult = await fillNativePaymentGroup(page, activeSurface, credential, context.assertActive, {
@@ -1872,10 +1885,8 @@ export async function executeProviderPaymentCommit(
         preExistingCvcNodes,
         checkoutFrameLoaders,
       });
-      if (fillResult !== 'filled') {
-        if (fillResult === 'focus_hijacked') await context.runtime.closeJob(context.job.id);
+      if (fillResult !== 'filled')
         return await notPlaced(fillResult === 'focus_hijacked' ? 'focus_hijacked' : 'fill_failed');
-      }
     } else if (credential.kind === 'steering_token') {
       for (const site of STRIPE_LPT_SITES) allowedPressSites.add(site);
     }
@@ -2076,13 +2087,13 @@ export async function executeProviderPaymentCommit(
     settled = true;
     return await settleUnconfirmed(result.kind === 'merchant_reported_paid' ? result.kind : undefined);
   } catch (error) {
+    if (!settled && beginCommitted && !pressAttempted)
+      return await notPlaced(error instanceof PaymentCommitAbortError ? error.reason : 'pre_press_error');
     await clearActiveSecrets(true);
-    if (!settled && beginCommitted && pressAttempted) {
+    if (!settled && beginCommitted) {
       settled = true;
       return await settleUnconfirmed();
     }
-    if (!settled && beginCommitted)
-      return await notPlaced(error instanceof PaymentCommitAbortError ? error.reason : 'pre_press_error');
     if (!beginCommitted && error instanceof PaymentCommitAbortError) {
       if (error.reason === 'expired')
         return await abortPreCommit(['issuing', 'approved_ready'], 'expired', {
