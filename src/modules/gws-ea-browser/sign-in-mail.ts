@@ -24,8 +24,10 @@ import {
   fillBoundBrowserSecrets,
   resolveErrandIdentityContext,
   withCredentialPageGuard,
+  BrowserFillNotStartedError,
   BrowserOriginMismatchError,
   type BrowserSecretFillResult,
+  discardSecretPage,
 } from './fill.js';
 import { registrableDomain } from './login-store.js';
 import { ensureLeanNavigationGuard, ErrandSiteBusyError } from './navigation-guard.js';
@@ -363,6 +365,7 @@ async function openBearerLink<T>(
     for (const value of secrets) await bindPageSecretDocuments(page, value);
   };
   let sanitized = false;
+  let discarded = false;
   let sanitizing = false;
   let blockedOffSite = false;
   const documents = new Set<Promise<void>>();
@@ -421,11 +424,11 @@ async function openBearerLink<T>(
     );
     return landed;
   } catch (_error) {
-    await context.runtime.closeJob(context.job.id).catch(() => undefined);
+    discarded = await discardSecretPage(context.runtime, context.job.id, page);
     throw forbidden(failure);
   } finally {
     page.off('framenavigated', navigation);
-    if (sanitized || page.isClosed()) for (const value of secrets) releasePageSecret(page, value);
+    if (sanitized || discarded) for (const value of secrets) releasePageSecret(page, value);
   }
 }
 
@@ -524,7 +527,7 @@ async function finishSignIn(
     try {
       filled = await fillBoundBrowserSecrets(context, binding, async () => [reply.value]);
     } catch (error) {
-      await finishMailWait(key);
+      if (!(error instanceof BrowserFillNotStartedError)) await finishMailWait(key);
       throw error;
     }
     if (filled.status === 'submitted' || filled.status === 'cleared_after_submit') {

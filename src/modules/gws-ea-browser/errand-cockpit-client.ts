@@ -14,6 +14,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   const hostEl = $('takeover-host'), pathEl = $('takeover-path');
   const statusBanner = $('takeover-status-banner'), statusBannerText = $('takeover-status-banner-text');
   const connectingLabel = $('takeover-connecting-label'), toastEl = $('takeover-toast');
+  const pressRing = $('takeover-press');
   const overlay = $('takeover-overlay'), overlayTitle = $('takeover-overlay-title');
   const overlayMessage = $('takeover-overlay-message'), overlayAction = $('takeover-overlay-action');
   const backBtns = $$('#takeover-back, [data-mobile-back]'), reloadBtns = $$('#takeover-reload, [data-mobile-reload]');
@@ -113,11 +114,13 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   const frameBufferCtx = frameBuffer.getContext('2d', { alpha: false });
 
   const TOUCH_DRAG_THRESHOLD_PX = 10;
+  const TOUCH_HOLD_MS = 300;
   const activePointers = new Map();
   let primaryPointerId;
   let primaryPointerButton = 'left';
   let panningPointerId;
   let pendingTouch = null;
+  let dragHintShown = false;
   let pinchSuppressUntilZero = false;
   let lastPanClientX = 0;
   let lastPanClientY = 0;
@@ -126,9 +129,10 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
   const isZoomed = () => zoomMode === '1' || zoomMode === '2' || (zoomMode === 'custom' && customScale > 1.02);
 
-  function showToast(message) {
+  function showToast(message, tone = 'problem') {
     if (!toastEl || !message) return;
     toastEl.textContent = message;
+    toastEl.dataset.tone = tone;
     toastEl.hidden = false;
     if (toastTimer !== undefined) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => { toastEl.hidden = true; }, 3600);
@@ -638,7 +642,8 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     canvas.width = canvas.width;
     frameBuffer.width = frameBuffer.width;
     activePointers.clear();
-    primaryPointerId = panningPointerId = undefined;
+    endPress();
+    panningPointerId = undefined;
     pendingTouch = null;
     pinchSuppressUntilZero = false;
     pinch = null;
@@ -1516,19 +1521,62 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     };
   }
 
+  function showPress(at) {
+    if (!pressRing || !stage) return;
+    const box = stage.getBoundingClientRect();
+    pressRing.style.transform = 'translate(' + (at.x - box.left) + 'px,' + (at.y - box.top) + 'px)';
+    pressRing.hidden = false;
+  }
+
+  function endPress() {
+    primaryPointerId = undefined;
+    if (pressRing) pressRing.hidden = true;
+  }
+
+  // What was aimed at, in the picture then on screen: the host refuses a press aimed at a page that has gone.
+  function aimAt(event) {
+    const coords = displayedFrameMeta && mapClientToChrome(event.clientX, event.clientY);
+    return coords && {
+      x: coords.x,
+      y: coords.y,
+      button: event.button === 2 ? 'right' : event.button === 1 ? 'middle' : 'left',
+      clickCount: event.detail >= 3 ? 3 : event.detail === 2 ? 2 : 1,
+      frameSeq: displayedFrameMeta.seq,
+      frameCapturedAtMs: displayedFrameMeta.capturedAtMs,
+    };
+  }
+
+  function startPress(pointerId, aim) {
+    if (!sendWs({ type: 'pointerdown', ...aim })) return false;
+    primaryPointerId = pointerId;
+    primaryPointerButton = aim.button;
+    return true;
+  }
+
+  // Let go in the corner when the press was taken away, so that it does not click what it was holding.
+  function releasePress(at) {
+    endPress();
+    const coords = at ? mapClientToChrome(at.x, at.y, true) : { x: 0, y: 0 };
+    if (role === 'control' && coords) {
+      sendWs({ type: 'pointerup', x: coords.x, y: coords.y, button: primaryPointerButton, clickCount: 1 });
+    }
+  }
+
+  // A finger that stays put takes hold of what is under it; one that moves off sooner is scrolling.
+  function holdTouch(touch) {
+    if (pendingTouch !== touch || touch.phase !== 'tap' || role !== 'control') return;
+    const at = activePointers.get(touch.pointerId);
+    if (!at || !startPress(touch.pointerId, touch.aim)) return;
+    pendingTouch = null;
+    showPress(at);
+  }
+
   on(canvas, 'pointerdown', (event) => {
     canvas.setPointerCapture(event.pointerId);
     activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
     if (activePointers.size >= 2) {
       pendingTouch = null;
-      if (primaryPointerId !== undefined) {
-        const pt = activePointers.get(primaryPointerId) || { x: event.clientX, y: event.clientY };
-        const coords = mapClientToChrome(pt.x, pt.y, true);
-        if (role === 'control' && coords) {
-          sendWs({ type: 'pointerup', x: coords.x, y: coords.y, button: primaryPointerButton, clickCount: 1 });
-        }
-        primaryPointerId = undefined;
-      }
+      if (primaryPointerId !== undefined) releasePress();
       pinchSuppressUntilZero = true;
       if (!pinch) startPinch();
       return;
@@ -1540,37 +1588,17 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       lastPanClientY = event.clientY;
       return;
     }
-    if (!displayedFrameMeta) return;
-    const coords = mapClientToChrome(event.clientX, event.clientY);
-    if (!coords) return;
-    const button = event.button === 2 ? 'right' : event.button === 1 ? 'middle' : 'left';
-    const clickCount = event.detail >= 3 ? 3 : event.detail === 2 ? 2 : 1;
+    const aim = aimAt(event);
+    if (!aim) return;
     if (event.pointerType === 'touch') {
-      pendingTouch = {
-        phase: 'tap',
-        pointerId: event.pointerId,
-        clientX: event.clientX,
-        clientY: event.clientY,
-        coords,
-        button,
-        clickCount,
-        frameSeq: displayedFrameMeta.seq,
-        frameCapturedAtMs: displayedFrameMeta.capturedAtMs,
-      };
+      pendingTouch = { phase: 'tap', pointerId: event.pointerId, clientX: event.clientX, clientY: event.clientY, aim };
+      setTimeout(holdTouch, TOUCH_HOLD_MS, pendingTouch);
       return;
     }
-    primaryPointerId = event.pointerId;
-    primaryPointerButton = button;
-    sendWs({
-      type: 'pointerdown',
-      x: coords.x,
-      y: coords.y,
-      button,
-      clickCount,
-      frameSeq: displayedFrameMeta.seq,
-      frameCapturedAtMs: displayedFrameMeta.capturedAtMs,
-    });
+    startPress(event.pointerId, aim);
   });
+  // A long press or a right click is the page's, not this browser's own menu.
+  on(canvas, 'contextmenu', (event) => event.preventDefault());
 
   on(canvas, 'pointermove', (event) => {
     // If both fingers landed before paint, map their previous midpoint first.
@@ -1619,17 +1647,23 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       const dx = touch.clientX - event.clientX, dy = touch.clientY - event.clientY;
       if (touch.phase === 'tap' && Math.hypot(dx, dy) < TOUCH_DRAG_THRESHOLD_PX) return;
       touch.phase = 'scroll';
+      if (!dragHintShown) {
+        dragHintShown = true;
+        showToast('To drag something, press and hold it first.', 'hint');
+      }
       touch.clientX = event.clientX;
       touch.clientY = event.clientY;
       const view = displayedView;
       if (role === 'control' && view) {
-        sendWs({ type: 'wheel', x: touch.coords.x, y: touch.coords.y,
+        sendWs({ type: 'wheel', x: touch.aim.x, y: touch.aim.y,
           deltaX: dx * view.viewW / view.drawW, deltaY: dy * view.viewH / view.drawH });
       }
       return;
     }
-    if (role !== 'control' || event.pointerType === 'touch') return;
-    const coords = mapClientToChrome(event.clientX, event.clientY);
+    const pressing = primaryPointerId === event.pointerId;
+    if (role !== 'control' || (event.pointerType === 'touch' && !pressing)) return;
+    if (pressing && event.pointerType === 'touch') showPress({ x: event.clientX, y: event.clientY });
+    const coords = mapClientToChrome(event.clientX, event.clientY, pressing);
     if (coords) sendWs({ type: 'pointermove', x: coords.x, y: coords.y });
   });
 
@@ -1655,24 +1689,12 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       pendingTouch = null;
       if (event.type === 'pointerup' && touch.phase === 'tap' && !pinchSuppressUntilZero && role === 'control' &&
           Math.hypot(touch.clientX - event.clientX, touch.clientY - event.clientY) < TOUCH_DRAG_THRESHOLD_PX) {
-        sendWs({
-          type: 'pointerdown',
-          x: touch.coords.x,
-          y: touch.coords.y,
-          button: touch.button,
-          clickCount: touch.clickCount,
-          frameSeq: touch.frameSeq,
-          frameCapturedAtMs: touch.frameCapturedAtMs,
-        });
-        sendWs({ type: 'pointerup', x: touch.coords.x, y: touch.coords.y, button: touch.button, clickCount: 1 });
+        sendWs({ type: 'pointerdown', ...touch.aim });
+        sendWs({ type: 'pointerup', x: touch.aim.x, y: touch.aim.y, button: touch.aim.button, clickCount: 1 });
       }
     }
     if (primaryPointerId === event.pointerId) {
-      primaryPointerId = undefined;
-      if (role === 'control') {
-        const coords = mapClientToChrome(event.clientX, event.clientY, true);
-        if (coords) sendWs({ type: 'pointerup', x: coords.x, y: coords.y, button: primaryPointerButton, clickCount: 1 });
-      }
+      releasePress(event.type === 'pointerup' ? { x: event.clientX, y: event.clientY } : undefined);
     }
     if (activePointers.size === 0) {
       pinchSuppressUntilZero = false;

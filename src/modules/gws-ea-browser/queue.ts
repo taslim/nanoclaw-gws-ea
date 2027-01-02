@@ -33,7 +33,14 @@ import { writeBrowserNotice } from './notices.js';
 import { browserAdmissionReady } from './group.js';
 import { BrowserDiagnosticAttempt } from './diagnostics.js';
 
-const TAKEOVER_ALLOWED_ACTIONS: ReadonlySet<string> = new Set(['watch_page']);
+/** Only these leave the page alone: setting a watch up or again reads the live page and returns what it shows. */
+const PAGELESS_WATCH_OPERATIONS: ReadonlySet<unknown> = new Set(['list', 'cancel']);
+
+function needsPage(request: BrowserRequest): boolean {
+  if (request.action !== 'watch_page') return true;
+  const payload = JSON.parse(request.payload_json) as Record<string, unknown>;
+  return !PAGELESS_WATCH_OPERATIONS.has(payload.operation);
+}
 
 export const BROWSER_REQUEST_BUDGET_MS = 90_000;
 export const BROWSER_REQUEST_MAX_BUDGET_MS = 100_000;
@@ -155,7 +162,8 @@ export class BrowserQueue {
     if (this.ready) return;
     this.stopping = false;
     this.disconnect = this.runtime.onDisconnected(() => {
-      void this.interruptRunning().catch(() =>
+      // The other profile's Chrome keeps running, and the requests of jobs with a page in it.
+      void this.interruptRunning((jobId) => !this.runtime.existingPageForJob?.(jobId)).catch(() =>
         log.warn('Browser requests could not be interrupted', { reason: 'interruption_failed' }),
       );
     });
@@ -333,7 +341,7 @@ export class BrowserQueue {
       jobOps.add(operation);
       this.runningByJob.set(request.job_id, jobOps);
       if (
-        !TAKEOVER_ALLOWED_ACTIONS.has(request.action) &&
+        needsPage(request) &&
         typeof this.store.db.hasTable === 'function' &&
         (await this.store.db.hasTable('gws_ea_browser_errands'))
       ) {
@@ -590,9 +598,11 @@ export class BrowserQueue {
     }
   }
 
-  async interruptRunning(): Promise<void> {
+  async interruptRunning(affected: (jobId: string) => boolean = () => true): Promise<void> {
+    const operations = new Set([...this.runningByJob].flatMap(([jobId, ops]) => (affected(jobId) ? [...ops] : [])));
     const interrupted = await Promise.allSettled(
       [...this.running].map(async ([id, operation]) => {
+        if (!operations.has(operation)) return;
         operation.abort('interrupted');
         const request = await this.store.request(id);
         if (!request) return;

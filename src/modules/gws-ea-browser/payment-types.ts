@@ -43,6 +43,8 @@ export interface PaymentFacts {
   readonly pinnedTargetDigest?: PinnedHandleSnapshot;
   readonly controlEpoch?: number;
   readonly platform?: string;
+  /** Where the card is entered, when that is neither the merchant nor a payment company named in the code. */
+  readonly cardRecipient?: string;
   readonly paymentEntry?: PaymentEntryFacts;
   readonly watchId?: string;
   /** The total could not be read back from the page, and the card said so. */
@@ -251,6 +253,7 @@ export function parseStoredPaymentFacts(raw: string): PaymentFacts | undefined {
     ...(pinnedTargetDigest ? { pinnedTargetDigest } : {}),
     ...(typeof parsed.controlEpoch === 'number' ? { controlEpoch: parsed.controlEpoch } : {}),
     ...(platform ? { platform } : {}),
+    ...(typeof parsed.cardRecipient === 'string' ? { cardRecipient: parsed.cardRecipient } : {}),
     ...(paymentEntry ? { paymentEntry } : {}),
     ...(typeof parsed.watchId === 'string' ? { watchId: parsed.watchId } : {}),
     ...(parsed.totalUnverified === true ? { totalUnverified: true as const } : {}),
@@ -669,8 +672,6 @@ export const PAY_MESSAGES = {
   approvalNotHeld: 'Payment approval could not be held.',
   paymentNoLongerActive: 'Payment request is no longer active.',
   insecureCheckoutDetail: 'Payments require a public HTTPS checkout page.',
-  unverifiedCardFrame:
-    'This checkout takes card details in a frame that cannot be verified, so no payment provider may fill it. If the page offers a saved card or paying later, select that and call pay again with summary.payment_method. Otherwise ask the principal to enter a card, with request_principal kind takeover.',
   judgeVetoFallback: 'Checkout screenshot did not match the declared payment summary.',
   judgeUnavailable: 'The checkout could not be checked just now. Nothing was submitted. Call pay again.',
   notACheckoutAction(observed: string): string {

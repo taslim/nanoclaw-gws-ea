@@ -88,7 +88,7 @@ function fixture(injectPopup = false, failSetup = false) {
 }
 
 describe('quiet job windows', () => {
-  it('bounds a stalled page close while retaining its upload until the page actually closes', async () => {
+  it('bounds a stalled page close while keeping the page listed and its upload until it actually closes', async () => {
     const { windows } = fixture();
     const first = await windows.pageForJob('first');
     const other = await windows.pageForJob('other');
@@ -113,12 +113,14 @@ describe('quiet job windows', () => {
       expect(complete).toBe(false);
       await vi.advanceTimersByTimeAsync(1);
       expect(complete).toBe(true);
-      expect(windows.jobs()).toEqual(['other']);
+      expect(windows.size).toBe(1);
+      expect(windows.allPagesForErrand('first')).toEqual([first]);
       expect(other.isClosed()).toBe(false);
       expect(remove).not.toHaveBeenCalled();
       release();
       await close.mock.results[0]?.value;
       expect(remove).toHaveBeenCalledOnce();
+      expect(windows.jobs()).toEqual(['other']);
     } finally {
       release();
       await closing;
@@ -1078,7 +1080,7 @@ describe('quiet job windows', () => {
     const attaching = windows.attachPopup('errand-refused-concurrent', popup);
     await firstCloseStarted;
 
-    // Popup is already tracked before closeRefusedPopup finishes.
+    // Popup is already tracked before its close finishes.
     expect(windows.allPagesForErrand('errand-refused-concurrent')).toEqual([mainPage, popup]);
 
     // Concurrent closeJob finds the popup while the initial close is still pending.

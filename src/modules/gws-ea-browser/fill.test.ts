@@ -12,6 +12,7 @@ import type { Page } from 'playwright-core';
 import {
   readVaultSiteInfo,
   bindBrowserSecretFields,
+  BrowserFillNotStartedError,
   BrowserOriginMismatchError,
   executeFillSecret,
   fillBoundBrowserSecrets,
@@ -20,7 +21,7 @@ import {
 import type { BrowserExecutionContext } from './actions.js';
 import type { PinnedBrowserRef } from './observe.js';
 import { observePage, configureBrowserSiteInfo } from './observe.js';
-import { pageFieldHoldsHostSecret, pageHasSecret, pageSecretHooks } from './page-privacy.js';
+import { pageFieldHoldsHostSecret, pageHasSecret, pageSecretHooks, registerPageSecret } from './page-privacy.js';
 import * as navigation from './navigation-guard.js';
 import * as nativeAuthentication from './authentication-submit.js';
 import { credentialAttempts } from './credential-attempts.js';
@@ -41,7 +42,7 @@ beforeEach(async () => {
   directory = await mkdtemp(path.join(os.tmpdir(), 'fill-store-'));
   storeFixture = testLoginStore(path.join(directory, 'browser'));
   vi.spyOn(loginStoreModule, 'getLoginStore').mockResolvedValue(storeFixture.store);
-  vi.spyOn(pageSecretHooks, 'readPageSecretValues').mockResolvedValue([]);
+  vi.spyOn(pageSecretHooks, 'readPageSecretValues').mockResolvedValue({ values: [], expiry: [] });
   configureBrowserSiteInfo({ vault: readVaultSiteInfo });
   // A nonempty relative root is unavailable and cannot fall back to the operator's .env.
   vi.stubEnv('GWS_EA_BROWSER_ROOT', 'unconfigured-browser-root');
@@ -138,16 +139,17 @@ function fixture(origin = 'https://www.shop.example') {
     page: async () => page,
     assertActive: vi.fn(async () => undefined),
     remaining: () => 10_000,
-    runtime: { closeJob: vi.fn(async () => undefined) },
+    runtime: { discardPage: vi.fn(async () => undefined) },
     job: { id: 'job' },
     kind: 'request',
     request: { id: 'fixture-sign-in' },
     wakeWaiters: vi.fn(async () => undefined),
     store: new BrowserStore(getDb()),
   } as unknown as BrowserExecutionContext;
+  const allowSubmissions = vi.fn(() => undefined);
   vi.spyOn(navigation, 'ensureLeanNavigationGuard').mockResolvedValue({
-    holdSubmissions: () => undefined,
-    allowSubmissions: () => undefined,
+    holdSubmissions: async () => undefined,
+    allowSubmissions,
     hasSubmissionHold: () => false,
     setTakeoverActive: () => undefined,
     setLeaseContext: () => undefined,
@@ -222,6 +224,7 @@ function fixture(origin = 'https://www.shop.example') {
     nodes,
     nativeSubmit,
     nativeFill,
+    allowSubmissions,
     setUrl: (value: string) => {
       url = value;
     },
@@ -324,7 +327,10 @@ it('detects a changed target value and clears every field holding the value, inc
   expect(f.nodes.map((node) => node.value)).toEqual(['', '']);
 });
 
-it('closes the job when a filled value cannot be cleared, and keeps refusing agent presses until it closes', async () => {
+it.each([
+  { case: 'gone', gone: true },
+  { case: 'still open', gone: false },
+])('discards a page that keeps a filled value and holds its submissions while it is $case', async ({ gone }) => {
   const f = fixture();
   const binding = await bindBrowserSecretFields(f.page, [{ field: 'password', target: f.target }], f.submit, f.site);
   // A page copy of the value whose setter ignores clearing.
@@ -343,11 +349,115 @@ it('closes the job when a filled value cannot be cleared, and keeps refusing age
     stuck.value = value;
     return true;
   });
+  if (!gone) vi.mocked(f.context.runtime.discardPage).mockRejectedValue(new Error('Chrome did not stop'));
   expect(await fillBoundBrowserSecrets(f.context, binding, async () => [SECRET])).toEqual({
     status: 'cleared_after_submit',
   });
-  expect(f.context.runtime.closeJob).toHaveBeenCalledWith('job');
-  expect(await pageFieldHoldsHostSecret(f.page)).toBe(true);
+  expect(f.context.runtime.discardPage).toHaveBeenCalledExactlyOnceWith('job', f.page);
+  expect(f.allowSubmissions).toHaveBeenCalledTimes(gone ? 1 : 0);
+  expect(await pageFieldHoldsHostSecret(f.page)).toBe(!gone);
+});
+
+it('offers no value to a page that could not be held', async () => {
+  const f = fixture();
+  const binding = await bindBrowserSecretFields(f.page, [{ field: 'password', target: f.target }], f.submit, f.site);
+  const guard = await navigation.ensureLeanNavigationGuard(f.page);
+  vi.spyOn(guard, 'holdSubmissions').mockRejectedValue(new Error('Not limited'));
+  await expect(fillBoundBrowserSecrets(f.context, binding, async () => [SECRET])).rejects.toBeInstanceOf(
+    BrowserFillNotStartedError,
+  );
+  expect(f.nativeFill).not.toHaveBeenCalled();
+  expect(await pageFieldHoldsHostSecret(f.page)).toBe(false);
+});
+
+it.each(['holdSubmissions', 'runWithPolicy'] as const)(
+  'leaves a page open, held by nothing, when %s stops its fill and a frame does not answer',
+  async (step) => {
+    const f = fixture();
+    const binding = await bindBrowserSecretFields(f.page, [{ field: 'password', target: f.target }], f.submit, f.site);
+    const guard = await navigation.ensureLeanNavigationGuard(f.page);
+    vi.spyOn(guard, step).mockImplementation(async () => {
+      vi.spyOn(f.page, 'frames').mockReturnValue([
+        { isDetached: () => false, locator: () => ({ elementHandles: async () => Promise.reject(new Error('Gone')) }) },
+      ] as unknown as ReturnType<Page['frames']>);
+      throw new navigation.ErrandFramesUnreadyError();
+    });
+    await expect(fillBoundBrowserSecrets(f.context, binding, async () => [SECRET])).rejects.toBeInstanceOf(
+      BrowserFillNotStartedError,
+    );
+    expect(f.context.runtime.discardPage).not.toHaveBeenCalled();
+    expect(f.allowSubmissions).toHaveBeenCalledTimes(step === 'runWithPolicy' ? 1 : 0);
+    expect(await pageFieldHoldsHostSecret(f.page)).toBe(false);
+  },
+);
+
+it('starts no fill on a page whose frames cannot be covered', async () => {
+  const f = fixture();
+  const binding = await bindBrowserSecretFields(f.page, [{ field: 'password', target: f.target }], f.submit, f.site);
+  const guard = await navigation.ensureLeanNavigationGuard(f.page);
+  vi.spyOn(guard, 'runWithPolicy').mockRejectedValue(new navigation.ErrandFramesUnreadyError());
+  await expect(fillBoundBrowserSecrets(f.context, binding, async () => [SECRET])).rejects.toBeInstanceOf(
+    BrowserFillNotStartedError,
+  );
+  expect(f.nativeFill).not.toHaveBeenCalled();
+});
+
+it('discards a page that stops answering while its fields are cleared', async () => {
+  const f = fixture();
+  const binding = await bindBrowserSecretFields(f.page, [{ field: 'password', target: f.target }], f.submit, f.site);
+  f.nativeFill.mockImplementation(async (value) => {
+    f.field.value = value;
+    vi.spyOn(f.page, 'frames').mockReturnValue([
+      { url: () => f.page.url(), locator: () => ({ elementHandles: () => new Promise(() => undefined) }) },
+    ] as unknown as ReturnType<Page['frames']>);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    return true;
+  });
+  try {
+    const filling = fillBoundBrowserSecrets(f.context, binding, async () => [SECRET]).catch(() => undefined);
+    await vi.waitFor(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(f.context.runtime.discardPage).toHaveBeenCalledOnce();
+    });
+    await filling;
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('ignores a frame that detaches while the fields are checked', async () => {
+  const f = fixture();
+  registerPageSecret(f.page, SECRET);
+  const frame = (detached: boolean) => ({
+    isDetached: () => detached,
+    locator: () => ({ elementHandles: async () => Promise.reject(new Error('Frame was detached')) }),
+  });
+  for (const detached of [true, false]) {
+    vi.spyOn(f.page, 'frames').mockReturnValue([frame(detached)] as unknown as ReturnType<Page['frames']>);
+    expect(await pageFieldHoldsHostSecret(f.page)).toBe(!detached);
+  }
+});
+
+it('discards a page whose script puts the value back while another field is cleared', async () => {
+  const f = fixture();
+  const binding = await bindBrowserSecretFields(f.page, [{ field: 'password', target: f.target }], f.submit, f.site);
+  let copy = '';
+  f.nodes.push({
+    get value(): string {
+      return copy;
+    },
+    set value(value: string) {
+      if (!value) f.field.value = copy;
+      copy = value;
+    },
+  });
+  f.nativeFill.mockImplementation(async (value) => {
+    f.field.value = value;
+    copy = value;
+    return true;
+  });
+  await fillBoundBrowserSecrets(f.context, binding, async () => [SECRET]);
+  expect(f.context.runtime.discardPage).toHaveBeenCalledOnce();
 });
 
 it('sanitizes browser and resolver failures and accepts no raw values or references', async () => {

@@ -9,6 +9,7 @@ import { chromium, type Browser, type Page } from 'playwright-core';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { prepareAuthenticationIsolation } from './authentication-submit.js';
+import * as pagePrivacy from './page-privacy.js';
 import { registerPagePaymentSecrets } from './page-privacy.js';
 import type { IssuedCardCredential } from './payment-provider.js';
 import {
@@ -217,7 +218,7 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
       expect(expVal).toBe('03/29');
       expect(cvcVal).toBe('742');
 
-      const closeJob = vi.fn(async () => undefined);
+      const closeJob = vi.fn(async () => true);
       await settleFilledPaymentSecrets(page, surface, registered, closeJob);
       expect(closeJob).not.toHaveBeenCalled();
       expect(
@@ -324,6 +325,73 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
       await page.close();
     }
   }, 30_000);
+
+  describe('a payment company nobody listed', () => {
+    const number = '<input aria-label="Card number" autocomplete="cc-number" />';
+    const expiry = '<input aria-label="Expiry" autocomplete="cc-exp" />';
+    const cvc = '<input aria-label="Security code" autocomplete="cc-csc" />';
+
+    async function inspect(frames: Readonly<Record<string, string>>, merchantFields = '') {
+      for (const [url, fields] of Object.entries(frames)) fixture.serve(url, `<!doctype html><body>${fields}</body>`);
+      fixture.serve(
+        'https://shop.example/pay/unlisted',
+        `<!doctype html><body>${merchantFields}${Object.keys(frames)
+          .map((url) => `<iframe src="${url}"></iframe>`)
+          .join('')}<button id="pay" type="button">Pay</button></body>`,
+      );
+      const page = await fixture.newPage();
+      await page.goto('https://shop.example/pay/unlisted', { waitUntil: 'networkidle' });
+      const surface = await inspectPaymentSurface(page, (await page.$('#pay'))!, {
+        checkoutSite: 'shop.example',
+        allowSteeringToken: false,
+      });
+      return { page, surface };
+    }
+
+    it('takes the card across its own frames, and nothing of the card reaches another site', async () => {
+      const { page, surface } = await inspect(
+        {
+          'https://fields.cards.example/number': number,
+          'https://fields.cards.example/cvc': cvc,
+          'https://ads.example/offer': `${number}${expiry}<input aria-label="ZIP" autocomplete="postal-code" />`,
+        },
+        expiry,
+      );
+      try {
+        if (surface?.kind !== 'card_form') throw new Error('No card form found');
+        expect(surface.allowedDestinationSites).toEqual(['cards.example']);
+        expect(await fillNativePaymentGroup(page, surface, TEST_CARD)).toBe('filled');
+        const values = async (part: string) =>
+          page
+            .frames()
+            .find((frame) => frame.url().includes(part))!
+            .locator('input')
+            .evaluateAll((inputs) => inputs.map((input) => (input as unknown as { value: string }).value));
+        expect(await values('/number')).toEqual(['4242424242424242']);
+        expect(await values('/cvc')).toEqual(['742']);
+        expect(await values('/pay/unlisted')).toEqual(['03/29']);
+        expect(await values('ads.example')).toEqual(['', '', '']);
+      } finally {
+        await page.close();
+      }
+    }, 30_000);
+
+    it.each([
+      ['its number and security code go to two companies', { number: number + expiry, cvc }],
+      ['two companies each ask for a whole card', { number: number + expiry + cvc, cvc: number + expiry + cvc }],
+    ])(
+      'is not filled when %s',
+      async (_name, forms) => {
+        const { page, surface } = await inspect({
+          'https://fields.cards.example/form': forms.number,
+          'https://fields.other-cards.example/form': forms.cvc,
+        });
+        await page.close();
+        expect(surface).toBeUndefined();
+      },
+      30_000,
+    );
+  });
 
   it('uses CDP Input.insertText fallback in verified Adyen iframe and aborts fail-closed on focus hijack', async () => {
     fixture.serve(
@@ -439,7 +507,7 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
       const registered = await registerPagePaymentSecrets(page, { pan: TEST_CARD.pan });
       expect(await fillNativePaymentGroup(page, surface, TEST_CARD)).toBe('filled');
 
-      const closeJob = vi.fn(async () => undefined);
+      const closeJob = vi.fn(async () => true);
       await settleFilledPaymentSecrets(page, surface, registered, closeJob);
       expect(closeJob).toHaveBeenCalledTimes(1);
     } finally {
@@ -561,7 +629,7 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
 
       // Now navigate to confirmation page -> settle must treat old frame as cleared and NOT close confirmation tab.
       await page.goto('https://shop.example/thanks', { waitUntil: 'networkidle' });
-      const closeJob = vi.fn(async () => undefined);
+      const closeJob = vi.fn(async () => true);
       expect(await settleFilledPaymentSecrets(page, rebound, registered, closeJob, { cvcValue: TEST_CARD.cvc })).toBe(
         true,
       );
@@ -649,7 +717,7 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
       })()`);
 
       const registered = await registerPagePaymentSecrets(page, { pan: TEST_CARD.pan });
-      const closeCleared = vi.fn(async () => undefined);
+      const closeCleared = vi.fn(async () => true);
       await settleFilledPaymentSecrets(page, undefined, registered, closeCleared);
       expect(closeCleared).not.toHaveBeenCalled();
 
@@ -676,13 +744,52 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
       })()`);
 
       const registeredSticky = await registerPagePaymentSecrets(page, { pan: TEST_CARD.pan });
-      const closeSticky = vi.fn(async () => undefined);
-      await settleFilledPaymentSecrets(page, undefined, registeredSticky, closeSticky);
+      const closeSticky = vi.fn(async () => true);
+      expect(await settleFilledPaymentSecrets(page, undefined, registeredSticky, async () => false)).toBe(false);
+      expect(await settleFilledPaymentSecrets(page, undefined, registeredSticky, closeSticky)).toBe(true);
       expect(closeSticky).toHaveBeenCalledTimes(1);
     } finally {
       await page.close();
     }
   }, 30_000);
+
+  it('discards a page whose fields cannot be read back after they were cleared', async () => {
+    fixture.serve('https://merchant.example/unreadable', '<input id="card" value="4242424242424242">');
+    const page = await fixture.newPage();
+    const read = vi.spyOn(pagePrivacy, 'pageFieldHoldsHostSecret').mockReturnValue(new Promise(() => undefined));
+    try {
+      await page.goto('https://merchant.example/unreadable');
+      const registered = await registerPagePaymentSecrets(page, { pan: TEST_CARD.pan });
+      const discard = vi.fn(async () => true);
+      expect(await settleFilledPaymentSecrets(page, undefined, registered, discard)).toBe(true);
+      expect(read).toHaveBeenCalledOnce();
+      expect(discard).toHaveBeenCalledOnce();
+    } finally {
+      read.mockRestore();
+      await page.close();
+    }
+  }, 30_000);
+
+  it('discards a page that stops answering during its clean-up', async () => {
+    const silent = new Promise<never>(() => undefined);
+    const session = {
+      send: (method: string) =>
+        method === 'Page.getFrameTree'
+          ? Promise.resolve({ frameTree: { frame: { id: 'main', loaderId: 'one', url: 'https://merchant.example/' } } })
+          : silent,
+      detach: () => silent,
+    };
+    const main = { isDetached: () => false };
+    const page = {
+      isClosed: () => false,
+      frames: () => [main],
+      mainFrame: () => main,
+      context: () => ({ newCDPSession: async () => session }),
+    } as unknown as Page;
+    const discard = vi.fn(async () => true);
+    expect(await settleFilledPaymentSecrets(page, undefined, [TEST_CARD.pan], discard)).toBe(true);
+    expect(discard).toHaveBeenCalledOnce();
+  }, 10_000);
 
   it('sweeps CVC copies in first-party merchant contenteditable elements while preserving unrelated confirmation inputs after navigation', async () => {
     fixture.serve(
@@ -775,7 +882,7 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
       await expect.poll(() => xFrame.locator('#xorigin-mirror').textContent()).toBe(TEST_CARD.cvc);
 
       // Unnavigated checkout: post-fill merchant & cross-origin copies are cleared while pre-existing #order-note stays untouched.
-      const closeUnnavigated = vi.fn(async () => undefined);
+      const closeUnnavigated = vi.fn(async () => true);
       expect(
         await settleFilledPaymentSecrets(page, surface, registered, closeUnnavigated, {
           writtenFields,
@@ -792,7 +899,7 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
       // Post-commit navigation to confirmation page: unrelated order_reference, order-note, and verification-code stay untouched.
       const reRegistered = await registerPagePaymentSecrets(page, { pan: TEST_CARD.pan });
       await page.goto('https://shop.example/pay/first-party-confirmed', { waitUntil: 'networkidle' });
-      const closeNavigated = vi.fn(async () => undefined);
+      const closeNavigated = vi.fn(async () => true);
       expect(
         await settleFilledPaymentSecrets(page, surface, reRegistered, closeNavigated, {
           writtenFields,
@@ -874,7 +981,7 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
               .catch(() => '');
           })
           .toBe('742');
-        const closeIframeNav = vi.fn(async () => undefined);
+        const closeIframeNav = vi.fn(async () => true);
         expect(
           await settleFilledPaymentSecrets(iframeNavPage, innerSurface, innerSecrets, closeIframeNav, {
             writtenFields: innerWritten,
@@ -916,6 +1023,7 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
       let orderRefBeforeClose = '';
       const closeAmbig = vi.fn(async () => {
         orderRefBeforeClose = await page.locator('#order-reference-copy').inputValue();
+        return true;
       });
       await settleFilledPaymentSecrets(page, ambigSurface, ambigSecrets, closeAmbig, {
         writtenFields: ambigWritten,
@@ -1007,7 +1115,7 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
               .catch(() => 0);
           })
           .toBe(1);
-        const closeRemount = vi.fn(async () => undefined);
+        const closeRemount = vi.fn(async () => true);
         expect(
           await settleFilledPaymentSecrets(remountPage, remountSurface, remountSecrets, closeRemount, {
             writtenFields: remountWritten,
@@ -1049,7 +1157,7 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
           aux.dataset.savedCvc = ${JSON.stringify(TEST_CARD.cvc)};
           aux.value = ${JSON.stringify(TEST_CARD.cvc)};
         })()`);
-        const closeLateFrame = vi.fn(async () => undefined);
+        const closeLateFrame = vi.fn(async () => true);
         await settleFilledPaymentSecrets(latePage, lateSurface, lateSecrets, closeLateFrame, {
           writtenFields: lateWritten,
           cvcValue: TEST_CARD.cvc,
@@ -1091,6 +1199,7 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
         let restoredMirrorBeforeClose = '';
         const closeRestored = vi.fn(async () => {
           restoredMirrorBeforeClose = (await restorePage.locator('#merchant-mirror').textContent()) ?? '';
+          return true;
         });
         await settleFilledPaymentSecrets(restorePage, restoredSurface, restoredSecrets, closeRestored, {
           writtenFields: restoredWritten,

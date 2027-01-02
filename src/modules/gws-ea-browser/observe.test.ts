@@ -8,6 +8,7 @@ import {
   disposeBrowserRefs,
   invalidateBrowserRefs,
   observeErrandPage,
+  hasBrowserChallenge,
   observePage,
   pinBrowserRefs,
   resetPageObservation,
@@ -112,14 +113,16 @@ it('keeps a discovered secret unexportable when its document identity cannot be 
     once: () => undefined,
     context: () => ({ newCDPSession: async () => ({ send: async () => ({ frameTree: { frame: {} } }) }) }),
   } as unknown as Page;
-  const spy = vi.spyOn(pageSecretHooks, 'readPageSecretValues').mockResolvedValueOnce(['unbound-field-value']);
+  const spy = vi
+    .spyOn(pageSecretHooks, 'readPageSecretValues')
+    .mockResolvedValueOnce({ values: ['unbound-field-value'], expiry: [] });
   try {
     expect(await pageHasSecret(page)).toBe(true);
     expect(await pageMayShowSecret(page)).toBe(true);
     registerPageSecret(page, 'unbound-field-value');
     releasePageSecret(page, 'unbound-field-value');
     // The next scan sees the field cleared; the unresolved native document identity still refuses export.
-    spy.mockResolvedValueOnce([]);
+    spy.mockResolvedValueOnce({ values: [], expiry: [] });
     expect(await pageMayShowSecret(page)).toBe(true);
   } finally {
     spy.mockRestore();
@@ -454,7 +457,7 @@ it('retries observePage with fresh secret scans on transient frame races without
     }),
   } as unknown as Page;
 
-  const secretSpy = vi.spyOn(pageSecretHooks, 'readPageSecretValues').mockResolvedValue([]);
+  const secretSpy = vi.spyOn(pageSecretHooks, 'readPageSecretValues').mockResolvedValue({ values: [], expiry: [] });
   try {
     const snap = await observePage(page);
     expect(snap.generation).toBe(1);
@@ -570,7 +573,7 @@ it('rejects scoped within observations when the document or frame changes betwee
     }),
   } as unknown as Page;
 
-  const secretSpy = vi.spyOn(pageSecretHooks, 'readPageSecretValues').mockResolvedValue([]);
+  const secretSpy = vi.spyOn(pageSecretHooks, 'readPageSecretValues').mockResolvedValue({ values: [], expiry: [] });
   try {
     // Main document changes during within snapshot -> rejected with document_changed even though e1 exists in new tree.
     const first = await observePage(page);
@@ -636,7 +639,7 @@ it('supports document-scoped continuity for browser within/pins while rejecting 
     }),
   } as unknown as Page;
 
-  const secretSpy = vi.spyOn(pageSecretHooks, 'readPageSecretValues').mockResolvedValue([]);
+  const secretSpy = vi.spyOn(pageSecretHooks, 'readPageSecretValues').mockResolvedValue({ values: [], expiry: [] });
   try {
     const g1 = await observePage(page);
     const g2 = await observePage(page); // same document (e.g., after scroll)
@@ -994,7 +997,7 @@ it('suppresses errand screenshots when the document navigates during capture and
     },
   } as unknown as Page;
 
-  const secretSpy = vi.spyOn(pageSecretHooks, 'readPageSecretValues').mockResolvedValue([]);
+  const secretSpy = vi.spyOn(pageSecretHooks, 'readPageSecretValues').mockResolvedValue({ values: [], expiry: [] });
   try {
     // Stable document with no secrets returns the captured screenshot.
     const clean = await observeErrandPage(page, undefined, { screenshotReason: 'navigation' });
@@ -1015,4 +1018,23 @@ it('suppresses errand screenshots when the document navigates during capture and
   } finally {
     secretSpy.mockRestore();
   }
+});
+
+it.each([
+  'Enter the characters you see below',
+  "Sorry, we just need to make sure you're not a robot.",
+  'Let’s confirm you are human',
+  "In order to continue, we need to verify that you're not a robot.",
+  'Verify you are human by completing the action below',
+])('reads "%s" as a challenge', (text) => {
+  expect(hasBrowserChallenge(text)).toBe(true);
+});
+
+it.each([
+  'Please confirm you are a human resources employee',
+  'Shopping Cart. Subtotal (2 items): $41.98. Continue shopping',
+  'Robot vacuum and mop, not a robot lawn mower. Add to cart',
+  'Sign in. Keep me signed in. Protected by reCAPTCHA. Privacy Policy - Terms of Service',
+])('reads "%s" as an ordinary page', (text) => {
+  expect(hasBrowserChallenge(text)).toBe(false);
 });

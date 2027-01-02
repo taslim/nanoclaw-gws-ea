@@ -25,11 +25,12 @@ import {
 import type { BrowserIdentityContext, PersistentIdentityContext } from './errands.js';
 import { ensurePrivateDirectory, legacyBrowserPaths, profileBrowserPaths, type BrowserPaths } from './paths.js';
 import { startPublicBrowserProxy, type PublicBrowserProxy } from './proxy.js';
-import { ErrandTabManager } from './windows.js';
+import { ErrandTabManager, PAGE_CLOSE_TIMEOUT_MS } from './windows.js';
 
 export const CHROME_IDLE_GRACE_MS = 15 * 60_000;
 const CDP_PROBE_TIMEOUT_MS = 2_000;
 const GUEST_SHUTDOWN_WAIT_MS = 2_500;
+const DISCARD_WAIT_MS = PAGE_CLOSE_TIMEOUT_MS + 2_500;
 const GUEST_CONTEXT_LIST_TIMEOUT_MS = 10_000;
 const PERSISTENT_PROFILES: readonly PersistentIdentityContext[] = ['principal', 'assistant'];
 
@@ -983,14 +984,21 @@ export class BrowserRuntime {
     if (existingDisposal) {
       await existingDisposal;
     }
+    // Letting go of the errand view can outlast this Chrome, and the errand may have a new page by then.
+    const guest = this.guestContexts.get(jobId);
+    const opened = PERSISTENT_PROFILES.map((profile) => ({
+      slot: this.slots[profile],
+      windows: this.slots[profile].windows,
+    }));
     await Promise.resolve()
       .then(() => this.errandPageHooks.onDetach?.(jobId))
       .catch(() => undefined);
     let closedGuest = false;
-    const guest = this.guestContexts.get(jobId);
-    if (guest) {
+    const currentGuest = this.guestContexts.get(jobId);
+    // Chrome ending meanwhile puts a lost record in the guest's place, and no new guest opens while one is there.
+    if (guest && currentGuest && (currentGuest === guest || currentGuest.status === 'lost')) {
       this.guestContexts.delete(jobId);
-      await this.trackGuestDisposal(jobId, guest);
+      await this.trackGuestDisposal(jobId, currentGuest);
       closedGuest = true;
     }
     if (await this.disposeOrphanedGuestContextsForErrand(jobId)) {
@@ -1000,9 +1008,7 @@ export class BrowserRuntime {
       this.scheduleIdleStop(this.slots.assistant);
       return;
     }
-    for (const profile of PERSISTENT_PROFILES) {
-      const slot = this.slots[profile];
-      const windows = slot.windows;
+    for (const { slot, windows } of opened) {
       if (
         windows &&
         (windows.existingPageForJob(jobId) ||
@@ -1013,6 +1019,24 @@ export class BrowserRuntime {
         this.scheduleIdleStop(slot);
       }
     }
+  }
+
+  /**
+   * Closes the job's pages and resolves only once `page` is gone. One that will not close ends its Chrome, which the
+   * rest of the host then handles as it would a crash.
+   */
+  async discardPage(jobId: string, page: Page): Promise<void> {
+    if (page.isClosed()) return;
+    const browser = page.context().browser();
+    await waitBestEffort(this.closeJob(jobId), DISCARD_WAIT_MS);
+    if (page.isClosed()) return;
+    const attached = PERSISTENT_PROFILES.map((profile) => this.slots[profile].attached).find(
+      (connection) => connection?.browser === browser,
+    );
+    if (!attached) throw new BrowserUnavailableError();
+    await this.exclusive(async () => {
+      if (!page.isClosed()) await attached.close();
+    });
   }
 
   async withActivity<T>(operation: () => Promise<T>): Promise<T> {
@@ -1097,21 +1121,6 @@ export class BrowserRuntime {
     }, this.idleGraceMs);
     slot.idleTimer = timer;
     timer.unref();
-  }
-
-  /** Immediately tears down any warm idle Chrome profiles (e.g. after saved-login revocation). */
-  stopIdleChrome(): Promise<void> {
-    return this.exclusive(async () => {
-      if (this.activities) return;
-      await Promise.allSettled(
-        PERSISTENT_PROFILES.map(async (profile) => {
-          const slot = this.slots[profile];
-          if (slot.attached && !this.slotOccupancy(slot)) {
-            await this.stopSlotChrome(slot);
-          }
-        }),
-      );
-    });
   }
 
   onDisconnected(listener: () => void): () => void {

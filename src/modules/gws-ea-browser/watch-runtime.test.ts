@@ -595,6 +595,7 @@ describe('watch runtime unit verification for region capture, frame URLs, replay
       runtime: {
         pageForJob: async () => livePage,
         connection: onConnection,
+        discardPage: async () => undefined,
         closeJob: async () => undefined,
         withActivity: <T>(op: () => Promise<T>) => op(),
         onDisconnected: () => () => undefined,

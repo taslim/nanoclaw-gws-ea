@@ -88,6 +88,7 @@ it('delivers watch and site notices to cold and active browser turns, while hidi
     async connection(): Promise<never> {
       throw new Error('No browser operation expected');
     },
+    async discardPage() {},
     async closeJob() {},
     withActivity: <T>(operation: () => Promise<T>): Promise<T> => operation(),
     onDisconnected: () => () => undefined,

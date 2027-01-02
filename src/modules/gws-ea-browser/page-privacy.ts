@@ -32,8 +32,13 @@ interface PiercedFrameTree {
   childFrames?: PiercedFrameTree[];
 }
 
-export interface SecretScrubResult {
+export interface SecretFieldValues {
   readonly values: readonly string[];
+  /** The values found only in a card's expiry fields: redacting one everywhere would eat the page's dates. */
+  readonly expiry: readonly string[];
+}
+
+export interface SecretScrubResult extends SecretFieldValues {
   readonly clearedCount: number;
   readonly allCleared: boolean;
   readonly retry?: 'document_changed';
@@ -46,6 +51,7 @@ const SHARED_FIELD_HELPERS_SOURCE = `
   const CREDENTIAL_AC = /(?:^|\\s)(?:current-password|new-password)(?:\\s|$)/iu;
   const ONE_TIME_CODE_AC = /(?:^|\\s)one-time-code(?:\\s|$)/iu;
   const CARD_ENTRY = /(?:^|[^a-z])(?:cc-[a-z-]+|card.?(?:number|num|no|holder|cvc|cvv|csc|code|security|expir\\w*|exp)|cardnumber|(?:credit|debit).?card|cvc|cvv2?|csc|exp-?date|mm\\s*\\/\\s*yy)(?:[^a-z]|$)/iu;
+  const EXPIRY = /exp(?:ir|[-_ ]?(?:date|month|year|mm|yy|m|y))|(?:cc-|card.?)exp|mm\\s*\\/\\s*yy|(?:^|[^a-z])(?:month|year)(?:[^a-z]|$)/iu;
   const GIFT_CARD = /gift|voucher/iu;
   const TAKEOVER_SECRET_HINT = new RegExp(${JSON.stringify(TAKEOVER_SECRET_HINT.source)}, 'iu');
   const isField = (element) =>
@@ -170,6 +176,14 @@ const SHARED_FIELD_HELPERS_SOURCE = `
   const isMasked = (element) => element instanceof HTMLInputElement && element.type === 'password';
   const isOneTimeCode = (element) =>
     ONE_TIME_CODE_AC.test(element.getAttribute ? element.getAttribute('autocomplete') || '' : '');
+  // A code's label can say when it expires, and one box can take a whole card: neither is a date.
+  const isExpiryValue = (element, said, value) =>
+    !isMasked(element) &&
+    !isCredential(element) &&
+    !isOneTimeCode(element) &&
+    !TAKEOVER_SECRET_HINT.test(said) &&
+    EXPIRY.test(said) &&
+    value.replace(/\\D/gu, '').length <= 6;
   const isTakeoverSecretField = (element, said, paymentFrame) =>
     isMasked(element) ||
     isCredential(element) ||
@@ -180,22 +194,24 @@ const SHARED_FIELD_HELPERS_SOURCE = `
 
 const READ_SECRET_FIELD_VALUES_FN = `function (isTakeover, paymentFrame, ...fields) {
   ${SHARED_FIELD_HELPERS_SOURCE}
-  const out = [];
+  const values = [];
+  const expiry = [];
   for (const field of fields) {
     if (!isField(field)) continue;
     const fieldValues = readNativeFieldValues(field);
     if (fieldValues.length === 0) continue;
     const said = [describe(field), labelsOf(field), labelledByOf(field)].filter(Boolean).join(' ');
     if (isTakeoverSecretField(field, said, isTakeover && paymentFrame)) {
-      for (const value of fieldValues) out.push(value);
+      for (const value of fieldValues) (isExpiryValue(field, said, value) ? expiry : values).push(value);
     }
   }
-  return out;
+  return { values, expiry };
 }`;
 
 const SCRUB_SECRET_FIELDS_FN = `function (paymentFrame, ...fields) {
   ${SHARED_FIELD_HELPERS_SOURCE}
   const values = [];
+  const expiry = [];
   let clearedCount = 0;
   let allCleared = true;
   for (const field of fields) {
@@ -204,14 +220,14 @@ const SCRUB_SECRET_FIELDS_FN = `function (paymentFrame, ...fields) {
     if (fieldValues.length === 0) continue;
     const said = [describe(field), labelsOf(field), labelledByOf(field)].filter(Boolean).join(' ');
     if (!isTakeoverSecretField(field, said, paymentFrame)) continue;
-    for (const value of fieldValues) values.push(value);
+    for (const value of fieldValues) (isExpiryValue(field, said, value) ? expiry : values).push(value);
     if (clearNativeFieldValue(field)) {
       clearedCount += 1;
     } else {
       allCleared = false;
     }
   }
-  return { values, clearedCount, allCleared };
+  return { values, expiry, clearedCount, allCleared };
 }`;
 
 function boundedSecretScan<T>(promise: Promise<T>): Promise<T> {
@@ -522,14 +538,39 @@ async function visitPiercedFields(
   }
 }
 
+/** What the isolated-world readers found, one frame at a time. */
+class FoundSecrets {
+  private readonly values = new Set<string>();
+  private readonly expiry = new Set<string>();
+
+  add(read: Readonly<Record<string, unknown>>): void {
+    for (const [found, into] of [
+      [read.values, this.values],
+      [read.expiry, this.expiry],
+    ] as const) {
+      if (!Array.isArray(found) || found.some((value) => typeof value !== 'string')) {
+        throw new ControlFactsUnavailableError();
+      }
+      for (const value of found as string[]) if (value) into.add(value);
+    }
+  }
+
+  all(): SecretFieldValues {
+    return {
+      values: [...new Set([...this.values, ...this.expiry])],
+      expiry: [...this.expiry].filter((value) => !this.values.has(value)),
+    };
+  }
+}
+
 export async function readPageSecretValues(
   page: Page,
   options?: { readonly takeover?: boolean },
-): Promise<readonly string[]> {
+): Promise<SecretFieldValues> {
   const takeover = options?.takeover === true;
   const context = typeof page.context === 'function' ? page.context() : undefined;
-  if (!context || typeof context.newCDPSession !== 'function') return [];
-  const values = new Set<string>();
+  if (!context || typeof context.newCDPSession !== 'function') return { values: [], expiry: [] };
+  const secrets = new FoundSecrets();
   await visitPiercedFields(
     page,
     takeover,
@@ -544,13 +585,13 @@ export async function readPageSecretValues(
         }),
       );
       const read: unknown = result.result.value;
-      if (result.exceptionDetails || !Array.isArray(read) || read.some((v) => typeof v !== 'string')) {
+      if (result.exceptionDetails || typeof read !== 'object' || read === null) {
         throw new ControlFactsUnavailableError();
       }
-      for (const v of read as string[]) if (v) values.add(v);
+      secrets.add(read as Record<string, unknown>);
     },
   );
-  return [...values];
+  return secrets.all();
 }
 
 /**
@@ -561,8 +602,8 @@ export async function readPageSecretValues(
  * ControlFactsUnavailableError when any target or frame cannot be read.
  */
 export async function scrubPageSecretFields(page: Page): Promise<SecretScrubResult> {
-  if (!page.frames().length) return { values: [], clearedCount: 0, allCleared: true };
-  const values = new Set<string>();
+  if (!page.frames().length) return { values: [], expiry: [], clearedCount: 0, allCleared: true };
+  const secrets = new FoundSecrets();
   let clearedCount = 0;
   let allCleared = true;
   const { unchanged } = await visitPiercedFields(
@@ -583,8 +624,6 @@ export async function scrubPageSecretFields(page: Page): Promise<SecretScrubResu
         typeof raw === 'object' && raw !== null && !Array.isArray(raw) ? (raw as Record<string, unknown>) : undefined;
       if (
         !parsed ||
-        !Array.isArray(parsed.values) ||
-        parsed.values.some((v: unknown) => typeof v !== 'string') ||
         typeof parsed.clearedCount !== 'number' ||
         !Number.isInteger(parsed.clearedCount) ||
         parsed.clearedCount < 0 ||
@@ -592,17 +631,14 @@ export async function scrubPageSecretFields(page: Page): Promise<SecretScrubResu
       ) {
         throw new ControlFactsUnavailableError();
       }
-      for (const v of parsed.values as string[]) {
-        if (v) values.add(v);
-      }
+      secrets.add(parsed);
       clearedCount += parsed.clearedCount;
       if (!parsed.allCleared) allCleared = false;
     },
     { verifyUnchanged: true },
   );
-  if (!unchanged && allCleared)
-    return { values: [...values], clearedCount, allCleared: false, retry: 'document_changed' };
-  return { values: [...values], clearedCount, allCleared };
+  if (!unchanged && allCleared) return { ...secrets.all(), clearedCount, allCleared: false, retry: 'document_changed' };
+  return { ...secrets.all(), clearedCount, allCleared };
 }
 
 interface SavedAccountName {
@@ -613,6 +649,8 @@ interface SavedAccountName {
 }
 interface PagePrivacyState {
   secrets: Set<string>;
+  /** What the secret fields hold now that is too common to redact anywhere but in those fields. */
+  commonFieldValues: ReadonlySet<string>;
   /** Saved logins' account names by their lowercase form. */
   accounts: Map<string, SavedAccountName>;
   /** The card numbers and tokens a payment put on the page, for the page's lifetime as their redaction is. */
@@ -648,6 +686,7 @@ function stateFor(page: Page): PagePrivacyState {
   if (!state) {
     state = {
       secrets: new Set(),
+      commonFieldValues: new Set(),
       accounts: new Map(),
       paymentSecrets: new Set(),
       activeSecrets: new Set(),
@@ -660,7 +699,7 @@ function stateFor(page: Page): PagePrivacyState {
   return state;
 }
 
-const REDACTED = '[redacted]';
+export const REDACTED = '[redacted]';
 const REDACTED_URL = '[redacted URL]';
 
 /** Redaction only: unlike `registerPageSecret`, the value does not mark the page as possibly showing a secret. */
@@ -669,6 +708,18 @@ export function registerPageRedaction(page: Page, value: string): void {
   const secrets = stateFor(page).secrets;
   secrets.add(value);
   secrets.add(encodeURIComponent(value));
+}
+
+const SHORTEST_PAGE_WIDE_SECRET = 4;
+
+/** One box of a code, a card's security code, or its expiry: redacting these everywhere would eat prices and dates. */
+function onlyOwnFieldHides({ expiry }: SecretFieldValues, value: string): boolean {
+  return value.length < SHORTEST_PAGE_WIDE_SECRET || expiry.includes(value);
+}
+
+/** Whether a field's shown text is a secret that only its own field hides. */
+export function isCommonFieldSecret(page: Page, shown: string): boolean {
+  return stateFor(page).commonFieldValues.has(shown.trim());
 }
 
 export function registerPageAccount(page: Page, name: string, label: string): void {
@@ -724,20 +775,26 @@ export function extractPanDigits(values: Iterable<string>): string[] {
   return [...digits];
 }
 
+interface PaymentSecretInput {
+  readonly pan?: string;
+  readonly lpt?: string;
+}
+
+export function paymentSecretValues(input: PaymentSecretInput): readonly string[] {
+  return [
+    ...(input.pan ? formatPanVariants(input.pan) : []),
+    ...(input.lpt && input.lpt.trim() ? [input.lpt.trim()] : []),
+  ];
+}
+
 /**
  * Registers high-entropy payment secrets (PAN + formatted variants, and/or Link Pay Token) and taints every current
  * document loader before any byte reaches Chrome. Bare 3-4 digit CVCs are deliberately excluded from global substring
  * redaction to avoid corrupting unrelated numbers; CVC exposure is prevented via document tainting, structured key-pair
  * leak checks, and isolated-world DOM clearing.
  */
-export async function registerPagePaymentSecrets(
-  page: Page,
-  input: { readonly pan?: string; readonly lpt?: string },
-): Promise<readonly string[]> {
-  const values = [
-    ...(input.pan ? formatPanVariants(input.pan) : []),
-    ...(input.lpt && input.lpt.trim() ? [input.lpt.trim()] : []),
-  ];
+export async function registerPagePaymentSecrets(page: Page, input: PaymentSecretInput): Promise<readonly string[]> {
+  const values = paymentSecretValues(input);
   const state = stateFor(page);
   const newlyActive: string[] = [];
   const newlyUnbound: string[] = [];
@@ -812,7 +869,7 @@ export async function pageFieldHoldsHostSecret(page: Page): Promise<boolean> {
       }
       // eslint-disable-next-line no-catch-all/no-catch-all -- an unreadable field may hold the value; fail closed
     } catch {
-      return true;
+      if (!frame.isDetached()) return true;
     } finally {
       await Promise.all([...elements, ...editableElements].map((element) => element.dispose().catch(() => undefined)));
     }
@@ -955,7 +1012,7 @@ async function scrubTakeoverSecretInputsOnce(page: Page): Promise<TakeoverScrubR
     retry = scrub.retry;
     if (!scrub.allCleared) unreadableFrame = true;
     for (const value of foundValues) {
-      registerPageRedaction(page, value);
+      if (!onlyOwnFieldHides(scrub, value)) registerPageRedaction(page, value);
       state.unboundSecretDocuments.add(value);
     }
   } catch (error) {
@@ -1185,11 +1242,14 @@ export const pageSecretHooks = { readPageSecretValues, scrubPageSecretFields };
 /** Registers each secret field's value for redaction and taints the current documents; true when it found one. */
 export async function collectSecretFields(page: Page, options?: { readonly takeover?: boolean }): Promise<boolean> {
   if (!page.frames().length) return false;
-  const values = await pageSecretHooks.readPageSecretValues(page, options);
-  if (values.length === 0) return false;
+  const found = await pageSecretHooks.readPageSecretValues(page, options);
+  const { values } = found;
   const state = stateFor(page);
+  const common = values.filter((value) => onlyOwnFieldHides(found, value)).map((value) => value.trim());
+  state.commonFieldValues = new Set(common.filter(Boolean));
+  if (values.length === 0) return false;
   for (const value of values) {
-    registerPageRedaction(page, value);
+    if (!onlyOwnFieldHides(found, value)) registerPageRedaction(page, value);
     state.unboundSecretDocuments.add(value);
   }
   const loaders = await documentLoaders(page);

@@ -447,6 +447,7 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
         connection: async () => {
           throw new Error('Unused in local E2E fixture');
         },
+        discardPage: async () => undefined,
         closeJob: async () => undefined,
         onDisconnected: () => () => undefined,
         withActivity: (op) => op(),
@@ -576,7 +577,7 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
 
   it('1. finishes separate-form NGN 50,860 checkout preparation under spend=none with zero deadlocks and blocks pay', async () => {
     const { page } = await newIsolatedPage();
-    const { coordinator, context } = await createErrandFixture({
+    const { context } = await createErrandFixture({
       id: 'e2e-tix-ngn',
       page,
       mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill', 'choose', 'accept_terms'] },
@@ -591,8 +592,7 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
     const snap1 = nav.observation!.snapshot;
     const gen1 = nav.observation!.generation;
 
-    // Layer 0/1 deterministically blocks binding terms acceptance under spend=none before calling the judge.
-    const blockedTerms = await executeBrowserBatch(
+    const prep = await executeBrowserBatch(
       context,
       {
         actions: [
@@ -609,33 +609,6 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
             kind: 'click',
             ref: findRef(snap1, 'I accept the organizer terms'),
             generation: gen1,
-            effect: 'accept_terms',
-          },
-        ],
-      },
-      { record: false, evaluateJudge: allowNonCommitJudge, composeJudgeImage: stubJudgeImage },
-    );
-    expect(blockedTerms).toMatchObject({ status: 'stopped', reason: 'blocked_policy', cause: 'spend_forbidden' });
-
-    // Once the principal permits terms confirmation (confirm_all), the separate-form checkbox ticks cleanly
-    // and enables #checkout-btn with zero deadlocks.
-    await coordinator.amendMandate({
-      errandId: 'e2e-tix-ngn',
-      callerAgentGroupId: 'main',
-      isMainDelegator: true,
-      isPrincipal: true,
-      mandate: { spend: { mode: 'confirm_all' }, effects: ['navigate', 'fill', 'choose', 'accept_terms'] },
-    });
-    const snapAfterFill = blockedTerms.observation!.snapshot;
-    const genAfterFill = blockedTerms.observation!.generation;
-    const prep = await executeBrowserBatch(
-      context,
-      {
-        actions: [
-          {
-            kind: 'click',
-            ref: findRef(snapAfterFill, 'I accept the organizer terms'),
-            generation: genAfterFill,
             effect: 'accept_terms',
           },
         ],
@@ -663,13 +636,6 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
     expect(submit.observation!.snapshot).toContain('0123456789');
     expect(submit.observation!.snapshot).toContain('TIX-50860');
 
-    // Narrowing back to spend: none strictly blocks any pay attempt before touching Link.
-    await coordinator.amendMandate({
-      errandId: 'e2e-tix-ngn',
-      callerAgentGroupId: 'main',
-      isMainDelegator: true,
-      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill', 'choose'] },
-    });
     const payAttempt = await purchaseAction.execute(context, {
       operation: 'pay',
       target: {
@@ -1510,6 +1476,68 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
         expect(await page.title()).toBe('');
         await client.touchscreen.tap(x, y);
         await vi.waitFor(async () => expect(await page.title()).toBe('correct'), { timeout: 3_000 });
+
+        // A slide-to-verify puzzle: hold the handle, drag it along its track, and let go at the far end.
+        await page.evaluate(`{
+          const at = 'position:fixed;top:40vh;height:10vh;';
+          document.body.insertAdjacentHTML('beforeend', '<div style="' + at + 'left:0;width:100vw;background:#ddd"></div>' +
+            '<div id="handle" style="' + at + 'left:0;width:20vw;background:#06c"></div>');
+          window.puzzle = [];
+          let held = false;
+          handle.onmousedown = () => { held = true; puzzle.push('press'); };
+          handle.onclick = () => puzzle.push('click');
+          document.onmousemove = (event) => {
+            if (!held) return;
+            handle.style.left = (event.clientX - innerWidth / 10) + 'px';
+            if (puzzle.at(-1) !== 'drag') puzzle.push('drag');
+          };
+          document.onmouseup = (event) => {
+            if (!held) return;
+            held = false;
+            puzzle.push('release at ' + Math.round(event.clientX / innerWidth * 10));
+          };
+        }`);
+        const puzzle = () => page.evaluate<string[]>('puzzle');
+        const finger = (type: 'touchStart' | 'touchMove' | 'touchEnd', ...across: readonly number[]) =>
+          touch.send('Input.dispatchTouchEvent', {
+            type,
+            touchPoints: across.map((part, id) => ({
+              x: box.x + box.width * part,
+              y: box.y + box.height * 0.45,
+              id: id + 1,
+            })),
+          });
+        const ring = client.locator('#takeover-press');
+        await finger('touchStart', 0.1);
+        await ring.waitFor({ state: 'visible', timeout: 2_000 });
+        const pictureWidths = new Set<string | null>();
+        for (let part = 0.15; part < 0.9; part += 0.05) {
+          await finger('touchMove', part);
+          await client.waitForTimeout(40);
+          pictureWidths.add(await canvas.getAttribute('width'));
+        }
+        await finger('touchMove', 0.9);
+        await finger('touchEnd');
+        await vi.waitFor(async () => expect(await puzzle()).toEqual(['press', 'drag', 'release at 9', 'click']));
+        expect(await ring.isVisible()).toBe(false);
+        expect([...pictureWidths]).toEqual(['1200']);
+
+        await page.evaluate('puzzle.length = 0');
+        // A second finger means zoom, so what the first one held is let go without being clicked.
+        await finger('touchStart', 0.9);
+        await ring.waitFor({ state: 'visible', timeout: 2_000 });
+        await finger('touchStart', 0.9, 0.6);
+        await finger('touchEnd');
+        await vi.waitFor(async () => expect(await puzzle()).toEqual(['press', 'release at 0']));
+
+        await page.evaluate('puzzle.length = 0');
+        // The finger came down on the page before this one, so its hold presses nothing here.
+        await finger('touchStart', 0.9);
+        await page.evaluate("location.hash = 'next'");
+        await ring.waitFor({ state: 'visible', timeout: 2_000 });
+        await finger('touchEnd');
+        await client.waitForTimeout(300);
+        expect(await puzzle()).toEqual([]);
         // Chrome suspends the triggering input and screenshots while a native prompt is open.
         await page.evaluate(`{
           const appointment = document.querySelectorAll('button')[1];

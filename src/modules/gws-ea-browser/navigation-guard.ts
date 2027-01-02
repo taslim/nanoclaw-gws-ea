@@ -1,20 +1,24 @@
 import type { Page } from 'playwright-core';
 import { getDomain } from 'tldts';
 
+import { captureBrowserDiagnosticRefusal } from './diagnostics.js';
 import { documentGate, type CapturedHold, type DocumentDecision, type PausedDocument } from './document-gate.js';
 import type { BrowserIdentityContext } from './errands.js';
 import { SiteLeaseStore } from './leases.js';
 import { ensurePageTargets, pageTargetId, pageTargetsReady } from './page-targets.js';
 import {
+  allowedSitesOf,
   createPlacedHold,
   headerTexts,
   holdRefusesDocument,
   holdRefusesRequest,
+  isAllowedSite,
   readTexts,
   type PlacedHold,
   type SubmissionHoldGuard,
   type SubmissionSite,
 } from './submission-hold.js';
+import { SocketHold } from './socket-hold.js';
 
 /** The registrable domain an address belongs to, or undefined for anything other than HTTP(S). */
 export function registrableSite(raw: string): string | undefined {
@@ -30,6 +34,7 @@ export interface LeanNavigationPolicy {
   readonly hold?: CapturedHold;
   readonly scriptHold?: CapturedHold;
   readonly leasedSite?: string;
+  /** `deny` means the document may not leave the operation's site. */
   readonly beforeNavigate?: (url: URL, document: PausedDocument) => Promise<'allow' | 'site_busy' | 'deny'>;
 }
 
@@ -60,12 +65,15 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
 
   const stack: LeanNavigationPolicy[] = [];
   const submissionHolds = new Map<string, PlacedHold | undefined>();
+  const sockets = new SocketHold(page);
   let leaseContext: ErrandLeaseContext | undefined;
   let admittedSite: string | undefined;
   let takeoverActive = false;
   let disposed = false;
 
-  const capturePlacedHolds = ():
+  const capturePlacedHolds = (
+    recordRefusedDocument: (document: PausedDocument, rule?: string) => void,
+  ):
     | {
         readonly hold: CapturedHold;
         readonly refusesDocument: (document: PausedDocument) => boolean;
@@ -83,7 +91,11 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
         };
         for (const placed of holds) {
           if (holdRefusesDocument(placed, document, site, read)) {
-            placed?.onSite.departed?.();
+            if (placed) {
+              // On an allowed site it was refused for carrying the value in its address or headers.
+              recordRefusedDocument(document, isAllowedSite(placed.onSite, site) ? undefined : 'origin_mismatch');
+              placed.onSite.departed?.();
+            }
             return true;
           }
         }
@@ -109,7 +121,10 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
       capture() {
         const snapshot = [...stack];
         const top = snapshot.at(-1);
-        const placed = capturePlacedHolds();
+        const recordRefusal = captureBrowserDiagnosticRefusal(page);
+        const recordRefusedDocument = (document: PausedDocument, rule?: string): void =>
+          recordRefusal('document', { url: document.url, method: document.method, resource: 'document' }, rule);
+        const placed = capturePlacedHolds(recordRefusedDocument);
         const hold = placed?.hold ?? [...snapshot].reverse().find((entry) => entry.hold !== undefined)?.hold;
         const scriptHold =
           placed?.hold ?? [...snapshot].reverse().find((entry) => entry.scriptHold !== undefined)?.scriptHold;
@@ -159,6 +174,7 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
             }
             if (top.beforeNavigate && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
               const verdict = await top.beforeNavigate(parsed, document);
+              if (verdict === 'deny') recordRefusedDocument(document, 'origin_mismatch');
               if (verdict !== 'allow') return { allow: false };
             }
             if (
@@ -189,11 +205,19 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
   page.once('close', dispose);
 
   const guard: LeanNavigationGuard = {
-    holdSubmissions(authority: string, onSite?: SubmissionSite): void {
+    async holdSubmissions(authority: string, onSite?: SubmissionSite): Promise<void> {
       submissionHolds.set(authority, onSite ? createPlacedHold(onSite) : undefined);
+      if (!onSite) return;
+      try {
+        await sockets.place(authority, onSite.socketSites ?? allowedSitesOf(onSite));
+      } catch (error) {
+        submissionHolds.delete(authority);
+        throw error;
+      }
     },
     allowSubmissions(authority: string): void {
       submissionHolds.delete(authority);
+      sockets.release(authority);
     },
     hasSubmissionHold(): boolean {
       return submissionHolds.size > 0 || stack.some((entry) => entry.hold !== undefined);

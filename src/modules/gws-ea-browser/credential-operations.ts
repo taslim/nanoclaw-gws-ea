@@ -124,7 +124,7 @@ const refused = (reason: string, cause?: BrowserStopCause): Outcome => ({
 const credentialHeldPages = new Map<string, Page>();
 
 async function holdCredentialSubmissions(page: Page, authority: string): Promise<void> {
-  (await ensureLeanNavigationGuard(page)).holdSubmissions(authority);
+  await (await ensureLeanNavigationGuard(page)).holdSubmissions(authority);
   credentialHeldPages.set(authority, page);
   page.once('close', () => {
     if (credentialHeldPages.get(authority) === page) credentialHeldPages.delete(authority);
@@ -1450,11 +1450,16 @@ async function disclosingStep(
     watchResponse(saved.id, context, page, group, { step: 'credentials', before });
     return { status: 'outcome_unknown' };
   };
+  let offered = false;
   let uninserted = false;
   let releaseOnSite: (() => void) | undefined;
   page.on('framenavigated', navigation);
   try {
-    releaseOnSite = holdOnSite(await ensureLeanNavigationGuard(page), group.site, secrets);
+    releaseOnSite = await holdOnSite(await ensureLeanNavigationGuard(page), group.site, secrets).catch(() => undefined);
+    if (!releaseOnSite) {
+      await rejectExposed(attempts, saved.id, evidence('none', 'not_inserted', 'none'));
+      return refused('form_changed');
+    }
     for (const secret of secrets) {
       registerPageSecret(page, secret);
       await bindPageSecretDocuments(page, secret);
@@ -1464,6 +1469,7 @@ async function disclosingStep(
     // A page's input/change handlers can submit without navigating. Install this before any value reaches
     // them, and retain it through secret cleanup.
     await holdCredentialSubmissions(page, saved.id);
+    offered = true;
     const filled = await fillNativeCredentialGroup(group.frame, group.native, values, context.assertActive);
     if (filled === 'not_inserted') {
       uninserted = true;
@@ -1507,9 +1513,10 @@ async function disclosingStep(
     );
   } finally {
     page.off('framenavigated', navigation);
-    await settleFilledSecrets(context, page, secrets);
-    releaseOnSite?.();
-    if (uninserted) await releaseCredentialSubmissions(saved.id);
+    if (await settleFilledSecrets(context.runtime, context.job.id, page, secrets, offered)) {
+      releaseOnSite?.();
+      if (uninserted) await releaseCredentialSubmissions(saved.id);
+    }
     // The wait stays open while the site may still send its verification email: asked for, or unknown.
     if (verifying) {
       const phase = (await attempts.get(saved.id))?.phase;
@@ -1745,17 +1752,19 @@ async function enterCode(
   const before = await readSite(page, group);
   await context.assertActive();
   assertBrowserSecretDiagnosticsSafe();
-  registerPageSecret(page, code);
   // Once the code is in the page the site may have taken it: only its late response can settle the signup.
   const unknownAfterCode = (proof: CredentialEvidence): Promise<Outcome> =>
     interruptedOutcome(attempts, attempt, proof, () =>
       watchResponse(attempt.id, context, page, group, { step: 'verification', before }),
     );
+  let offered = false;
   let inserted = false;
   let releaseOnSite: (() => void) | undefined;
   try {
-    releaseOnSite = holdOnSite(await ensureLeanNavigationGuard(page), group.site, [code]);
+    releaseOnSite = await holdOnSite(await ensureLeanNavigationGuard(page), group.site, [code]);
+    registerPageSecret(page, code);
     await bindPageSecretDocuments(page, code);
+    offered = true;
     const filled = await fillNativeCredentialGroup(group.frame, group.native, [code], context.assertActive);
     // Nothing reached the page: the answer stays for the next verify.
     if (filled === 'not_inserted') return refused('form_changed');
@@ -1776,8 +1785,7 @@ async function enterCode(
     await finishSignupVerification(attempt.id);
     return await unknownAfterCode({ signal: 'interrupted', via: 'code' });
   } finally {
-    await settleFilledSecrets(context, page, [code]);
-    releaseOnSite?.();
+    if (await settleFilledSecrets(context.runtime, context.job.id, page, [code], offered)) releaseOnSite?.();
   }
 }
 

@@ -98,7 +98,7 @@ import {
   sweepBrowserErrandHolds,
 } from './takeover-approval.js';
 import { resetPageObservation } from './observe.js';
-import { onLoginRevoked } from './login-store.js';
+import { returnWaitingPassword, settleReturnedPassword } from './waiting-password.js';
 import { loginsWebMount } from './web/mount.js';
 import { browserTakeoverWebMount } from './takeover-mount.js';
 import { registerWebMount } from '../gws-ea-web/mounts.js';
@@ -247,7 +247,16 @@ configureErrandControlHooks({
     await errandCockpit.detachErrand(errandId, 'Errand closed');
     await closeErrandTabsAndReleaseLeasesIfClosed(errandId);
   },
-  onScrubErrandTabs: (errandId) => scrubTakeoverSecretInputsAcrossPages(runtime.existingPagesForErrand(errandId)),
+  onControllerAttached: async (errandId) => {
+    await Promise.all(runtime.existingPagesForErrand(errandId).map(returnWaitingPassword));
+  },
+  onScrubErrandTabs: async (errandId) => {
+    const pages = runtime.existingPagesForErrand(errandId);
+    const settled = await Promise.all(pages.map((page) => settleReturnedPassword(runtime, errandId, page)));
+    const scrub = await scrubTakeoverSecretInputsAcrossPages(pages);
+    // Not a page that is still changing: one that kept its password closes.
+    return settled.every(Boolean) ? scrub : { ...scrub, unreadableFrame: true, retry: undefined };
+  },
   onResetErrandRefs: async (errandId) => {
     for (const page of runtime.existingPagesForErrand(errandId)) {
       if (!page.isClosed()) resetPageObservation(page);
@@ -433,7 +442,6 @@ registerPaymentOrchestratorHandlers(getBrowserQueue);
 registerWebMount(loginsWebMount);
 registerWebMount(browserTakeoverWebMount);
 registerCredentialAuthorityDelivery(getBrowserQueue);
-onLoginRevoked(() => runtime.stopIdleChrome());
 
 export {
   BrowserStore,

@@ -88,6 +88,7 @@ function makeContext(requestId: string): BrowserExecutionContext {
       connection: async () => {
         throw new Error('Unexpected connection');
       },
+      discardPage: async () => undefined,
       closeJob: async () => undefined,
       withActivity: <T>(op: () => Promise<T>) => op(),
       onDisconnected: () => () => undefined,
@@ -829,8 +830,6 @@ describe('watch-bound pay enforcement', () => {
     const observeMod = await import('./observe.js');
     const navMod = await import('./navigation-guard.js');
     vi.spyOn(navMod, 'withErrandNavigationGuard').mockImplementation(async (_opts, _page, fn) => fn());
-    const destMod = await import('./payment-destinations.js');
-    vi.spyOn(destMod, 'hasUnallowlistedCardFrame').mockResolvedValue(false);
     vi.spyOn(observeMod, 'pinBrowserRefs').mockResolvedValue(
       new Map([['e1', { ref: 'e1', generation: 1, element: fakeElement, frame: fakeFrame }]]) as unknown as Awaited<
         ReturnType<typeof observeMod.pinBrowserRefs>

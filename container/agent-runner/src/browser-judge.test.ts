@@ -3,8 +3,10 @@ import type { Options, Query, SDKMessage, SDKUserMessage, WarmQuery } from '@ant
 
 import {
   buildJudgeSdkOptions,
+  buildJudgeUserPrompt,
   DEFAULT_BROWSER_JUDGE_MODEL,
   JUDGE_VERDICT_DELIVERY_ACTION,
+  parseBrowserJudgeRequest,
   runBrowserJudgeLoop,
   WarmJudgePool,
   type BrowserJudgeReplyPayload,
@@ -714,4 +716,11 @@ describe('browser-judge warm Haiku runner', () => {
     expect(mailbox.outbound[0]?.id).toBe('judge-verdict-req-committed-throw');
     expect(mailbox.inbox.get('in-committed')?.status).toBe('completed');
   });
+});
+
+it('shows the judge the button that Enter presses', () => {
+  const request = makeJudgeRequest();
+  const sent = { ...request, trusted_facts: { ...request.trusted_facts, enter_presses: 'Place order' } };
+  const parsed = parseBrowserJudgeRequest(JSON.stringify(sent));
+  expect(buildJudgeUserPrompt(parsed!)).toContain('"enter_presses": "Place order"');
 });

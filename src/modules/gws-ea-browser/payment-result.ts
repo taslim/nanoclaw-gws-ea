@@ -145,7 +145,7 @@ export function isBaselineCoveredConfirmation(
   return IMMEDIATE_CONFIRMATION_SIGNAL_PATTERN.test(docText);
 }
 
-type CheckoutScope = Pick<PaymentFacts, 'site' | 'origin' | 'platform'>;
+type CheckoutScope = Pick<PaymentFacts, 'site' | 'origin' | 'platform' | 'cardRecipient'>;
 export type PaymentProgress =
   | { readonly kind: 'unreadable' | 'processor' | 'quiet' | 'processing' | 'paid' | 'details' }
   | { readonly kind: 'declined'; readonly wording: string };
@@ -202,7 +202,7 @@ function isRelevantCheckoutFrame(
   if (checkout.platform && site === checkout.platform.toLowerCase()) {
     return { relevant: true, merchant: false, confirmationAllowed: true };
   }
-  if (isPaymentFrameUrl(url) || hostedCheckoutHost(parsed.hostname)) {
+  if (isPaymentFrameUrl(url) || hostedCheckoutHost(parsed.hostname) || (site && site === checkout.cardRecipient)) {
     return { relevant: true, merchant: false, confirmationAllowed: false };
   }
   return { relevant: false, merchant: false, confirmationAllowed: false };

@@ -43,6 +43,7 @@ import { setBrowserAdmissionReady } from './group.js';
 import { recoverCredentialRequest } from './credential-operations.js';
 import * as signedOut from './signed-out.js';
 import { runBrowserWatchCheck } from './watch-runtime.js';
+import { ErrandControlCoordinator } from './errands.js';
 import { repairBrowserWatchChecks } from './scheduler.js';
 import type { ChromeConnection } from './connection.js';
 
@@ -103,6 +104,7 @@ const runtime = {
   async connection(): Promise<never> {
     throw new Error('This test must not launch Chrome');
   },
+  async discardPage() {},
   async closeJob(): Promise<void> {},
   withActivity: <T>(operation: () => Promise<T>): Promise<T> => operation(),
   onDisconnected(): () => void {
@@ -974,7 +976,7 @@ it('bounds a real watch check with its own provenance and keeps late work quaran
     }),
   } as unknown as Page;
   const guardSpy = vi.spyOn(navigationGuard, 'ensureLeanNavigationGuard').mockResolvedValue({
-    holdSubmissions: () => undefined,
+    holdSubmissions: async () => undefined,
     allowSubmissions: () => undefined,
     hasSubmissionHold: () => false,
     setTakeoverActive: () => undefined,
@@ -1026,6 +1028,58 @@ it('bounds a real watch check with its own provenance and keeps late work quaran
       signedOutPage.mockRestore();
     }
   }
+});
+
+it('interrupts only the requests whose Chrome ended', async () => {
+  let disconnected: () => void = () => undefined;
+  let ended = false;
+  const other = (await resolveSystemSession('browser-q', 'system:a2a:main-q:healthy-profile')).session;
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let executing = 0;
+  actions = {
+    ...actions,
+    browser: {
+      validate: () => ({}),
+      async execute(context) {
+        executing++;
+        await Promise.race([
+          released,
+          new Promise<void>((resolve) => context.signal.addEventListener('abort', () => resolve(), { once: true })),
+        ]);
+        await context.assertActive();
+        return { status: 'completed' };
+      },
+    },
+  };
+  const queue = createQueue({
+    ...runtime,
+    existingPageForJob: (jobId) => (ended && jobId === session.thread_id ? undefined : ({} as Page)),
+    onDisconnected: (listener) => {
+      disconnected = listener;
+      return () => undefined;
+    },
+  });
+  await recoverAndStartBrowserQueue(queue);
+  await queue.accept('browser', {}, session, 'on-ended-chrome');
+  await queue.accept('browser', {}, other, 'on-healthy-chrome');
+  await vi.waitFor(() => expect(executing).toBe(2));
+  ended = true;
+  disconnected();
+  await vi.waitFor(async () =>
+    expect(await store.request(browserRequestId(session.id, 'on-ended-chrome'))).toMatchObject({
+      answered_at: expect.any(String),
+    }),
+  );
+  expect(await store.request(browserRequestId(other.id, 'on-healthy-chrome'))).toMatchObject({ answered_at: null });
+  release();
+  await queue.idle();
+  const healthy = await store.request(browserRequestId(other.id, 'on-healthy-chrome'));
+  expect(healthy).toMatchObject({ answered_at: expect.any(String) });
+  expect(JSON.stringify(healthy)).toContain('completed');
+  await queue.stop();
 });
 
 it('settles another job when one feature cannot recover its interrupted request', async () => {
@@ -1190,6 +1244,40 @@ it('does not queue a signed-out check behind an active errand and acquires its j
   release();
   await held;
   expect(await queue.tryWithJobLocks(['watch', 'checkout-owner'], operation)).toEqual({ acquired: true, value: 'ran' });
+});
+
+it('reads no page for a watch while the principal controls it, but still lists and cancels watches', async () => {
+  const execute = vi.fn(async () => ({ status: 'watched' }));
+  actions = { ...actions, watch_page: { validate: (content) => ({ operation: content.operation }), execute } };
+  const queue = createQueue(runtime);
+  const created = await new ErrandControlCoordinator(getDb()).createErrand({
+    threadId: session.thread_id!,
+    browserSessionId: session.id,
+    sourceAgentGroupId: 'main-q',
+    isMainDelegator: true,
+    title: 'Book a table',
+    goal: 'Book a table',
+    identityContext: 'assistant',
+    mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+  });
+  if (!created.ok) throw new Error(created.message);
+  await recoverAndStartBrowserQueue(queue);
+  for (const controller of ['principal', 'principal_frozen', 'principal_paused']) {
+    await getDb().run('UPDATE gws_ea_browser_errands SET controller = ? WHERE id = ?', controller, created.errand.id);
+    for (const [operation, expected] of [
+      ['create', 'not_agent_controlled'],
+      ['rearm', 'not_agent_controlled'],
+      ['list', 'watched'],
+      ['cancel', 'watched'],
+    ] as const) {
+      const id = `${controller}-${operation}`;
+      await queue.accept('watch_page', { operation }, session, id);
+      await queue.idle();
+      expect((await store.request(browserRequestId(session.id, id)))?.answer_json, id).toContain(expected);
+    }
+  }
+  await queue.stop();
+  expect(execute).toHaveBeenCalledTimes(6);
 });
 
 it('refuses signed-out watch checks before opening Chrome across active lease, held purchase, and missing or conflicting credential leases', async () => {

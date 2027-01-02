@@ -5,12 +5,13 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from 'playwright-core';
 
+import { log } from '../../log.js';
 import { prepareChromeRetirement, stopChrome, type OwnedChrome } from './chrome.js';
 import { prepareAuthenticationIsolation } from './authentication-submit.js';
 import { documentGate } from './document-gate.js';
 import { coverPageTargets } from './page-targets.js';
 import { ensurePrivateDirectory, type BrowserPaths } from './paths.js';
-import { attachBrowserDiagnostics } from './diagnostics.js';
+import { attachBrowserDiagnostics, recordBrowserStart } from './diagnostics.js';
 import { attachModalController } from './vendor/modal-state.js';
 
 const allowedDownloads = new WeakSet<Page>();
@@ -156,6 +157,7 @@ export async function connectChrome(
         check();
       }
       const attached = browser;
+      recordBrowserStart(attached);
       const context = attached.contexts()[0];
       if (!context) throw new Error('Chrome default context unavailable');
       await prepareAuthenticationIsolation(context);
@@ -163,6 +165,13 @@ export async function connectChrome(
       await documentGate(attached);
       check();
       const session = await attached.newBrowserCDPSession();
+      // Nothing has opened a page yet, so one that exists may already have run outside the gate.
+      const { targetInfos } = await session.send('Target.getTargets');
+      if (targetInfos.some(({ type }) => type === 'page')) {
+        log.warn('Chrome was refused because it started with a page open');
+        throw new Error('Chrome started with a page');
+      }
+      check();
       await applyChromeContextPolicy(session, undefined, { signal });
       check();
       let closing: Promise<void> | undefined;

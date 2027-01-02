@@ -676,7 +676,9 @@ unsettled attempt keeps its generated password until confirmed, rejected or
 released. Releasing it discards that password and preserves the previous saved
 login; if the site took it, the assistant can reset it through its own email.
 The persistent browser profile keeps every sign-in, including the principal's
-accounts.
+accounts and sites that keep a sign-in only until the browser closes. Chrome
+stops when idle and starts again without its old tabs. Removing a saved login
+does not sign the browser out of that site.
 
 Main sends the principal their private `https://<assistant-host>/logins` link
 when a login is missing or they ask. Cloudflare Access admits the principal and
@@ -721,7 +723,15 @@ in its field, and browser presses the site's own Next; a password is filled,
 submitted and cleared in one host step. While a host-filled password is on the
 page, its submission, the page's non-GET requests and its navigations must stay
 on that domain, or the host answers `origin_mismatch`; it also cancels native
-GET submissions. Sign-in hosted on another registrable domain, such as an
+GET submissions. WebSockets to other domains stay offline from the fill until two
+seconds after the page's next document. What a cross-site frame has queued on one
+can still leave as that frame unloads, because Chrome drops the frame's limit then.
+The limits end only once the host has seen the
+page's fields clear of the value. If it cannot confirm that, it closes the page, and
+quits Chrome when the page does not close; the next errand starts it again with
+its sign-ins. When a site answers the sign-in with a puzzle and you take control,
+the host puts the password back in its field, under the same limits, until the
+site's next document or your handback. Sign-in hosted on another registrable domain, such as an
 identity provider's own, is refused. Sign-in does not depend on a catalog of
 website login URLs or on form markup. The host keeps the values out of agent
 observations; the intended site's JavaScript receives them.
@@ -769,7 +779,9 @@ for a question. Only the device taking control can answer it. If the question
 was already open, the host checks sensitive fields after the answer, before
 showing the page. Reloading discards unsent answers. Other windows stay private while
 you control the page. **Fit** keeps the full page viewport on screen. Zoom in
-for small text and use Pan to move the enlarged image. The viewer shares the
+for small text and use Pan to move the enlarged image. On a phone, press and hold,
+then drag, to move something on the page, such as a puzzle’s slider; a quick drag
+scrolls. The viewer shares the
 errand’s Chrome tabs. It cannot operate the Mac desktop, a system file picker,
 Apple Pay or a local passkey.
 
@@ -791,6 +803,9 @@ host preserves uncertain results and does not resend old requests.
 A purchase uses what the site already holds, such as a saved card, or a card from
 the connected payment app. The host reads the total again just before it presses.
 If it has gone up, nothing is charged and the assistant asks at the new price.
+A new card goes only into the checkout’s own card form. If that form belongs to a
+company the host doesn’t recognize, the approval card names it, and the host stops
+if the form later belongs to another.
 
 ### Browser diagnosis and release acceptance
 

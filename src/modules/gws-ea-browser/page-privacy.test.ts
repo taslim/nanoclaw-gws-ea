@@ -223,10 +223,10 @@ describe('shared takeover secret classification and post-snapshot insertion guar
     });
 
     const readValues = await readPageSecretValues(page, { takeover: true });
-    expect(readValues).toEqual(['642981']);
+    expect(readValues).toEqual({ values: ['642981'], expiry: [] });
 
     const scrub = await scrubPageSecretFields(page);
-    expect(scrub).toEqual({ values: ['642981'], clearedCount: 1, allCleared: true });
+    expect(scrub).toEqual({ values: ['642981'], expiry: [], clearedCount: 1, allCleared: true });
     expect(valuesByNodeId().get(10)).toBe('');
     expect(valuesByNodeId().get(11)).toBe('742 Evergreen Terrace');
     expect(valuesByNodeId().get(12)).toBe('94107');
@@ -251,7 +251,7 @@ describe('shared takeover secret classification and post-snapshot insertion guar
     });
 
     const scrub = await scrubPageSecretFields(page);
-    expect(scrub).toMatchObject({ values: ['initial-pw'], clearedCount: 1, allCleared: false });
+    expect(scrub).toMatchObject({ values: ['initial-pw'], expiry: [], clearedCount: 1, allCleared: false });
     expect(valuesByNodeId().get(99)).toBe('late-inserted-secret');
   });
 
@@ -328,6 +328,6 @@ describe('shared takeover secret classification and post-snapshot insertion guar
     });
 
     const scrub = await scrubPageSecretFields(page);
-    expect(scrub).toEqual({ values: ['clean-pw'], clearedCount: 1, allCleared: true });
+    expect(scrub).toEqual({ values: ['clean-pw'], expiry: [], clearedCount: 1, allCleared: true });
   });
 });

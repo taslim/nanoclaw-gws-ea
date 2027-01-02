@@ -12,9 +12,11 @@ import {
   browserPageReplayUrl,
   collectSecretFields,
   ControlFactsUnavailableError,
+  isCommonFieldSecret,
   mainDocumentLoader,
   pageMayShowSecret,
   pageTextRedactor,
+  REDACTED,
   redactPageText,
   redactPageData,
   registerPageAccount,
@@ -55,7 +57,7 @@ const PASSIVE_CAPTCHA_FOOTER =
 /** True when a signed-out watch poll hits a challenge or access-denied page. */
 export function hasBrowserChallenge(snapshot: string): boolean {
   const cleaned = snapshot.replace(PASSIVE_CAPTCHA_FOOTER, '');
-  return /(?:captcha|verify (?:that )?you(?: are|'re|’re) human|access denied|unusual traffic|checking your browser)/iu.test(
+  return /captcha|(?:verify|confirm|make sure) (?:that )?you(?: are|'re|’re) (?:a )?(?:human\b(?! resources)|not a robot)|enter the characters you see|access denied|unusual traffic|checking your browser/iu.test(
     cleaned,
   );
 }
@@ -308,6 +310,7 @@ const ARIA_STRUCTURE_KEYS = new Set([
   'selected',
   'box',
 ]);
+const TEXT_ENTRY_ROLES: ReadonlySet<unknown> = new Set(['textbox', 'searchbox', 'combobox', 'spinbutton']);
 /** Redacted before serialization, so a value matches as the page holds it, before JSON quoting escapes it. */
 function redactAriaTree(page: Page, tree: unknown): unknown {
   const redact = pageTextRedactor(page);
@@ -315,11 +318,49 @@ function redactAriaTree(page: Page, tree: unknown): unknown {
     if (typeof item === 'string') return redact(item);
     if (Array.isArray(item)) return item.map(visit);
     if (!isRecord(item)) return item;
+    const entry = TEXT_ENTRY_ROLES.has(item.role);
     return Object.fromEntries(
-      Object.entries(item).map(([key, child]) => [key, ARIA_STRUCTURE_KEYS.has(key) ? child : visit(child)]),
+      Object.entries(item).map(([key, child]) => {
+        if (ARIA_STRUCTURE_KEYS.has(key)) return [key, child];
+        const ownSecret = entry && key === 'text' && typeof child === 'string' && isCommonFieldSecret(page, child);
+        return [key, ownSecret ? REDACTED : visit(child)];
+      }),
     );
   };
   return visit(tree);
+}
+const ENTRY_LINE = new RegExp(`^\\s*- '?(?:${[...TEXT_ENTRY_ROLES].join('|')})\\b`, 'u');
+function yamlText(value: string): string {
+  try {
+    return value.startsWith('"') ? String(JSON.parse(value)) : value;
+    // eslint-disable-next-line no-catch-all/no-catch-all -- YAML has escapes JSON lacks; such a value reads as written.
+  } catch {
+    return value.slice(1, -1);
+  }
+}
+/**
+ * The same rule for Playwright's text snapshot. A field's value ends its own line, or sits on a `text` line under it
+ * when the field also has a placeholder.
+ */
+export function redactAriaText(page: Page, snapshot: string): string {
+  let childOfEntry = '';
+  return redactPageText(page, snapshot)
+    .split('\n')
+    .map((line) => {
+      const entry = ENTRY_LINE.test(line);
+      if (!entry && !(childOfEntry && line.startsWith(childOfEntry))) {
+        childOfEntry = '';
+        return line;
+      }
+      if (entry) childOfEntry = line.endsWith(':') ? `${/^\s*/u.exec(line)![0]}  - ` : '';
+      else if (!line.startsWith(`${childOfEntry}text: `)) return line;
+      // A label can hold a colon too, so every one may be where the value starts.
+      for (const { index } of line.matchAll(/: /gu)) {
+        if (isCommonFieldSecret(page, yamlText(line.slice(index + 2)))) return `${line.slice(0, index)}: ${REDACTED}`;
+      }
+      return line;
+    })
+    .join('\n');
 }
 /** Boxes rank a look; host readers of the stored snapshot see the tree without them. */
 function withoutBoxes(item: unknown): unknown {

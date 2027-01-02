@@ -268,6 +268,14 @@ external-email agent interprets in a per-claim system session and the host holds
 and fills. A code sent to the principal reaches browser in main's message and
 is typed as ordinary text. The host alone reads, generates, saves and fills
 credentials; agents see opaque handles and outcomes only.
+While a filled secret is on a page, its submissions, navigations and WebSockets
+stay on the login's domain. That hold ends only when the host has seen the page's
+fields clear or the page closed; a page that will not close takes its Chrome with it.
+A saved login's password that was submitted and cleared goes back into its field, under
+a new hold, when the principal takes control of that same document, and every copy is
+cleared before the agent acts again (`waiting-password.ts`).
+The WebSocket limit lasts until shortly after the page's next document loads. What a
+cross-site frame has queued can still leave as that frame unloads.
 
 Each assistant keeps its built-in store at `browser/logins.db` under its instance
 root, outside NanoClaw update snapshots and container mounts. Only passwords are
@@ -303,7 +311,10 @@ way to a page edit or removal; once its password may have reached the site,
 the page answers `login_busy` until the attempt settles or is released. A saved
 change is ready for the next errand. Missing web setup means the principal asks
 their operator; installed web that cannot serve now means try again later.
-The persistent browser keeps every sign-in, the principal's included.
+The persistent browser keeps every sign-in, the principal's included: Chrome is
+started as if restoring a session, so cookies without an expiry survive its idle
+stops, while its session files are deleted first and any page present at startup
+fails the launch.
 
 The key is read fresh at each use and never cached or automatically replaced
 while saved or pending passwords remain. Missing, different or unavailable keys
@@ -348,7 +359,9 @@ The host finishes what the principal approves; a refusal is never the last step:
   charge and a picture of the checkout. After the 👍 the host checks the total again
   and presses once. A saved card, balance or pay-at-venue checkout uses the built-in
   `on_file` provider; a new card comes from the connected payment provider, which
-  takes its own approval. Without proof on the page the attempt is `unconfirmed`,
+  takes its own approval. That card goes into whichever one site's HTTPS frames ask
+  for both its number and security code; the approval names a site that is neither
+  the merchant nor a known payment company. Without proof on the page the attempt is `unconfirmed`,
   and the agent looks for the order before anything else may commit.
 - **It commits without money.** The principal approves the one reviewed action in
   chat or on the errand page, and the host performs that stored action itself

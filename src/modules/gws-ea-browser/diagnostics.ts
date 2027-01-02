@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module';
 
-import type { Page, Request } from 'playwright-core';
+import type { Browser, Page, Request } from 'playwright-core';
 import { getDomain } from 'tldts';
 
 import { BROWSER_ACTION_NAMES } from './actions.js';
@@ -42,6 +42,7 @@ export const BROWSER_DIAGNOSTIC_RULES: ReadonlySet<string> = new Set([
   'stale_ref',
   'not_actionable',
   'personal_data',
+  'origin_mismatch',
 ]);
 
 export interface BrowserDiagnosticCorrelation {
@@ -51,7 +52,16 @@ export interface BrowserDiagnosticCorrelation {
   readonly actionIndex?: number;
 }
 export type BrowserHostRefusal = 'address' | 'document' | 'action' | 'target' | 'download';
-type TransportCategory = 'dns' | 'tls' | 'aborted' | 'connection' | 'timeout' | 'unknown';
+export const TRANSPORT_CATEGORIES = [
+  'dns',
+  'tls',
+  'aborted',
+  'connection',
+  'timeout',
+  'refused_by_host',
+  'unknown',
+] as const;
+type TransportCategory = (typeof TRANSPORT_CATEGORIES)[number];
 interface RequestFacts {
   site?: string;
   method: string;
@@ -83,7 +93,7 @@ export interface BrowserDiagnostics {
   request_id: string;
   action: string;
   action_index?: number;
-  runtime: { playwright?: string; chrome?: string; node: string };
+  runtime: { playwright?: string; chrome?: string; chrome_started_at?: string; node: string };
   events: readonly BrowserDiagnosticEvent[];
   omitted_events: number;
 }
@@ -137,9 +147,18 @@ function transportCategory(raw: string | undefined): TransportCategory {
     case 'net::ERR_TIMED_OUT':
     case 'net::ERR_CONNECTION_TIMED_OUT':
       return 'timeout';
+    // The document gate refuses with this code, and Chrome runs no extension that could.
+    case 'net::ERR_BLOCKED_BY_CLIENT':
+      return 'refused_by_host';
     default:
       return 'unknown';
   }
+}
+
+const browserStarts = new WeakMap<Browser, string>();
+
+export function recordBrowserStart(browser: Browser): void {
+  browserStarts.set(browser, new Date().toISOString());
 }
 
 const current = new WeakMap<Page, DiagnosticEpoch>();
@@ -245,6 +264,7 @@ export class BrowserDiagnosticAttempt {
   private omitted = 0;
   private closed = false;
   private chrome: string | undefined;
+  private chromeStartedAt: string | undefined;
   private readonly correlation: BrowserDiagnosticCorrelation;
 
   constructor(correlation: BrowserDiagnosticCorrelation) {
@@ -261,7 +281,9 @@ export class BrowserDiagnosticAttempt {
   observe(page: Page): void {
     if (this.closed) return;
     attachBrowserDiagnostics(page);
-    this.chrome ??= version(page.context().browser()?.version());
+    const browser = page.context().browser();
+    this.chrome ??= version(browser?.version());
+    this.chromeStartedAt ??= browser ? browserStarts.get(browser) : undefined;
     this.pages.add(page);
     current.set(page, { attempt: this });
   }
@@ -309,6 +331,7 @@ export class BrowserDiagnosticAttempt {
       runtime: {
         ...(playwrightVersion ? { playwright: playwrightVersion } : {}),
         ...(this.chrome ? { chrome: this.chrome } : {}),
+        ...(this.chromeStartedAt ? { chrome_started_at: this.chromeStartedAt } : {}),
         node: process.versions.node,
       },
       events: this.events.map((event) => ({ ...event })),

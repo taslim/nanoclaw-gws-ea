@@ -407,7 +407,7 @@ it('projects bounded provenance, recording, and closed-enum stop causes from suc
           site: 'fixture.example',
           method: 'GET',
           resource: 'document',
-          category: 'tls',
+          category: 'refused_by_host',
           elapsed_ms: 5,
           request_index: 3,
         },
@@ -424,7 +424,13 @@ it('projects bounded provenance, recording, and closed-enum stop causes from suc
       ],
       {
         action_index: 0,
-        runtime: { playwright: '1.64.0', chrome: '155.0.0.0', node: '22.0.0', headers: canary },
+        runtime: {
+          playwright: '1.64.0',
+          chrome: '155.0.0.0',
+          chrome_started_at: ok ? at(1) : canary,
+          node: '22.0.0',
+          headers: canary,
+        },
         omitted_events: 2,
         screenshot: canary,
       },
@@ -484,7 +490,12 @@ it('projects bounded provenance, recording, and closed-enum stop causes from suc
         request_id: id,
         action: 'browser',
         action_index: 0,
-        runtime: { playwright: '1.64.0', chrome: '155.0.0.0', node: '22.0.0' },
+        runtime: {
+          playwright: '1.64.0',
+          chrome: '155.0.0.0',
+          node: '22.0.0',
+          ...(id === success ? { chrome_started_at: at(1) } : {}),
+        },
         events: [
           {
             source: 'http_response',
@@ -503,7 +514,7 @@ it('projects bounded provenance, recording, and closed-enum stop causes from suc
             site: 'fixture.example',
             method: 'GET',
             resource: 'document',
-            category: 'tls',
+            category: 'refused_by_host',
             elapsed_ms: 5,
             request_index: 3,
           },

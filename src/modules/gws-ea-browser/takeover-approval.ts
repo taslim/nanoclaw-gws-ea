@@ -144,6 +144,8 @@ export interface ErrandControlHooks {
   readonly onDecisionChange?: (errandId: string, decision: BrowserDecisionRow | null) => void;
   readonly onControlEvict?: (errandId: string, newEpoch: number) => Promise<void> | void;
   readonly onClearWatchOverlay?: (errandId: string) => Promise<void> | void;
+  /** The principal's viewer now controls the errand's pages. */
+  readonly onControllerAttached?: (errandId: string) => Promise<void>;
   readonly onDrainInput?: (errandId: string, scope: DrainScope) => Promise<void> | void;
   readonly onDrainFinished?: (errandId: string) => void;
   readonly onYieldAgent?: (errandId: string) => Promise<void> | void;
@@ -353,7 +355,17 @@ function hasBlockingPrompt(page: Page): boolean {
 }
 
 export async function inspectAfterPrompt(errandId: string): Promise<boolean> {
-  return (await scrubLiveErrandTabs(errandId, 'claim')) === 'clean';
+  if ((await scrubLiveErrandTabs(errandId, 'claim')) !== 'clean') return false;
+  await readyPagesForPrincipal(errandId);
+  return true;
+}
+
+async function readyPagesForPrincipal(errandId: string): Promise<void> {
+  // Chrome answers nothing about a page while its own dialog waits.
+  if (listLiveErrandPages(errandId).some(hasBlockingPrompt)) return;
+  await errandControlHooks
+    .onControllerAttached?.(errandId)
+    .catch(() => log.warn('A page was not made ready for the principal', { errandId }));
 }
 
 async function scrubLiveErrandTabs(
@@ -418,7 +430,10 @@ async function attachController(
   errandControlHooks.onDecisionChange?.(errand.id, null);
   // Do not hold the viewer attachment open on channel I/O. The sweep retries missed cleanup.
   void retireClosedDecisionCards(errand.id).catch(() => log.warn('Browser decision card cleanup deferred'));
-  if (!input.viewer || (await input.viewer.attach(errand))) return { ok: true, errand };
+  if (!input.viewer || (await input.viewer.attach(errand))) {
+    await readyPagesForPrincipal(errand.id);
+    return { ok: true, errand };
+  }
   const frozen = await coordinator.freezeOnDisconnect(errand.id, errand.control_epoch, input.now);
   if (frozen.ok) errandControlHooks.onStateChange?.(frozen.errand);
   return { ok: false, reason: input.viewer.check() ?? 'viewer_not_ready' };
@@ -909,6 +924,8 @@ async function finishTerminalErrandTeardown(
     if (!closed) {
       throw new Error('Unable to close remaining browser tabs during teardown');
     }
+    // The hook keeps the site leases while a tab is open, and nothing retries it once the teardown completes.
+    await errandControlHooks.onCloseErrandTabs?.(errandId);
   }
   const completed = await coordinator.completeTerminalTeardown(errandId, options.now);
   if (!completed.ok) {
@@ -1109,7 +1126,10 @@ export async function handbackErrand(input: {
     if (input.touchId !== undefined && input.touchId !== touchId) return { ok: false, reason: 'stale_epoch' };
 
     const scrub = await scrubLiveErrandTabs(input.errandId, 'continue');
-    if (scrub === 'page_changing') return { ok: false, reason: scrub };
+    if (scrub === 'page_changing') {
+      if (current.controller === 'principal') await readyPagesForPrincipal(input.errandId);
+      return { ok: false, reason: scrub };
+    }
     if (scrub !== 'clean') return { ok: false, reason: 'unreadable_tab_open' };
 
     const afterScrub = await coordinator.getErrand(input.errandId);

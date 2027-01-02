@@ -161,6 +161,7 @@ beforeEach(async () => {
     async connection(): Promise<never> {
       throw new Error('Unexpected browser');
     },
+    async discardPage() {},
     async closeJob() {},
     withActivity: <T>(operation: () => Promise<T>): Promise<T> => operation(),
     onDisconnected: () => () => undefined,

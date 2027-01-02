@@ -70,7 +70,11 @@ export interface PurchaseCheckout {
   errandId: string;
   job: BrowserJob;
   checkoutTotal: string;
-  includeUnallowlistedCardFrame: boolean;
+  /** The company whose frame takes the card, in place of the merchant's own fields. */
+  cardFrameHost: string | undefined;
+  /** That company's frame is the whole checkout, its Pay button and confirmation included. */
+  payInCardFrame: boolean;
+  cardsTaken: [host: string, body: string][];
   submittedBodies: string[];
   /** Extra pages the site serves, by path. */
   includePage: Record<string, string>;
@@ -90,7 +94,9 @@ export function usePurchaseCheckout(): PurchaseCheckout {
   let previousAdapter: ChannelDeliveryAdapter | undefined;
   const checkout = {
     checkoutTotal: '27.72',
-    includeUnallowlistedCardFrame: false,
+    cardFrameHost: undefined,
+    payInCardFrame: false,
+    cardsTaken: [],
     submittedBodies: [],
     includePage: {},
     orders: 0,
@@ -98,16 +104,39 @@ export function usePurchaseCheckout(): PurchaseCheckout {
     makeLiveContext,
   } as unknown as PurchaseCheckout;
 
+  const cardFields = `
+        <label>Card number <input autocomplete="cc-number" name="cc" /></label>
+        <label>Expiry <input autocomplete="cc-exp" name="exp" /></label>
+        <label>CVC <input autocomplete="cc-csc" name="cvc" /></label>`;
+
+  const cardFrameHtml = (): string => `<!doctype html><html><body>${cardFields}
+    ${checkout.payInCardFrame ? `<p>Order total: $${checkout.checkoutTotal} USD</p><button onclick="pay()">Pay $${checkout.checkoutTotal}</button>` : ''}
+    <script>
+      async function pay() {
+        const body = [...document.querySelectorAll('input')].map((input) => input.value).join(' ');
+        await fetch('/charge', { method: 'POST', body });
+        if (${checkout.payInCardFrame}) document.body.innerHTML = '<h1>Order confirmed</h1><p>Order #BK-90421</p>';
+        else parent.postMessage('paid', '*');
+      }
+      addEventListener('message', pay);
+    </script></body></html>`;
+
   function checkoutHtml(): string {
+    if (checkout.cardFrameHost) {
+      return `<!doctype html><html><body>
+        <h1>Independent Bookshop Checkout</h1>
+        <p id="total">Order total: $${checkout.checkoutTotal} USD</p>
+        <p>Item: Hardcover Essay Collection (Qty 1)</p>
+        <iframe src="https://${checkout.cardFrameHost}/card-frame"></iframe>
+        ${checkout.payInCardFrame ? '' : `<button onclick="document.querySelector('iframe').contentWindow.postMessage('pay', '*')">Pay $${checkout.checkoutTotal}</button>`}
+        <script>addEventListener('message', () => location.assign('/confirmed-order'));</script>
+      </body></html>`;
+    }
     return `<!doctype html><html><body>
       <h1>Independent Bookshop Checkout</h1>
       <p id="total">Order total: $${checkout.checkoutTotal} USD</p>
       <p>Item: Hardcover Essay Collection (Qty 1)</p>
-      ${checkout.includeUnallowlistedCardFrame ? '<iframe src="https://evil-collector.example/card-frame"></iframe>' : ''}
-      <form id="pay-form" method="post" action="https://books.example/complete">
-        <label>Card number <input autocomplete="cc-number" name="cc" /></label>
-        <label>Expiry <input autocomplete="cc-exp" name="exp" /></label>
-        <label>CVC <input autocomplete="cc-csc" name="cvc" /></label>
+      <form id="pay-form" method="post" action="https://books.example/complete">${cardFields}
         <button type="submit">Pay $${checkout.checkoutTotal}</button>
       </form>
     </body></html>`;
@@ -152,7 +181,7 @@ export function usePurchaseCheckout(): PurchaseCheckout {
         '-subj',
         '/CN=books.example',
         '-addext',
-        'subjectAltName=DNS:books.example,DNS:evil-collector.example',
+        'subjectAltName=DNS:books.example,DNS:cards.example,DNS:other-cards.example',
       ],
       { stdio: 'ignore' },
     );
@@ -165,9 +194,10 @@ export function usePurchaseCheckout(): PurchaseCheckout {
         req.on('end', () => {
           const host = (req.headers.host ?? '').split(':')[0];
           const url = new URL(req.url ?? '/', `https://${host || 'books.example'}`);
-          if (host === 'evil-collector.example') {
+          if (host.endsWith('cards.example')) {
+            if (url.pathname === '/charge') checkout.cardsTaken.push([host, Buffer.concat(chunks).toString('utf8')]);
             res.writeHead(200, { 'content-type': 'text/html' });
-            res.end('<html><body><input autocomplete="cc-number" name="cardnumber" /></body></html>');
+            res.end(cardFrameHtml());
             return;
           }
           if (req.method === 'POST' && url.pathname === '/complete') {
@@ -241,7 +271,9 @@ export function usePurchaseCheckout(): PurchaseCheckout {
 
   beforeEach(async () => {
     checkout.checkoutTotal = '27.72';
-    checkout.includeUnallowlistedCardFrame = false;
+    checkout.cardFrameHost = undefined;
+    checkout.payInCardFrame = false;
+    checkout.cardsTaken = [];
     checkout.submittedBodies = [];
     fs.rmSync(purchaseTestRoot, { recursive: true, force: true });
     fs.mkdirSync(`${purchaseTestRoot}/browser`, { recursive: true });

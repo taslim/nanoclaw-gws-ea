@@ -249,6 +249,7 @@ async function setupBrowserErrand(options: {
       connection: async () => {
         throw new Error('unused');
       },
+      discardPage: async () => undefined,
       closeJob: async () => undefined,
       onDisconnected: () => () => undefined,
       withActivity: (op) => op(),

@@ -36,7 +36,6 @@ import {
 } from './navigation-guard.js';
 import { BrowserRefError, disposeBrowserRefs, pinBrowserRefs, readBrowserRef } from './observe.js';
 import { sanitizeBrowserUrl } from './page-privacy.js';
-import { hasUnallowlistedCardFrame, isPaymentFrameOriginBound } from './payment-destinations.js';
 import { isJobLive, PaymentIntentStore, type PaymentIntentRow } from './payment-intent-store.js';
 import {
   cardNotes,
@@ -580,16 +579,6 @@ export async function executeBrowserPurchase(
           });
           const onFile = declared.paymentMethod !== undefined || (!surface && declared.totalMinor === 0);
           if (!onFile) {
-            // A card is filled only where every frame that takes it is known to belong to a payment processor.
-            if (
-              (frameSite !== checkoutSite && !isPaymentFrameOriginBound(target.frame.url(), checkoutSite)) ||
-              (await hasUnallowlistedCardFrame(page, checkoutSite, {
-                signal: context.signal,
-                remaining: context.remaining,
-              }))
-            ) {
-              return stopped('blocked_policy', 'unallowlisted_payment_frame', PAY_MESSAGES.unverifiedCardFrame, true);
-            }
             if (surface && declared.totalMinor === 0) {
               return {
                 status: 'card_needed',
@@ -726,7 +715,7 @@ export async function executeBrowserPurchase(
           const facts: PaymentFacts = {
             ...charge,
             origin: new URL(liveUrl).origin,
-            ...(onFile && frameSite !== checkoutSite ? { platform: frameSite } : {}),
+            ...(frameSite !== checkoutSite ? { platform: frameSite } : {}),
             controlLabel: digest.accessibleName || 'Pay',
             targetRef,
             pinnedTargetDigest: digest,

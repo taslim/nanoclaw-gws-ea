@@ -248,10 +248,6 @@ const POLICY: Policy = {
       effect_attempt_id: 'a SQL column fragment in a host-only conditional UPDATE clause',
       hold_expires_at: 'a SQL column fragment in a host-only conditional UPDATE clause',
     },
-    'gws-ea-browser/executor.ts': {
-      checkout_or_spend_commit: 'an internal host-only DOM classification return tag inside a page-evaluated script',
-      form_submit: 'an internal host-only DOM classification return tag inside a page-evaluated script',
-    },
     'gws-ea-browser/judge.ts': {
       judge_verdict: 'a host-internal system delivery action name in a guard denial message',
     },

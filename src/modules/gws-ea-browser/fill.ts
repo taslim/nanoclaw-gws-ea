@@ -1,6 +1,7 @@
 import type { ElementHandle, Frame, Page } from 'playwright-core';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { ActionRefusal, forbidden, invalidArgs } from '../../cli/delivery-action.js';
+import { log } from '../../log.js';
 import {
   browserDiagnosticsUnsafe,
   codeFieldFits,
@@ -20,7 +21,13 @@ import { ErrandControlCoordinator, type BrowserIdentityContext } from './errands
 import { getLoginStore, LoginStoreError, registrableDomain } from './login-store.js';
 import { credentialAttempts } from './credential-attempts.js';
 import { SiteLeaseStore } from './leases.js';
-import { ensureLeanNavigationGuard, ErrandSiteBusyError, withErrandNavigationGuard } from './navigation-guard.js';
+import {
+  ensureLeanNavigationGuard,
+  ErrandFramesUnreadyError,
+  ErrandSiteBusyError,
+  withErrandNavigationGuard,
+} from './navigation-guard.js';
+import { withinTime } from './page-targets.js';
 import {
   disposeBrowserRefs,
   pinBrowserRefs,
@@ -31,6 +38,7 @@ import {
 } from './observe.js';
 import {
   bindPageSecretDocuments,
+  pageFieldHoldsHostSecret,
   registerPageAccount,
   registerPageRedaction,
   registerPageSecret,
@@ -38,6 +46,7 @@ import {
 } from './page-privacy.js';
 import { carriesSecret, holdOnSite } from './submission-hold.js';
 import { settleAfterAction } from './vendor/settling.js';
+import { rememberWaitingPassword } from './waiting-password.js';
 import type { BrowserExecutionContext } from './actions.js';
 
 export interface BrowserSignInField {
@@ -79,6 +88,15 @@ export function assertBrowserSecretDiagnosticsSafe(): void {
     throw forbidden(
       'Signing in is unavailable while browser diagnostics could expose credentials. Stop here and tell the agent that sent this errand that sign-in is unavailable.',
     );
+}
+
+const CLEAR_WAIT_MS = 5_000;
+
+/** The page could not be held, so no value was offered to it. */
+export class BrowserFillNotStartedError extends ActionRefusal {
+  constructor() {
+    super('forbidden', 'The host could not prepare this page for a sign-in. Take a fresh observation and try again.');
+  }
 }
 
 const unsupported = (): ActionRefusal =>
@@ -228,7 +246,7 @@ async function clearValueEverywhere(page: Page, value: string): Promise<boolean>
       }
       // eslint-disable-next-line no-catch-all/no-catch-all -- unreadable frame leaves clear incomplete so caller closes page fail-closed
     } catch (_error) {
-      complete = false;
+      if (!frame.isDetached()) complete = false;
     } finally {
       await Promise.all(elements.map((element) => element.dispose().catch(() => undefined)));
     }
@@ -236,20 +254,47 @@ async function clearValueEverywhere(page: Page, value: string): Promise<boolean>
   return complete;
 }
 
+/** Resolves to whether `page` is gone for good, taking its Chrome with it if it will not close. */
+export async function discardSecretPage(
+  runtime: Pick<BrowserExecutionContext['runtime'], 'discardPage'>,
+  jobId: string,
+  page: Page,
+): Promise<boolean> {
+  return runtime.discardPage(jobId, page).then(
+    () => true,
+    () => {
+      log.error('A page holding a filled secret could not be closed', { reason: 'browser_unavailable' });
+      return false;
+    },
+  );
+}
+
 /**
  * After a host fill: clear every field still holding one of the values, then
  * release their active taint. Redaction and document taint stay for the
- * page's lifetime. A page that cannot be cleared is closed instead.
+ * page's lifetime. A page that cannot be cleared is discarded instead. False
+ * means a value may still be on a live page, so its hold must stay. Values
+ * never `offered` to the page need no clearing, so a page that stopped
+ * answering before its fill stays open.
  */
 export async function settleFilledSecrets(
-  context: BrowserExecutionContext,
+  runtime: Pick<BrowserExecutionContext['runtime'], 'discardPage'>,
+  jobId: string,
   page: Page,
   values: readonly string[],
-): Promise<void> {
-  let cleared = true;
-  for (const value of values) if (!(await clearValueEverywhere(page, value))) cleared = false;
-  if (!cleared && !page.isClosed()) await context.runtime.closeJob(context.job.id).catch(() => undefined);
-  if (cleared || page.isClosed()) for (const value of values) releasePageSecret(page, value);
+  offered: boolean,
+): Promise<boolean> {
+  const clear = async (): Promise<boolean> => {
+    let complete = true;
+    for (const value of values) if (!(await clearValueEverywhere(page, value))) complete = false;
+    // A page's own script can put one value back while the next is cleared.
+    return complete && (page.isClosed() || !(await pageFieldHoldsHostSecret(page)));
+  };
+  // A page whose script never yields answers no read.
+  const cleared = !offered || (await withinTime(clear(), CLEAR_WAIT_MS).catch(() => false));
+  if (!cleared && !page.isClosed() && !(await discardSecretPage(runtime, jobId, page))) return false;
+  for (const value of values) releasePageSecret(page, value);
+  return true;
 }
 
 /** Activate only within the caller's guarded action window. */
@@ -291,6 +336,7 @@ export async function fillBoundBrowserSecrets(
   if (!submit && fields.some(({ field }) => field !== 'username')) throw unsupported();
   let values: readonly string[] = [];
   let navigated = false;
+  let offered = false;
   let nativeFilled = false;
   let fillCompleted = false;
   let activationCompleted = false;
@@ -323,6 +369,19 @@ export async function fillBoundBrowserSecrets(
       return { status: 'origin_mismatch' };
     }
     if (!sameNativeCredentialBinding(current.native, rebound.native)) return { status: 'origin_mismatch' };
+    const guard = await ensureLeanNavigationGuard(page);
+    guard.setLeaseContext({ errandId: context.job.id, identityContext: identityContext ?? 'principal', leases });
+    const secrets = values.filter((_value, index) => fields[index].field !== 'username');
+    if (submit) {
+      // From the first input callback until the values are cleared, page script cannot send them to another site.
+      releaseHold = await holdOnSite(guard, binding.site, secrets, {
+        departed: () => {
+          departed = true;
+        },
+      }).catch(() => {
+        throw new BrowserFillNotStartedError();
+      });
+    }
     for (const [index, value] of values.entries()) {
       // An account name is no secret the page must hide: only redacted, it leaves the agent's own presses free.
       if (fields[index].field === 'username') {
@@ -333,10 +392,9 @@ export async function fillBoundBrowserSecrets(
         await bindPageSecretDocuments(page, value);
       }
     }
-    const guard = await ensureLeanNavigationGuard(page);
-    guard.setLeaseContext({ errandId: context.job.id, identityContext: identityContext ?? 'principal', leases });
     const fill = async (): Promise<void> => {
       assertBrowserSecretDiagnosticsSafe();
+      offered = true;
       const filled = await fillNativeCredentialGroup(binding.frame, current.native, values, context.assertActive);
       nativeFilled = filled !== 'not_inserted';
       if (filled !== 'filled') throw unsupported();
@@ -351,11 +409,6 @@ export async function fillBoundBrowserSecrets(
       });
       return { status: 'filled' };
     }
-    const secrets = values.filter((_value, index) => fields[index].field !== 'username');
-    // From the first input callback until the values are cleared, page script cannot send them to another site.
-    releaseHold = holdOnSite(guard, binding.site, secrets, () => {
-      departed = true;
-    });
     await guard.runWithPolicy(
       {
         ...(binding.frame === page.mainFrame() ? { leasedSite: binding.site } : {}),
@@ -389,6 +442,8 @@ export async function fillBoundBrowserSecrets(
     if (error instanceof BrowserOriginMismatchError) return { status: 'origin_mismatch' };
     if (error instanceof ErrandSiteBusyError) return { status: 'site_busy' };
     if (error instanceof LoginStoreError) return { status: error.reason };
+    // The guard refuses such a page before it runs the fill.
+    if (error instanceof ErrandFramesUnreadyError) throw new BrowserFillNotStartedError();
     if (error instanceof ActionRefusal && !nativeFilled) throw error;
     throw forbidden('The host could not safely complete this sign-in. Take a fresh observation.');
   } finally {
@@ -397,8 +452,8 @@ export async function fillBoundBrowserSecrets(
     // a refused fill has no next step to preserve.
     const clearUsername = nativeFilled && (submit ? !activationCompleted && !navigated : !fillCompleted);
     const secrets = values.filter((_value, index) => fields[index]?.field !== 'username' || clearUsername);
-    if (secrets.length) await settleFilledSecrets(context, page, secrets);
-    releaseHold?.();
+    if (!secrets.length || (await settleFilledSecrets(context.runtime, context.job.id, page, secrets, offered)))
+      releaseHold?.();
   }
 }
 
@@ -484,21 +539,34 @@ export async function executeFillSecret(
             login.domain,
           );
           const label = savedUsernameLabel(login.id, loginAccount);
-          return await fillBoundBrowserSecrets(
+          const read = async (field: 'username' | 'password'): Promise<string> => {
+            const value = await store.secret(payload.item_handle, field, binding.origin);
+            if ((await store.get(payload.item_handle)).version !== login.version)
+              throw new LoginStoreError('origin_mismatch');
+            return value;
+          };
+          const result = await fillBoundBrowserSecrets(
             context,
             binding,
             async () => {
               const values: string[] = [];
               for (const { field } of chosen) {
                 await context.assertActive();
-                values.push(await store.secret(payload.item_handle, field, binding.origin));
+                values.push(await read(field));
               }
-              if ((await store.get(payload.item_handle)).version !== login.version)
-                throw new LoginStoreError('origin_mismatch');
               return values;
             },
             label,
           );
+          const field = binding.native.fields[chosen.findIndex((choice) => choice.field === 'password')];
+          if (field && result.status === 'cleared_after_submit')
+            rememberWaitingPassword(page, {
+              frame: binding.frame,
+              site: binding.site,
+              field,
+              read: () => read('password'),
+            });
+          return result;
         } catch (error) {
           if (error instanceof BrowserOriginMismatchError) return { status: 'origin_mismatch' };
           if (error instanceof ErrandSiteBusyError) return { status: 'site_busy' };
