@@ -43,6 +43,7 @@ import { setBrowserAdmissionReady } from './group.js';
 import { recoverCredentialRequest } from './credential-operations.js';
 import * as signedOut from './signed-out.js';
 import { runBrowserWatchCheck } from './watch-runtime.js';
+import { ErrandControlCoordinator } from './errands.js';
 import { repairBrowserWatchChecks } from './scheduler.js';
 import type { ChromeConnection } from './connection.js';
 
@@ -1243,6 +1244,40 @@ it('does not queue a signed-out check behind an active errand and acquires its j
   release();
   await held;
   expect(await queue.tryWithJobLocks(['watch', 'checkout-owner'], operation)).toEqual({ acquired: true, value: 'ran' });
+});
+
+it('reads no page for a watch while the principal controls it, but still lists and cancels watches', async () => {
+  const execute = vi.fn(async () => ({ status: 'watched' }));
+  actions = { ...actions, watch_page: { validate: (content) => ({ operation: content.operation }), execute } };
+  const queue = createQueue(runtime);
+  const created = await new ErrandControlCoordinator(getDb()).createErrand({
+    threadId: session.thread_id!,
+    browserSessionId: session.id,
+    sourceAgentGroupId: 'main-q',
+    isMainDelegator: true,
+    title: 'Book a table',
+    goal: 'Book a table',
+    identityContext: 'assistant',
+    mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+  });
+  if (!created.ok) throw new Error(created.message);
+  await recoverAndStartBrowserQueue(queue);
+  for (const controller of ['principal', 'principal_frozen', 'principal_paused']) {
+    await getDb().run('UPDATE gws_ea_browser_errands SET controller = ? WHERE id = ?', controller, created.errand.id);
+    for (const [operation, expected] of [
+      ['create', 'not_agent_controlled'],
+      ['rearm', 'not_agent_controlled'],
+      ['list', 'watched'],
+      ['cancel', 'watched'],
+    ] as const) {
+      const id = `${controller}-${operation}`;
+      await queue.accept('watch_page', { operation }, session, id);
+      await queue.idle();
+      expect((await store.request(browserRequestId(session.id, id)))?.answer_json, id).toContain(expected);
+    }
+  }
+  await queue.stop();
+  expect(execute).toHaveBeenCalledTimes(6);
 });
 
 it('refuses signed-out watch checks before opening Chrome across active lease, held purchase, and missing or conflicting credential leases', async () => {
