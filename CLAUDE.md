@@ -273,7 +273,8 @@ fields clear or the page closed; a page that will not close takes its Chrome wit
 A saved login's password that was submitted and cleared goes back into its field, under
 a new hold, when the principal takes control of that same document, and every copy is
 cleared before the agent acts again (`waiting-password.ts`).
-The WebSocket limit lasts until shortly after the page's next document loads.
+The WebSocket limit lasts until shortly after the page's next document loads. What a
+cross-site frame has queued can still leave as that frame unloads.
 
 Each assistant keeps its built-in store at `browser/logins.db` under its instance
 root, outside NanoClaw update snapshots and container mounts. Only passwords are
