@@ -16,8 +16,8 @@ interface ClickPoint {
 
 /**
  * Where the browser would land a click on the control itself: its centre, else a sampled point of it. The centre may
- * land on anything inside the control, or inside the button or link it is part of, as Playwright allows; another point
- * must not land on a control nested in it.
+ * land on anything inside the control, or inside the button or link it is part of, as Playwright allows; another point,
+ * and any point of a label, must not land on a control nested in it.
  * Points are from the padding edge with whole-pixel borders, which is how Playwright reads `position`.
  */
 const FIND_CLICK_POINT_SOURCE = `(el, scrollTo) => {
@@ -42,7 +42,7 @@ const FIND_CLICK_POINT_SOURCE = `(el, scrollTo) => {
   const rects = [...el.getClientRects()].filter((rect) => rect.width > 0 && rect.height > 0).slice(0, 4);
   if (!rects.length) return null;
   const middle = rects[0];
-  if (lands(middle.x + middle.width / 2, middle.y + middle.height / 2, true)) return 'center';
+  if (!el.matches('label') && lands(middle.x + middle.width / 2, middle.y + middle.height / 2, true)) return 'center';
   const box = el.getBoundingClientRect();
   const style = getComputedStyle(el);
   const left = box.x + (parseInt(style.borderLeftWidth, 10) || 0);
@@ -62,6 +62,34 @@ const FIND_CLICK_POINT = new Function('el', 'scrollTo', `return (${FIND_CLICK_PO
   scrollTo: ScrollTo,
 ) => 'center' | ClickPoint | null;
 
+/**
+ * Sites draw their own box over a radio or checkbox, or shrink it to nothing, and people press its label. A label
+ * inside another button or link would press that too.
+ */
+const FIND_LABEL = new Function(
+  'el',
+  `const find = ${FIND_CLICK_POINT_SOURCE};
+  if (!el.matches('input[type=radio], input[type=checkbox]') || find(el, 'nearest')) return null;
+  const labels = [...el.labels].filter((label) => label.getClientRects().length && !label.closest('a[href], button, [role=button], [role=link]'));
+  return labels.find((label) => find(label, 'nearest')) || labels[0] || null;`,
+) as (el: unknown) => unknown;
+
+/** What to press for a control: the control, or the label standing in for it. A label is the caller's to dispose. */
+export async function pressedPart(
+  control: ElementHandle,
+  timeout: number,
+): Promise<{ part: ElementHandle; label?: ElementHandle }> {
+  const found = await withinTime(
+    control.evaluateHandle(FIND_LABEL),
+    timeout,
+    () => new errors.TimeoutError('Timed out locating the control.'),
+  );
+  const label = found.asElement();
+  if (label) return { part: label, label };
+  await found.dispose();
+  return { part: control };
+}
+
 async function exposedPoint(control: ElementHandle, searchUntil: number): Promise<ClickPoint | 'center' | null> {
   for (let attempt = 0; Date.now() < searchUntil; attempt++) {
     const found = await withinTime(
@@ -80,11 +108,16 @@ async function exposedPoint(control: ElementHandle, searchUntil: number): Promis
 export async function prepareClick(control: ElementHandle, timeout: number): Promise<void> {
   const deadline = Date.now() + timeout;
   const left = () => Math.max(1, deadline - Date.now());
-  await control.waitForElementState('visible', { timeout: left() });
-  await control.waitForElementState('enabled', { timeout: left() });
-  if (!(await exposedPoint(control, deadline)))
-    throw new errors.TimeoutError('Another element intercepts pointer events.');
-  await control.waitForElementState('stable', { timeout: left() });
+  const { part, label } = await pressedPart(control, left());
+  try {
+    await part.waitForElementState('visible', { timeout: left() });
+    await control.waitForElementState('enabled', { timeout: left() });
+    if (!(await exposedPoint(part, deadline)))
+      throw new errors.TimeoutError('Another element intercepts pointer events.');
+    await part.waitForElementState('stable', { timeout: left() });
+  } finally {
+    await label?.dispose();
+  }
 }
 
 /** Aim away from a covered centre, leaving at least half of the wait for
@@ -93,11 +126,19 @@ export async function clickControl(control: ElementHandle, options: { readonly t
   const start = Date.now();
   // If positioning fails, let Playwright perform its usual centre hit test
   // and report a detached handle or an unresponsive page itself.
-  const point = await exposedPoint(control, start + options.timeout / 2).catch(() => null);
-  await control.click({
-    timeout: Math.max(1, start + options.timeout - Date.now()),
-    ...(point && point !== 'center' ? { position: point } : {}),
-  });
+  const { part, label } = await pressedPart(control, options.timeout / 4).catch(() => ({
+    part: control,
+    label: undefined,
+  }));
+  try {
+    const point = await exposedPoint(part, start + options.timeout / 2).catch(() => null);
+    await part.click({
+      timeout: Math.max(1, start + options.timeout - Date.now()),
+      ...(point && point !== 'center' ? { position: point } : {}),
+    });
+  } finally {
+    await label?.dispose().catch(() => undefined);
+  }
 }
 
 /** Playwright's own words for a click held back because another element would have received it. */
