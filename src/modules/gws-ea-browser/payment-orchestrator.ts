@@ -45,6 +45,7 @@ import {
   verificationDeadline,
   type PaymentIntentRow,
 } from './payment-intent-store.js';
+import { unlistedCardRecipient } from './payment-destinations.js';
 import {
   getBrowserPaymentProvider,
   needsNewAuthorization,
@@ -152,7 +153,8 @@ export function synthesizePaymentContext(facts: PaymentFacts, terms: ResolvedPay
         .slice(0, 140)}.`
     : '';
   const platform = facts.platform ? ` through ${facts.platform}` : '';
-  const base = `Assistant browser checkout on ${facts.site}${platform} (${facts.merchant}) for ${money} (${terms.currency.toUpperCase()}). Items: ${itemSummary || 'checkout order'}.${recurringNote}${cancelNote}`;
+  const recipient = facts.cardRecipient ? ` The card is entered in a form from ${facts.cardRecipient}.` : '';
+  const base = `Assistant browser checkout on ${facts.site}${platform} (${facts.merchant}) for ${money} (${terms.currency.toUpperCase()}). Items: ${itemSummary || 'checkout order'}.${recurringNote}${cancelNote}${recipient}`;
   return base.length >= 100
     ? base
     : `${base} The assistant read this amount from the checkout; the payment credential is capped at it.`;
@@ -251,6 +253,9 @@ function paymentSummary(
     terms.recurring
       ? `Repeats ${recurringCadence(terms.recurring)}${via}. Each payment is capped at the checkout total.`
       : `One-time payment${via}. The checkout total is the limit.`,
+    ...(facts.cardRecipient
+      ? [`I’ll enter the card in a form from ${facts.cardRecipient}. I don’t recognize that payment company.`]
+      : []),
     ...(facts.cancellationTerms
       ? [`Cancellation terms: ${quoted(facts.cancellationTerms, MAX_CARD_QUESTION_LENGTH)}`]
       : []),
@@ -830,11 +835,14 @@ export interface StartPaymentIntentHooks {
 
 export async function startPaymentIntent(
   context: BrowserExecutionContext,
-  facts: PaymentFacts,
+  charge: PaymentFacts,
   surface: BoundPaymentSurface,
   hooks: StartPaymentIntentHooks,
   options: StartPaymentIntentOptions = {},
 ): Promise<Record<string, unknown>> {
+  const cardRecipient =
+    surface.kind === 'card_form' ? unlistedCardRecipient(surface.allowedDestinationSites, charge.site) : undefined;
+  const facts: PaymentFacts = { ...charge, ...(cardRecipient ? { cardRecipient } : {}) };
   const db = context.store.db;
   const intentStore = new PaymentIntentStore(db);
   if (await intentStore.hasUnconfirmedOnSite(facts.site))
@@ -1325,8 +1333,20 @@ export async function verifyCheckoutBeforePaymentCommit(
         ok: false,
         status: 'checkout_lapsed',
         reason: 'payment_surface_unavailable',
-        detail: 'Payment surface is unavailable or moved to an unallowlisted frame.',
+        detail: 'The checkout no longer shows one complete payment form.',
       };
+    if (surface.kind === 'card_form') {
+      const approved = JSON.parse(intent.surface_json) as BoundPaymentSurface;
+      const approvedSites = approved.kind === 'card_form' ? approved.allowedDestinationSites : [];
+      if (surface.allowedDestinationSites.some((site) => !approvedSites.includes(site))) {
+        return {
+          ok: false,
+          status: 'checkout_changed',
+          reason: 'card_recipient_changed',
+          detail: 'The card would now go to a different company than the one approved.',
+        };
+      }
+    }
     if (await pageMayShowSecret(page)) {
       return {
         ok: false,
@@ -1874,7 +1894,10 @@ export async function executeProviderPaymentCommit(
     });
     beginCommitted = true;
 
-    const allowedPressSites = new Set<string>([approvedFacts.site]);
+    const allowedPressSites = new Set<string>([
+      approvedFacts.site,
+      ...(approvedFacts.platform ? [approvedFacts.platform] : []),
+    ]);
     if (credential.kind === 'card') {
       if (activeSurface.kind !== 'card_form') return await notPlaced('surface_changed');
       for (const site of activeSurface.allowedDestinationSites) allowedPressSites.add(site);

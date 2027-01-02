@@ -326,6 +326,73 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
     }
   }, 30_000);
 
+  describe('a payment company nobody listed', () => {
+    const number = '<input aria-label="Card number" autocomplete="cc-number" />';
+    const expiry = '<input aria-label="Expiry" autocomplete="cc-exp" />';
+    const cvc = '<input aria-label="Security code" autocomplete="cc-csc" />';
+
+    async function inspect(frames: Readonly<Record<string, string>>, merchantFields = '') {
+      for (const [url, fields] of Object.entries(frames)) fixture.serve(url, `<!doctype html><body>${fields}</body>`);
+      fixture.serve(
+        'https://shop.example/pay/unlisted',
+        `<!doctype html><body>${merchantFields}${Object.keys(frames)
+          .map((url) => `<iframe src="${url}"></iframe>`)
+          .join('')}<button id="pay" type="button">Pay</button></body>`,
+      );
+      const page = await fixture.newPage();
+      await page.goto('https://shop.example/pay/unlisted', { waitUntil: 'networkidle' });
+      const surface = await inspectPaymentSurface(page, (await page.$('#pay'))!, {
+        checkoutSite: 'shop.example',
+        allowSteeringToken: false,
+      });
+      return { page, surface };
+    }
+
+    it('takes the card across its own frames, and nothing of the card reaches another site', async () => {
+      const { page, surface } = await inspect(
+        {
+          'https://fields.cards.example/number': number,
+          'https://fields.cards.example/cvc': cvc,
+          'https://ads.example/offer': `${number}${expiry}<input aria-label="ZIP" autocomplete="postal-code" />`,
+        },
+        expiry,
+      );
+      try {
+        if (surface?.kind !== 'card_form') throw new Error('No card form found');
+        expect(surface.allowedDestinationSites).toEqual(['cards.example']);
+        expect(await fillNativePaymentGroup(page, surface, TEST_CARD)).toBe('filled');
+        const values = async (part: string) =>
+          page
+            .frames()
+            .find((frame) => frame.url().includes(part))!
+            .locator('input')
+            .evaluateAll((inputs) => inputs.map((input) => (input as unknown as { value: string }).value));
+        expect(await values('/number')).toEqual(['4242424242424242']);
+        expect(await values('/cvc')).toEqual(['742']);
+        expect(await values('/pay/unlisted')).toEqual(['03/29']);
+        expect(await values('ads.example')).toEqual(['', '', '']);
+      } finally {
+        await page.close();
+      }
+    }, 30_000);
+
+    it.each([
+      ['its number and security code go to two companies', { number: number + expiry, cvc }],
+      ['two companies each ask for a whole card', { number: number + expiry + cvc, cvc: number + expiry + cvc }],
+    ])(
+      'is not filled when %s',
+      async (_name, forms) => {
+        const { page, surface } = await inspect({
+          'https://fields.cards.example/form': forms.number,
+          'https://fields.other-cards.example/form': forms.cvc,
+        });
+        await page.close();
+        expect(surface).toBeUndefined();
+      },
+      30_000,
+    );
+  });
+
   it('uses CDP Input.insertText fallback in verified Adyen iframe and aborts fail-closed on focus hijack', async () => {
     fixture.serve(
       'https://checkoutshopper-live.adyen.com/checkoutshopper/securedfields/field.html',

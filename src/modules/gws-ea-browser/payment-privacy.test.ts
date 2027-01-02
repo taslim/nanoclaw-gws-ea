@@ -3,11 +3,12 @@ import type { Page } from 'playwright-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  cardRecipientSites,
   hasProcessorHint,
   hostedCheckoutHost,
   isPaymentFrameUrl,
   isStripePaymentFrameUrl,
-  paymentDestinationSitesForCardFrames,
+  unlistedCardRecipient,
 } from './payment-destinations.js';
 import type { HeldRequest } from './document-gate.js';
 import {
@@ -84,51 +85,20 @@ describe('payment frame & destination site classification', () => {
     expect(hasProcessorHint('JS.STRIPE.COM.')).toBe(true);
     expect(hostedCheckoutHost('notpaypal.com.')).toBe(false);
     expect(hostedCheckoutHost('www.paypal.com.evil.example.')).toBe(false);
-    expect(
-      paymentDestinationSitesForCardFrames('https://www.paypal.com.', 'https://www.paypal.com', 'merchant.example'),
-    ).toEqual(new Set(['paypal.com']));
+    expect(cardRecipientSites('https://www.paypal.com.')).toEqual(['paypal.com']);
   });
 
-  it('derives PAN/CVC allowedSites strictly from card_number and cvc frames only', () => {
-    const stripe = paymentDestinationSitesForCardFrames(
-      'https://js.stripe.com',
-      'https://js.stripe.com',
-      'merchant.example',
-    );
-    expect(stripe).toEqual(new Set(['stripe.com', 'stripe.network']));
-    expect(stripe?.has('merchant.example')).toBe(false);
+  it('sends a card to every site of a known payment company, or only to the site that asks for it', () => {
+    expect(cardRecipientSites('https://js.stripe.com/v3/card')).toEqual(['stripe.com', 'stripe.network']);
+    expect(cardRecipientSites('https://pay.shopify.com/card')).toEqual(['shop.app', 'shopify.com']);
+    expect(cardRecipientSites('https://forms.cards.example/card')).toEqual(['cards.example']);
+    expect(cardRecipientSites('http://js.stripe.com/v3/card')).toBeUndefined();
+  });
 
-    const adyen = paymentDestinationSitesForCardFrames(
-      'https://checkoutshopper-live.adyen.com',
-      'https://checkoutshopper-live.adyen.com',
-      'merchant.example',
-    );
-    expect(adyen).toEqual(new Set(['adyen.com', 'adyenpayments.com']));
-
-    expect(
-      paymentDestinationSitesForCardFrames('https://www.paypal.com', 'https://www.paypal.com', 'merchant.example'),
-    ).toEqual(new Set(['paypal.com']));
-    expect(
-      paymentDestinationSitesForCardFrames('https://shop.app', 'https://pay.shopify.com', 'merchant.example'),
-    ).toEqual(new Set(['shop.app', 'shopify.com']));
-    expect(
-      paymentDestinationSitesForCardFrames('https://www.paypal.com', 'https://shop.app', 'merchant.example'),
-    ).toBeUndefined();
-
-    const firstParty = paymentDestinationSitesForCardFrames(
-      'https://shop.merchant.example',
-      'https://shop.merchant.example',
-      'merchant.example',
-    );
-    expect(firstParty).toEqual(new Set(['merchant.example']));
-
-    // Mismatched or untrusted origins fail closed.
-    expect(
-      paymentDestinationSitesForCardFrames('https://js.stripe.com', 'https://evil.example', 'merchant.example'),
-    ).toBeUndefined();
-    expect(
-      paymentDestinationSitesForCardFrames('http://js.stripe.com', 'https://js.stripe.com', 'merchant.example'),
-    ).toBeUndefined();
+  it('names the company a card goes to only when it is neither the merchant nor a known payment company', () => {
+    expect(unlistedCardRecipient(['stripe.com', 'stripe.network'], 'merchant.example')).toBeUndefined();
+    expect(unlistedCardRecipient(['merchant.example'], 'merchant.example')).toBeUndefined();
+    expect(unlistedCardRecipient(['cards.example'], 'merchant.example')).toBe('cards.example');
   });
 });
 

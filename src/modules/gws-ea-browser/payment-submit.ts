@@ -1,16 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { CDPSession, ElementHandle, Frame, Page } from 'playwright-core';
-import { getDomain } from 'tldts';
 
 import { forbidden } from '../../cli/delivery-action.js';
 import { browserDiagnosticsUnsafe, httpsOrigin } from './authentication-signatures.js';
 import {
   isPaymentFrameUrl,
   isStripePaymentFrameUrl,
-  paymentDestinationSitesForCardFrames,
-  hostedCheckoutHost,
+  cardRecipientSites,
+  unlistedCardRecipient,
 } from './payment-destinations.js';
+import { registrableSite } from './navigation-guard.js';
 import { extractPanDigits, pageFieldHoldsHostSecret, releasePagePaymentSecrets } from './page-privacy.js';
 import {
   bounded,
@@ -60,7 +60,8 @@ export interface BoundPaymentField {
   readonly autocomplete: string;
   readonly maxLength: number;
   readonly placeholder: string;
-  readonly verifiedPaymentFrame: boolean;
+  /** In the payment company's own frame, not the merchant's page. */
+  readonly processorFrame: boolean;
 }
 
 export interface BoundCardFormSurface {
@@ -133,9 +134,21 @@ const MONTH_NAMES = [
 async function collectFrameTargets(
   page: Page,
   options: { readonly requireAllLiveFrames?: boolean } = {},
-): Promise<{ readonly sessions: Map<Frame, CDPSession>; readonly frames: FrameTargetEntry[] } | undefined> {
+): Promise<
+  | {
+      readonly sessions: Map<Frame, CDPSession>;
+      readonly frames: FrameTargetEntry[];
+      readonly everyFrameRead: boolean;
+    }
+  | undefined
+> {
   const requireAllLiveFrames = options.requireAllLiveFrames ?? false;
-  const sessions = await openTargetSessions(page, requireAllLiveFrames ? (frame) => frame.isDetached() : () => true);
+  let leftOut = false;
+  const sessions = await openTargetSessions(page, (frame) => {
+    if (frame.isDetached()) return true;
+    leftOut = true;
+    return !requireAllLiveFrames;
+  });
   if (!sessions) return undefined;
   let liveFrameFailed = false;
   const trees = await Promise.all(
@@ -145,14 +158,12 @@ async function collectFrameTargets(
         return { session, frames: frameTreeFrames(frameTree) };
         // eslint-disable-next-line no-catch-all/no-catch-all -- a transient detached subframe skips itself; live frames fail closed when required
       } catch {
-        if (requireAllLiveFrames && !ownerFrame.isDetached()) {
-          liveFrameFailed = true;
-        }
+        if (!ownerFrame.isDetached()) liveFrameFailed = true;
         return { session, frames: [] as TreeFrame[] };
       }
     }),
   );
-  if (liveFrameFailed) {
+  if (liveFrameFailed && requireAllLiveFrames) {
     for (const session of sessions.values()) void session.detach().catch(() => undefined);
     return undefined;
   }
@@ -165,7 +176,8 @@ async function collectFrameTargets(
       frames.push({ session, frame });
     }
   }
-  return { sessions, frames };
+  const everyFrameRead = !liveFrameFailed && !leftOut;
+  return { sessions, frames, everyFrameRead };
 }
 
 /** Waits for neither: a page that has stopped answering must not hold up the clean-up that closes it. */
@@ -205,14 +217,6 @@ const EXTRACT_MERCHANT_ACCOUNT_SNIPPET = `const extractMerchantAccount = (block,
   }
   return account.trim();
 };`;
-
-function isEligibleCardFrame(frameUrl: string, checkoutSite: string): boolean {
-  const parsed = httpsOrigin(frameUrl);
-  if (!parsed) return false;
-  if (isPaymentFrameUrl(frameUrl) || hostedCheckoutHost(parsed.hostname)) return true;
-  const site = getDomain(parsed.hostname, { allowPrivateDomains: true })?.toLowerCase();
-  return site === checkoutSite.toLowerCase();
-}
 
 const INSPECT_STEERING_SCRIPT = `(() => {
   ${COLLECT_ROOTS_SNIPPET}
@@ -329,7 +333,7 @@ async function describeObjectBackendNodeId(session: CDPSession, objectId: string
  * Inspects a live HTTPS checkout page across same-origin and cross-origin frames in isolated worlds to bind either
  * a verified Stripe `.AiAgentPaymentSteering` (`link_pay_token`) surface or a multi-frame card-entry form.
  * Fails closed (`undefined`) if top-level or commit frame is not HTTPS, required fields are missing/ambiguous, or
- * card_number/cvc origins do not map to a trusted payment destination family.
+ * the card number and its security code are not asked for by one and the same site.
  */
 export async function inspectPaymentSurface(
   page: Page,
@@ -348,7 +352,7 @@ export async function inspectPaymentSurface(
 
   const collected = await collectFrameTargets(page);
   if (!collected) return undefined;
-  const { sessions, frames } = collected;
+  const { sessions, frames, everyFrameRead } = collected;
   const objectGroup = `gws-ea-pay-inspect-${randomUUID()}`;
 
   try {
@@ -398,12 +402,14 @@ export async function inspectPaymentSurface(
       if (steeringCandidates.length === 1) return steeringCandidates[0];
     }
 
-    const foundByRole = new Map<PaymentFieldRole, BoundPaymentField[]>();
+    const checkoutSite = options.checkoutSite.toLowerCase();
+    const found: BoundPaymentField[] = [];
+    let allRead = everyFrameRead;
     for (const { session, frame } of frames) {
-      if (!isEligibleCardFrame(frame.url, options.checkoutSite)) continue;
       const parsedOrigin = httpsOrigin(frame.url);
-      if (!parsedOrigin) continue;
-      const verifiedPaymentFrame = isPaymentFrameUrl(frame.url);
+      const site = registrableSite(frame.url);
+      if (!parsedOrigin || !site) continue;
+      const processorFrame = isPaymentFrameUrl(frame.url) || site !== checkoutSite;
       try {
         const { executionContextId } = await bounded(
           session.send('Page.createIsolatedWorld', { frameId: frame.id, worldName: WORLD_NAME }),
@@ -450,34 +456,43 @@ export async function inspectPaymentSurface(
             autocomplete: meta.autocomplete,
             maxLength: meta.maxLength,
             placeholder: meta.placeholder,
-            verifiedPaymentFrame,
+            processorFrame,
           };
-          const list = foundByRole.get(bound.role) ?? [];
-          list.push(bound);
-          foundByRole.set(bound.role, list);
+          found.push(bound);
         }
         // eslint-disable-next-line no-catch-all/no-catch-all -- skip transient detached frame; missing required fields fail closed below
       } catch {
-        continue;
+        allRead = false;
       }
     }
 
-    const cardNumbers = foundByRole.get('card_number') ?? [];
-    const cvcs = foundByRole.get('cvc') ?? [];
-    const expCombined = foundByRole.get('exp_combined') ?? [];
-    const expMonths = foundByRole.get('exp_month') ?? [];
-    const expYears = foundByRole.get('exp_year') ?? [];
-
+    const asking = (role: PaymentFieldRole, sites: readonly string[]): BoundPaymentField[] =>
+      found.filter((field) => field.role === role && sites.includes(registrableSite(field.origin) ?? ''));
+    const recipients = new Map(
+      found
+        .filter((field) => field.role === 'card_number')
+        .flatMap((field) => {
+          const sites = cardRecipientSites(field.origin);
+          return sites && asking('cvc', sites).length > 0 ? [[sites[0], sites] as const] : [];
+        }),
+    );
+    if (recipients.size !== 1) return undefined;
+    const [recipient] = [...recipients.values()];
+    // A form from a company nobody listed is the checkout's only when no other frame could be hiding the real one.
+    if (!allRead && unlistedCardRecipient(recipient, checkoutSite)) return undefined;
+    const cardNumbers = asking('card_number', recipient);
+    const cvcs = asking('cvc', recipient);
     if (cardNumbers.length !== 1 || cvcs.length !== 1) return undefined;
+    const approved = [...recipient, checkoutSite, registrableSite(checkoutOrigin) ?? ''];
+    const expCombined = asking('exp_combined', approved);
+    const expMonths = asking('exp_month', approved);
+    const expYears = asking('exp_year', approved);
     const hasCombined = expCombined.length === 1 && expMonths.length === 0 && expYears.length === 0;
     const hasSplit = expMonths.length === 1 && expYears.length === 1 && expCombined.length === 0;
     if (!hasCombined && !hasSplit) return undefined;
 
     const cardNumber = cardNumbers[0];
     const cvc = cvcs[0];
-    const allowedSites = paymentDestinationSitesForCardFrames(cardNumber.origin, cvc.origin, options.checkoutSite);
-    if (!allowedSites || allowedSites.size === 0) return undefined;
-
     const boundFields: BoundPaymentField[] = [
       cardNumber,
       ...(hasCombined ? [expCombined[0]] : [expMonths[0], expYears[0]]),
@@ -492,14 +507,14 @@ export async function inspectPaymentSurface(
       'billing_country',
     ];
     for (const role of optionalRoles) {
-      const list = foundByRole.get(role) ?? [];
+      const list = asking(role, approved);
       if (list.length === 1) boundFields.push(list[0]);
     }
     // Name parts are the card's only inside a processor's hosted card form, where the agent cannot type; on the
     // merchant's own page a first or last name field is the agent's to fill.
-    if (cardNumber.verifiedPaymentFrame) {
+    if (cardNumber.processorFrame) {
       for (const role of ['cardholder_first_name', 'cardholder_last_name'] as const) {
-        const list = (foundByRole.get(role) ?? []).filter((field) => field.frameId === cardNumber.frameId);
+        const list = asking(role, recipient).filter((field) => field.frameId === cardNumber.frameId);
         if (list.length === 1) boundFields.push(list[0]);
       }
     }
@@ -508,7 +523,7 @@ export async function inspectPaymentSurface(
       kind: 'card_form',
       checkoutOrigin,
       checkoutSite: options.checkoutSite,
-      allowedDestinationSites: [...allowedSites],
+      allowedDestinationSites: recipient,
       fields: boundFields,
     };
   } finally {
@@ -944,7 +959,7 @@ export async function fillNativePaymentGroup(
         continue;
       }
 
-      if (!field.verifiedPaymentFrame) {
+      if (!field.processorFrame) {
         if (isOptional) continue;
         return 'changed';
       }
@@ -1310,6 +1325,10 @@ export async function settleFilledPaymentSecrets(
       list.push(node);
       preExistingByFrame.set(node.frameId, list);
     }
+    const cardSites =
+      surface?.kind === 'card_form'
+        ? surface.allowedDestinationSites.filter((site) => site !== surface.checkoutSite)
+        : [];
     const cvcField = surface?.kind === 'card_form' ? surface.fields.find((f) => f.role === 'cvc') : undefined;
 
     const computeSurvivingCheckout = (liveFrames: readonly FrameTargetEntry[]): boolean => {
@@ -1323,7 +1342,7 @@ export async function settleFilledPaymentSecrets(
     };
 
     const isCvcReachableFrame = (entry: FrameTargetEntry, survivingCheckout: boolean): boolean => {
-      if (isPaymentFrameUrl(entry.frame.url)) return true;
+      if (isPaymentFrameUrl(entry.frame.url) || cardSites.includes(registrableSite(entry.frame.url) ?? '')) return true;
       if (!survivingCheckout) return false;
       const recordedLoader = options.checkoutFrameLoaders?.get(entry.frame.id);
       if (recordedLoader !== undefined) {

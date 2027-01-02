@@ -227,7 +227,6 @@ export const BROWSER_STOP_CAUSES = [
   'calendar_unavailable',
   'terms_over_bounds',
   'insecure_checkout',
-  'unallowlisted_payment_frame',
   'recurring_terms_drift',
   'currency_drift',
   'total_increased',

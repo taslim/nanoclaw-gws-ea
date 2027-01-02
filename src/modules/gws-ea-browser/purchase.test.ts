@@ -831,33 +831,7 @@ describe.skipIf(!purchaseTestChrome)('lean pay tool end-to-end in real Chromium 
   const checkout = usePurchaseCheckout();
   const { makeLiveContext } = checkout;
 
-  it('refuses an unallowlisted third-party card iframe fail-closed before calling judge or Link', async () => {
-    checkout.includeUnallowlistedCardFrame = true;
-    await checkout.page.goto('https://books.example/checkout');
-    const seen = await observePage(checkout.page);
-    const submitRef = findSubmitRef(seen.snapshot, 'Pay $27.72');
-    const judgeSpy = makeJudgeVerdict({ visible_total: '27.72', visible_currency: 'USD' });
-    configurePaymentJudgeModelForTests(judgeSpy);
-
-    const payload = validatePurchaseRequest({
-      target: { ref: submitRef, generation: seen.generation },
-      summary: {
-        merchant: 'Independent Bookshop',
-        total: '27.72',
-        currency: 'USD',
-        items: ['Hardcover Essay Collection'],
-      },
-    });
-    const res = await executeBrowserPurchase(makeLiveContext(), payload);
-    expect(res).toMatchObject({
-      status: 'stopped',
-      reason: 'blocked_policy',
-      cause: 'unallowlisted_payment_frame',
-    });
-    expect(judgeSpy).not.toHaveBeenCalled();
-  });
-
-  it('completes an arbitrary checkout via Link after pre-approval and post-approval judge verification, and rejects post-approval price drift BEFORE issueCredential', async () => {
+  function connectLink() {
     const createAuthorization = vi.fn(async (): Promise<PaymentAuthorizationCreateResult> => ({
       ok: true,
       externalRequestId: 'sr_books_1',
@@ -903,6 +877,63 @@ describe.skipIf(!purchaseTestChrome)('lean pay tool end-to-end in real Chromium 
       enqueueInternal: vi.fn(async () => undefined),
     } as unknown as BrowserQueue;
     registerPaymentOrchestratorHandlers(() => fakeQueue);
+    return { fakeQueue, createAuthorization, issueCredential, cancelAuthorization };
+  }
+
+  it('enters the card with a company nobody listed once the principal saw its name, and nowhere else', async () => {
+    const { fakeQueue, createAuthorization, issueCredential } = connectLink();
+    configurePaymentJudgeModelForTests(makeJudgeVerdict({ visible_total: '27.72', visible_currency: 'USD' }));
+    checkout.cardFrameHost = 'cards.example';
+
+    const approve = async (requestId: string): Promise<string> => {
+      await executeBrowserBatch(
+        makeLiveContext(`${requestId}-open`),
+        { actions: [{ kind: 'navigate', url: 'https://books.example/checkout' }] },
+        { page: checkout.page },
+      );
+      const seen = await observePage(checkout.page);
+      const started = await executeBrowserPurchase(
+        makeLiveContext(requestId),
+        validatePurchaseRequest({
+          target: { ref: findSubmitRef(seen.snapshot, 'Pay $27.72'), generation: seen.generation },
+          summary: { merchant: 'Independent Bookshop', total: '27.72', currency: 'USD', items: ['Essay Collection'] },
+        }),
+      );
+      expect(started).toMatchObject({ status: 'awaiting_external_approval', site: 'books.example' });
+      await pollExternalPaymentIntentsOnce(
+        fakeQueue,
+        vi.fn(async () => undefined),
+      );
+      const intent = await new PaymentIntentStore(getDb()).activeForJob(checkout.errandId);
+      expect(intent?.status_card_json).toContain('cards.example');
+      return intent!.id;
+    };
+
+    const swapped = await approve('req-swapped');
+    expect(createAuthorization).toHaveBeenCalledWith(
+      expect.objectContaining({ context: expect.stringContaining('cards.example') as string }),
+    );
+    await checkout.page.evaluate(`new Promise((resolve) => {
+      const frame = document.querySelector('iframe');
+      frame.onload = resolve;
+      frame.src = 'https://other-cards.example/card-frame';
+    })`);
+    expect(await executeAuthorizedPurchase(makeLiveContext('req-swapped-commit'), swapped)).toMatchObject({
+      status: 'checkout_changed',
+      reason: 'card_recipient_changed',
+    });
+    expect(issueCredential).not.toHaveBeenCalled();
+
+    const approved = await approve('req-approved');
+    expect(await executeAuthorizedPurchase(makeLiveContext('req-approved-commit'), approved)).toMatchObject({
+      status: 'placed',
+      order_number: 'BK-90421',
+    });
+    expect(checkout.cardsTaken).toEqual([['cards.example', expect.stringContaining('4242424242424242')]]);
+  }, 30_000);
+
+  it('completes an arbitrary checkout via Link after pre-approval and post-approval judge verification, and rejects post-approval price drift BEFORE issueCredential', async () => {
+    const { fakeQueue, createAuthorization, issueCredential, cancelAuthorization } = connectLink();
 
     await checkout.page.goto('https://books.example/checkout');
     const seen = await observePage(checkout.page);
