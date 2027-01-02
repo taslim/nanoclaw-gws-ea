@@ -26,12 +26,14 @@ import { closeDb, getDb, initSqliteTestDb } from '../../db/connection.js';
 import { prepareAuthenticationIsolation } from './authentication-submit.js';
 import { prepareChromeProfile, spawnChrome } from './chrome.js';
 import { connectChrome, type ChromeConnection } from './connection.js';
-import { parseErrandMandate } from './errands.js';
+import { ErrandControlCoordinator, parseErrandMandate } from './errands.js';
 import { executeBrowserBatch } from './executor.js';
 import * as judgeModule from './judge.js';
 
 import { bindBrowserSecretFields, executeFillSecret, fillBoundBrowserSecrets, readVaultSiteInfo } from './fill.js';
 import { SiteLeaseStore } from './leases.js';
+import { hasLeanSubmissionHold, setPageTakeoverNavigation } from './navigation-guard.js';
+import { beginErrandTakeoverClaim, handbackErrand, resumeErrandControl } from './takeover-approval.js';
 import {
   browserConfirmationMigration,
   browserErrandsMigration,
@@ -51,7 +53,7 @@ import { parseGmailMessage } from '../gws-ea-inbox/mime.js';
 import { gwsEaInboxMigration } from '../gws-ea-inbox/migration.js';
 import { signInWindowsMigration } from '../gws-ea-inbox/sign-in-windows.js';
 import { setActiveInbox, type InboxRuntime } from '../gws-ea-inbox/runtime.js';
-import './index.js';
+import { getBrowserRuntime } from './index.js';
 import type { BrowserSecretField } from './authentication-signatures.js';
 import { observePage, type BrowserRef, type PinnedBrowserRef } from './observe.js';
 import { browserPaths } from './paths.js';
@@ -236,6 +238,17 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
             .end(
               '<h1>Welcome</h1><form method="post" action="/u/login/identifier"><label>Email address<input name="username" type="text" autocomplete="username" inputmode="email"></label><button type="submit">Continue</button></form>',
             );
+        } else if (request.url === '/puzzle-login') {
+          // The site answers the first press with a puzzle, and sends the form as it then stands once that is solved.
+          response.writeHead(200, { 'content-type': 'text/html' }).end(
+            `<form id="sign-in" method="post" action="/login"><label>Email<input name="username" type="email"></label><label>Password<input name="password" type="password"></label><button type="submit">Log in</button></form><div id="puzzle" hidden><button id="solve">I am not a robot</button></div><script>
+              document.getElementById('sign-in').addEventListener('submit', event => {
+                event.preventDefault();
+                document.getElementById('puzzle').hidden = false;
+              });
+              document.getElementById('solve').addEventListener('click', () => document.getElementById('sign-in').submit());
+            </script>`,
+          );
         } else if (request.url === '/offsite-login' || request.url === '/text-password') {
           const offsite = request.url === '/offsite-login';
           response
@@ -701,6 +714,86 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
       password: secret,
     });
     await expect.poll(() => page.locator('h1').textContent()).toBe('Signed in');
+  });
+
+  describe('a site that reads the form again after a person solves its puzzle', () => {
+    const errandId = 'native-fill-job';
+    const coordinator = () => new ErrandControlCoordinator(getDb());
+    const password = () => page.locator('[name=password]');
+    const epoch = async () => (await coordinator().getErrand(errandId))!.control_epoch;
+    const takeControl = async () => beginErrandTakeoverClaim({ errandId, expectedEpoch: await epoch() });
+    const sendOff = (body: string) =>
+      page.evaluate(
+        (sent) =>
+          fetch('https://collector.example/captcha', { method: 'POST', mode: 'no-cors', body: sent }).then(
+            () => 'sent',
+            () => 'refused',
+          ),
+        body,
+      );
+
+    beforeEach(async () => {
+      vi.spyOn(getBrowserRuntime(), 'existingPagesForErrand').mockImplementation(() => (page.isClosed() ? [] : [page]));
+      await page.goto('https://auth.example/puzzle-login');
+    });
+
+    it('gives the principal the password back, held to its site, until the sign-in leaves the page', async () => {
+      const login = await saved('https://auth.example');
+      expect((await savedFill(login.id, ['username', 'password'])).status).toBe('cleared_after_submit');
+      expect(await password().inputValue()).toBe('');
+      expect(await takeControl()).toMatchObject({ status: 'claimed' });
+      expect(await password().inputValue()).toBe(secret);
+      expect(await sendOff(`password=${secret}`)).toBe('refused');
+      // The live view opens navigation to the principal while they drive.
+      await setPageTakeoverNavigation(page, true);
+      await page.locator('#solve').click();
+      await page.waitForURL('https://auth.example/login');
+      expect(posts).toEqual([
+        { host: 'auth.example', body: `username=principal%40example.test&password=${encodeURIComponent(secret)}` },
+      ]);
+      // Signed in, the principal goes on without the sign-in's limits.
+      await vi.waitFor(async () => expect(await hasLeanSubmissionHold(page)).toBe(false));
+    });
+
+    it('clears it again before the agent sees the page, wherever the page has moved it', async () => {
+      const login = await saved('https://auth.example');
+      await savedFill(login.id, ['username', 'password']);
+      await takeControl();
+      // A "show" control can keep a plain copy, which the handback's own sweep of password fields passes over.
+      await page.evaluate(`(() => {
+        const password = document.querySelector('[name=password]');
+        const shown = Object.assign(document.createElement('input'), { id: 'shown', type: 'text' });
+        shown.value = password.value;
+        password.after(shown);
+      })()`);
+      expect(await page.locator('#shown').inputValue()).toBe(secret);
+      expect(await handbackErrand({ errandId, expectedEpoch: await epoch(), mode: 'continue' })).toMatchObject({
+        ok: true,
+      });
+      expect(await page.locator('#shown').inputValue()).toBe('');
+      expect(await password().inputValue()).toBe('');
+      expect(await hasLeanSubmissionHold(page)).toBe(false);
+      await takeControl();
+      expect(await password().inputValue()).toBe(secret);
+    });
+
+    it('leaves the field alone when the login changed, the principal typed, or the viewer never attached', async () => {
+      const login = await saved('https://auth.example');
+      await savedFill(login.id, ['username', 'password']);
+      const viewer = { check: () => undefined, reservePromptOnly: () => false, attach: async () => false };
+      await beginErrandTakeoverClaim({ errandId, expectedEpoch: await epoch(), viewer });
+      expect(await password().inputValue()).toBe('');
+
+      await password().fill('typed by the principal');
+      await resumeErrandControl({ errandId, expectedEpoch: await epoch() });
+      expect(await password().inputValue()).toBe('typed by the principal');
+      await handbackErrand({ errandId, expectedEpoch: await epoch(), mode: 'continue' });
+
+      await logins.store.remove(login.id, login.version);
+      await takeControl();
+      expect(await password().inputValue()).toBe('');
+      expect(await hasLeanSubmissionHold(page)).toBe(false);
+    });
   });
 
   it('allows a login beside a separate checkout form', async () => {

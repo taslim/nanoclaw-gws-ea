@@ -144,6 +144,8 @@ export interface ErrandControlHooks {
   readonly onDecisionChange?: (errandId: string, decision: BrowserDecisionRow | null) => void;
   readonly onControlEvict?: (errandId: string, newEpoch: number) => Promise<void> | void;
   readonly onClearWatchOverlay?: (errandId: string) => Promise<void> | void;
+  /** The principal's viewer now controls the errand's pages. */
+  readonly onControllerAttached?: (errandId: string) => Promise<void>;
   readonly onDrainInput?: (errandId: string, scope: DrainScope) => Promise<void> | void;
   readonly onDrainFinished?: (errandId: string) => void;
   readonly onYieldAgent?: (errandId: string) => Promise<void> | void;
@@ -418,7 +420,14 @@ async function attachController(
   errandControlHooks.onDecisionChange?.(errand.id, null);
   // Do not hold the viewer attachment open on channel I/O. The sweep retries missed cleanup.
   void retireClosedDecisionCards(errand.id).catch(() => log.warn('Browser decision card cleanup deferred'));
-  if (!input.viewer || (await input.viewer.attach(errand))) return { ok: true, errand };
+  if (!input.viewer || (await input.viewer.attach(errand))) {
+    // Chrome answers nothing about a page while its own dialog waits.
+    if (!listLiveErrandPages(errand.id).some(hasBlockingPrompt))
+      await errandControlHooks
+        .onControllerAttached?.(errand.id)
+        .catch(() => log.warn('A page was not made ready for the principal', { errandId: errand.id }));
+    return { ok: true, errand };
+  }
   const frozen = await coordinator.freezeOnDisconnect(errand.id, errand.control_epoch, input.now);
   if (frozen.ok) errandControlHooks.onStateChange?.(frozen.errand);
   return { ok: false, reason: input.viewer.check() ?? 'viewer_not_ready' };

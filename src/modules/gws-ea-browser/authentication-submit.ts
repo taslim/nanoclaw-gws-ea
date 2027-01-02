@@ -358,6 +358,60 @@ export async function activateNativeCredentialControl(
   });
 }
 
+/**
+ * Sets a cleared password again without telling the page: the site already has the input events of its first fill.
+ * False means the value did not reach the page; when that cannot be known, the answer is true.
+ */
+export async function returnNativePassword(
+  frame: Frame,
+  field: NativeCredentialBinding,
+  value: string,
+): Promise<boolean> {
+  const nodes = [field.controlBackendNodeId, ...(field.formBackendNodeId === null ? [] : [field.formBackendNodeId])];
+  return withBoundNodes(frame, field, nodes, false, async (session, [input, form]) => {
+    try {
+      const result = await session.send('Runtime.callFunctionOn', {
+        objectId: input,
+        returnByValue: true,
+        arguments: [{ value: field.facts.origin }, { value }, form ? { objectId: form } : { value: null }],
+        functionDeclaration: `function (origin, value, form) {
+          ${readControlSource}
+          const held = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+          if (!this.isConnected || this.ownerDocument !== document || location.origin !== origin ||
+            this.type !== 'password' || formFor(this) !== form || held.get.call(this) !== '') return false;
+          held.set.call(this, value);
+          return true;
+        }`,
+      });
+      return Boolean(result.exceptionDetails) || result.result.value !== false;
+      // eslint-disable-next-line no-catch-all/no-catch-all -- The value may have been set; never expose renderer prose.
+    } catch (_error) {
+      return true;
+    }
+  });
+}
+
+/** Whether the bound document is gone for good. A frame that cannot be read proves nothing. */
+export async function nativeDocumentReplaced(
+  frame: Frame,
+  document: { readonly frameId: string; readonly loaderId: string },
+): Promise<boolean> {
+  if (frame.isDetached()) return true;
+  let session: CDPSession | undefined;
+  try {
+    session = (await attachFrameTarget(frame))?.session;
+    if (!session) return false;
+    const { frameTree } = await session.send('Page.getFrameTree');
+    const listed = frameTreeFrames(frameTree).find((candidate) => candidate.id === document.frameId);
+    return listed !== undefined && listed.loaderId !== document.loaderId;
+    // eslint-disable-next-line no-catch-all/no-catch-all -- Unreadable is not proof.
+  } catch (_error) {
+    return frame.isDetached();
+  } finally {
+    await session?.detach().catch(() => undefined);
+  }
+}
+
 /** A field beside a formless group, and what it holds compared with the account: never the value itself. */
 export interface NativeDocumentField extends NativeFieldFacts {
   holds: 'empty' | 'account' | 'other';

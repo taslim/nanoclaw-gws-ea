@@ -46,6 +46,7 @@ import {
 } from './page-privacy.js';
 import { carriesSecret, holdOnSite } from './submission-hold.js';
 import { settleAfterAction } from './vendor/settling.js';
+import { rememberWaitingPassword } from './waiting-password.js';
 import type { BrowserExecutionContext } from './actions.js';
 
 export interface BrowserSignInField {
@@ -277,7 +278,10 @@ export async function discardSecretPage(
  * answering before its fill stays open.
  */
 export async function settleFilledSecrets(
-  context: BrowserExecutionContext,
+  context: {
+    readonly runtime: Pick<BrowserExecutionContext['runtime'], 'discardPage'>;
+    readonly job: Pick<BrowserExecutionContext['job'], 'id'>;
+  },
   page: Page,
   values: readonly string[],
   offered: boolean,
@@ -534,21 +538,34 @@ export async function executeFillSecret(
             login.domain,
           );
           const label = savedUsernameLabel(login.id, loginAccount);
-          return await fillBoundBrowserSecrets(
+          const read = async (field: 'username' | 'password'): Promise<string> => {
+            const value = await store.secret(payload.item_handle, field, binding.origin);
+            if ((await store.get(payload.item_handle)).version !== login.version)
+              throw new LoginStoreError('origin_mismatch');
+            return value;
+          };
+          const result = await fillBoundBrowserSecrets(
             context,
             binding,
             async () => {
               const values: string[] = [];
               for (const { field } of chosen) {
                 await context.assertActive();
-                values.push(await store.secret(payload.item_handle, field, binding.origin));
+                values.push(await read(field));
               }
-              if ((await store.get(payload.item_handle)).version !== login.version)
-                throw new LoginStoreError('origin_mismatch');
               return values;
             },
             label,
           );
+          const field = binding.native.fields[chosen.findIndex((choice) => choice.field === 'password')];
+          if (field && result.status === 'cleared_after_submit')
+            rememberWaitingPassword(page, {
+              frame: binding.frame,
+              site: binding.site,
+              field,
+              read: () => read('password'),
+            });
+          return result;
         } catch (error) {
           if (error instanceof BrowserOriginMismatchError) return { status: 'origin_mismatch' };
           if (error instanceof ErrandSiteBusyError) return { status: 'site_busy' };
