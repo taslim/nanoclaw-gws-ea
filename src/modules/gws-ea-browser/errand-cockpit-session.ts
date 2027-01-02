@@ -51,6 +51,8 @@ import type { ErrandTabManager, ErrandTabSummary } from './windows.js';
 export const ERRAND_VIEWPORT_WIDTH = 1_280;
 export const ERRAND_VIEWPORT_HEIGHT = 800;
 const SCREENCAST_QUALITY = 78;
+/** Larger than any tab the host opens: Chrome shrinks a moving picture to this, and a puzzle is read off it. */
+const SCREENCAST_MAX_SIDE_PX = 1600;
 const MOTION_SETTLE_MS = 300;
 const MAX_PNG_PIXELS = 2_500_000;
 const MAX_PNG_BASE64_LENGTH = 1_400_000;
@@ -1735,8 +1737,8 @@ export class ErrandCockpitManager {
         await cdp.send('Page.startScreencast', {
           format: 'jpeg',
           quality: SCREENCAST_QUALITY,
-          maxWidth: 1440,
-          maxHeight: 900,
+          maxWidth: SCREENCAST_MAX_SIDE_PX,
+          maxHeight: SCREENCAST_MAX_SIDE_PX,
           everyNthFrame: 1,
         });
         if (this.cockpits.get(cockpit.errandId) === cockpit && cockpit.cdp === cdp && !cockpit.page.isClosed()) {

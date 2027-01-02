@@ -187,6 +187,8 @@ main[data-view="errand-cockpit"]{display:flex;flex-direction:column;flex:1;min-h
 .takeover-toast{background:color-mix(in srgb,var(--surface) 86%,var(--danger-soft));color:var(--danger);border-color:color-mix(in srgb,var(--danger) 24%,transparent)}
 @keyframes takeover-pill-in{from{opacity:0;transform:translateY(6px) scale(.97)}}
 .takeover-connecting-label{position:absolute;inset:0;z-index:6;display:flex;align-items:center;justify-content:center;gap:10px;padding:20px;background:var(--glass);-webkit-backdrop-filter:blur(18px) saturate(160%);backdrop-filter:blur(18px) saturate(160%);color:var(--text);font-size:14px;font-weight:500;pointer-events:none}
+.takeover-toast[data-tone="hint"]{background:var(--glass);color:var(--text);border-color:var(--glass-edge)}
+.takeover-press{position:absolute;left:-36px;top:-36px;width:72px;height:72px;border:3px solid var(--accent);border-radius:50%;background:color-mix(in srgb,var(--accent) 16%,transparent);pointer-events:none;z-index:3}
 .takeover-pulse{width:8px;height:8px;border-radius:50%;background:var(--accent);animation:takeover-pulse 1.4s ease-in-out infinite}
 @keyframes takeover-pulse{0%,100%{opacity:.35;transform:scale(.85)}50%{opacity:1;transform:scale(1)}}
 .takeover-overlay{position:absolute;inset:0;z-index:7;display:grid;place-items:center;padding:24px;background:var(--glass);-webkit-backdrop-filter:blur(16px) saturate(150%);backdrop-filter:blur(16px) saturate(150%)}
@@ -421,6 +423,7 @@ function renderErrandCockpit(item: ErrandCockpitViewData): string {
 
         <div id="takeover-stage" class="takeover-stage" data-connection="connecting" data-zoom="fit" data-zoomed="false">
           <canvas id="takeover-canvas" class="takeover-canvas" width="1280" height="800" tabindex="0" role="img" aria-label="Live read-only view of the browser session. Select Take control to interact. Press Shift+Escape to leave the browser canvas."></canvas>
+          <div id="takeover-press" class="takeover-press" aria-hidden="true" hidden></div>
           <button id="takeover-zoom-pill" class="takeover-zoom-pill" type="button" hidden>Reset zoom</button>
           <div class="takeover-stage-pills">
             <div id="takeover-status-banner" class="takeover-status-banner" role="status" hidden><span id="takeover-status-banner-text"></span></div>

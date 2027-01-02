@@ -1477,6 +1477,59 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
         expect(await page.title()).toBe('');
         await client.touchscreen.tap(x, y);
         await vi.waitFor(async () => expect(await page.title()).toBe('correct'), { timeout: 3_000 });
+
+        // A slide-to-verify puzzle: hold the handle, drag it along its track, and let go at the far end.
+        await page.evaluate(`{
+          const at = 'position:fixed;top:40vh;height:10vh;';
+          document.body.insertAdjacentHTML('beforeend', '<div style="' + at + 'left:0;width:100vw;background:#ddd"></div>' +
+            '<div id="handle" style="' + at + 'left:0;width:20vw;background:#06c"></div>');
+          window.puzzle = [];
+          let held = false;
+          handle.onmousedown = () => { held = true; puzzle.push('press'); };
+          handle.onclick = () => puzzle.push('click');
+          document.onmousemove = (event) => {
+            if (!held) return;
+            handle.style.left = (event.clientX - innerWidth / 10) + 'px';
+            if (puzzle.at(-1) !== 'drag') puzzle.push('drag');
+          };
+          document.onmouseup = (event) => {
+            if (!held) return;
+            held = false;
+            puzzle.push('release at ' + Math.round(event.clientX / innerWidth * 10));
+          };
+        }`);
+        const puzzle = () => page.evaluate<string[]>('puzzle');
+        const finger = (type: 'touchStart' | 'touchMove' | 'touchEnd', ...across: readonly number[]) =>
+          touch.send('Input.dispatchTouchEvent', {
+            type,
+            touchPoints: across.map((part, id) => ({
+              x: box.x + box.width * part,
+              y: box.y + box.height * 0.45,
+              id: id + 1,
+            })),
+          });
+        const ring = client.locator('#takeover-press');
+        await finger('touchStart', 0.1);
+        await ring.waitFor({ state: 'visible', timeout: 2_000 });
+        const pictureWidths = new Set<string | null>();
+        for (let part = 0.15; part < 0.9; part += 0.05) {
+          await finger('touchMove', part);
+          await client.waitForTimeout(40);
+          pictureWidths.add(await canvas.getAttribute('width'));
+        }
+        await finger('touchMove', 0.9);
+        await finger('touchEnd');
+        await vi.waitFor(async () => expect(await puzzle()).toEqual(['press', 'drag', 'release at 9', 'click']));
+        expect(await ring.isVisible()).toBe(false);
+        expect([...pictureWidths]).toEqual(['1200']);
+
+        await page.evaluate('puzzle.length = 0');
+        // A second finger means zoom, so what the first one held is let go without being clicked.
+        await finger('touchStart', 0.9);
+        await ring.waitFor({ state: 'visible', timeout: 2_000 });
+        await finger('touchStart', 0.9, 0.6);
+        await finger('touchEnd');
+        await vi.waitFor(async () => expect(await puzzle()).toEqual(['press', 'release at 0']));
         // Chrome suspends the triggering input and screenshots while a native prompt is open.
         await page.evaluate(`{
           const appointment = document.querySelectorAll('button')[1];
