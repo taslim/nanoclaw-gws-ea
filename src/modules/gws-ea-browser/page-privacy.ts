@@ -176,9 +176,14 @@ const SHARED_FIELD_HELPERS_SOURCE = `
   const isMasked = (element) => element instanceof HTMLInputElement && element.type === 'password';
   const isOneTimeCode = (element) =>
     ONE_TIME_CODE_AC.test(element.getAttribute ? element.getAttribute('autocomplete') || '' : '');
-  // One box can take a whole card, so its label alone does not make a long number a date.
+  // A code's label can say when it expires, and one box can take a whole card: neither is a date.
   const isExpiryValue = (element, said, value) =>
-    !isMasked(element) && !isCredential(element) && EXPIRY.test(said) && value.replace(/\\D/gu, '').length <= 6;
+    !isMasked(element) &&
+    !isCredential(element) &&
+    !isOneTimeCode(element) &&
+    !TAKEOVER_SECRET_HINT.test(said) &&
+    EXPIRY.test(said) &&
+    value.replace(/\\D/gu, '').length <= 6;
   const isTakeoverSecretField = (element, said, paymentFrame) =>
     isMasked(element) ||
     isCredential(element) ||

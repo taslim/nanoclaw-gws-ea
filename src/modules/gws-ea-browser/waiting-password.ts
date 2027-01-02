@@ -30,6 +30,8 @@ export interface WaitingPassword {
 }
 interface ReturnedPassword {
   readonly value: string;
+  /** Before the host clears the fields itself, so a navigation meanwhile does not look like a finished sign-in. */
+  readonly unwatch: () => void;
   /** Only once the value is proven off the page. */
   readonly end: () => void;
 }
@@ -62,11 +64,16 @@ async function returnPassword(
   });
   registerPageSecret(page, value);
   let ended = false;
+  let watching = true;
+  const unwatch = (): void => {
+    watching = false;
+    page.off('framenavigated', changed);
+    page.off('framedetached', changed);
+  };
   const end = (): void => {
     if (ended) return;
     ended = true;
-    page.off('framenavigated', changed);
-    page.off('framedetached', changed);
+    unwatch();
     page.off('close', end);
     release();
     releasePageSecret(page, value);
@@ -77,8 +84,11 @@ async function returnPassword(
     if (moved !== frame && moved !== page.mainFrame()) return;
     for (const wait of [0, FORM_GONE_RECHECK_MS]) {
       await delay(wait, undefined, { ref: false });
-      if (ended || page.isClosed()) return;
-      if (!(await pageFieldHoldsHostSecret(page))) return end();
+      if (!watching || page.isClosed()) return;
+      const held = await pageFieldHoldsHostSecret(page);
+      if (held || !watching) continue;
+      waiting.delete(page);
+      return end();
     }
   };
   const changed = (moved: Frame): void => void endOnceGone(moved);
@@ -92,7 +102,7 @@ async function returnPassword(
   page.on('framedetached', changed);
   page.on('close', end);
   changed(frame);
-  return { value, end };
+  return { value, unwatch, end };
 }
 
 /** Puts the password back into its empty field, in the same document, now that the principal controls the page. */
@@ -118,6 +128,7 @@ export async function settleReturnedPassword(
   const result = await withinTime(work, SETTLE_WAIT_MS).catch(() => null);
   if (result === undefined) return true;
   if (result === null) return discardSecretPage(runtime, jobId, page);
+  result.unwatch();
   if (!(await settleFilledSecrets(runtime, jobId, page, [result.value], true))) return false;
   result.end();
   return true;

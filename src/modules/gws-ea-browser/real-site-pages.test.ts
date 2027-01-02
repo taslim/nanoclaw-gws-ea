@@ -344,6 +344,11 @@ describe.skipIf(!chromePath)('pages shaped like real sites', { timeout: 30_000 }
     expect(judge.mock.calls[0]![0].trusted_facts).toMatchObject({
       enter_presses: 'Place order',
     });
+    // On a button, Enter presses that button, which the red box shows already.
+    await page.goto(`${origin}/card-by-name`);
+    judge.mockClear();
+    await step('Apply coupon', { kind: 'key', key: 'Enter', effect: 'choose' });
+    expect(judge.mock.calls[0]![0].trusted_facts).not.toHaveProperty('enter_presses');
   });
 
   it('accepts a cookie banner only when the errand may accept terms', async () => {
@@ -381,7 +386,7 @@ describe.skipIf(!chromePath)('pages shaped like real sites', { timeout: 30_000 }
 
     // What the field is decides, not how its value looks: an expiry stays a date, and a year-like PIN a secret.
     await page.goto(`${origin}/card-by-name`);
-    expect((await look()).snapshot).toContain('Flight 0127, gate [redacted]');
+    expect((await look()).snapshot).toContain('Flight 0127, gate [redacted], ref [redacted]');
   });
 
   it('types a code into a masked box that reads as a code, and no password anywhere', async () => {
@@ -392,6 +397,7 @@ describe.skipIf(!chromePath)('pages shaped like real sites', { timeout: 30_000 }
     for (const [field, text] of [
       ['Password', '482193'],
       ['Choose a password', '48213765'],
+      ['Repeat password', '48213765'],
       ['Choose a password', 'Harbour7'],
       ['Choose a password', 'harbour lights 7'],
     ] as const)

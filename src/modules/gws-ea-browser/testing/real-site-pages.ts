@@ -100,7 +100,7 @@ from.addEventListener('keydown', (event) => {
 ${[1, 2, 3, 4].map((n) => `<input aria-label="Digit ${n}" maxlength="1" inputmode="numeric" autocomplete="one-time-code">`).join('')}
 <label>PIN <input type="password" inputmode="numeric" maxlength="4" id="pin"></label>
 <label>Password <input type="password" autocomplete="current-password"></label>
-<label>Choose a password <input type="password"></label>
+<label>Choose a password <input type="password"></label><input type="password" placeholder="Repeat password">
 <p>Code for 4 guests on 8 January, table 12</p></form>`,
   ),
   '/booking': html(
@@ -109,13 +109,13 @@ ${[1, 2, 3, 4].map((n) => `<input aria-label="Digit ${n}" maxlength="1" inputmod
   ),
   '/card': html(
     'Card',
-    `<form><label>Security code <input autocomplete="cc-csc" value="123"></label><label>Expiry month <input autocomplete="cc-exp-month" value="08"></label>
-<label>Expiry year <input autocomplete="cc-exp-year" value="2027"></label><p>Suite 123, arriving 08 August 2027</p></form>`,
+    `<form><label>Card: security code <input autocomplete="cc-csc" value="123"></label><label>Expiry month <input autocomplete="cc-exp-month" value="08"></label>
+<label>Expiry year <input autocomplete="cc-exp-year" placeholder="YYYY" value="2027"></label><p>Suite 123, arriving 08 August 2027</p></form>`,
   ),
   '/card-by-name': html(
     'Card',
     `<form method="get" action="/results"><label>Card number <input autocomplete="cc-number"></label><label>Expiry <input name="expiry" autocomplete="cc-exp" value="0127"></label>
-<label>PIN <input type="password" value="2041"></label><label>Coupon <input name="coupon"></label>
-<p>Flight 0127, gate 2041</p><button>Place order</button></form>`,
+<label>PIN <input type="password" value="2041"></label><label>Code (expires in 10 minutes) <input autocomplete="one-time-code" value="482913"></label>
+<label>Coupon <input name="coupon"></label><p>Flight 0127, gate 2041, ref 482913</p><input type="image" alt="Place order"><button>Apply coupon</button></form>`,
   ),
 };

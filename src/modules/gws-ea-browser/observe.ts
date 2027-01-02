@@ -329,12 +329,38 @@ function redactAriaTree(page: Page, tree: unknown): unknown {
   };
   return visit(tree);
 }
-const ENTRY_VALUE_LINE = new RegExp(`^(\\s*- (?:${[...TEXT_ENTRY_ROLES].join('|')})\\b.*?: )(.+)$`, 'gmu');
-/** The same rule for Playwright's text snapshot, whose entry lines end in the field's value, quoted where YAML needs it. */
+const ENTRY_LINE = new RegExp(`^\\s*- '?(?:${[...TEXT_ENTRY_ROLES].join('|')})\\b`, 'u');
+function yamlText(value: string): string {
+  try {
+    return value.startsWith('"') ? String(JSON.parse(value)) : value;
+    // eslint-disable-next-line no-catch-all/no-catch-all -- YAML has escapes JSON lacks; such a value reads as written.
+  } catch {
+    return value.slice(1, -1);
+  }
+}
+/**
+ * The same rule for Playwright's text snapshot. A field's value ends its own line, or sits on a `text` line under it
+ * when the field also has a placeholder.
+ */
 export function redactAriaText(page: Page, snapshot: string): string {
-  return redactPageText(page, snapshot).replace(ENTRY_VALUE_LINE, (line, entry: string, value: string) =>
-    isCommonFieldSecret(page, value.replace(/^"(.*)"$/u, '$1')) ? `${entry}${REDACTED}` : line,
-  );
+  let childOfEntry = '';
+  return redactPageText(page, snapshot)
+    .split('\n')
+    .map((line) => {
+      const entry = ENTRY_LINE.test(line);
+      if (!entry && !(childOfEntry && line.startsWith(childOfEntry))) {
+        childOfEntry = '';
+        return line;
+      }
+      if (entry) childOfEntry = line.endsWith(':') ? `${/^\s*/u.exec(line)![0]}  - ` : '';
+      else if (!line.startsWith(`${childOfEntry}text: `)) return line;
+      // A label can hold a colon too, so every one may be where the value starts.
+      for (const { index } of line.matchAll(/: /gu)) {
+        if (isCommonFieldSecret(page, yamlText(line.slice(index + 2)))) return `${line.slice(0, index)}: ${REDACTED}`;
+      }
+      return line;
+    })
+    .join('\n');
 }
 /** Boxes rank a look; host readers of the stored snapshot see the tree without them. */
 function withoutBoxes(item: unknown): unknown {

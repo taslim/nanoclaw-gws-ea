@@ -784,6 +784,21 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
       await vi.waitFor(async () => expect(await hasLeanSubmissionHold(page)).toBe(false), 4_000);
     });
 
+    it('does not put it back into a form the page only hid once the sign-in went through', async () => {
+      const login = await saved('https://auth.example');
+      await savedFill(login.id, ['username', 'password']);
+      await takeControl();
+      await page.evaluate(
+        "document.querySelector('[name=password]').value = ''; document.getElementById('sign-in').hidden = true; history.pushState({}, '', '/app')",
+      );
+      await vi.waitFor(async () => expect(await hasLeanSubmissionHold(page)).toBe(false), 4_000);
+      expect(await handbackErrand({ errandId, expectedEpoch: await epoch(), mode: 'continue' })).toMatchObject({
+        ok: true,
+      });
+      expect(await takeControl()).toMatchObject({ status: 'claimed' });
+      expect(await password().inputValue()).toBe('');
+    });
+
     it('clears it again before the agent sees the page, wherever the page has moved it', async () => {
       const login = await saved('https://auth.example');
       await savedFill(login.id, ['username', 'password']);

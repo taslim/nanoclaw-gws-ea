@@ -407,7 +407,10 @@ const READ_FIELD_META_FN = new Function(
   const oneTimeCode = ac.split(/\\s+/u).includes('one-time-code') || /otp|totp|2fa|verification.?code/u.test(nameId);
   const credential = ac.split(/\\s+/u).some((t) => t === 'current-password' || t === 'new-password');
   const labels = Array.from(el.labels || [], (label) => String(label.textContent || '')).join(' ');
-  const namedPassword = /passw|pwd/iu.test(nameId + ' ' + String(el.getAttribute('aria-label') || '') + ' ' + labels);
+  const labelledBy = String(el.getAttribute('aria-labelledby') || '').split(/\\s+/u).filter(Boolean)
+    .map((id) => String(el.getRootNode().getElementById?.(id)?.textContent || '')).join(' ');
+  const said = [nameId, el.getAttribute('aria-label'), el.getAttribute('placeholder'), labels, labelledBy].join(' ');
+  const namedPassword = /passw|pwd/iu.test(said);
   const maxLength = typeof el.maxLength === 'number' ? el.maxLength : -1;
   return { card, credential, masked, namedPassword, oneTimeCode, inputMode: String(el.getAttribute('inputmode') || ''), maxLength };`,
 ) as (el: unknown) => RawFieldMeta;
@@ -513,7 +516,11 @@ const ENTER_PRESSES_FN = new Function(
   'el',
   `const field = el || document.activeElement;
   if (!field || String(field.tagName).toLowerCase() !== 'input' || !field.form) return '';
-  const button = Array.from(field.form.elements).find((item) => item.type === 'submit' || item.type === 'image');
+  const submits = (item) => item.type === 'submit' || item.type === 'image';
+  if (submits(field) || field.type === 'button' || field.type === 'reset') return '';
+  // form.elements leaves image buttons out.
+  const controls = Array.from(field.getRootNode().querySelectorAll('button, input'));
+  const button = controls.find((item) => item.form === field.form && submits(item));
   if (!button) return '';
   const label = button.getAttribute('aria-label') || (button.tagName === 'INPUT' ? button.value || button.alt : button.textContent);
   return String(label || '').replace(/\\s+/gu, ' ').trim().slice(0, 120);`,
