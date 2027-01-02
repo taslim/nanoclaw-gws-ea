@@ -12,9 +12,11 @@ import {
   browserPageReplayUrl,
   collectSecretFields,
   ControlFactsUnavailableError,
+  isCommonFieldSecret,
   mainDocumentLoader,
   pageMayShowSecret,
   pageTextRedactor,
+  REDACTED,
   redactPageText,
   redactPageData,
   registerPageAccount,
@@ -308,6 +310,7 @@ const ARIA_STRUCTURE_KEYS = new Set([
   'selected',
   'box',
 ]);
+const TEXT_ENTRY_ROLES: ReadonlySet<unknown> = new Set(['textbox', 'searchbox', 'combobox', 'spinbutton']);
 /** Redacted before serialization, so a value matches as the page holds it, before JSON quoting escapes it. */
 function redactAriaTree(page: Page, tree: unknown): unknown {
   const redact = pageTextRedactor(page);
@@ -315,8 +318,13 @@ function redactAriaTree(page: Page, tree: unknown): unknown {
     if (typeof item === 'string') return redact(item);
     if (Array.isArray(item)) return item.map(visit);
     if (!isRecord(item)) return item;
+    const entry = TEXT_ENTRY_ROLES.has(item.role);
     return Object.fromEntries(
-      Object.entries(item).map(([key, child]) => [key, ARIA_STRUCTURE_KEYS.has(key) ? child : visit(child)]),
+      Object.entries(item).map(([key, child]) => {
+        if (ARIA_STRUCTURE_KEYS.has(key)) return [key, child];
+        const ownSecret = entry && key === 'text' && typeof child === 'string' && isCommonFieldSecret(page, child);
+        return [key, ownSecret ? REDACTED : visit(child)];
+      }),
     );
   };
   return visit(tree);

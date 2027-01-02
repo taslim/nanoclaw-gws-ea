@@ -613,6 +613,8 @@ interface SavedAccountName {
 }
 interface PagePrivacyState {
   secrets: Set<string>;
+  /** What the secret fields hold now that is too common to redact anywhere but in those fields. */
+  commonFieldValues: ReadonlySet<string>;
   /** Saved logins' account names by their lowercase form. */
   accounts: Map<string, SavedAccountName>;
   /** The card numbers and tokens a payment put on the page, for the page's lifetime as their redaction is. */
@@ -648,6 +650,7 @@ function stateFor(page: Page): PagePrivacyState {
   if (!state) {
     state = {
       secrets: new Set(),
+      commonFieldValues: new Set(),
       accounts: new Map(),
       paymentSecrets: new Set(),
       activeSecrets: new Set(),
@@ -660,7 +663,7 @@ function stateFor(page: Page): PagePrivacyState {
   return state;
 }
 
-const REDACTED = '[redacted]';
+export const REDACTED = '[redacted]';
 const REDACTED_URL = '[redacted URL]';
 
 /** Redaction only: unlike `registerPageSecret`, the value does not mark the page as possibly showing a secret. */
@@ -669,6 +672,14 @@ export function registerPageRedaction(page: Page, value: string): void {
   const secrets = stateFor(page).secrets;
   secrets.add(value);
   secrets.add(encodeURIComponent(value));
+}
+
+/** One box of a code, a card's security code, or its expiry: redacting these everywhere would eat prices and dates. */
+const COMMON_FIELD_VALUE = /^(?:.{1,3}|(?:\d{1,2}\s*[/-]\s*)?(?:20)?\d{2})$/su;
+
+/** Whether a field's shown text is a secret that only its own field hides. */
+export function isCommonFieldSecret(page: Page, shown: string): boolean {
+  return stateFor(page).commonFieldValues.has(shown.trim());
 }
 
 export function registerPageAccount(page: Page, name: string, label: string): void {
@@ -961,7 +972,7 @@ async function scrubTakeoverSecretInputsOnce(page: Page): Promise<TakeoverScrubR
     retry = scrub.retry;
     if (!scrub.allCleared) unreadableFrame = true;
     for (const value of foundValues) {
-      registerPageRedaction(page, value);
+      if (!COMMON_FIELD_VALUE.test(value)) registerPageRedaction(page, value);
       state.unboundSecretDocuments.add(value);
     }
   } catch (error) {
@@ -1192,10 +1203,12 @@ export const pageSecretHooks = { readPageSecretValues, scrubPageSecretFields };
 export async function collectSecretFields(page: Page, options?: { readonly takeover?: boolean }): Promise<boolean> {
   if (!page.frames().length) return false;
   const values = await pageSecretHooks.readPageSecretValues(page, options);
-  if (values.length === 0) return false;
   const state = stateFor(page);
+  const common = values.filter((value) => COMMON_FIELD_VALUE.test(value));
+  state.commonFieldValues = new Set(common.map((value) => value.trim()));
+  if (values.length === 0) return false;
   for (const value of values) {
-    registerPageRedaction(page, value);
+    if (!common.includes(value)) registerPageRedaction(page, value);
     state.unboundSecretDocuments.add(value);
   }
   const loaders = await documentLoaders(page);
