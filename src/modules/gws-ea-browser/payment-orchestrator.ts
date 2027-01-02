@@ -217,6 +217,12 @@ function itemLines(facts: PaymentFacts): string[] {
   ];
 }
 
+function cardRecipientLines({ cardRecipient }: PaymentFacts): string[] {
+  return cardRecipient
+    ? [`I’ll enter the card in a form from ${cardRecipient}. I don’t recognize that payment company.`]
+    : [];
+}
+
 /** The card for a checkout the site settles itself. It names the control, because approving it presses that control. */
 export function renderHostPaymentCard(
   facts: PaymentFacts,
@@ -233,6 +239,7 @@ export function renderHostPaymentCard(
       ...itemLines(facts),
       `Total: ${total}${terms.recurring ? `, ${recurringCadence(terms.recurring)}` : ''}`,
       ...(method ? [`Pays with: ${quoted(method, PAYMENT_CARD_TEXT_LIMIT)}`] : []),
+      ...cardRecipientLines(facts),
       ...(facts.cancellationTerms
         ? [`Cancellation terms: ${quoted(facts.cancellationTerms, MAX_CARD_QUESTION_LENGTH)}`]
         : []),
@@ -253,9 +260,7 @@ function paymentSummary(
     terms.recurring
       ? `Repeats ${recurringCadence(terms.recurring)}${via}. Each payment is capped at the checkout total.`
       : `One-time payment${via}. The checkout total is the limit.`,
-    ...(facts.cardRecipient
-      ? [`I’ll enter the card in a form from ${facts.cardRecipient}. I don’t recognize that payment company.`]
-      : []),
+    ...cardRecipientLines(facts),
     ...(facts.cancellationTerms
       ? [`Cancellation terms: ${quoted(facts.cancellationTerms, MAX_CARD_QUESTION_LENGTH)}`]
       : []),

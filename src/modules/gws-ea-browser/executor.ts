@@ -390,6 +390,7 @@ interface RawFieldMeta {
   readonly card: boolean;
   readonly credential: boolean;
   readonly masked: boolean;
+  readonly namedPassword: boolean;
   readonly oneTimeCode: boolean;
   readonly inputMode: string;
   readonly maxLength: number;
@@ -397,7 +398,7 @@ interface RawFieldMeta {
 
 const READ_FIELD_META_FN = new Function(
   'el',
-  `if (!el) return { card: false, credential: false, masked: false, oneTimeCode: false, inputMode: '', maxLength: -1 };
+  `if (!el) return { card: false, credential: false, masked: false, namedPassword: false, oneTimeCode: false, inputMode: '', maxLength: -1 };
   const type = String(el.getAttribute('type') || '').toLowerCase();
   const ac = String(el.getAttribute('autocomplete') || '').toLowerCase();
   const nameId = (String(el.getAttribute('name') || '') + ' ' + String(el.id || '')).toLowerCase();
@@ -405,8 +406,10 @@ const READ_FIELD_META_FN = new Function(
   const card = /cc-number|cc-csc|cc-exp|card.?number|cvv|cvc/u.test(ac + ' ' + nameId);
   const oneTimeCode = ac.split(/\\s+/u).includes('one-time-code') || /otp|totp|2fa|verification.?code/u.test(nameId);
   const credential = ac.split(/\\s+/u).some((t) => t === 'current-password' || t === 'new-password');
+  const labels = Array.from(el.labels || [], (label) => String(label.textContent || '')).join(' ');
+  const namedPassword = /passw|pwd/iu.test(nameId + ' ' + String(el.getAttribute('aria-label') || '') + ' ' + labels);
   const maxLength = typeof el.maxLength === 'number' ? el.maxLength : -1;
-  return { card, credential, masked, oneTimeCode, inputMode: String(el.getAttribute('inputmode') || ''), maxLength };`,
+  return { card, credential, masked, namedPassword, oneTimeCode, inputMode: String(el.getAttribute('inputmode') || ''), maxLength };`,
 ) as (el: unknown) => RawFieldMeta;
 
 /** Whether pressing may commit to something, so the judge looks first. Only the judge says what it does: words cannot. */
@@ -503,6 +506,23 @@ async function mayCommit(page: Page, action: BrowserAction, target: PinnedBrowse
     return false;
   }
   /* eslint-enable no-catch-all/no-catch-all */
+}
+
+/** The button Enter presses from a form field. The field is what the judge sees, so it is told this too. */
+const ENTER_PRESSES_FN = new Function(
+  'el',
+  `const field = el || document.activeElement;
+  if (!field || String(field.tagName).toLowerCase() !== 'input' || !field.form) return '';
+  const button = Array.from(field.form.elements).find((item) => item.type === 'submit' || item.type === 'image');
+  if (!button) return '';
+  const label = button.getAttribute('aria-label') || (button.tagName === 'INPUT' ? button.value || button.alt : button.textContent);
+  return String(label || '').replace(/\\s+/gu, ' ').trim().slice(0, 120);`,
+) as (el: unknown) => string;
+
+async function enterPresses(page: Page, action: BrowserAction, target: PinnedBrowserRef | undefined): Promise<string> {
+  if (action.kind !== 'key' || !ENTER_KEY.test(action.key)) return '';
+  const read = target ? target.element.evaluate(ENTER_PRESSES_FN) : page.evaluate(ENTER_PRESSES_FN, null);
+  return read.catch(() => '');
 }
 
 /**
@@ -1218,6 +1238,7 @@ async function executeLeanBatch(
             // A declared commitment reaches the judge whatever the control says.
             const isFormSubmitOrCheckout =
               !PRINCIPAL_COMMIT_DECLARED_EFFECTS.has(declaredEffect) && (await mayCommit(page, action, target));
+            const pressesOnEnter = await enterPresses(page, action, target);
             const compositorPage = options.composeJudgeImage ? undefined : await getCompositorPage();
             const review = {
               coordinator,
@@ -1231,6 +1252,7 @@ async function executeLeanBatch(
               ...(targetRef ? { targetRef } : {}),
               ...(targetCoordinates ? { targetCoordinates } : {}),
               ...(action.kind === 'key' ? { keyName: action.key } : {}),
+              ...(pressesOnEnter ? { enterPresses: pressesOnEnter } : {}),
               ...(targetUrl ? { targetUrl } : {}),
               ...(action.kind === 'navigate' && declaredEffect !== 'navigate' ? { isMutatingNavigate: true } : {}),
               ...(isFormSubmitOrCheckout ? { isFormSubmitOrCheckout: true } : {}),

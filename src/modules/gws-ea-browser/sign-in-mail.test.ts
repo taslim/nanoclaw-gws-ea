@@ -78,7 +78,7 @@ beforeEach(async () => {
   useAvailableBrowser();
   const logins = testLoginStore(`${root}/browser`);
   vi.spyOn(loginStoreModule, 'getLoginStore').mockResolvedValue(logins.store);
-  vi.spyOn(pageSecretHooks, 'readPageSecretValues').mockResolvedValue([]);
+  vi.spyOn(pageSecretHooks, 'readPageSecretValues').mockResolvedValue({ values: [], expiry: [] });
   vi.stubEnv('GWS_EA_BROWSER_ROOT', `${root}/missing-${randomUUID()}.json`);
   await runMigrations(await initTestDb());
   await getDb().run(

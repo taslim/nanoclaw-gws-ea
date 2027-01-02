@@ -42,7 +42,7 @@ beforeEach(async () => {
   directory = await mkdtemp(path.join(os.tmpdir(), 'fill-store-'));
   storeFixture = testLoginStore(path.join(directory, 'browser'));
   vi.spyOn(loginStoreModule, 'getLoginStore').mockResolvedValue(storeFixture.store);
-  vi.spyOn(pageSecretHooks, 'readPageSecretValues').mockResolvedValue([]);
+  vi.spyOn(pageSecretHooks, 'readPageSecretValues').mockResolvedValue({ values: [], expiry: [] });
   configureBrowserSiteInfo({ vault: readVaultSiteInfo });
   // A nonempty relative root is unavailable and cannot fall back to the operator's .env.
   vi.stubEnv('GWS_EA_BROWSER_ROOT', 'unconfigured-browser-root');

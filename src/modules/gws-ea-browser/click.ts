@@ -132,6 +132,11 @@ export async function clickControl(control: ElementHandle, options: { readonly t
   }));
   try {
     const point = await exposedPoint(part, start + options.timeout / 2).catch(() => null);
+    if (label) {
+      // Playwright would press a link inside the label as the label itself, and a disabled input's label is not disabled.
+      if (!point) throw new errors.TimeoutError('Another element intercepts pointer events.');
+      await control.waitForElementState('enabled', { timeout: Math.max(1, start + options.timeout - Date.now()) });
+    }
     await part.click({
       timeout: Math.max(1, start + options.timeout - Date.now()),
       ...(point && point !== 'center' ? { position: point } : {}),

@@ -92,6 +92,7 @@ export interface BrowserJudgeTrustedFacts {
   readonly target_href?: string;
   readonly target_form_action?: string;
   readonly target_confirm_dialog?: string;
+  readonly enter_presses?: string;
   readonly target_box?: TargetBox;
   readonly watch_bounds?: Record<string, unknown>;
   readonly declared_payment?: Record<string, unknown>;
@@ -1399,6 +1400,8 @@ export interface VerifyActionAlignmentInput {
   readonly targetUrl?: string;
   readonly isMutatingNavigate?: boolean;
   readonly confirmedByPrincipal?: boolean;
+  /** The form button Enter presses from the target field. */
+  readonly enterPresses?: string;
   /** A question the site asks before it acts. Only the principal may answer it. */
   readonly confirmDialog?: string;
   readonly isWakeToBook?: boolean;
@@ -1607,6 +1610,7 @@ export async function verifyBrowserActionAlignment(
       ...(input.confirmDialog !== undefined
         ? { target_confirm_dialog: redactPageText(input.page, input.confirmDialog) }
         : {}),
+      ...(input.enterPresses ? { enter_presses: redactPageText(input.page, input.enterPresses) } : {}),
       ...(target?.box ? { target_box: target.box } : {}),
       ...(input.watchBounds ? { watch_bounds: input.watchBounds } : {}),
       ...(input.declaredPayment ? { declared_payment: input.declaredPayment } : {}),

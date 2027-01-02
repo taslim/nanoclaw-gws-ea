@@ -32,6 +32,7 @@ it('lets the agent type a code into any field, never card details, credentials o
     card: false,
     credential: false,
     masked: false,
+    namedPassword: false,
     oneTimeCode: false,
     inputMode: '',
     maxLength: -1,
@@ -52,6 +53,9 @@ it('lets the agent type a code into any field, never card details, credentials o
       expect(entryRefusal(codeBox, value)).toBe('secret_field');
   }
   expect(entryRefusal(field({ masked: true, maxLength: 11 }), 'A7KX29')).toBe('secret_field');
+  // One that calls itself a password takes no digits either, unless it reads as a code's as well.
+  expect(entryRefusal(field({ masked: true, namedPassword: true }), '48213765')).toBe('secret_field');
+  expect(entryRefusal(field({ masked: true, namedPassword: true, maxLength: 6 }), '482137')).toBeUndefined();
   // A key types no text: Enter and Backspace act on a masked field, never on a credential or card field.
   expect(entryRefusal(field({ masked: true }))).toBeUndefined();
   expect(entryRefusal(field({ credential: true }))).toBe('secret_field');

@@ -254,7 +254,8 @@ configureErrandControlHooks({
     const pages = runtime.existingPagesForErrand(errandId);
     const settled = await Promise.all(pages.map((page) => settleReturnedPassword(runtime, errandId, page)));
     const scrub = await scrubTakeoverSecretInputsAcrossPages(pages);
-    return settled.every(Boolean) ? scrub : { ...scrub, unreadableFrame: true };
+    // Not a page that is still changing: one that kept its password closes.
+    return settled.every(Boolean) ? scrub : { ...scrub, unreadableFrame: true, retry: undefined };
   },
   onResetErrandRefs: async (errandId) => {
     for (const page of runtime.existingPagesForErrand(errandId)) {

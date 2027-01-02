@@ -329,6 +329,13 @@ function redactAriaTree(page: Page, tree: unknown): unknown {
   };
   return visit(tree);
 }
+const ENTRY_VALUE_LINE = new RegExp(`^(\\s*- (?:${[...TEXT_ENTRY_ROLES].join('|')})\\b.*?: )(.+)$`, 'gmu');
+/** The same rule for Playwright's text snapshot, whose entry lines end in the field's value, quoted where YAML needs it. */
+export function redactAriaText(page: Page, snapshot: string): string {
+  return redactPageText(page, snapshot).replace(ENTRY_VALUE_LINE, (line, entry: string, value: string) =>
+    isCommonFieldSecret(page, value.replace(/^"(.*)"$/u, '$1')) ? `${entry}${REDACTED}` : line,
+  );
+}
 /** Boxes rank a look; host readers of the stored snapshot see the tree without them. */
 function withoutBoxes(item: unknown): unknown {
   if (Array.isArray(item)) return item.map(withoutBoxes);

@@ -80,6 +80,11 @@ from.addEventListener('keydown', (event) => {
     `<input type="radio" id="s" style="${VISUALLY_HIDDEN}"><label for="s" style="${LABEL_BOX}">Balcony</label>
 <div role="dialog" aria-label="Newsletter" style="position:fixed;inset:0;background:#fff"><button type="button" onclick="this.parentElement.remove()">No thanks</button></div>`,
   ),
+  '/waiver': html(
+    'Waiver',
+    `<h1>Waiver</h1><input type="checkbox" id="w" aria-label="I read the waiver" style="${VISUALLY_HIDDEN}"><label for="w" style="display:inline-block"><button type="button" onclick="window.bought = true" style="display:block;padding:12px 24px">Read the waiver</button></label>
+<input type="radio" id="full" aria-label="Morning session" disabled style="${VISUALLY_HIDDEN}"><label for="full" style="${LABEL_BOX}">Morning session, full</label>`,
+  ),
   '/hotel': html(
     'Hotel',
     `<h1>Harbour House</h1>${['Check in Add dates', 'Check out Add dates', 'Book now', 'Reserve seats', 'Subscribe']
@@ -106,5 +111,11 @@ ${[1, 2, 3, 4].map((n) => `<input aria-label="Digit ${n}" maxlength="1" inputmod
     'Card',
     `<form><label>Security code <input autocomplete="cc-csc" value="123"></label><label>Expiry month <input autocomplete="cc-exp-month" value="08"></label>
 <label>Expiry year <input autocomplete="cc-exp-year" value="2027"></label><p>Suite 123, arriving 08 August 2027</p></form>`,
+  ),
+  '/card-by-name': html(
+    'Card',
+    `<form method="get" action="/results"><label>Card number <input autocomplete="cc-number"></label><label>Expiry <input name="expiry" autocomplete="cc-exp" value="0127"></label>
+<label>PIN <input type="password" value="2041"></label><label>Coupon <input name="coupon"></label>
+<p>Flight 0127, gate 2041</p><button>Place order</button></form>`,
   ),
 };

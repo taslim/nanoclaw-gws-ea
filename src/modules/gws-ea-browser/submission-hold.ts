@@ -117,17 +117,17 @@ export function carriesSecret(url: URL, values: readonly string[]): boolean {
 
 /**
  * Holds `guard`'s page to `site` from before `values` reach it until the returned release: no document but a GET
- * leaves the site, no request carries a value to another site and no WebSocket reaches one, whatever any other hold
- * allows meanwhile.
+ * leaves the site unless the options let a secret-free one, no request carries a value to another site and no
+ * WebSocket reaches one, whatever any other hold allows meanwhile.
  */
 export async function holdOnSite(
   guard: SubmissionHoldGuard,
   site: string,
   values: readonly string[],
-  departed?: () => void,
+  options: Pick<SubmissionSite, 'departed' | 'allowSecretFreeDocuments'> = {},
 ): Promise<() => void> {
   const authority = `on-site:${randomUUID()}`;
-  await guard.holdSubmissions(authority, { site, values, ...(departed ? { departed } : {}) });
+  await guard.holdSubmissions(authority, { ...options, site, values });
   return () => guard.allowSubmissions(authority);
 }
 

@@ -1513,7 +1513,7 @@ async function disclosingStep(
     );
   } finally {
     page.off('framenavigated', navigation);
-    if (await settleFilledSecrets(context, page, secrets, offered)) {
+    if (await settleFilledSecrets(context.runtime, context.job.id, page, secrets, offered)) {
       releaseOnSite?.();
       if (uninserted) await releaseCredentialSubmissions(saved.id);
     }
@@ -1785,7 +1785,7 @@ async function enterCode(
     await finishSignupVerification(attempt.id);
     return await unknownAfterCode({ signal: 'interrupted', via: 'code' });
   } finally {
-    if (await settleFilledSecrets(context, page, [code], offered)) releaseOnSite?.();
+    if (await settleFilledSecrets(context.runtime, context.job.id, page, [code], offered)) releaseOnSite?.();
   }
 }
 

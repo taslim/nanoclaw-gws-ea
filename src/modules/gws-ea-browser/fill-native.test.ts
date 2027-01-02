@@ -55,6 +55,7 @@ import { signInWindowsMigration } from '../gws-ea-inbox/sign-in-windows.js';
 import { setActiveInbox, type InboxRuntime } from '../gws-ea-inbox/runtime.js';
 import { getBrowserRuntime } from './index.js';
 import type { BrowserSecretField } from './authentication-signatures.js';
+import { pageSecretHooks } from './page-privacy.js';
 import { observePage, type BrowserRef, type PinnedBrowserRef } from './observe.js';
 import { browserPaths } from './paths.js';
 import type { BrowserExecutionContext } from './actions.js';
@@ -133,6 +134,12 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
                 .writeHead(200, { 'content-type': 'text/html' })
                 .end(
                   '<h1>Password step</h1><form method="post" action="/step/password"><input name="username" type="hidden" value="principal@example.test"><label>Password<input name="password" type="password" autocomplete="current-password" required></label><button type="submit">Continue</button></form>',
+                );
+            else if (request.url === '/sso')
+              response
+                .writeHead(200, { 'content-type': 'text/html' })
+                .end(
+                  '<form method="post" action="https://parent.example/session/start"><input type="hidden" name="token" value="signed-assertion"></form><script>document.forms[0].submit()</script>',
                 );
             else if (request.url === '/session' || request.url === '/send-code') response.writeHead(204).end();
             else if (request.url === '/u/login/identifier') {
@@ -755,6 +762,28 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
       await vi.waitFor(async () => expect(await hasLeanSubmissionHold(page)).toBe(false));
     });
 
+    it('lets a sign-in finish by posting its token to the site the person came from', async () => {
+      const login = await saved('https://auth.example');
+      await savedFill(login.id, ['username', 'password']);
+      await takeControl();
+      await setPageTakeoverNavigation(page, true);
+      await page.evaluate("document.getElementById('sign-in').action = '/sso'");
+      await page.locator('#solve').click();
+      await page.waitForURL('https://parent.example/session/start');
+      expect(posts.at(-1)).toEqual({ host: 'parent.example', body: 'token=signed-assertion' });
+    });
+
+    it('ends its limits when the page signs in without loading another', async () => {
+      const login = await saved('https://auth.example');
+      await savedFill(login.id, ['username', 'password']);
+      await takeControl();
+      expect(await hasLeanSubmissionHold(page)).toBe(true);
+      await page.evaluate(
+        "history.pushState({}, '', '/app'); setTimeout(() => document.getElementById('sign-in').remove(), 200)",
+      );
+      await vi.waitFor(async () => expect(await hasLeanSubmissionHold(page)).toBe(false), 4_000);
+    });
+
     it('clears it again before the agent sees the page, wherever the page has moved it', async () => {
       const login = await saved('https://auth.example');
       await savedFill(login.id, ['username', 'password']);
@@ -777,6 +806,21 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
       expect(await password().inputValue()).toBe(secret);
     });
 
+    it('puts it back again when a handback is refused because the page was still changing', async () => {
+      const login = await saved('https://auth.example');
+      await savedFill(login.id, ['username', 'password']);
+      await takeControl();
+      const changing = vi
+        .spyOn(pageSecretHooks, 'scrubPageSecretFields')
+        .mockResolvedValue({ values: [], expiry: [], clearedCount: 0, allCleared: false, retry: 'document_changed' });
+      const handback = async () => handbackErrand({ errandId, expectedEpoch: await epoch(), mode: 'continue' });
+      expect(await handback()).toMatchObject({ ok: false, reason: 'page_changing' });
+      expect(await password().inputValue()).toBe(secret);
+      changing.mockRestore();
+      expect(await handback()).toMatchObject({ ok: true });
+      expect(await password().inputValue()).toBe('');
+    });
+
     it('leaves the field alone when the login changed, the principal typed, or the viewer never attached', async () => {
       const login = await saved('https://auth.example');
       await savedFill(login.id, ['username', 'password']);
@@ -785,12 +829,14 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
       expect(await password().inputValue()).toBe('');
 
       await password().fill('typed by the principal');
-      await resumeErrandControl({ errandId, expectedEpoch: await epoch() });
+      expect(await resumeErrandControl({ errandId, expectedEpoch: await epoch() })).toMatchObject({ ok: true });
       expect(await password().inputValue()).toBe('typed by the principal');
-      await handbackErrand({ errandId, expectedEpoch: await epoch(), mode: 'continue' });
+      expect(await handbackErrand({ errandId, expectedEpoch: await epoch(), mode: 'continue' })).toMatchObject({
+        ok: true,
+      });
 
       await logins.store.remove(login.id, login.version);
-      await takeControl();
+      expect(await takeControl()).toMatchObject({ status: 'claimed' });
       expect(await password().inputValue()).toBe('');
       expect(await hasLeanSubmissionHold(page)).toBe(false);
     });

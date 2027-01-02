@@ -719,7 +719,9 @@ describe('takeover secret scrub coverage, token boundaries, and multi-tab scrubb
         if (method === 'Runtime.callFunctionOn') {
           callPayloads.push(params);
           return {
-            result: { value: { values: ['closed-shadow-secret', '12/28'], clearedCount: 2, allCleared: true } },
+            result: {
+              value: { values: ['closed-shadow-secret', '12/28'], expiry: [], clearedCount: 2, allCleared: true },
+            },
           };
         }
         return {};
@@ -738,7 +740,12 @@ describe('takeover secret scrub coverage, token boundaries, and multi-tab scrubb
       executionContextId: 42,
       arguments: [{ value: true }, { objectId: 'obj-10' }, { objectId: 'obj-11' }, { objectId: 'obj-12' }],
     });
-    expect(scrubbed).toEqual({ values: ['closed-shadow-secret', '12/28'], clearedCount: 2, allCleared: true });
+    expect(scrubbed).toEqual({
+      values: ['closed-shadow-secret', '12/28'],
+      expiry: [],
+      clearedCount: 2,
+      allCleared: true,
+    });
 
     const brokenFrameTreePage = {
       frames: () => [{}],
@@ -759,6 +766,7 @@ describe('takeover secret scrub coverage, token boundaries, and multi-tab scrubb
     const page1 = fakePage('loader-clear');
     vi.spyOn(pageSecretHooks, 'scrubPageSecretFields').mockResolvedValueOnce({
       values: ['s3cr3t-shadow'],
+      expiry: [],
       clearedCount: 1,
       allCleared: true,
     });
@@ -771,6 +779,7 @@ describe('takeover secret scrub coverage, token boundaries, and multi-tab scrubb
     const page2 = fakePage('loader-stuck');
     vi.spyOn(pageSecretHooks, 'scrubPageSecretFields').mockResolvedValueOnce({
       values: ['stuck-secret'],
+      expiry: [],
       clearedCount: 0,
       allCleared: false,
     });
@@ -795,6 +804,7 @@ describe('takeover secret scrub coverage, token boundaries, and multi-tab scrubb
     } as unknown as Page;
     vi.spyOn(pageSecretHooks, 'scrubPageSecretFields').mockResolvedValueOnce({
       values: ['cdp-secret'],
+      expiry: [],
       clearedCount: 1,
       allCleared: true,
     });
@@ -817,6 +827,7 @@ describe('takeover secret scrub coverage, token boundaries, and multi-tab scrubb
     } as unknown as Page;
     vi.spyOn(pageSecretHooks, 'scrubPageSecretFields').mockResolvedValueOnce({
       values: [],
+      expiry: [],
       clearedCount: 0,
       allCleared: true,
     });
@@ -830,8 +841,8 @@ describe('takeover secret scrub coverage, token boundaries, and multi-tab scrubb
     const closedTab = Object.assign(fakePage('loader-tab-4'), { isClosed: () => true });
 
     const spy = vi.spyOn(pageSecretHooks, 'scrubPageSecretFields').mockImplementation(async (page) => {
-      if (page === tab1) return { values: [], clearedCount: 0, allCleared: true };
-      if (page === tab2) return { values: ['secondary-tab-pw'], clearedCount: 1, allCleared: true };
+      if (page === tab1) return { values: [], expiry: [], clearedCount: 0, allCleared: true };
+      if (page === tab2) return { values: ['secondary-tab-pw'], expiry: [], clearedCount: 1, allCleared: true };
       throw new ControlFactsUnavailableError();
     });
 
@@ -1094,11 +1105,12 @@ describe('takeover secret scrub coverage, token boundaries, and multi-tab scrubb
     );
 
     const detected = await readPageSecretValues(page, { takeover: true });
-    expect(detected).toEqual(['09-secret', '12-secret', '8842']);
+    expect(detected).toEqual({ values: ['8842', '09-secret', '12-secret'], expiry: ['09-secret', '12-secret'] });
 
     const scrubbed = await scrubPageSecretFields(page);
     expect(scrubbed).toEqual({
-      values: ['09-secret', '12-secret', '8842'],
+      values: ['8842', '09-secret', '12-secret'],
+      expiry: ['09-secret', '12-secret'],
       clearedCount: 2,
       allCleared: true,
     });
@@ -1123,6 +1135,7 @@ describe('takeover secret scrub coverage, token boundaries, and multi-tab scrubb
     const stickyResult = await scrubPageSecretFields(stickyHarness.page);
     expect(stickyResult).toEqual({
       values: ['sticky-9999'],
+      expiry: [],
       clearedCount: 0,
       allCleared: false,
     });

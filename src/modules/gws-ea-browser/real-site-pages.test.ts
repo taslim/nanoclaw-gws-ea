@@ -32,6 +32,7 @@ import { setBrowserAdmissionReady } from './group.js';
 import './index.js';
 import type { BrowserJudgeVerdict, JudgeEvaluateFn } from './judge.js';
 import * as loginStores from './login-store.js';
+import { redactAriaText } from './observe.js';
 import { pageMayShowSecret } from './page-privacy.js';
 import { useAvailableBrowser } from './testing/browser-runtime.js';
 import { testLoginStore } from './testing/login-store.js';
@@ -270,6 +271,27 @@ describe.skipIf(!chromePath)('pages shaped like real sites', { timeout: 30_000 }
     expect(await step('Balcony', choose)).toMatchObject({ status: 'completed' });
   });
 
+  it('presses nothing through a label that is all button, or for a choice the site turned off', async () => {
+    await open('/waiver');
+    const { snapshot, generation } = await look();
+    for (const [control, cause] of [
+      ['checkbox "I read the waiver"', 'target_covered'],
+      ['radio "Morning session"', 'actionability_timeout'],
+    ] as const) {
+      const ref = snapshot
+        .split('\n')
+        .find((line) => line.includes(control))
+        ?.match(/\[ref=(e\d+)\]/u)?.[1];
+      const result = await executeBrowserBatch(
+        context,
+        { actions: [{ kind: 'click', ref: ref!, generation, effect: 'choose' }] },
+        { page, evaluateJudge: judge },
+      );
+      expect(result, control).toMatchObject({ status: 'stopped', cause });
+    }
+    expect(await page.evaluate('window.bought')).toBeUndefined();
+  });
+
   it('shows the judge the label it would press for a hidden radio', async () => {
     await open('/seats');
     const { snapshot, generation } = await look();
@@ -316,6 +338,14 @@ describe.skipIf(!chromePath)('pages shaped like real sites', { timeout: 30_000 }
     });
   });
 
+  it('tells the judge which button Enter would press, since the red box only shows the field', async () => {
+    await open('/card-by-name');
+    await step('Coupon', { kind: 'key', key: 'Enter', effect: 'choose' });
+    expect(judge.mock.calls[0]![0].trusted_facts).toMatchObject({
+      enter_presses: 'Place order',
+    });
+  });
+
   it('accepts a cookie banner only when the errand may accept terms', async () => {
     await open('/flights', { ...NO_SPEND, effects: ['navigate', 'choose'] });
     expect(await step('Accept all', { kind: 'click', effect: 'accept_terms' })).toMatchObject({
@@ -344,6 +374,14 @@ describe.skipIf(!chromePath)('pages shaped like real sites', { timeout: 30_000 }
     const card = (await look()).snapshot;
     expect(card.match(/: "\[redacted\]"/gu)).toHaveLength(3);
     expect(card).toContain('Suite 123, arriving 08 August 2027');
+    // A watch reads the page as text, by the same rule.
+    const watched = redactAriaText(page, await page.locator('body').ariaSnapshot());
+    expect(watched.match(/: "?\[redacted\]/gu)).toHaveLength(3);
+    expect(watched).toContain('Suite 123, arriving 08 August 2027');
+
+    // What the field is decides, not how its value looks: an expiry stays a date, and a year-like PIN a secret.
+    await page.goto(`${origin}/card-by-name`);
+    expect((await look()).snapshot).toContain('Flight 0127, gate [redacted]');
   });
 
   it('types a code into a masked box that reads as a code, and no password anywhere', async () => {
@@ -353,6 +391,7 @@ describe.skipIf(!chromePath)('pages shaped like real sites', { timeout: 30_000 }
     expect((await look()).snapshot).not.toContain('4821');
     for (const [field, text] of [
       ['Password', '482193'],
+      ['Choose a password', '48213765'],
       ['Choose a password', 'Harbour7'],
       ['Choose a password', 'harbour lights 7'],
     ] as const)

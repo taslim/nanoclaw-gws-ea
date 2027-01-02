@@ -636,7 +636,6 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
     expect(submit.observation!.snapshot).toContain('0123456789');
     expect(submit.observation!.snapshot).toContain('TIX-50860');
 
-    // An errand that may not spend never pays, before touching Link.
     const payAttempt = await purchaseAction.execute(context, {
       operation: 'pay',
       target: {
@@ -1530,6 +1529,15 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
         await finger('touchStart', 0.9, 0.6);
         await finger('touchEnd');
         await vi.waitFor(async () => expect(await puzzle()).toEqual(['press', 'release at 0']));
+
+        await page.evaluate('puzzle.length = 0');
+        // The finger came down on the page before this one, so its hold presses nothing here.
+        await finger('touchStart', 0.9);
+        await page.evaluate("location.hash = 'next'");
+        await ring.waitFor({ state: 'visible', timeout: 2_000 });
+        await finger('touchEnd');
+        await client.waitForTimeout(300);
+        expect(await puzzle()).toEqual([]);
         // Chrome suspends the triggering input and screenshots while a native prompt is open.
         await page.evaluate(`{
           const appointment = document.querySelectorAll('button')[1];

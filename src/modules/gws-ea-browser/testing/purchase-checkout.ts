@@ -72,7 +72,8 @@ export interface PurchaseCheckout {
   checkoutTotal: string;
   /** The company whose frame takes the card, in place of the merchant's own fields. */
   cardFrameHost: string | undefined;
-  /** What each company's card frame was charged with, by host. */
+  /** That company's frame is the whole checkout, its Pay button and confirmation included. */
+  payInCardFrame: boolean;
   cardsTaken: [host: string, body: string][];
   submittedBodies: string[];
   /** Extra pages the site serves, by path. */
@@ -94,6 +95,7 @@ export function usePurchaseCheckout(): PurchaseCheckout {
   const checkout = {
     checkoutTotal: '27.72',
     cardFrameHost: undefined,
+    payInCardFrame: false,
     cardsTaken: [],
     submittedBodies: [],
     includePage: {},
@@ -107,13 +109,16 @@ export function usePurchaseCheckout(): PurchaseCheckout {
         <label>Expiry <input autocomplete="cc-exp" name="exp" /></label>
         <label>CVC <input autocomplete="cc-csc" name="cvc" /></label>`;
 
-  const cardFrameHtml = `<!doctype html><html><body>${cardFields}
+  const cardFrameHtml = (): string => `<!doctype html><html><body>${cardFields}
+    ${checkout.payInCardFrame ? `<p>Order total: $${checkout.checkoutTotal} USD</p><button onclick="pay()">Pay $${checkout.checkoutTotal}</button>` : ''}
     <script>
-      addEventListener('message', async () => {
+      async function pay() {
         const body = [...document.querySelectorAll('input')].map((input) => input.value).join(' ');
         await fetch('/charge', { method: 'POST', body });
-        parent.postMessage('paid', '*');
-      });
+        if (${checkout.payInCardFrame}) document.body.innerHTML = '<h1>Order confirmed</h1><p>Order #BK-90421</p>';
+        else parent.postMessage('paid', '*');
+      }
+      addEventListener('message', pay);
     </script></body></html>`;
 
   function checkoutHtml(): string {
@@ -123,7 +128,7 @@ export function usePurchaseCheckout(): PurchaseCheckout {
         <p id="total">Order total: $${checkout.checkoutTotal} USD</p>
         <p>Item: Hardcover Essay Collection (Qty 1)</p>
         <iframe src="https://${checkout.cardFrameHost}/card-frame"></iframe>
-        <button onclick="document.querySelector('iframe').contentWindow.postMessage('pay', '*')">Pay $${checkout.checkoutTotal}</button>
+        ${checkout.payInCardFrame ? '' : `<button onclick="document.querySelector('iframe').contentWindow.postMessage('pay', '*')">Pay $${checkout.checkoutTotal}</button>`}
         <script>addEventListener('message', () => location.assign('/confirmed-order'));</script>
       </body></html>`;
     }
@@ -192,7 +197,7 @@ export function usePurchaseCheckout(): PurchaseCheckout {
           if (host.endsWith('cards.example')) {
             if (url.pathname === '/charge') checkout.cardsTaken.push([host, Buffer.concat(chunks).toString('utf8')]);
             res.writeHead(200, { 'content-type': 'text/html' });
-            res.end(cardFrameHtml);
+            res.end(cardFrameHtml());
             return;
           }
           if (req.method === 'POST' && url.pathname === '/complete') {
@@ -267,6 +272,7 @@ export function usePurchaseCheckout(): PurchaseCheckout {
   beforeEach(async () => {
     checkout.checkoutTotal = '27.72';
     checkout.cardFrameHost = undefined;
+    checkout.payInCardFrame = false;
     checkout.cardsTaken = [];
     checkout.submittedBodies = [];
     fs.rmSync(purchaseTestRoot, { recursive: true, force: true });

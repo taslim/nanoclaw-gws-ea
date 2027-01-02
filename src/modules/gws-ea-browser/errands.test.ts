@@ -660,7 +660,6 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
     const watch = await db.get<{ status: string }>("SELECT status FROM gws_ea_browser_watches WHERE id = 'watch-1'");
     expect(watch).toEqual({ status: 'cancelled' });
 
-    // Under spend: none, submit_unpaid / guarantee / pay are refused deterministically.
     for (const effect of ['pay_via_pay_tool', 'submit_unpaid', 'guarantee'] as const) {
       expect(await coordinator.admit({ errandId, expectedEpoch: 1, actor: 'agent', effect })).toMatchObject({
         admitted: false,

@@ -41,6 +41,8 @@ interface EntryFieldFacts {
   readonly credential: boolean;
   /** A masked input: `type=password` when read. */
   readonly masked: boolean;
+  /** Its name, id or label calls it a password. */
+  readonly namedPassword: boolean;
   /** Marked `one-time-code`. */
   readonly oneTimeCode: boolean;
   /** Its `inputmode`, as the element reflects it. */
@@ -60,9 +62,9 @@ function codeField(field: EntryFieldFacts): boolean {
 
 /**
  * Whether the agent may enter `value` into a field; `undefined` for a key, which types no text. A code reaches any
- * unmasked field. A masked field takes digits alone, or a letter code where the field reads as a code's: a short
- * mixed value like a model-chosen password would otherwise create an account outside the host's credential fills,
- * which save the password first. Card and credential fields take nothing.
+ * unmasked field. A masked field takes digits alone unless it calls itself a password, or any code where the field
+ * reads as a code's: a password the agent chose would otherwise create an account outside the
+ * host's credential fills, which save the password first. Card and credential fields take nothing.
  */
 export function entryRefusal(field: EntryFieldFacts, value?: string): 'card_field' | 'secret_field' | undefined {
   if (field.card) return 'card_field';
@@ -72,7 +74,7 @@ export function entryRefusal(field: EntryFieldFacts, value?: string): 'card_fiel
 }
 
 function maskedCode(field: EntryFieldFacts, value: string): boolean {
-  return DIGIT_CODE.test(value) || (codeField(field) && CODE_SHAPED.test(value));
+  return codeField(field) ? CODE_SHAPED.test(value) : DIGIT_CODE.test(value) && !field.namedPassword;
 }
 
 export type CredentialFormField = 'username' | 'current_password' | 'new_password' | 'confirmation';

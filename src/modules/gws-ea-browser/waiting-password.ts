@@ -1,3 +1,5 @@
+import { setTimeout as delay } from 'node:timers/promises';
+
 import type { Frame, Page } from 'playwright-core';
 
 import { log } from '../../log.js';
@@ -6,7 +8,12 @@ import { nativeDocumentReplaced, returnNativePassword, type NativeCredentialBind
 import { discardSecretPage, settleFilledSecrets } from './fill.js';
 import { ensureLeanNavigationGuard } from './navigation-guard.js';
 import { withinTime } from './page-targets.js';
-import { bindPageSecretDocuments, registerPageSecret, releasePageSecret } from './page-privacy.js';
+import {
+  bindPageSecretDocuments,
+  pageFieldHoldsHostSecret,
+  registerPageSecret,
+  releasePageSecret,
+} from './page-privacy.js';
 import { holdOnSite } from './submission-hold.js';
 
 /**
@@ -29,6 +36,8 @@ interface ReturnedPassword {
 
 const RETURN_WAIT_MS = 3_000;
 const SETTLE_WAIT_MS = 5_000;
+/** A page that signs in without loading another may drop its form just after it changes its address. */
+const FORM_GONE_RECHECK_MS = 1_000;
 
 const waiting = new WeakMap<Page, WaitingPassword>();
 /** Set before the page is touched, so a handback can wait for a return still under way. Never rejects. */
@@ -38,11 +47,24 @@ export function rememberWaitingPassword(page: Page, password: WaitingPassword): 
   waiting.set(page, password);
 }
 
-async function returnPassword(page: Page, { frame, site, field, read }: WaitingPassword) {
+async function returnPassword(
+  page: Page,
+  { frame, site, field, read }: WaitingPassword,
+): Promise<ReturnedPassword | undefined> {
+  if (await nativeDocumentReplaced(frame, field)) {
+    waiting.delete(page);
+    return undefined;
+  }
   const value = await read();
-  const release = await holdOnSite(await ensureLeanNavigationGuard(page), site, [value]);
+  // A sign-in often ends by posting a token, and no password, to the site the person came from.
+  const release = await holdOnSite(await ensureLeanNavigationGuard(page), site, [value], {
+    allowSecretFreeDocuments: true,
+  });
   registerPageSecret(page, value);
+  let ended = false;
   const end = (): void => {
+    if (ended) return;
+    ended = true;
     page.off('framenavigated', changed);
     page.off('framedetached', changed);
     page.off('close', end);
@@ -50,17 +72,27 @@ async function returnPassword(page: Page, { frame, site, field, read }: WaitingP
     releasePageSecret(page, value);
     returned.delete(page);
   };
-  // Signed in, the principal goes on to other sites: nothing of the old document is left to hold.
-  const changed = (): void => {
-    void nativeDocumentReplaced(frame, field).then((replaced) => (replaced ? end() : undefined));
+  // Signed in, the principal goes on to other sites: once no field holds the password, nothing is left to hold.
+  const endOnceGone = async (moved: Frame): Promise<void> => {
+    if (moved !== frame && moved !== page.mainFrame()) return;
+    for (const wait of [0, FORM_GONE_RECHECK_MS]) {
+      await delay(wait, undefined, { ref: false });
+      if (ended || page.isClosed()) return;
+      if (!(await pageFieldHoldsHostSecret(page))) return end();
+    }
   };
+  const changed = (moved: Frame): void => void endOnceGone(moved);
+  await bindPageSecretDocuments(page, value).catch(() => undefined);
+  if (!(await returnNativePassword(frame, field, value))) {
+    end();
+    return undefined;
+  }
+  // Only now: a navigation before the password is back would find no field holding it and end the hold early.
   page.on('framenavigated', changed);
   page.on('framedetached', changed);
   page.on('close', end);
-  await bindPageSecretDocuments(page, value).catch(() => undefined);
-  if (await returnNativePassword(frame, field, value)) return { value, end };
-  end();
-  return undefined;
+  changed(frame);
+  return { value, end };
 }
 
 /** Puts the password back into its empty field, in the same document, now that the principal controls the page. */
@@ -86,7 +118,7 @@ export async function settleReturnedPassword(
   const result = await withinTime(work, SETTLE_WAIT_MS).catch(() => null);
   if (result === undefined) return true;
   if (result === null) return discardSecretPage(runtime, jobId, page);
-  if (!(await settleFilledSecrets({ runtime, job: { id: jobId } }, page, [result.value], true))) return false;
+  if (!(await settleFilledSecrets(runtime, jobId, page, [result.value], true))) return false;
   result.end();
   return true;
 }

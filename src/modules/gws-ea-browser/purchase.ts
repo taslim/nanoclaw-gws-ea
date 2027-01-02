@@ -712,11 +712,10 @@ export async function executeBrowserPurchase(
           }
 
           const { totalVerified, higherTotalMinor } = reading;
-          const cardSites = paymentSurface.kind === 'card_form' ? paymentSurface.allowedDestinationSites : [];
           const facts: PaymentFacts = {
             ...charge,
             origin: new URL(liveUrl).origin,
-            ...(frameSite !== checkoutSite && !cardSites.includes(frameSite) ? { platform: frameSite } : {}),
+            ...(frameSite !== checkoutSite ? { platform: frameSite } : {}),
             controlLabel: digest.accessibleName || 'Pay',
             targetRef,
             pinnedTargetDigest: digest,

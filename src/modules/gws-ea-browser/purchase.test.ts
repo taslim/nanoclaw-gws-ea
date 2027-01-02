@@ -880,36 +880,36 @@ describe.skipIf(!purchaseTestChrome)('lean pay tool end-to-end in real Chromium 
     return { fakeQueue, createAuthorization, issueCredential, cancelAuthorization };
   }
 
+  async function approveCardFrameCheckout(fakeQueue: BrowserQueue, requestId: string): Promise<string> {
+    await executeBrowserBatch(
+      makeLiveContext(`${requestId}-open`),
+      { actions: [{ kind: 'navigate', url: 'https://books.example/checkout' }] },
+      { page: checkout.page },
+    );
+    const seen = await observePage(checkout.page);
+    const started = await executeBrowserPurchase(
+      makeLiveContext(requestId),
+      validatePurchaseRequest({
+        target: { ref: findSubmitRef(seen.snapshot, 'Pay $27.72'), generation: seen.generation },
+        summary: { merchant: 'Independent Bookshop', total: '27.72', currency: 'USD', items: ['Essay Collection'] },
+      }),
+    );
+    expect(started).toMatchObject({ status: 'awaiting_external_approval', site: 'books.example' });
+    await pollExternalPaymentIntentsOnce(
+      fakeQueue,
+      vi.fn(async () => undefined),
+    );
+    const intent = await new PaymentIntentStore(getDb()).activeForJob(checkout.errandId);
+    expect(intent?.status_card_json).toContain('cards.example');
+    return intent!.id;
+  }
+
   it('enters the card with a company nobody listed once the principal saw its name, and nowhere else', async () => {
     const { fakeQueue, createAuthorization, issueCredential } = connectLink();
     configurePaymentJudgeModelForTests(makeJudgeVerdict({ visible_total: '27.72', visible_currency: 'USD' }));
     checkout.cardFrameHost = 'cards.example';
 
-    const approve = async (requestId: string): Promise<string> => {
-      await executeBrowserBatch(
-        makeLiveContext(`${requestId}-open`),
-        { actions: [{ kind: 'navigate', url: 'https://books.example/checkout' }] },
-        { page: checkout.page },
-      );
-      const seen = await observePage(checkout.page);
-      const started = await executeBrowserPurchase(
-        makeLiveContext(requestId),
-        validatePurchaseRequest({
-          target: { ref: findSubmitRef(seen.snapshot, 'Pay $27.72'), generation: seen.generation },
-          summary: { merchant: 'Independent Bookshop', total: '27.72', currency: 'USD', items: ['Essay Collection'] },
-        }),
-      );
-      expect(started).toMatchObject({ status: 'awaiting_external_approval', site: 'books.example' });
-      await pollExternalPaymentIntentsOnce(
-        fakeQueue,
-        vi.fn(async () => undefined),
-      );
-      const intent = await new PaymentIntentStore(getDb()).activeForJob(checkout.errandId);
-      expect(intent?.status_card_json).toContain('cards.example');
-      return intent!.id;
-    };
-
-    const swapped = await approve('req-swapped');
+    const swapped = await approveCardFrameCheckout(fakeQueue, 'req-swapped');
     expect(createAuthorization).toHaveBeenCalledWith(
       expect.objectContaining({ context: expect.stringContaining('cards.example') as string }),
     );
@@ -924,12 +924,25 @@ describe.skipIf(!purchaseTestChrome)('lean pay tool end-to-end in real Chromium 
     });
     expect(issueCredential).not.toHaveBeenCalled();
 
-    const approved = await approve('req-approved');
+    const approved = await approveCardFrameCheckout(fakeQueue, 'req-approved');
     expect(await executeAuthorizedPurchase(makeLiveContext('req-approved-commit'), approved)).toMatchObject({
       status: 'placed',
       order_number: 'BK-90421',
     });
     expect(checkout.cardsTaken).toEqual([['cards.example', expect.stringContaining('4242424242424242')]]);
+  }, 30_000);
+
+  it('takes the confirmation shown by a payment company whose frame is the whole checkout', async () => {
+    const { fakeQueue } = connectLink();
+    configurePaymentJudgeModelForTests(makeJudgeVerdict({ visible_total: '27.72', visible_currency: 'USD' }));
+    checkout.cardFrameHost = 'cards.example';
+    checkout.payInCardFrame = true;
+    const approved = await approveCardFrameCheckout(fakeQueue, 'req-framed');
+    expect(await executeAuthorizedPurchase(makeLiveContext('req-framed-commit'), approved)).toMatchObject({
+      status: 'placed',
+      order_number: 'BK-90421',
+    });
+    expect(checkout.cardsTaken).toHaveLength(1);
   }, 30_000);
 
   it('completes an arbitrary checkout via Link after pre-approval and post-approval judge verification, and rejects post-approval price drift BEFORE issueCredential', async () => {

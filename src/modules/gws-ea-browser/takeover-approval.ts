@@ -355,7 +355,17 @@ function hasBlockingPrompt(page: Page): boolean {
 }
 
 export async function inspectAfterPrompt(errandId: string): Promise<boolean> {
-  return (await scrubLiveErrandTabs(errandId, 'claim')) === 'clean';
+  if ((await scrubLiveErrandTabs(errandId, 'claim')) !== 'clean') return false;
+  await readyPagesForPrincipal(errandId);
+  return true;
+}
+
+async function readyPagesForPrincipal(errandId: string): Promise<void> {
+  // Chrome answers nothing about a page while its own dialog waits.
+  if (listLiveErrandPages(errandId).some(hasBlockingPrompt)) return;
+  await errandControlHooks
+    .onControllerAttached?.(errandId)
+    .catch(() => log.warn('A page was not made ready for the principal', { errandId }));
 }
 
 async function scrubLiveErrandTabs(
@@ -421,11 +431,7 @@ async function attachController(
   // Do not hold the viewer attachment open on channel I/O. The sweep retries missed cleanup.
   void retireClosedDecisionCards(errand.id).catch(() => log.warn('Browser decision card cleanup deferred'));
   if (!input.viewer || (await input.viewer.attach(errand))) {
-    // Chrome answers nothing about a page while its own dialog waits.
-    if (!listLiveErrandPages(errand.id).some(hasBlockingPrompt))
-      await errandControlHooks
-        .onControllerAttached?.(errand.id)
-        .catch(() => log.warn('A page was not made ready for the principal', { errandId: errand.id }));
+    await readyPagesForPrincipal(errand.id);
     return { ok: true, errand };
   }
   const frozen = await coordinator.freezeOnDisconnect(errand.id, errand.control_epoch, input.now);
@@ -1120,7 +1126,10 @@ export async function handbackErrand(input: {
     if (input.touchId !== undefined && input.touchId !== touchId) return { ok: false, reason: 'stale_epoch' };
 
     const scrub = await scrubLiveErrandTabs(input.errandId, 'continue');
-    if (scrub === 'page_changing') return { ok: false, reason: scrub };
+    if (scrub === 'page_changing') {
+      if (current.controller === 'principal') await readyPagesForPrincipal(input.errandId);
+      return { ok: false, reason: scrub };
+    }
     if (scrub !== 'clean') return { ok: false, reason: 'unreadable_tab_open' };
 
     const afterScrub = await coordinator.getErrand(input.errandId);

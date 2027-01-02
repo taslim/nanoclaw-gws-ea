@@ -60,7 +60,6 @@ export interface BoundPaymentField {
   readonly autocomplete: string;
   readonly maxLength: number;
   readonly placeholder: string;
-  /** In the payment company's own frame, not the merchant's page. */
   readonly processorFrame: boolean;
 }
 
@@ -483,10 +482,10 @@ export async function inspectPaymentSurface(
     const cardNumbers = asking('card_number', recipient);
     const cvcs = asking('cvc', recipient);
     if (cardNumbers.length !== 1 || cvcs.length !== 1) return undefined;
-    const approved = [...recipient, checkoutSite, registrableSite(checkoutOrigin) ?? ''];
-    const expCombined = asking('exp_combined', approved);
-    const expMonths = asking('exp_month', approved);
-    const expYears = asking('exp_year', approved);
+    const formSites = [...recipient, checkoutSite, registrableSite(checkoutOrigin) ?? ''];
+    const expCombined = asking('exp_combined', formSites);
+    const expMonths = asking('exp_month', formSites);
+    const expYears = asking('exp_year', formSites);
     const hasCombined = expCombined.length === 1 && expMonths.length === 0 && expYears.length === 0;
     const hasSplit = expMonths.length === 1 && expYears.length === 1 && expCombined.length === 0;
     if (!hasCombined && !hasSplit) return undefined;
@@ -507,7 +506,7 @@ export async function inspectPaymentSurface(
       'billing_country',
     ];
     for (const role of optionalRoles) {
-      const list = asking(role, approved);
+      const list = asking(role, formSites);
       if (list.length === 1) boundFields.push(list[0]);
     }
     // Name parts are the card's only inside a processor's hosted card form, where the agent cannot type; on the

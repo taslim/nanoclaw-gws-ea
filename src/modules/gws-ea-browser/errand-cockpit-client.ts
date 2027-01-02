@@ -1533,13 +1533,23 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     if (pressRing) pressRing.hidden = true;
   }
 
-  function startPress(pointerId, at, button, clickCount) {
-    const coords = displayedFrameMeta && mapClientToChrome(at.x, at.y);
-    if (!coords) return false;
-    const { seq: frameSeq, capturedAtMs: frameCapturedAtMs } = displayedFrameMeta;
-    if (!sendWs({ type: 'pointerdown', x: coords.x, y: coords.y, button, clickCount, frameSeq, frameCapturedAtMs })) return false;
+  // What was aimed at, in the picture then on screen: the host refuses a press aimed at a page that has gone.
+  function aimAt(event) {
+    const coords = displayedFrameMeta && mapClientToChrome(event.clientX, event.clientY);
+    return coords && {
+      x: coords.x,
+      y: coords.y,
+      button: event.button === 2 ? 'right' : event.button === 1 ? 'middle' : 'left',
+      clickCount: event.detail >= 3 ? 3 : event.detail === 2 ? 2 : 1,
+      frameSeq: displayedFrameMeta.seq,
+      frameCapturedAtMs: displayedFrameMeta.capturedAtMs,
+    };
+  }
+
+  function startPress(pointerId, aim) {
+    if (!sendWs({ type: 'pointerdown', ...aim })) return false;
     primaryPointerId = pointerId;
-    primaryPointerButton = button;
+    primaryPointerButton = aim.button;
     return true;
   }
 
@@ -1556,7 +1566,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   function holdTouch(touch) {
     if (pendingTouch !== touch || touch.phase !== 'tap' || role !== 'control') return;
     const at = activePointers.get(touch.pointerId);
-    if (!at || !startPress(touch.pointerId, at, touch.button, touch.clickCount)) return;
+    if (!at || !startPress(touch.pointerId, touch.aim)) return;
     pendingTouch = null;
     showPress(at);
   }
@@ -1578,27 +1588,17 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       lastPanClientY = event.clientY;
       return;
     }
-    const button = event.button === 2 ? 'right' : event.button === 1 ? 'middle' : 'left';
-    const clickCount = event.detail >= 3 ? 3 : event.detail === 2 ? 2 : 1;
+    const aim = aimAt(event);
+    if (!aim) return;
     if (event.pointerType === 'touch') {
-      const coords = displayedFrameMeta && mapClientToChrome(event.clientX, event.clientY);
-      if (!coords) return;
-      pendingTouch = {
-        phase: 'tap',
-        pointerId: event.pointerId,
-        clientX: event.clientX,
-        clientY: event.clientY,
-        coords,
-        button,
-        clickCount,
-        frameSeq: displayedFrameMeta.seq,
-        frameCapturedAtMs: displayedFrameMeta.capturedAtMs,
-      };
+      pendingTouch = { phase: 'tap', pointerId: event.pointerId, clientX: event.clientX, clientY: event.clientY, aim };
       setTimeout(holdTouch, TOUCH_HOLD_MS, pendingTouch);
       return;
     }
-    startPress(event.pointerId, { x: event.clientX, y: event.clientY }, button, clickCount);
+    startPress(event.pointerId, aim);
   });
+  // A long press or a right click is the page's, not this browser's own menu.
+  on(canvas, 'contextmenu', (event) => event.preventDefault());
 
   on(canvas, 'pointermove', (event) => {
     // If both fingers landed before paint, map their previous midpoint first.
@@ -1655,7 +1655,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       touch.clientY = event.clientY;
       const view = displayedView;
       if (role === 'control' && view) {
-        sendWs({ type: 'wheel', x: touch.coords.x, y: touch.coords.y,
+        sendWs({ type: 'wheel', x: touch.aim.x, y: touch.aim.y,
           deltaX: dx * view.viewW / view.drawW, deltaY: dy * view.viewH / view.drawH });
       }
       return;
@@ -1689,16 +1689,8 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       pendingTouch = null;
       if (event.type === 'pointerup' && touch.phase === 'tap' && !pinchSuppressUntilZero && role === 'control' &&
           Math.hypot(touch.clientX - event.clientX, touch.clientY - event.clientY) < TOUCH_DRAG_THRESHOLD_PX) {
-        sendWs({
-          type: 'pointerdown',
-          x: touch.coords.x,
-          y: touch.coords.y,
-          button: touch.button,
-          clickCount: touch.clickCount,
-          frameSeq: touch.frameSeq,
-          frameCapturedAtMs: touch.frameCapturedAtMs,
-        });
-        sendWs({ type: 'pointerup', x: touch.coords.x, y: touch.coords.y, button: touch.button, clickCount: 1 });
+        sendWs({ type: 'pointerdown', ...touch.aim });
+        sendWs({ type: 'pointerup', x: touch.aim.x, y: touch.aim.y, button: touch.aim.button, clickCount: 1 });
       }
     }
     if (primaryPointerId === event.pointerId) {

@@ -278,10 +278,8 @@ export async function discardSecretPage(
  * answering before its fill stays open.
  */
 export async function settleFilledSecrets(
-  context: {
-    readonly runtime: Pick<BrowserExecutionContext['runtime'], 'discardPage'>;
-    readonly job: Pick<BrowserExecutionContext['job'], 'id'>;
-  },
+  runtime: Pick<BrowserExecutionContext['runtime'], 'discardPage'>,
+  jobId: string,
   page: Page,
   values: readonly string[],
   offered: boolean,
@@ -294,7 +292,7 @@ export async function settleFilledSecrets(
   };
   // A page whose script never yields answers no read.
   const cleared = !offered || (await withinTime(clear(), CLEAR_WAIT_MS).catch(() => false));
-  if (!cleared && !page.isClosed() && !(await discardSecretPage(context.runtime, context.job.id, page))) return false;
+  if (!cleared && !page.isClosed() && !(await discardSecretPage(runtime, jobId, page))) return false;
   for (const value of values) releasePageSecret(page, value);
   return true;
 }
@@ -376,8 +374,10 @@ export async function fillBoundBrowserSecrets(
     const secrets = values.filter((_value, index) => fields[index].field !== 'username');
     if (submit) {
       // From the first input callback until the values are cleared, page script cannot send them to another site.
-      releaseHold = await holdOnSite(guard, binding.site, secrets, () => {
-        departed = true;
+      releaseHold = await holdOnSite(guard, binding.site, secrets, {
+        departed: () => {
+          departed = true;
+        },
       }).catch(() => {
         throw new BrowserFillNotStartedError();
       });
@@ -452,7 +452,8 @@ export async function fillBoundBrowserSecrets(
     // a refused fill has no next step to preserve.
     const clearUsername = nativeFilled && (submit ? !activationCompleted && !navigated : !fillCompleted);
     const secrets = values.filter((_value, index) => fields[index]?.field !== 'username' || clearUsername);
-    if (!secrets.length || (await settleFilledSecrets(context, page, secrets, offered))) releaseHold?.();
+    if (!secrets.length || (await settleFilledSecrets(context.runtime, context.job.id, page, secrets, offered)))
+      releaseHold?.();
   }
 }
 

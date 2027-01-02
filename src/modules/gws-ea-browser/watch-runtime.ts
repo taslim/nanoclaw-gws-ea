@@ -17,6 +17,7 @@ import {
   invalidateBrowserRefs,
   observedPageText,
   pinBrowserRefs,
+  redactAriaText,
   type BrowserRef,
   type PinnedBrowserRef,
 } from './observe.js';
@@ -755,7 +756,7 @@ async function readWatchRegionWithFrame(
       return undefined;
     }
     return {
-      text: normalizeWatchRegion(redactPageText(page, rawSnapshot), options.ignoreText),
+      text: normalizeWatchRegion(redactAriaText(page, rawSnapshot), options.ignoreText),
       frameUrl: resolvedFrameUrl,
     };
   } catch (error) {
