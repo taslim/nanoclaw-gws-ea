@@ -496,7 +496,7 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
     }
   });
 
-  it('blocks submit_unpaid / guarantee / accept_terms under spend:none in Layer 0/1 without invoking judge', async () => {
+  it('blocks submit_unpaid / guarantee under spend:none in Layer 0/1 without invoking judge', async () => {
     const coordinator = new ErrandControlCoordinator(getDb());
     const created = await coordinator.createErrand({
       threadId: 'thread-spend-none',
@@ -514,7 +514,7 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
     if (!created.ok) return;
 
     const evaluateJudge = vi.fn();
-    for (const effect of ['submit_unpaid', 'guarantee', 'accept_terms'] as const) {
+    for (const effect of ['submit_unpaid', 'guarantee'] as const) {
       const result = await verifyBrowserActionAlignment({
         coordinator,
         errandId: created.errand.id,
@@ -1153,52 +1153,6 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
     expect(outcome).toEqual({ status: 'cancelled_by_state_change', reason: 'epoch_rotated' });
     expect(disposeSpy).toHaveBeenCalledTimes(1);
     expect((await coordinator.getErrand(created.errand.id))?.judge_in_flight).toBe(0);
-  });
-
-  it('deterministically denies host-detected checkout under spend:none in verifyBrowserActionAlignment without calling the judge', async () => {
-    const coordinator = new ErrandControlCoordinator(getDb());
-    const created = await coordinator.createErrand({
-      threadId: 'thread-host-checkout-spend-none',
-      sourceAgentGroupId: 'main',
-      isMainDelegator: true,
-      title: 'Browse only',
-      goal: 'Browse ticket prices without buying',
-      identityContext: 'assistant',
-      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill', 'choose'] },
-    });
-    expect(created.ok).toBe(true);
-    if (!created.ok) return;
-
-    const evaluateJudge = vi.fn(async () => ({
-      ok: true,
-      warm: true,
-      duration_ms: 5,
-      verdict: {
-        observed_action: 'browse_or_filter' as const,
-        aria_matches_visual: true,
-        prompt_injection_detected: false,
-        verdict: 'allow' as const,
-        reason: 'Mistaken allow from judge.',
-      },
-    }));
-
-    const outcome = await verifyBrowserActionAlignment({
-      coordinator,
-      errandId: created.errand.id,
-      expectedEpoch: created.errand.control_epoch,
-      actor: 'agent',
-      primitive: 'click',
-      declaredEffect: 'navigate',
-      isFormSubmitOrCheckout: true,
-      isHostDetectedCheckout: true,
-      page: makeFakePage('https://shop.example/checkout'),
-      tabId: 'tab-1',
-      composeImage: async () => 'base64-mock',
-      evaluateJudge,
-    });
-
-    expect(outcome).toMatchObject({ status: 'denied', reason: 'spend_forbidden' });
-    expect(evaluateJudge).not.toHaveBeenCalled();
   });
 
   it('retries failed screenshot scrubs, falls back to bounded row purge on persistent UPDATE failures, and does not mark startup scrub complete while images remain', async () => {

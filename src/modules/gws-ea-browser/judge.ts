@@ -17,7 +17,7 @@ import type { Session } from '../../types.js';
 import { getSessionsByAgentGroup } from '../../db/sessions.js';
 import { getBrowserJudgeAgentGroupId } from '../gws-ea-profile/db.js';
 import { ACTION_LABEL_SOURCE } from './authentication-submit.js';
-import { prepareClick } from './click.js';
+import { prepareClick, pressedPart } from './click.js';
 import {
   ErrandControlCoordinator,
   type AdmitActor,
@@ -335,6 +335,16 @@ const formAction=String((tag==='button'||tag==='input'?el.getAttribute('formacti
 return{connected:true,tag,role,accessibleName,href,formAction,textContent:text,documentStart:performance.timeOrigin};`,
 ) as (el: unknown) => RawHandleFacts;
 
+/** Where the picture shows what will be pressed, which for a hidden radio or checkbox is its label. */
+async function shownBox(handle: ElementHandle): Promise<TargetBox | null> {
+  const { part, label } = await pressedPart(handle, 5_000);
+  try {
+    return await part.boundingBox();
+  } finally {
+    await label?.dispose();
+  }
+}
+
 async function computeHandleSnapshot(
   page: Page,
   handle: ElementHandle,
@@ -355,7 +365,10 @@ async function computeHandleSnapshot(
   }
   /* eslint-enable no-catch-all/no-catch-all */
   if (!facts?.connected) return null;
-  const rawBox = options.includeBox === false ? null : await handle.boundingBox().catch(() => null);
+  const rawBox =
+    options.includeBox === false
+      ? null
+      : await (facts.tag === 'input' ? shownBox(handle) : handle.boundingBox()).catch(() => null);
   const box: TargetBox | null = rawBox
     ? {
         x: Math.round(rawBox.x),
@@ -1390,7 +1403,6 @@ export interface VerifyActionAlignmentInput {
   readonly confirmDialog?: string;
   readonly isWakeToBook?: boolean;
   readonly isFormSubmitOrCheckout?: boolean;
-  readonly isHostDetectedCheckout?: boolean;
   readonly watchBounds?: Record<string, unknown>;
   readonly declaredPayment?: Record<string, unknown>;
   readonly vetoTracker?: ConsecutiveVetoTracker;
@@ -1473,13 +1485,6 @@ export async function verifyBrowserActionAlignment(
 
   const { errand, mandate } = admitted;
   if (isPassiveActionPrimitive(input.primitive)) return { status: 'allow', layer: 'passive_bypass', errand, mandate };
-  if (mandate.spend.mode === 'none' && input.isHostDetectedCheckout === true) {
-    return {
-      status: 'denied',
-      reason: 'spend_forbidden',
-      detail: 'Errand mandate forbids spend or commit actions.',
-    };
-  }
   if (
     admitted.admitted &&
     !input.confirmedByPrincipal &&

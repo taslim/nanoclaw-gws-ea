@@ -577,7 +577,7 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
 
   it('1. finishes separate-form NGN 50,860 checkout preparation under spend=none with zero deadlocks and blocks pay', async () => {
     const { page } = await newIsolatedPage();
-    const { coordinator, context } = await createErrandFixture({
+    const { context } = await createErrandFixture({
       id: 'e2e-tix-ngn',
       page,
       mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill', 'choose', 'accept_terms'] },
@@ -592,8 +592,7 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
     const snap1 = nav.observation!.snapshot;
     const gen1 = nav.observation!.generation;
 
-    // Layer 0/1 deterministically blocks binding terms acceptance under spend=none before calling the judge.
-    const blockedTerms = await executeBrowserBatch(
+    const prep = await executeBrowserBatch(
       context,
       {
         actions: [
@@ -610,33 +609,6 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
             kind: 'click',
             ref: findRef(snap1, 'I accept the organizer terms'),
             generation: gen1,
-            effect: 'accept_terms',
-          },
-        ],
-      },
-      { record: false, evaluateJudge: allowNonCommitJudge, composeJudgeImage: stubJudgeImage },
-    );
-    expect(blockedTerms).toMatchObject({ status: 'stopped', reason: 'blocked_policy', cause: 'spend_forbidden' });
-
-    // Once the principal permits terms confirmation (confirm_all), the separate-form checkbox ticks cleanly
-    // and enables #checkout-btn with zero deadlocks.
-    await coordinator.amendMandate({
-      errandId: 'e2e-tix-ngn',
-      callerAgentGroupId: 'main',
-      isMainDelegator: true,
-      isPrincipal: true,
-      mandate: { spend: { mode: 'confirm_all' }, effects: ['navigate', 'fill', 'choose', 'accept_terms'] },
-    });
-    const snapAfterFill = blockedTerms.observation!.snapshot;
-    const genAfterFill = blockedTerms.observation!.generation;
-    const prep = await executeBrowserBatch(
-      context,
-      {
-        actions: [
-          {
-            kind: 'click',
-            ref: findRef(snapAfterFill, 'I accept the organizer terms'),
-            generation: genAfterFill,
             effect: 'accept_terms',
           },
         ],
@@ -664,13 +636,7 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
     expect(submit.observation!.snapshot).toContain('0123456789');
     expect(submit.observation!.snapshot).toContain('TIX-50860');
 
-    // Narrowing back to spend: none strictly blocks any pay attempt before touching Link.
-    await coordinator.amendMandate({
-      errandId: 'e2e-tix-ngn',
-      callerAgentGroupId: 'main',
-      isMainDelegator: true,
-      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill', 'choose'] },
-    });
+    // An errand that may not spend never pays, before touching Link.
     const payAttempt = await purchaseAction.execute(context, {
       operation: 'pay',
       target: {

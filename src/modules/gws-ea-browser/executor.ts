@@ -404,17 +404,18 @@ const READ_FIELD_META_FN = new Function(
   const masked = type === 'password' || (typeof window.getComputedStyle === 'function' && String(window.getComputedStyle(el).webkitTextSecurity || '') !== 'none' && String(window.getComputedStyle(el).webkitTextSecurity || '') !== '');
   const card = /cc-number|cc-csc|cc-exp|card.?number|cvv|cvc/u.test(ac + ' ' + nameId);
   const oneTimeCode = ac.split(/\\s+/u).includes('one-time-code') || /otp|totp|2fa|verification.?code/u.test(nameId);
-  const credential = masked || ac.split(/\\s+/u).some((t) => t === 'current-password' || t === 'new-password');
+  const credential = ac.split(/\\s+/u).some((t) => t === 'current-password' || t === 'new-password');
   const maxLength = typeof el.maxLength === 'number' ? el.maxLength : -1;
   return { card, credential, masked, oneTimeCode, inputMode: String(el.getAttribute('inputmode') || ''), maxLength };`,
 ) as (el: unknown) => RawFieldMeta;
 
-type HostSubmitClassification = 'none' | 'form_submit' | 'checkout_or_spend_commit';
-
-const CHECK_FORM_SUBMIT_OR_CHECKOUT_BODY = `
-  if (!el || !el.isConnected || el === document.body || el === document.documentElement) return 'none';
-  const SPEND_CHECKOUT_LABEL_RE = /\\b(?:checkout|check\\s+out|place\\s+(?:your\\s+)?order|complete\\s+(?:order|purchase|booking|reservation|payment|enrollment)|confirm\\s+(?:and\\s+pay|order|purchase|booking|reservation|payment|transfer|wire)|pay\\s+(?:now|[$€£¥₦₹₩₺]|r\\$|nt\\$|\\d)|buy\\s+(?:now|[$€£¥₦₹₩₺]|\\d)|purchase(?:\\s+\\w+)?|authorize\\s+(?:\\S+\\s+)?payment|submit\\s+(?:order|payment|booking|buy\\s+order|wire)|send\\s+(?:wire|payment|money)|subscribe|donate)\\b|^(?:pay|purchase|book\\s+now|reserve(?:\\s+\\w+)?|subscribe|donate)$/iu;
-  const OTHER_COMMIT_LABEL_RE = /\\b(?:complete\\s+registration|confirm\\s+(?:cancellation|appointment)|submit\\s+application|delete\\s+account|cancel\\s+(?:subscription|booking|flight|order))\\b|^submit$/iu;
+/** Whether pressing may commit to something, so the judge looks first. Only the judge says what it does: words cannot. */
+const MAY_COMMIT_BODY = `
+  if (!el || !el.isConnected || el === document.body || el === document.documentElement) return false;
+  const COMMIT_LABEL_RES = [
+    /\\b(?:checkout|check\\s+out|place\\s+(?:your\\s+)?order|complete\\s+(?:order|purchase|booking|reservation|payment|enrollment)|confirm\\s+(?:and\\s+pay|order|purchase|booking|reservation|payment|transfer|wire)|pay\\s+(?:now|[$€£¥₦₹₩₺]|r\\$|nt\\$|\\d)|buy\\s+(?:now|[$€£¥₦₹₩₺]|\\d)|purchase(?:\\s+\\w+)?|authorize\\s+(?:\\S+\\s+)?payment|submit\\s+(?:order|payment|booking|buy\\s+order|wire)|send\\s+(?:wire|payment|money)|subscribe|donate)\\b|^(?:pay|purchase|book\\s+now|reserve(?:\\s+\\w+)?|subscribe|donate)$/iu,
+    /\\b(?:complete\\s+registration|confirm\\s+(?:cancellation|appointment)|submit\\s+application|delete\\s+account|cancel\\s+(?:subscription|booking|flight|order))\\b|^submit$/iu,
+  ];
   const labelFor = (node) => {
     if (!node) return '';
     const ariaLabel = String(typeof node.getAttribute === 'function' ? node.getAttribute('aria-label') || '' : '');
@@ -425,17 +426,7 @@ const CHECK_FORM_SUBMIT_OR_CHECKOUT_BODY = `
   };
   const tag0 = String(el.tagName || '').toLowerCase();
   const type0 = tag0 === 'input' ? String(el.getAttribute('type') || 'text').toLowerCase() : '';
-  if (mode === 'enter' && tag0 === 'input' && type0 !== 'button' && type0 !== 'reset' && el.form) {
-    const defaultSubmitter =
-      typeof el.form.querySelector === 'function'
-        ? el.form.querySelector('button:not([type="button"]):not([type="reset"]), input[type="submit"], input[type="image"]')
-        : null;
-    const submitLabel = labelFor(defaultSubmitter);
-    if (submitLabel && submitLabel.length <= 80 && SPEND_CHECKOUT_LABEL_RE.test(submitLabel)) {
-      return 'checkout_or_spend_commit';
-    }
-    return 'form_submit';
-  }
+  if (mode === 'enter' && tag0 === 'input' && type0 !== 'button' && type0 !== 'reset' && el.form) return true;
   const target =
     typeof el.closest === 'function'
       ? el.closest(
@@ -462,15 +453,13 @@ const CHECK_FORM_SUBMIT_OR_CHECKOUT_BODY = `
     tag === 'select' ||
     tag === 'textarea'
   ) {
-    return 'none';
+    return false;
   }
   const label = labelFor(target);
-  const isCheckoutLabel = Boolean(label && label.length <= 80 && SPEND_CHECKOUT_LABEL_RE.test(label));
-  const isOtherCommitLabel = Boolean(label && label.length <= 80 && OTHER_COMMIT_LABEL_RE.test(label));
+  const commitLabel = Boolean(label && label.length <= 80 && COMMIT_LABEL_RES.some((words) => words.test(label)));
   if (tag === 'input') {
     const inputType = String(target.getAttribute('type') || 'text').toLowerCase();
-    if (inputType !== 'submit' && inputType !== 'image') return 'none';
-    return isCheckoutLabel ? 'checkout_or_spend_commit' : 'form_submit';
+    return inputType === 'submit' || inputType === 'image' || (inputType === 'button' && commitLabel);
   }
   if (tag === 'button') {
     const explicitType = String(target.getAttribute('type') || '').toLowerCase();
@@ -478,33 +467,21 @@ const CHECK_FORM_SUBMIT_OR_CHECKOUT_BODY = `
       explicitType === 'submit' ||
       target.hasAttribute('formaction') ||
       Boolean(target.form && explicitType !== 'button' && explicitType !== 'reset');
-    if (isCheckoutLabel) return 'checkout_or_spend_commit';
-    if (isSubmitButton || isOtherCommitLabel) return 'form_submit';
-    return 'none';
+    return isSubmitButton || commitLabel;
   }
-  if (tag !== 'a' && role !== 'button' && role !== 'link') {
-    return 'none';
-  }
-  if (isCheckoutLabel) return 'checkout_or_spend_commit';
-  if (isOtherCommitLabel) return 'form_submit';
-  return 'none';
+  return commitLabel && (tag === 'a' || role === 'button' || role === 'link');
 `;
 
-const CHECK_ELEMENT_SUBMIT_OR_CHECKOUT_FN = new Function('el', 'mode', CHECK_FORM_SUBMIT_OR_CHECKOUT_BODY) as (
+const ELEMENT_MAY_COMMIT_FN = new Function('el', 'mode', MAY_COMMIT_BODY) as (
   el: unknown,
   mode: 'click' | 'enter' | 'space',
-) => HostSubmitClassification;
+) => boolean;
 
-const CHECK_ACTIVE_ELEMENT_SUBMIT_OR_CHECKOUT_FN = new Function(
-  'mode',
-  `const el = document.activeElement;\n${CHECK_FORM_SUBMIT_OR_CHECKOUT_BODY}`,
-) as (mode: 'click' | 'enter' | 'space') => HostSubmitClassification;
+const ACTIVE_ELEMENT_MAY_COMMIT_FN = new Function('mode', `const el = document.activeElement;\n${MAY_COMMIT_BODY}`) as (
+  mode: 'click' | 'enter' | 'space',
+) => boolean;
 
-async function detectHostFormSubmitOrCheckout(
-  page: Page,
-  action: BrowserAction,
-  target: PinnedBrowserRef | undefined,
-): Promise<HostSubmitClassification> {
+async function mayCommit(page: Page, action: BrowserAction, target: PinnedBrowserRef | undefined): Promise<boolean> {
   let mode: 'click' | 'enter' | 'space' | undefined;
   if (action.kind === 'click' && 'ref' in action) {
     mode = 'click';
@@ -512,20 +489,51 @@ async function detectHostFormSubmitOrCheckout(
     if (ENTER_KEY.test(action.key)) mode = 'enter';
     else if (SPACE_KEY.test(action.key)) mode = 'space';
   }
-  if (!mode) return 'none';
+  if (!mode) return false;
   /* eslint-disable no-catch-all/no-catch-all -- detached targets fail during action execution rather than triggering the judge */
   try {
     if (target) {
-      return await target.element.evaluate(CHECK_ELEMENT_SUBMIT_OR_CHECKOUT_FN, mode);
+      return await target.element.evaluate(ELEMENT_MAY_COMMIT_FN, mode);
     }
     if (action.kind === 'key') {
-      return await page.evaluate(CHECK_ACTIVE_ELEMENT_SUBMIT_OR_CHECKOUT_FN, mode);
+      return await page.evaluate(ACTIVE_ELEMENT_MAY_COMMIT_FN, mode);
     }
-    return 'none';
+    return false;
   } catch {
-    return 'none';
+    return false;
   }
   /* eslint-enable no-catch-all/no-catch-all */
+}
+
+/**
+ * While a suggestion is highlighted, Enter means that suggestion. A site that leaves the key alone would have the
+ * browser submit the form around it instead. The keypress arrives only when the site left the keydown alone, and
+ * cancelling it cancels that submit.
+ */
+const GUARD_SUGGESTION_ENTER_FN = new Function(
+  'el',
+  `const view = el.ownerDocument.defaultView;
+  const box = el.closest('[role=combobox]') || el;
+  let choosing = false;
+  const guard = (event) => {
+    if (!event.isTrusted || event.key !== 'Enter') return;
+    if (event.type === 'keypress') { if (choosing) event.preventDefault(); return; }
+    choosing = [el, box].some((node) => node.getAttribute('aria-expanded') === 'true') && Boolean(el.getAttribute('aria-activedescendant'));
+  };
+  for (const type of ['keydown', 'keypress']) view.addEventListener(type, guard, true);
+  return () => { for (const type of ['keydown', 'keypress']) view.removeEventListener(type, guard, true); };`,
+) as (el: unknown) => () => void;
+
+async function pressKey(field: ElementHandle, key: string, timeout: number): Promise<void> {
+  if (!ENTER_KEY.test(key)) return field.press(key, { timeout });
+  const release = await field.evaluateHandle(GUARD_SUGGESTION_ENTER_FN);
+  try {
+    await field.press(key, { timeout });
+  } finally {
+    // A page that moved on took the listener with it.
+    await release.evaluate((remove) => remove()).catch(() => undefined);
+    await release.dispose().catch(() => undefined);
+  }
 }
 
 async function refuseSensitiveFieldEntry(target: PinnedBrowserRef, value: string | undefined): Promise<void> {
@@ -1207,14 +1215,9 @@ async function executeLeanBatch(
             const targetRef = 'ref' in action && typeof action.ref === 'string' ? action.ref : undefined;
             const targetCoordinates =
               action.kind === 'click' && 'x' in action ? { x: action.x, y: action.y } : undefined;
-            const hostSubmitKind: HostSubmitClassification =
-              PRINCIPAL_COMMIT_DECLARED_EFFECTS.has(declaredEffect) && admitted.mandate.spend.mode !== 'none'
-                ? 'none'
-                : await detectHostFormSubmitOrCheckout(page, action, target);
-            if (admitted.mandate.spend.mode === 'none' && hostSubmitKind === 'checkout_or_spend_commit') {
-              throw mapAdmitDenial('spend_forbidden');
-            }
-            const isFormSubmitOrCheckout = hostSubmitKind !== 'none';
+            // A declared commitment reaches the judge whatever the control says.
+            const isFormSubmitOrCheckout =
+              !PRINCIPAL_COMMIT_DECLARED_EFFECTS.has(declaredEffect) && (await mayCommit(page, action, target));
             const compositorPage = options.composeJudgeImage ? undefined : await getCompositorPage();
             const review = {
               coordinator,
@@ -1231,7 +1234,6 @@ async function executeLeanBatch(
               ...(targetUrl ? { targetUrl } : {}),
               ...(action.kind === 'navigate' && declaredEffect !== 'navigate' ? { isMutatingNavigate: true } : {}),
               ...(isFormSubmitOrCheckout ? { isFormSubmitOrCheckout: true } : {}),
-              ...(hostSubmitKind === 'checkout_or_spend_commit' ? { isHostDetectedCheckout: true } : {}),
               vetoTracker: sharedVetoTracker,
               ...(compositorPage ? { compositorPage } : {}),
               ...(options.composeJudgeImage ? { composeImage: options.composeJudgeImage } : {}),
@@ -1473,7 +1475,7 @@ async function executeLeanBatch(
               await press(
                 () =>
                   keyHandle
-                    ? keyHandle.press(action.key, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) })
+                    ? pressKey(keyHandle, action.key, Math.min(ACTIONABLE_WAIT_MS, context.remaining()))
                     : page.keyboard.press(action.key),
                 isActivating ? settleBudget : undefined,
               );

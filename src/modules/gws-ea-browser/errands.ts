@@ -365,7 +365,7 @@ export interface ConfirmPrincipalControlOptions {
 const DEFAULT_HOLD_TTL_MS = 2 * 60 * 60 * 1000;
 const ISO_CURRENCY = /^[A-Z]{3}$/u;
 const VALID_EFFECTS = new Set<string>(BROWSER_ACTION_EFFECTS);
-const SPEND_LOCKED_EFFECTS = new Set<AdmitEffect>(['pay_via_pay_tool', 'submit_unpaid', 'guarantee', 'accept_terms']);
+const SPEND_LOCKED_EFFECTS = new Set<AdmitEffect>(['pay_via_pay_tool', 'submit_unpaid', 'guarantee']);
 const UNKNOWN_BLOCKED_EFFECTS = new Set<AdmitEffect>([
   'pay_via_pay_tool',
   'book',
