@@ -1029,6 +1029,7 @@ it.each([
 });
 
 it.each([
+  'Please confirm you are a human resources employee',
   'Shopping Cart. Subtotal (2 items): $41.98. Continue shopping',
   'Robot vacuum and mop, not a robot lawn mower. Add to cart',
   'Sign in. Keep me signed in. Protected by reCAPTCHA. Privacy Policy - Terms of Service',
